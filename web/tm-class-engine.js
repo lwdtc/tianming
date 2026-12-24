@@ -138,7 +138,7 @@
     if (!key) return null;
     var share = parseSizeShare(cls.size);
     var nat = pop.national && Number(pop.national.mouths);
-    var mouths = (isFinite(share) && isFinite(nat) && nat > 0) ? Math.max(1, Math.round(nat * share)) : 0;
+    var mouths = cls._populationPending ? 0 : (isFinite(share) && isFinite(nat) && nat > 0) ? Math.max(1, Math.round(nat * share)) : 0;
     if (!byClass[key]) byClass[key] = { mouths: mouths, _emergedCell: true, _emergeTurn: (source && source.turn) || 0 };
     cls.populationKeys = keys.length ? keys.slice() : [key];
     return key;
@@ -252,14 +252,19 @@
     return mouths;
   }
 
-  function mergeAlert(root, cls, phase, note) {
-    var source = ensureRootContainers(root);
-    var key = 'class:' + (cls.name || 'unknown');
+  function alertText(cls, phase, note) {
     var text;
     if (phase === 'uprising') text = (cls.name || '某阶层') + '已转入起事阶段';
     else if (phase === 'brewing') text = (cls.name || '某阶层') + '正在酝酿不满';
     else text = (cls.name || '某阶层') + '情绪趋稳';
     if (note) text += '，' + note;
+    return text;
+  }
+
+  function mergeAlert(root, cls, phase, note) {
+    var source = ensureRootContainers(root);
+    var key = 'class:' + (cls.name || 'unknown');
+    var text = alertText(cls, phase, note);
     var idx = source.minxin.alerts.findIndex(function(a) { return a && a.id === key; });
     var payload = {
       id: key,
@@ -306,6 +311,43 @@
     return out;
   }
 
+  // 原来整批里的单条已知警报。由调用方认对象、处置范围和截取近账。
+  function recordAlertResponse(alert, log, id, action, reason, turn) {
+    alert.acknowledged = true;
+    alert.responseAction = action;
+    alert.responseReason = reason || '';
+    alert.responseTurn = turn;
+    alert.status = action === 'address' ? 'addressed' : (action === 'partial' ? 'partial' : 'deferred');
+    if (action === 'address') {
+      alert.resolved = true;
+      alert.resolvedTurn = alert.responseTurn;
+    }
+    log.push({
+      turn: alert.responseTurn,
+      alertId: id,
+      className: alert.className || '',
+      action: action,
+      reason: alert.responseReason,
+      status: alert.status
+    });
+  }
+
+  // 裁判只回答已核验的这一条；警报正文、回应近账和 120 条截断仍由同一个引擎负责。
+  function answerOpenAlert(alert, root, cls, action, reason) {
+    var m=root&&root.minxin;
+    if (!m||!Array.isArray(m.alerts)||m.alerts.indexOf(alert)<0||!cls||!alert||alert.acknowledged||alert.resolved||
+        !Array.isArray(root.classes)||root.classes.indexOf(cls)<0||alert.id!=='class:'+cls.name||
+        (action!=='defer'&&action!=='partial')||!reason||
+        (m.alertResponseLog!==undefined&&!Array.isArray(m.alertResponseLog))) return false;
+    var log=(m.alertResponseLog||[]).slice();
+    recordAlertResponse(alert,log,alert.id,action,reason,root.turn);
+    var last=log[log.length-1];
+    last.source='referee-alert';last.classId=cls.id;
+    last.alertTurn=alert.turn;last.alertText=alert.text;last.phase=alert.phase;
+    m.alertResponseLog=log.slice(-120);
+    return true;
+  }
+
   function applyAlertResponses(root, responses, options) {
     var source = ensureRootContainers(root);
     options = options || {};
@@ -334,23 +376,7 @@
       }
       var alert = byId[id];
       seen[id] = true;
-      alert.acknowledged = true;
-      alert.responseAction = action;
-      alert.responseReason = r.reason || '';
-      alert.responseTurn = parseTurnNumber(source.turn || (options && options.turn));
-      alert.status = action === 'address' ? 'addressed' : (action === 'partial' ? 'partial' : 'deferred');
-      if (action === 'address') {
-        alert.resolved = true;
-        alert.resolvedTurn = alert.responseTurn;
-      }
-      source.minxin.alertResponseLog.push({
-        turn: alert.responseTurn,
-        alertId: id,
-        className: alert.className || '',
-        action: action,
-        reason: alert.responseReason,
-        status: alert.status
-      });
+      recordAlertResponse(alert, source.minxin.alertResponseLog, id, action, r.reason, parseTurnNumber(source.turn || (options && options.turn)));
       summary.responded++;
     });
 
@@ -358,6 +384,20 @@
     required.forEach(function(id) {
       var alert = byId[id];
       if (!alert || alert.resolved || seen[id]) return;
+      // 同回合裁判已单笔应答的原警，不再因旧回写没有重送这一笔记漏答；旧档与下一回合照旧。
+      if (alert.acknowledged && alert.responseTurn === parseTurnNumber(source.turn || options.turn) &&
+          source.minxin.alertResponseLog.some(function(v) {
+            return v && v.source === 'referee-alert' && v.turn === alert.responseTurn && v.alertId === id &&
+              v.className === alert.className && v.action === alert.responseAction && v.reason === alert.responseReason &&
+              (v.alertTurn === alert.turn || (v.alertTurn === v.turn - 1 && alert.turn === v.turn)) &&
+              v.alertText === alert.text && v.phase === alert.phase && v.classId &&
+              (alert.classId == null || alert.classId === v.classId) && Array.isArray(source.classes) &&
+              source.classes.filter(function(c) { return c && (c.name === alert.className || c.id === v.classId); }).length === 1 &&
+              source.classes.some(function(c) {
+                return c && c.id === v.classId && c.name === alert.className && c.revoltState &&
+                  c.revoltState.phase === alert.phase && c.revoltState.lastTurn === alert.turn;
+              });
+          })) return;
       alert.missedCount = parseTurnNumber(alert.missedCount) + 1;
       alert.lastMissedTurn = parseTurnNumber(source.turn || (options && options.turn));
       source.minxin.alertResponseLog.push({
@@ -384,7 +424,7 @@
         source.partyState[p.name] = {
           name: p.name,
           influence: parseTurnNumber(p.influence) || 30,
-          cohesion: parseTurnNumber(p.cohesion) || 50,
+          cohesion: p.cohesion != null && p.cohesion !== '' && isFinite(Number(p.cohesion)) ? Number(p.cohesion) : 50,
           reputationBalance: 0,
           alliedWith: toArray(p.allies || p.alliedWith).map(function(x){ return typeof x === 'string' ? x.trim() : String(x && (x.name || x.party) || '').trim(); }).filter(Boolean),
           conflictWith: toArray(p.enemies || p.rivals || p.conflictWith).map(function(x){ return typeof x === 'string' ? x.trim() : String(x && (x.name || x.party) || '').trim(); }).filter(Boolean),
@@ -444,6 +484,7 @@
     defaultAffinity = parseFloat(defaultAffinity);
     if (!isFinite(defaultAffinity)) defaultAffinity = 0.5;
 
+    if (TM.NativeWorld && TM.NativeWorld.enabled(source) && TM.NativeScope) return TM.NativeScope.coupleClass(source, cls, delta, {weight:weight,defaultAffinity:defaultAffinity,reason:options.reason});
     var applied = [];
     var total = 0;
     supportList.forEach(function(entry) {
@@ -471,9 +512,11 @@
           historyLog: []
         };
       }
-      var oldC = parseTurnNumber(ps.cohesion);
+      var oldC = ps.cohesion != null && ps.cohesion !== '' ? Number(ps.cohesion) : NaN;
       if (!isFinite(oldC)) oldC = 50; // cohesion=0 是合法值(被弹劾/压制打空)·不可当缺省复活到 50(2026-07-04 审查定罪)
-      var nextC = clamp(oldC + partyDelta, 0, 100);
+      var nextC = Math.round(clamp(oldC + partyDelta, 0, 100) * 100) / 100;
+      partyDelta = Math.round((nextC - oldC) * 100) / 100;
+      if (!partyDelta) return;
       ps.cohesion = nextC;
       ps.lastShift = {
         turn: parseTurnNumber(source.turn || (options && options.turn)),
@@ -635,6 +678,7 @@
     if (defaultAffinity === undefined || defaultAffinity === null || defaultAffinity === '') defaultAffinity = 0.5;
     defaultAffinity = parseFloat(defaultAffinity);
     if (!isFinite(defaultAffinity)) defaultAffinity = 0.5;
+    if(TM.NativeWorld&&TM.NativeWorld.enabled(source)&&TM.NativeScope)return TM.NativeScope.coupleParty(source,outcome||{},{deltas:partyDeltas,weight:weight,defaultAffinity:defaultAffinity,gate:gateSatisfaction,refresh:refreshClassPhase,source:options.source});
     var turn = parseTurnNumber(source.turn || options.turn);
     var applied = [];
     var total = 0;
@@ -808,7 +852,7 @@
   // 满意度总闸：事件源（AI 推演/党派胜负耦合/LLM 校准器）统一过闸——
   // 每阶层每回合净变动封顶 classSatTurnBudget（默认 14），写 _satLedger 近账。
   // 旧版多源各写各的无总预算，同回合可叠扣 30 以上，是「无缘无故跌到 0」主因之一。
-  // 稳定器（结构回归）走闸外：它是恢复通道，自身限幅 ±1.2。
+  // 稳定器（结构回归）走闸外；事件预算按净额计算，压力后的纾解仍可生效。
   function gateSatisfaction(root, cls, rawDelta, info) {
     var source = ensureRootContainers(root);
     info = info || {};
@@ -821,14 +865,30 @@
     var turn = parseTurnNumber(info.turn != null ? info.turn : source.turn);
     var budget = parseFloat(read('classSatTurnBudget', source));
     if (!isFinite(budget) || budget <= 0) budget = 14;
-    if (!cls._satBudget || cls._satBudget.turn !== turn) cls._satBudget = { turn: turn, used: 0 };
-    var room = Math.max(0, budget - cls._satBudget.used);
-    var approved = clamp(d, -room, room);
+    if (!cls._satBudget || cls._satBudget.turn !== turn) cls._satBudget = { turn: turn, version: 2, net: 0, uncertainty: 0, used: 0 };
+    var account = cls._satBudget;
+    if (account.version !== 2 || typeof account.net !== 'number' || !isFinite(account.net) || typeof account.uncertainty !== 'number' || !isFinite(account.uncertainty) || account.uncertainty < 0) {
+      // 旧账只存绝对额：近账完整时还原净额；截断的未知部分保留上下界，不能读档后凭空重发预算。
+      var spent = Math.max(0, Number(account.used) || 0), known = 0, magnitude = 0;
+      toArray(cls._satLedger).forEach(function(entry) {
+        if (!entry || Number(entry.t) !== turn || entry.src === 'struct-drift') return;
+        var delta = Number(entry.d);
+        if (!isFinite(delta)) return;
+        known += delta; magnitude += Math.abs(delta);
+      });
+      if (!isFinite(spent)) spent = budget;
+      if (magnitude > spent + 0.01) { known = 0; magnitude = 0; }
+      account = cls._satBudget = { turn: turn, version: 2, net: known, uncertainty: Math.max(0, spent - magnitude), used: spent };
+    }
+    var downRoom = Math.max(0, budget + account.net - account.uncertainty);
+    var upRoom = Math.max(0, budget - account.net - account.uncertainty);
+    var approved = clamp(d, -downRoom, upRoom);
     var after = clamp(cur + approved, 0, 100);
     approved = Math.round((after - cur) * 100) / 100;
     if (!approved) return { approved: 0, before: cur, after: cur, capped: true };
     cls.satisfaction = Math.round(after * 100) / 100;
-    cls._satBudget.used += Math.abs(approved);
+    account.net = Math.round((account.net + approved) * 100) / 100;
+    account.used = Math.round((account.used + Math.abs(approved)) * 100) / 100;
     if (!Array.isArray(cls._satLedger)) cls._satLedger = [];
     cls._satLedger.push({
       t: turn,
@@ -982,7 +1042,10 @@
     return result;
   }
 
-  function refreshClassPhase(root, cls) {
+  // 起事钟（酝酿满 12 格转起事）只在回合里走。进游戏（开局、读档、桌面存档后重进画面）走 bootstrap，传 hold：
+  //   本局判过阶段的（lastTurn 已记）原样不动——不走钟、不改阶段、不重写告警；从没判过的（新开局）照常做头一次判定。
+  //   （12-01：原先每进一次游戏钟走一格，读一次档就能把酝酿 11 格的阶层推成起事，再读一次又打回酝酿 1 格）
+  function refreshClassPhase(root, cls, options) {
     var source = ensureRootContainers(root);
     ensureClassRuntime(cls);
     var revolt = cls.unrestLevels && parseTurnNumber(cls.unrestLevels.revolt);
@@ -990,6 +1053,9 @@
     var sat = parseTurnNumber(cls.satisfaction);
     var rf = Number(cls._radicalFrac) || 0;   // 乱民比例(B·政治蓄水池)作起义独立触发：蓄水满则起义，即便瞬时满意度未到阈
     var state = cls.revoltState || (cls.revoltState = { phase: 'calm', turns: 0, lastTurn: 0, note: '' });
+    if (options && options.hold && parseTurnNumber(state.lastTurn) > 0) {
+      return { className: cls.name || '', phase: state.phase || 'calm', changed: false, turns: state.turns, revolt: revolt, satisfaction: sat };
+    }
     var phase = state.phase || 'calm';
     var nextPhase = phase;
     var note = '';
@@ -1031,6 +1097,32 @@
     };
   }
 
+  // Authored social groups are observations over existing ledgers, never additional population buckets.
+  function readPopulationView(cls, root) {
+    var view = cls && cls.populationView;
+    if (!view || view.schema !== 'tm-class-population-view/1') return null;
+    var pop = root.population || {}, national = Number(pop.national && pop.national.mouths) || 0;
+    var total = 0, valid = true;
+    if (view.source === 'classBuckets') {
+      Object.keys(view.weights || {}).forEach(function(key) {
+        var weight = Number(view.weights[key]), bucket = pop.byClass && pop.byClass[key];
+        if (!Number.isFinite(weight) || weight < 0 || weight > 1 || !bucket) { valid = false; return; }
+        total += Math.max(0, Number(bucket.mouths) || 0) * weight;
+      });
+    } else if (view.source === 'national') {
+      var share = Number(view.share);
+      valid = Number.isFinite(share) && share >= 0 && share <= 1;
+      total = national * (valid ? share : 0);
+    } else if (view.source === 'armies') {
+      var factor = Number(view.share);
+      valid = Number.isFinite(factor) && factor >= 0 && factor <= 1;
+      (root.armies || []).forEach(function(a) {
+        if (a && !a.destroyed && (a.faction === cls.faction || a.factionId === cls.faction)) total += Math.max(0, Number(a.soldiers) || 0) * (valid ? factor : 0);
+      });
+    } else valid = false;
+    return { mouths: valid ? Math.min(Math.max(0, national), Math.max(0, Math.round(total))) : 0, valid: valid, source: view.source };
+  }
+
   function syncPopulationBridge(root, options) {
     var source = ensureRootContainers(root);
     options = options || {};
@@ -1049,6 +1141,17 @@
     classes.forEach(function(cls) {
       if (!cls || typeof cls !== 'object') return;
       ensureClassRuntime(cls);
+      var view = readPopulationView(cls, source);
+      if (view) {
+        cls._populationMouths = view.mouths;
+        cls._populationShare = nationalMouths > 0 ? view.mouths / nationalMouths : 0;
+        cls._populationBridgeMode = view.valid ? "observation" : "invalid-observation";
+        if (options.writeSize !== false) cls.size = formatSizeText(cls._populationShare) + "（交叉观察）";
+        result.bridged++; result.refreshed++;
+        result.classes.push({ name:cls.name, keys:resolvePopulationKeys(cls, source), mouths:view.mouths, observation:true, valid:view.valid });
+        result.alerts.push(refreshClassPhase(source, cls, { hold: mode === 'bootstrap' }));
+        return;
+      }
       var keys = resolvePopulationKeys(cls, source);
       var current = sumBuckets(pop, keys);
       var share = readExplicitPopulationShare(cls);
@@ -1092,7 +1195,7 @@
         mouths: parseTurnNumber(cls._populationMouths),
         phase: cls.revoltState && cls.revoltState.phase || 'calm'
       });
-      result.alerts.push(refreshClassPhase(source, cls));
+      result.alerts.push(refreshClassPhase(source, cls, { hold: mode === 'bootstrap' }));
     });
     return result;
   }
@@ -1169,6 +1272,7 @@
 
   var api = {
     currentVersion: 1,
+    supportsPopulationViews: true,
     bootstrap: bootstrap,
     refresh: refresh,
     syncPopulationBridge: syncPopulationBridge,
@@ -1179,6 +1283,8 @@
     applyPartyOutcomeToClasses: applyPartyOutcomeToClasses,
     decayRecentPolicyScores: decayRecentPolicyScores,
     buildAlertPrompt: buildAlertPrompt,
+    alertText: alertText,
+    answerOpenAlert: answerOpenAlert,
     applyAlertResponses: applyAlertResponses,
     activeAlerts: activeAlerts,
     refreshClassPhase: refreshClassPhase,

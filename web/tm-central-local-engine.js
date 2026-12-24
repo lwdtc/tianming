@@ -210,10 +210,65 @@
   //  初始化
   // ═══════════════════════════════════════════════════════════════════
 
+  function _fiscalShapeError(id, field) {
+    var e = new Error('地方财政账本无法安全迁移：' + id + '.' + field);
+    e.code = 'central-local-ledger-invalid'; e.fiscalPosting = true; throw e;
+  }
+  function _normalizeFiscalRows(G) {
+    if (!G || !G.fiscal || !G.fiscal.regions) return;
+    var planned = [];
+    Object.keys(G.fiscal.regions).forEach(function(id) {
+      var row = G.fiscal.regions[id];
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return _fiscalShapeError(id, 'record');
+      var defaults = makeRegionFiscal(id), patch = {}, ledger = row.ledgers;
+      if (ledger != null && (typeof ledger !== 'object' || Array.isArray(ledger))) return _fiscalShapeError(id, 'ledgers');
+      ledger = ledger || {};
+      var next = Object.assign({}, ledger), legacy = {};
+      ['money','grain','cloth'].forEach(function(key) {
+        var value = ledger[key];
+        if (value == null) {
+          var aliases = [row[key], key === 'money' ? row.balance : undefined].filter(function(v) { return v != null; });
+          if (aliases.length > 1 && Number(aliases[0]) !== Number(aliases[1])) return _fiscalShapeError(id, key + '-conflict');
+          value = aliases.length ? aliases[0] : 0;
+        }
+        if (value && typeof value === 'object' && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value,'stock')) { legacy[key] = value; value = value.stock; }
+        if ((typeof value !== 'number' && typeof value !== 'string') || value === '' || !Number.isFinite(Number(value))) return _fiscalShapeError(id, key);
+        next[key] = Number(value);
+      });
+      patch.ledgers = next;
+      if (Object.keys(legacy).length) patch._centralLocalLegacyLedgers = Object.assign({}, row._centralLocalLegacyLedgers || {}, legacy);
+      ['allocation','expenditures','annualReport'].forEach(function(key) {
+        if (row[key] != null && (typeof row[key] !== 'object' || Array.isArray(row[key]))) return _fiscalShapeError(id, key);
+        patch[key] = Object.assign({}, defaults[key], row[key] || {});
+      });
+      Object.keys(defaults.annualReport).forEach(function(key) {
+        var value = patch.annualReport[key];
+        if ((typeof value !== 'number' && typeof value !== 'string') || value === '' || !Number.isFinite(Number(value))) return _fiscalShapeError(id, 'annualReport.' + key);
+        patch.annualReport[key] = Number(value);
+      });
+      Object.keys(defaults.expenditures).forEach(function(key) { if (!Array.isArray(patch.expenditures[key])) return _fiscalShapeError(id, 'expenditures.' + key); });
+      ['compliance','skimmingRate','overstatement','autonomyLevel'].forEach(function(key) {
+        var value = row[key] == null ? defaults[key] : row[key];
+        if ((typeof value !== 'number' && typeof value !== 'string') || !Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 1) return _fiscalShapeError(id, key);
+        patch[key] = Number(value);
+      });
+      if (row.history != null && !Array.isArray(row.history)) return _fiscalShapeError(id, 'history');
+      if (row.history == null) patch.history = [];
+      if (row.regionId == null) patch.regionId = id;
+      planned.push({ row:row, patch:patch });
+    });
+    // Plan all migrations before publishing any: an invalid region cannot partially rewrite siblings.
+    planned.forEach(function(p) { Object.keys(p.patch).forEach(function(k) {
+      if (['ledgers','annualReport','allocation','expenditures'].indexOf(k) >= 0 && p.row[k]) Object.assign(p.row[k], p.patch[k]);
+      else p.row[k] = p.patch[k];
+    }); });
+  }
+
   function init(sc) {
     var G = global.GM;
     if (!G) return;
     if (!G.fiscal) G.fiscal = {};
+    _normalizeFiscalRows(G);
     if (G.fiscal._centralLocalInited) {
       // 补全老存档缺失字段
       if (!G.fiscal.regions) G.fiscal.regions = {};
@@ -296,6 +351,7 @@
   function splitTax(regionId, taxType, amount) {
     var G = global.GM;
     if (!G || !G.fiscal || !G.fiscal.regions) return null;
+    _normalizeFiscalRows(G);
     var rf = G.fiscal.regions[regionId];
     if (!rf) return null;
 
@@ -345,6 +401,7 @@
   function generateLocalActions(ctx) {
     var G = global.GM;
     if (!G || !G.fiscal || !G.fiscal.regions) return [];
+    _normalizeFiscalRows(G);
     var actions = [];
     Object.keys(G.fiscal.regions).forEach(function(rid) {
       var rf = G.fiscal.regions[rid];
@@ -410,6 +467,7 @@
   function executeLocalActions(localActionsList) {
     var G = global.GM;
     if (!G || !G.fiscal || !G.fiscal.regions) return;
+    _normalizeFiscalRows(G);
     localActionsList.forEach(function(la) {
       var rf = G.fiscal.regions[la.regionId];
       if (!rf) return;
@@ -496,30 +554,39 @@
   function _checkComplianceEvents(rid, rf, region) {
     var G = global.GM;
     var signals = rf._signals || (rf._signals = {});
+    // 「自立」不再在这里判（11-09 同志定并入民变重做那条线，见 tm-ledger-paper _checkWarlordAutonomyRise）：
+    // 原先征收跌破一成就报「实质自立，脱离朝廷管辖」、记一处「示意」的封建领地，地其实还在朝廷手里。旧档里记下的一并撤掉。
+    if (signals.selfDeclare) _dropSelfDeclared(G, rid, signals);
+    // 非直辖之地（羁縻、土司等）征收低、自主高是常态，不报抗命、自专（见 isDirectlyGoverned）。
+    if (rf.compliance < 0.5 && !isDirectlyGoverned(rid)) return;
+    // 头一回看到这块地（新开局的第一回合，或旧档头一回跑到这里）时就已如此，是剧本或旧档给的底子，
+    // 不是本局新发生的事：把对应的信号记上、不报；日后回落再越线才报。
+    if (!signals.seen) {
+      signals.seen = true;
+      if (rf.compliance < 0.5) signals.defiance = true;
+      if (rf.compliance < 0.3 && rf.autonomyLevel > 0.7) signals.warlord = true;
+      return;
+    }
     // 抗命
     if (rf.compliance < 0.5 && !signals.defiance) {
       signals.defiance = true;
       _emitEvent('region_defiance', { regionId: rid, compliance: rf.compliance });
     }
     if (rf.compliance > 0.6) signals.defiance = false;
-    // 藩镇坐大
+    // 自专日甚（只报账上的事：上解不足三成、自主过七成；原先说「坐大成藩镇」，并无藩镇）
     if (rf.compliance < 0.3 && rf.autonomyLevel > 0.7 && !signals.warlord) {
       signals.warlord = true;
-      _emitEvent('frontier_warlord', { regionId: rid, autonomyLevel: rf.autonomyLevel });
+      _emitEvent('frontier_warlord', { regionId: rid, autonomyLevel: rf.autonomyLevel, compliance: rf.compliance });
     }
     if (rf.compliance > 0.4) signals.warlord = false;
-    // 自立
-    if (rf.compliance < 0.1 && rf.autonomyLevel > 0.85 && !signals.selfDeclare) {
-      signals.selfDeclare = true;
-      _emitEvent('self_declaration', { regionId: rid });
-      // 升格为封建领地（示意）
-      G.fiscal.feudalHoldings.push({
-        id: 'feudal_' + rid + '_' + (G.turn || 0),
-        regionId: rid,
-        type: 'autonomous_warlord',
-        declaredAt: G.turn || 0,
-        lord: rf.governingOfficial
-      });
+  }
+
+  function _dropSelfDeclared(G, rid, signals) {
+    signals.selfDeclare = false;
+    var list = G && G.fiscal && G.fiscal.feudalHoldings;
+    if (!Array.isArray(list)) return;
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i] && list[i].type === 'autonomous_warlord' && list[i].regionId === rid) list.splice(i, 1);
     }
   }
 
@@ -697,13 +764,58 @@
     }
   }
 
+  // 事件簿给人看：写区划的名字，不写内部编号（如 div_mp3yvbbrj19ga → 乌思藏都指挥使司）。
+  // 区划账（G.fiscal.regions）以编号为键、不存名字，名字在 G.adminHierarchy 各势力的区划树里。
+  function _regionLabel(regionId) {
+    if (regionId == null || regionId === '') return '某地';
+    var flat = global.GM ? _findRegion(regionId) : null;
+    if (flat && flat.name) return flat.name;
+    var node = _findDivisionNode(regionId);
+    return (node && node.name) || String(regionId);
+  }
+
+  // 按编号（或名字）在各势力的区划树里找区划节点。
+  function _findDivisionNode(regionId) {
+    var G = global.GM, found = null;
+    if (regionId == null || regionId === '' || !G || !G.adminHierarchy || typeof G.adminHierarchy !== 'object') return null;
+    function walk(nodes) {
+      if (!Array.isArray(nodes)) return;
+      for (var i = 0; i < nodes.length && !found; i++) {
+        var node = nodes[i];
+        if (!node || typeof node !== 'object') continue;
+        if (node.id === regionId || node.name === regionId) { found = node; return; }
+        walk(node.divisions);
+        walk(node.children);
+      }
+    }
+    Object.keys(G.adminHierarchy).forEach(function(key) {
+      var tree = G.adminHierarchy[key];
+      if (!found && tree) walk(tree.divisions);
+    });
+    return found;
+  }
+
+  // 朝廷直辖与否。羁縻、土司、藩邦（区划的 regionType），以及羁縻、朝贡、藩国、藩镇（autonomy.type，剧本或封建系统定的）
+  // 本来就不归朝廷直管，征收低、自主高是它们的常态；央地博弈里的「抗命」「坐大成藩镇」「自立」只对直辖之地才说得通。
+  // 天启开局乌思藏都指挥使司（羁縻，作者定自主 0.9、征收 0.15）第一回合就被报抗命、坐大成藩镇，
+  // 又被台账那边（tm-ledger-paper）判成「藩镇自立」，扣皇权 8、皇威 10，还安了个「某节度」（11-09 核）。
+  // 找不到区划的按直辖算（旧行为）。
+  var NON_DIRECT_REGION_TYPES = { jimi: true, tusi: true, fanbang: true };
+  var NON_DIRECT_AUTONOMY_TYPES = { jimi: true, chaogong: true, fanguo: true, fanzhen: true };
+  function isDirectlyGoverned(regionId) {
+    var node = _findDivisionNode(regionId);
+    if (!node) return true;
+    if (NON_DIRECT_REGION_TYPES[node.regionType] === true) return false;
+    if (node.autonomy && NON_DIRECT_AUTONOMY_TYPES[node.autonomy.type] === true) return false;
+    return true;
+  }
+
   function _formatEventMsg(kind, d) {
     d = d || {};
     switch (kind) {
-      case 'region_defiance': return (d.regionId||'某地') + ' 抗命，实际上缴锐减（合规率 ' + (d.compliance*100).toFixed(0) + '%）';
-      case 'frontier_warlord': return (d.regionId||'某地') + ' 坐大成藩镇，中央号令难至';
-      case 'self_declaration': return (d.regionId||'某地') + ' 实质自立，脱离朝廷管辖';
-      case 'embezzlement_exposed': return (d.regionId||'某地') + ' 查出贪墨案 ' + ((d.findings||[]).length) + ' 件';
+      case 'region_defiance': return _regionLabel(d.regionId) + ' 抗命，实际上缴锐减（合规率 ' + (d.compliance*100).toFixed(0) + '%）';
+      case 'frontier_warlord': return _regionLabel(d.regionId) + ' 自专日甚，起运不足三成' + (typeof d.compliance === 'number' ? '（合规率 ' + (d.compliance*100).toFixed(0) + '%）' : '');
+      case 'embezzlement_exposed': return _regionLabel(d.regionId) + ' 查出贪墨案 ' + ((d.findings||[]).length) + ' 件';
       case 'central_local_reform_success': return '央地改革「' + (d.name||'') + '」已成';
       case 'central_local_reform_failure': return '央地改革「' + (d.name||'') + '」受挫';
       case 'reform_rebellion': return '改革「' + (d.name||'') + '」激起兵变';
@@ -723,6 +835,7 @@
       var sc = (typeof global.findScenarioById === 'function') ? global.findScenarioById(G.sid) : null;
       init(sc);
     }
+    _normalizeFiscalRows(G);
     var mr = (typeof ctx.monthRatio === 'number') ? ctx.monthRatio : 1;
     try { _updateCompliance(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'CentralLocal] compliance:') : console.error('[CentralLocal] compliance:', e); }
     try {
@@ -748,24 +861,30 @@
         compliance: rf.compliance,
         autonomyLevel: rf.autonomyLevel,
         skimmingRate: rf.skimmingRate,
-        remittedThisYear: rf.annualReport.remitted,
-        skimmedThisYear: rf.annualReport.skimmed
+        remittedThisYear: rf.annualReport ? (Number(rf.annualReport.remitted) || 0) : 0,
+        skimmedThisYear: rf.annualReport ? (Number(rf.annualReport.skimmed) || 0) : 0
       };
     });
   }
 
+  // 这段只进人物记忆（getMemoryContext 的「角色所知天下大势」）：区划、分账预设都写名字，不写内部编号。
+  // 区划名字借事件簿那个 _regionLabel；查不到名字、只剩编号的（不含汉字）不写。
   function getAIContext() {
     var G = global.GM;
     if (!G || !G.fiscal || !G.fiscal.regions) return '';
     var lines = ['【央地财政】'];
-    lines.push('当前分账预设：' + (G.fiscal._currentPreset || 'ming_qiyun_cunliu'));
+    var presetId = G.fiscal._currentPreset || 'ming_qiyun_cunliu';
+    lines.push('当前分账预设：' + ((ALLOCATION_PRESETS[presetId] && ALLOCATION_PRESETS[presetId].name) || presetId));
     var reports = getComplianceReport();
-    var problematic = reports.filter(function(r) { return r.compliance < 0.6 || r.autonomyLevel > 0.6; });
+    // 羁縻、土司、藩邦等本不直辖之地，征收低、自主高是常态，不算危险（同 _checkComplianceEvents，见 isDirectlyGoverned）
+    var problematic = reports.filter(function(r) { return (r.compliance < 0.6 || r.autonomyLevel > 0.6) && isDirectlyGoverned(r.regionId); });
     if (problematic.length > 0) {
-      lines.push('合规危险区域：' + problematic.slice(0, 5).map(function(r) {
-        return r.regionId + '(合规' + (r.compliance*100).toFixed(0) + '%';
-        + '/自治' + (r.autonomyLevel*100).toFixed(0) + '%)';
-      }).join('、'));
+      var named = problematic.slice(0, 5).map(function(r) {
+        var nm = _regionLabel(r.regionId);
+        if (!/[\u4e00-\u9fff]/.test(nm)) return '';
+        return nm + '(合规' + (r.compliance*100).toFixed(0) + '%' + '/自治' + (r.autonomyLevel*100).toFixed(0) + '%)';
+      }).filter(Boolean);
+      lines.push('合规危险区域：' + (named.length ? named.join('、') : problematic.length + ' 处'));
     }
     var auditCoverage = G.fiscal.auditSystem && G.fiscal.auditSystem.coverageRatio;
     if (auditCoverage !== undefined) lines.push('监察覆盖率：' + (auditCoverage*100).toFixed(0) + '%');
@@ -804,6 +923,7 @@
     init: init,
     tick: tick,
     splitTax: splitTax,
+    normalizeRegions: function() { return _normalizeFiscalRows(global.GM); },
     generateLocalActions: generateLocalActions,
     executeLocalActions: executeLocalActions,
     dispatchCensor: dispatchCensor,
@@ -812,6 +932,8 @@
     setRegionAllocation: setRegionAllocation,
     getComplianceReport: getComplianceReport,
     getAIContext: getAIContext,
+    isDirectlyGoverned: isDirectlyGoverned,
+    regionLabel: _regionLabel,  // 区划编号 → 名字（环境承载力写人物记忆时也借用）
     ALLOCATION_PRESETS: ALLOCATION_PRESETS,
     REFORM_PRESETS: REFORM_PRESETS,
     EXPENDITURE_EFFECTS: EXPENDITURE_EFFECTS,

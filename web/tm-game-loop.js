@@ -16,11 +16,105 @@
 
 // 进入游戏
 function enterGame(){
+  var _startupHealth = {
+    startedAt: Date.now(),
+    turn: GM && GM.turn,
+    sid: GM && GM.sid,
+    fatal: [],
+    degraded: []
+  };
+  function _tmStartupIssue(label, error, fatal) {
+    var item = { system: label, error: String(error && (error.message || error) || 'unknown'), at: Date.now() };
+    (fatal ? _startupHealth.fatal : _startupHealth.degraded).push(item);
+    try {
+      if (window.TM && TM.errors && TM.errors.capture) TM.errors.capture(error instanceof Error ? error : new Error(item.error), 'enterGame] ' + label);
+      else console.error('[enterGame] ' + label, error);
+    } catch (_) {}
+  }
+  window.TM = window.TM || {};
+  TM.StartupHealth = _startupHealth;
   _$("E").style.display="none";
   _$("G").style.display="grid";
 
   // 为所有实体添加响应式属性
-  makeEntitiesReactive();
+  try { makeEntitiesReactive(); }
+  catch (_reactiveE) { _tmStartupIssue('实体响应式初始化失败', _reactiveE, true); }
+
+  // 首次进入游戏（turn=1 且未初始化过腐败预设）→ 按朝代预设初始化腐败
+  try {
+    if (GM.turn === 1 && !GM._corruptionPresetDone && typeof CorruptionEngine !== 'undefined') {
+      var sc = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
+      var dynasty = (sc && (sc.dynasty || sc.era)) || (GM.eraState && GM.eraState.dynasty) || '';
+      var phase = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
+      // 第三参数：剧本覆盖（若剧本含 sc.corruption 字段则部分覆盖预设）
+      var r = CorruptionEngine.initFromDynasty(dynasty, phase, sc || {});
+      GM._corruptionPresetDone = true;
+      console.log('[corruption] 初始化：', r);
+    }
+  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] 腐败朝代预设失败:') : console.error('[enterGame] 腐败朝代预设失败:', e); }
+
+  // 帑廪朝代预设
+  try {
+    if (GM.turn === 1 && !GM._guokuPresetDone && typeof GuokuEngine !== 'undefined') {
+      var sc2 = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
+      var dyn = (sc2 && (sc2.dynasty || sc2.era)) || (GM.eraState && GM.eraState.dynasty) || '';
+      var ph = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
+      var gr = GuokuEngine.initFromDynasty(dyn, ph, sc2 || {});
+      GM._guokuPresetDone = true;
+      console.log('[guoku] 初始化：', gr);
+    }
+  } catch(e) { _tmStartupIssue('帑廪朝代预设失败', e, true); }
+
+  // 武库/原料库朝代预设(军备/原料·从剧本 guoku.armory/materials 装初值·一次性·_armorySeeded 守·亦补老存档:不限 turn1·载入即 seed 一次)
+  try {
+    if (typeof window !== 'undefined' && window.TMArmory && !(GM.guoku && GM.guoku._armorySeeded)) {
+      var scA = (typeof findScenarioById === 'function' && findScenarioById(GM.sid)) || null;
+      window.TMArmory.seedFromScenario(GM, (scA && scA.guoku) || {});
+    }
+  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] 武库预设失败:') : console.error('[enterGame] 武库预设失败:', e); }
+
+  // 内帑朝代预设（依赖帑廪先完成）
+  try {
+    if (GM.turn === 1 && !GM._neitangPresetDone && typeof NeitangEngine !== 'undefined') {
+      var sc3 = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
+      var dyn3 = (sc3 && (sc3.dynasty || sc3.era)) || (GM.eraState && GM.eraState.dynasty) || '';
+      var ph3 = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
+      var nr = NeitangEngine.initFromDynasty(dyn3, ph3, sc3 || {});
+      GM._neitangPresetDone = true;
+      console.log('[neitang] 初始化：', nr);
+    }
+  } catch(e) { _tmStartupIssue('内帑朝代预设失败', e, true); }
+
+  // 经济基础项初始化（行政区划上 economyBase 7 字段 + 5 boolean tag）
+  try {
+    if (GM.adminHierarchy && typeof CascadeTax !== 'undefined' && typeof CascadeTax._ensureEconomyBase === 'function') {
+      var _ebCount = 0;
+      Object.keys(GM.adminHierarchy).forEach(function(fk) {
+        var tree = GM.adminHierarchy[fk];
+        function _walkEB(divs) {
+          if (!Array.isArray(divs)) return;
+          divs.forEach(function(d) {
+            if (!d) return;
+            CascadeTax._ensureEconomyBase(d);
+            _ebCount++;
+            if (d.children) _walkEB(d.children);
+            if (d.divisions) _walkEB(d.divisions);
+          });
+        }
+        _walkEB((tree && tree.divisions) || []);
+      });
+      if (GM.turn === 1) console.log('[enterGame] economyBase 初始化 ' + _ebCount + ' 个 division');
+    }
+  } catch(e) { _tmStartupIssue('economyBase 初始化失败', e, true); }
+
+  // Declared entity accounts are established before office custody and private views.
+  try {
+    if (typeof FiscalEngine !== 'undefined' && typeof FiscalEngine.initializePublicTreasuries === 'function') {
+      var publicScenario = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
+      var publicResult = FiscalEngine.initializePublicTreasuries({game:GM,scenario:publicScenario});
+      if (!publicResult.ok) throw new Error((publicResult.missing||[]).join(', '));
+    }
+  } catch(e) { _tmStartupIssue('府库归属核验失败', e, true); }
 
   // 官职公库：从 publicTreasuryInit 初始化 live publicTreasury（首回合/存档加载）
   try {
@@ -49,88 +143,7 @@ function enterGame(){
     }
   } catch(_mpE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_mpE, 'enterGame] 角色公库镜像失败') : console.warn('[enterGame] 角色公库镜像失败', _mpE); }
 
-  // 首次进入游戏（turn=1 且未初始化过腐败预设）→ 按朝代预设初始化腐败
-  try {
-    if (GM.turn === 1 && !GM._corruptionPresetDone && typeof CorruptionEngine !== 'undefined') {
-      var sc = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
-      var dynasty = (sc && (sc.dynasty || sc.era)) || (GM.eraState && GM.eraState.dynasty) || '';
-      var phase = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
-      // 第三参数：剧本覆盖（若剧本含 sc.corruption 字段则部分覆盖预设）
-      var r = CorruptionEngine.initFromDynasty(dynasty, phase, sc || {});
-      GM._corruptionPresetDone = true;
-      console.log('[corruption] 初始化：', r);
-    }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] 腐败朝代预设失败:') : console.error('[enterGame] 腐败朝代预设失败:', e); }
 
-  // 帑廪朝代预设
-  try {
-    if (GM.turn === 1 && !GM._guokuPresetDone && typeof GuokuEngine !== 'undefined') {
-      var sc2 = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
-      var dyn = (sc2 && (sc2.dynasty || sc2.era)) || (GM.eraState && GM.eraState.dynasty) || '';
-      var ph = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
-      var gr = GuokuEngine.initFromDynasty(dyn, ph, sc2 || {});
-      GM._guokuPresetDone = true;
-      console.log('[guoku] 初始化：', gr);
-    }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] 帑廪朝代预设失败:') : console.error('[enterGame] 帑廪朝代预设失败:', e); }
-
-  // 武库/原料库朝代预设(军备/原料·从剧本 guoku.armory/materials 装初值·一次性·_armorySeeded 守·亦补老存档:不限 turn1·载入即 seed 一次)
-  try {
-    if (typeof window !== 'undefined' && window.TMArmory && !(GM.guoku && GM.guoku._armorySeeded)) {
-      var scA = (typeof findScenarioById === 'function' && findScenarioById(GM.sid)) || null;
-      window.TMArmory.seedFromScenario(GM, (scA && scA.guoku) || {});
-    }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] 武库预设失败:') : console.error('[enterGame] 武库预设失败:', e); }
-
-  // 内帑朝代预设（依赖帑廪先完成）
-  try {
-    if (GM.turn === 1 && !GM._neitangPresetDone && typeof NeitangEngine !== 'undefined') {
-      var sc3 = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
-      var dyn3 = (sc3 && (sc3.dynasty || sc3.era)) || (GM.eraState && GM.eraState.dynasty) || '';
-      var ph3 = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
-      var nr = NeitangEngine.initFromDynasty(dyn3, ph3, sc3 || {});
-      GM._neitangPresetDone = true;
-      console.log('[neitang] 初始化：', nr);
-    }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] 内帑朝代预设失败:') : console.error('[enterGame] 内帑朝代预设失败:', e); }
-
-  // 经济基础项初始化（行政区划上 economyBase 7 字段 + 5 boolean tag）
-  try {
-    if (GM.adminHierarchy && typeof CascadeTax !== 'undefined' && typeof CascadeTax._ensureEconomyBase === 'function') {
-      var _ebCount = 0;
-      Object.keys(GM.adminHierarchy).forEach(function(fk) {
-        var tree = GM.adminHierarchy[fk];
-        function _walkEB(divs) {
-          if (!Array.isArray(divs)) return;
-          divs.forEach(function(d) {
-            if (!d) return;
-            CascadeTax._ensureEconomyBase(d);
-            _ebCount++;
-            if (d.children) _walkEB(d.children);
-            if (d.divisions) _walkEB(d.divisions);
-          });
-        }
-        _walkEB((tree && tree.divisions) || []);
-      });
-      if (GM.turn === 1) console.log('[enterGame] economyBase 初始化 ' + _ebCount + ' 个 division');
-    }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] economyBase 初始化失败:') : console.error('[enterGame] economyBase 初始化失败:', e); }
-
-  // ★ 首回合预跑 CascadeTax + FixedExpense 以填充岁入岁出初值
-  // 否则首回合 UI 显示 GuokuEngine.initFromDynasty 的 80000×mult 旧公式·新校准速率不生效
-  try {
-    if (GM.turn === 1 && !GM._cascadePreviewDone && typeof CascadeTax !== 'undefined' && typeof CascadeTax.collect === 'function') {
-      var _ctR = CascadeTax.collect();
-      GM._cascadePreviewDone = true;
-      if (_ctR && _ctR.ok) {
-        console.log('[enterGame] CascadeTax 预跑完成·中央年化银 ' +
-          Math.round((GM.guoku.annualIncome||0)/10000) + ' 万两·粮 ' +
-          Math.round((GM.guoku.annualGrainIncome||0)/10000) + ' 万石');
-      } else {
-        console.warn('[enterGame] CascadeTax 预跑失败:', _ctR && _ctR.reason);
-      }
-    }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] CascadeTax 预跑失败:') : console.error('[enterGame] CascadeTax 预跑失败:', e); }
 
   // 同样首回合预跑 FixedExpense.preview·只算不扣·让 turnExpense/monthlyExpense 显示新校准
   try {
@@ -177,7 +190,7 @@ function enterGame(){
       var _filled = CharFullSchema.ensureAll(GM.chars);
       if (GM.turn === 1) console.log('[CharFullSchema] 初始化 ' + _filled + ' 位角色完整字段');
     }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] CharFullSchema 失败:') : console.error('[enterGame] CharFullSchema 失败:', e); }
+  } catch(e) { _tmStartupIssue('CharFullSchema 初始化失败', e, true); }
 
   // 货币系统初始化（币种/本位制/铸币机构/纸币预设/市场）
   try {
@@ -186,7 +199,7 @@ function enterGame(){
       CurrencyEngine.init(_sc5);
       if (GM.turn === 1) console.log('[CurrencyEngine] 初始化 朝代=' + (GM.currency && GM.currency.dynasty));
     }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] CurrencyEngine 失败:') : console.error('[enterGame] CurrencyEngine 失败:', e); }
+  } catch(e) { _tmStartupIssue('CurrencyEngine 初始化失败', e, true); }
 
   // 央地财政初始化（分层/分账预设/合规/监察）
   try {
@@ -195,7 +208,7 @@ function enterGame(){
       CentralLocalEngine.init(_sc6);
       if (GM.turn === 1) console.log('[CentralLocalEngine] 初始化 预设=' + (GM.fiscal && GM.fiscal._currentPreset));
     }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] CentralLocalEngine 失败:') : console.error('[enterGame] CentralLocalEngine 失败:', e); }
+  } catch(e) { _tmStartupIssue('CentralLocalEngine 初始化失败', e, true); }
 
   // 经济补完模块（19 税种/四层/封建 5 类/土地兼并/借贷/口碑/廷议/强征/购买力传播）
   try {
@@ -206,7 +219,7 @@ function enterGame(){
       EconomyGapFill.buildHierarchyFromAdminDepth(_sc7);
       if (GM.turn === 1) console.log('[EconomyGapFill] 补完模块就绪（12 项）');
     }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] EconomyGapFill 失败:') : console.error('[enterGame] EconomyGapFill 失败:', e); }
+  } catch(e) { _tmStartupIssue('EconomyGapFill 初始化失败', e, true); }
 
   // 户口系统初始化（户/口/丁 + 色目户 + 徭役 + 兵役 + 人口动态）
   try {
@@ -221,7 +234,7 @@ function enterGame(){
       HujiEngine.init(_sc8);
       if (GM.turn === 1) console.log('[HujiEngine] 初始化后 GM.population.national:', GM.population && GM.population.national);
     }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] HujiEngine 失败:') : console.error('[enterGame] HujiEngine 失败:', e); }
+  } catch(e) { _tmStartupIssue('HujiEngine 初始化失败', e, true); }
 
   // 环境承载力初始化（五维承载/疤痕/过载/危机/技术阶梯）
   try {
@@ -261,7 +274,7 @@ function enterGame(){
       AuthorityEngines.init();
       if (GM.turn === 1) console.log('[AuthorityEngines] 皇威/皇权/民心 + 联动矩阵就绪');
     }
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] AuthorityEngines 失败:') : console.error('[enterGame] AuthorityEngines 失败:', e); }
+  } catch(e) { _tmStartupIssue('AuthorityEngines 初始化失败', e, true); }
 
   // 权力系统补完（权臣/民变5级/暴君症状/失威危机/天象/四象限/联动全）
   try {
@@ -309,33 +322,47 @@ function enterGame(){
     // 帑廪/内帑 三账初始化（若剧本未配置则 ensureGuokuModel 给默认）
     if (typeof GuokuEngine !== 'undefined' && typeof GuokuEngine.ensureModel === 'function') GuokuEngine.ensureModel();
     if (typeof NeitangEngine !== 'undefined' && typeof NeitangEngine.ensureModel === 'function') NeitangEngine.ensureModel();
-    // 首回合立即跑一次税收级联 + 聚合，这样 UI 启动时不会显示 0
+    // 开局只读预估；首期实收实支留给第一次过回合。
     if (GM.turn === 1) {
       console.log('[enterGame-T1] GM.adminHierarchy 结构:',
         GM.adminHierarchy ? ('键=' + Object.keys(GM.adminHierarchy).join(',') +
           '·player.divisions 长度=' + (GM.adminHierarchy.player && GM.adminHierarchy.player.divisions ? GM.adminHierarchy.player.divisions.length : '(无 player.divisions)')) : '(空)');
     }
-    if (typeof CascadeTax !== 'undefined' && typeof CascadeTax.collect === 'function') {
-      try { CascadeTax.collect(); } catch(_ctInitE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_ctInitE, 'enterGame] CascadeTax.collect init') : console.warn('[enterGame] CascadeTax.collect init', _ctInitE); }
+    // Loading native balances is not a new fiscal period. Legacy starts retain their budget snapshot path.
+    var nativeBalances = window.TM && TM.NativeWorld && TM.NativeWorld.enabled(GM);
+    var _entryBudget = null;
+    var _openingFiscal = !nativeBalances && typeof GuokuEngine !== 'undefined' && GuokuEngine.openingFiscalPending && GuokuEngine.openingFiscalPending(GM);
+    if (!nativeBalances && !_openingFiscal && typeof CascadeTax !== 'undefined' && typeof CascadeTax.previewBudget === 'function') {
+      _entryBudget = CascadeTax.previewBudget({game:GM,faction:'player',turnDays:typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30});
+    }
+    // 旧账目「补首回合」的实收实支只在新开局头一次进游戏时做；读档、桌面存档后重进画面不征税、不付俸饷，这一期照常留给过回合
+    //   （12-01：原先读档在这里把当回合的税先收了、俸饷军饷先付了，回合末见「本回合已征」便跳过——一回合的结算挪到读档那一刻、
+    //   用的是读档时的世界，这一回合手里的钱也凭读档多出一截）
+    var _legacyFirstEntry = !nativeBalances && !_openingFiscal && GM._isFreshNewGame === true && GM.turn === 1;
+    if (_entryBudget && typeof CascadeTax.applyBudgetSnapshot === 'function') {
+      CascadeTax.applyBudgetSnapshot({game:GM,faction:'player',budget:_entryBudget,turnDays:_entryBudget.period.days});
+    } else if (_legacyFirstEntry && typeof CascadeTax !== 'undefined' && typeof CascadeTax.collect === 'function') {
+      try { CascadeTax.collect(); } catch(_ctInitE) { _tmStartupIssue('CascadeTax 首轮征税失败', _ctInitE, true); }
     }
     // 固定支出：俸禄+军饷+宫廷（endTurn 本来每回合跑·此处补首回合）
-    if (typeof FixedExpense !== 'undefined' && typeof FixedExpense.collect === 'function') {
+    if (_legacyFirstEntry && !_entryBudget && typeof FixedExpense !== 'undefined' && typeof FixedExpense.collect === 'function') {
       try {
         var _feR = FixedExpense.collect();
         if (GM.turn === 1) console.log('[enterGame-T1] FixedExpense 首回合结算:', _feR && _feR.turnExpense);
-      } catch(_feInitE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_feInitE, 'enterGame] FixedExpense.collect init') : console.warn('[enterGame] FixedExpense.collect init', _feInitE); }
+      } catch(_feInitE) { _tmStartupIssue('FixedExpense 首轮结算失败', _feInitE, true); }
     }
     if (typeof IntegrationBridge !== 'undefined' && typeof IntegrationBridge.aggregateRegionsToVariables === 'function') {
-      try { IntegrationBridge.aggregateRegionsToVariables(); } catch(_agInitE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_agInitE, 'enterGame] bridge aggregate init') : console.warn('[enterGame] bridge aggregate init', _agInitE); }
+      try { IntegrationBridge.aggregateRegionsToVariables(); } catch(_agInitE) { _tmStartupIssue('IntegrationBridge 首轮聚合失败', _agInitE, true); }
     }
+    if (_openingFiscal) GuokuEngine.previewOpeningFiscal({game:GM,turnDays:typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30});
+    if (_openingFiscal && typeof NeitangEngine !== 'undefined' && NeitangEngine.previewOpeningFiscal) NeitangEngine.previewOpeningFiscal({game:GM,turnDays:typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30});
     if (GM.turn === 1) {
       console.log('[enterGame-T1] 聚合后 GM.population.national:', GM.population && GM.population.national);
     }
 
-  } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'enterGame] Phase 补丁 init 失败:') : console.error('[enterGame] Phase 补丁 init 失败:', e); }
+  } catch(e) { _tmStartupIssue('核心 Phase/财政桥接初始化失败', e, true); }
 
-  // 兜底：Phase init 无论成败，都再做一次户口检查
-  // 若 national.mouths 明显偏低（< 剧本初始 1/2），直接从剧本 populationConfig 强制写入
+  // 仅新建世界且字段缺失时填开局户口。普通读档绝不按“低于初值比例”改写合法战损/灾损。
   try {
     var _scFb = (typeof findScenarioById === 'function' && GM.sid) ? findScenarioById(GM.sid) : null;
     var _scPopFb = _scFb && _scFb.populationConfig && _scFb.populationConfig.initial;
@@ -343,9 +370,9 @@ function enterGame(){
       console.log('[enterGame-兜底] 剧本 populationConfig.initial:', _scPopFb);
       console.log('[enterGame-兜底] 当前 GM.population.national:', GM.population && GM.population.national);
     }
-    if (_scPopFb && _scPopFb.nationalMouths) {
-      var _curM = (GM.population && GM.population.national && GM.population.national.mouths) || 0;
-      if (_curM < _scPopFb.nationalMouths * 0.5) {
+    if (GM._isFreshNewGame === true && GM.turn === 1 && _scPopFb && _scPopFb.nationalMouths) {
+      var _curM = GM.population && GM.population.national ? GM.population.national.mouths : undefined;
+      if (_curM === undefined || _curM === null || !isFinite(Number(_curM))) {
         if (!GM.population) GM.population = {};
         if (!GM.population.national) GM.population.national = {};
         GM.population.national.mouths = _scPopFb.nationalMouths;
@@ -354,14 +381,14 @@ function enterGame(){
         GM.population.fugitives = _scPopFb.nationalFugitives || 0;
         GM.population.hiddenCount = _scPopFb.hiddenPopulation || 0;
         console.warn('[enterGame] 户口聚合异常·从剧本初值兜底：mouths=' + _scPopFb.nationalMouths
-          + ' (原 ' + _curM + ')');
+          + ' (原字段缺失/非法)');
       } else if (GM.turn === 1) {
         console.log('[enterGame-兜底] 户口正常·无需兜底 (当前 ' + _curM + ' >= 剧本 ' + _scPopFb.nationalMouths * 0.5 + ')');
       }
-    } else if (GM.turn === 1) {
+    } else if (GM._isFreshNewGame === true && GM.turn === 1) {
       console.warn('[enterGame-兜底] 剧本无 populationConfig.initial.nationalMouths·跳过兜底');
     }
-  } catch(_popFbE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_popFbE, 'enterGame] 户口兜底失败') : console.warn('[enterGame] 户口兜底失败', _popFbE); }
+  } catch(_popFbE) { _tmStartupIssue('户口兜底失败', _popFbE, true); }
 
   try {
     if (TM && TM.ClassEngine && typeof TM.ClassEngine.bootstrap === 'function') {
@@ -393,6 +420,26 @@ function enterGame(){
   }
 
   _tmRefreshFactionDerivedRuntime('enterGame');
+
+  ['GuokuEngine','NeitangEngine','CurrencyEngine','CentralLocalEngine','HujiEngine','CascadeTax','FixedExpense','IntegrationBridge'].forEach(function(name) {
+    if (!window[name]) _tmStartupIssue(name + ' 缺失', new Error('required startup module missing: ' + name), true);
+  });
+  _startupHealth.finishedAt = Date.now();
+  _startupHealth.status = _startupHealth.fatal.length ? 'fatal' : (_startupHealth.degraded.length ? 'degraded' : 'ok');
+  GM._startupHealth = { // arch-ok startup coordinator owns persisted startup diagnostics
+    status: _startupHealth.status,
+    fatal: _startupHealth.fatal.slice(),
+    degraded: _startupHealth.degraded.slice(),
+    finishedAt: _startupHealth.finishedAt
+  };
+  if (_startupHealth.fatal.length) {
+    _$("G").style.display = "none";
+    _$("E").style.display = "block";
+    if (typeof hideLoading === 'function') hideLoading();
+    var _startupMessage = '世界初始化失败：' + _startupHealth.fatal.map(function(x){ return x.system; }).join('、');
+    if (typeof toast === 'function') toast(_startupMessage + '。已阻止进入不完整对局。');
+    throw new Error(_startupMessage);
+  }
 
   renderGameState();
 
@@ -525,6 +572,15 @@ function validateScenario(sc) {
       }
     });
   }
+
+  // 经济比例必须在导入/开局边界拒绝，避免结算时生成负收入或超过 100% 的拆分。
+  var economyConfig = sc.economyConfig || {};
+  ['redistributionRate', 'privateIncomeRatio'].forEach(function(field) {
+    if (economyConfig[field] === undefined || economyConfig[field] === null || economyConfig[field] === '') return;
+    if (typeof economyConfig[field] !== 'number' || !Number.isFinite(economyConfig[field]) || economyConfig[field] < 0 || economyConfig[field] > 1) {
+      errors.push('经济配置 ' + field + ' 必须是 0 到 1 之间的数字');
+    }
+  });
 
   // 时间校验
   if (!sc.time && !P.time.year) warnings.push('未设定起始年份');
@@ -667,7 +723,7 @@ function _renderZhaozhengCenter() {
       {label:'\u4E0B\u8BCF\u4EE4', sub:'\u653F\u4EE4/\u519B\u4EE4/\u5916\u4EA4/\u7ECF\u6D4E', action:'switchGTab(null,"gt-edict")', icon:'scroll', ok:true},
       {label:'\u79D1\u4E3E\u53D6\u58EB', sub:'\u5F00\u79D1\u53D6\u58EB', action:'openKejuPanel()', icon:'scroll', ok:_canKeju().ok, reason:_canKeju().reason},
       {label:'\u5730\u65B9\u533A\u5212', sub:'\u67E5\u770B\u5730\u65B9\u884C\u653F', action:'openProvinceEconomy()', icon:'treasury', ok:_canProvince().ok, reason:_canProvince().reason},
-      {label:'\u5730\u65B9\u8206\u60C5', sub:'\u5404\u9053\u5DDE\u5E9C\u6C11\u60C5', action:'switchGTab(null,"gt-difang")', icon:'faction', ok:!!P.adminHierarchy, reason:P.adminHierarchy?'':'\u65E0\u884C\u653F\u533A\u5212'}
+      {label:'\u5730\u65B9\u8206\u60C5', sub:'\u5404\u9053\u5DDE\u5E9C\u6C11\u60C5', action:'switchGTab(null,"gt-difang")', icon:'faction', ok:!!GM.adminHierarchy, reason:GM.adminHierarchy?'':'\u65E0\u884C\u653F\u533A\u5212'}
     ]},
     { label: '\u519B\u4E8B', icon: 'troops', color: 'var(--vermillion-400)', items: [
       {label:'\u519B\u4E8B\u8BCF\u4EE4', sub:'\u8C03\u5175\u9063\u5C06', action:'switchGTab(null,"gt-edict");var el=document.getElementById("edict-mil");if(el)el.focus()', icon:'troops', ok:true},
@@ -718,9 +774,12 @@ function _renderZhaozhengCenter() {
 
   // 快捷状态摘要
   html += '<div class="zz-summary">';
-  var _treasury = GM.stateTreasury || 0;
+  var _account = GM.guoku || {}, _cashLedger = _account.ledgers && _account.ledgers.money;
+  var _cashValue = _cashLedger && Object.prototype.hasOwnProperty.call(_cashLedger, 'stock') ? _cashLedger.stock : (_account.money != null ? _account.money : _account.balance);
+  var _treasury = typeof _cashValue === 'number' && isFinite(_cashValue) ? _cashValue : null;
+  var _moneyUnit = (_account.unit && _account.unit.money) || (P.fiscalConfig && P.fiscalConfig.unit && P.fiscalConfig.unit.money) || '';
   var _wars = GM.activeWars ? GM.activeWars.length : 0;
-  html += '<span>\u56FD\u5E93 ' + Math.round(_treasury) + '</span>';
+  html += '<span>\u56FD\u5E93 ' + (_treasury == null ? '未具数' : Math.round(_treasury)) + (_moneyUnit ? ' ' + escHtml(_moneyUnit) : '') + '</span>';
   if (_wars > 0) html += '<span style="color:var(--vermillion-400);">\u6218\u4E89 ' + _wars + '</span>';
   html += '</div>';
 
@@ -845,7 +904,7 @@ function openWentian() {
     + '<button class="wt-cat-btn" data-cat="setting" onclick="_wtPickCat(\'setting\')" title="\u80CC\u666F\u8BBE\u5B9A\uFF1A\u6CE8\u5165\u5267\u672C\u80CC\u666F\u6216\u72B6\u6001">\u8BBE\u5B9A</button>'
     + '<button class="wt-cat-btn" data-cat="hardChange" onclick="_wtPickCat(\'hardChange\')" title="\u76F4\u6539\u6570\u503C\uFF1A\u7ACB\u5373\u5199\u5165 GM/P \u5177\u4F53\u5B57\u6BB5">\u2696\ufe0e\u76F4\u6539</button>'
     + '<button class="wt-cat-btn" data-cat="edictSubstitute" onclick="_wtPickCat(\'edictSubstitute\')" title="\u8BE5\u8D70\u8BCF\u4EE4\uFF1A\u81EA\u52A8\u6539\u5199\u5E76\u586B\u5165\u8BCF\u4EE4\u6846">\u2709\ufe0e\u8BCF\u4EE4</button>'
-    + '<button class="wt-cat-btn" data-cat="absolute" onclick="_wtPickCat(\'absolute\')" title="\u5929\u610F/\u81F3\u9AD8\uFF1A\u4E16\u754C\u6CD5\u5219\u5F3A\u5236\u751F\u6548\u00B7\u65E0\u63A8\u8FAD">\u2605\u5929\u610F</button>'
+    + '<button class="wt-cat-btn" data-cat="absolute" onclick="_wtPickCat(\'absolute\')" title="天意/至高：世界法则强制生效·无推辞">\u2605天意</button>'
     + '</div>'
     + '<div style="display:flex;gap:var(--space-2);">'
     + '<textarea id="wt-input" placeholder="\u5BF9\u63A8\u6F14AI\u8BF4\u2026\u2026\uFF08\u7EA0\u6B63\u63A8\u6F14/\u52A0\u5165\u89C4\u5219/\u52A0\u5165\u5185\u5BB9\uFF09" rows="3" style="flex:1;resize:none;padding:0.4rem;font-size:var(--text-sm);font-family:inherit;background:var(--color-elevated);border:1px solid var(--color-border);border-radius:var(--radius-md);color:var(--color-foreground);"></textarea>'
@@ -961,6 +1020,8 @@ async function _wtSend() {
   var input = _$('wt-input');
   var content = input ? input.value.trim() : '';
   if (!content) return;
+  var _wtOwner=GM,_wtPlayer=P,_wtGeneration=window._tmLoadGen||0,_wtTurn=GM.turn;
+  function _wtStillCurrent(){return GM===_wtOwner&&P===_wtPlayer&&(window._tmLoadGen||0)===_wtGeneration&&GM.turn===_wtTurn;}
   if (input) input.value = '';
 
   if (!GM._wentianHistory) GM._wentianHistory = [];
@@ -976,8 +1037,8 @@ async function _wtSend() {
   if (!P.ai || !P.ai.key || typeof callAI !== 'function') {
     if (!GM._playerDirectives) GM._playerDirectives = [];
     var did = 'dir_' + (GM.turn||0) + '_' + Math.random().toString(36).slice(2,7);
-    GM._playerDirectives.push({ id: did, content: content, type: type, turn: GM.turn });
-    GM._wentianHistory.push({ role: 'system', content: '\u2705 \u5DF2\u5F55\u5165\uFF08\u65E0AI\u89E3\u8BFB\u00B7\u914D\u914D key \u540E\u53EF\u542F\u7528\u89E3\u8BFB\u4E0E\u786E\u8BA4\u6D41\u7A0B\uFF09' });
+    GM._playerDirectives.push({ id: did, content: content, type: _wtForceCategory==='absolute'?'rule':type, category:_wtForceCategory||'narrative', _absolute:_wtForceCategory==='absolute', _lastStatus:'pending', turn: GM.turn });
+    GM._wentianHistory.push({ role: 'system', content: '\u2705 已录入（无AI解读·配置 key 后可启用解读与确认流程）' });
     _wtRenderHistory();
     toast('\u6307\u4EE4\u5DF2\u5F55\u5165');
     return;
@@ -1007,6 +1068,7 @@ async function _wtSend() {
     if (_wtForceCategory === 'absolute') forceHint += '（天意档允许改任何 GM/P 字段；若玩家要求改数值或字段，仍必须填写 hardChange:{path,op,value}，确认后立即写入）';
     if (_wtForceCategory === 'edictSubstitute') forceHint += '（必填 edictText 和 edictChannel·将玩家意图改写为正式诏令措辞）';
   }
+  forceHint += '\n创建党派等新实体应提供 operations:[{tool:"edit_world",input:{path:"parties",operation:"append",value:{name:"党名",ideology:"宗旨"}},reason:"玩家指令依据"}]；确认后实际写入。天意不受开局实体名册限制，禁止只写计划而宣称成功。';
   ctx += forceHint;
   // agent 模式（2026-07-03·P.conf.wentianAgentMode!==false 默认开·设置→性能可关）：先查证后裁定——
   // AI 用只读工具（查字段/搜档案/细查实体）核实对象在档真名与现值再提交（治「凭指令文本猜路径→直改失败/改错人」）。
@@ -1014,6 +1076,7 @@ async function _wtSend() {
   if (typeof TM !== 'undefined' && TM.WentianAgent && typeof TM.WentianAgent.enabled === 'function' && TM.WentianAgent.enabled()) {
     try {
       var _agRes = await TM.WentianAgent.run(content, {
+        forceCategory: _wtForceCategory,
         teaching: _wtParseTeachingText(),
         ctx: ctx,
         onProgress: function (toolName) {
@@ -1022,6 +1085,7 @@ async function _wtSend() {
         }
       });
       if (_agRes && _agRes.ok && _agRes.result) {
+        if(!_wtStillCurrent())return;
         var _r = _agRes.result;
         var _thA = _$('wt-thinking'); if (_thA) _thA.remove();
         var _hcs = Array.isArray(_r.hardChanges) ? _r.hardChanges.filter(function (x) { return x && x.path; }) : [];
@@ -1033,6 +1097,9 @@ async function _wtSend() {
           structured: _r.structured || {},
           hardChange: _hcs[0] || null,
           hardChanges: _hcs.length ? _hcs : null,
+          operations: Array.isArray(_r.operations) ? _r.operations : [],
+          watch: Array.isArray(_r.watch) ? _r.watch : [],
+          _world: GM, _player: P, _loadGen: window._tmLoadGen || 0,
           edictText: _r.edictText || '',
           edictChannel: _r.edictChannel || '',
           interpretation: _r.interpretation || '',
@@ -1045,10 +1112,12 @@ async function _wtSend() {
         _wtShowPendingConfirmation();
         return;
       }
+      if(!_wtStillCurrent()||_agRes&&/^(world-changed|cancelled)$/.test(_agRes.error||''))return;
       // agent 未产出（轮尽/超时）→ 落回单发
     } catch (_agE) { try { window.TM && TM.errors && TM.errors.captureSilent(_agE, 'wentian-agent'); } catch (_) {} }
   }
 
+  if(!_wtStillCurrent())return;
   var prompt = '你是天命AI推演系统的元指令解析器。玩家刚对你说了一条指令，请：\n'
     + _wtParseTeachingText()
     + '\n【上下文】\n' + ctx
@@ -1057,6 +1126,7 @@ async function _wtSend() {
 
   try {
     var resp = await callAI(prompt, 900, null, (typeof _useSecondaryTier === 'function' && _useSecondaryTier()) ? 'secondary' : undefined);  // 【降本2026-06-19】指令解析(机械抽取)走次 API
+    if(!_wtStillCurrent())return;
     var th = _$('wt-thinking'); if (th) th.remove();
     var parsed = (typeof extractJSON === 'function') ? extractJSON(resp) : null;
     if (!parsed) parsed = { interpretation: resp || content, type: type, structured: {}, ambiguity: [], plan: '将在下回合推演时参考此条指令' };
@@ -1068,6 +1138,10 @@ async function _wtSend() {
       _forcedByPlayer: !!_wtForceCategory,
       structured: parsed.structured || {},
       hardChange: parsed.hardChange || null,
+      hardChanges: Array.isArray(parsed.hardChanges) ? parsed.hardChanges : null,
+      operations: Array.isArray(parsed.operations) ? parsed.operations : [],
+      watch: Array.isArray(parsed.watch) ? parsed.watch : [],
+      _world: GM, _player: P, _loadGen: window._tmLoadGen || 0,
       edictText: parsed.edictText || '',
       edictChannel: parsed.edictChannel || '',
       interpretation: parsed.interpretation || '',
@@ -1079,10 +1153,11 @@ async function _wtSend() {
     _wtShowPendingConfirmation();
   } catch(e) {
     var th2 = _$('wt-thinking'); if (th2) th2.remove();
+    if(!_wtStillCurrent())return;
     // AI 失败 → 仍按老办法入库
     if (!GM._playerDirectives) GM._playerDirectives = [];
     var did2 = 'dir_' + (GM.turn||0) + '_' + Math.random().toString(36).slice(2,7);
-    GM._playerDirectives.push({ id: did2, content: content, type: type, turn: GM.turn });
+    GM._playerDirectives.push({ id: did2, content: content, type: _wtForceCategory==='absolute'?'rule':type, category:_wtForceCategory||'narrative', _absolute:_wtForceCategory==='absolute', _lastStatus:'pending', turn: GM.turn });
     GM._wentianHistory.push({ role: 'system', content: '\u26A0 AI \u89E3\u8BFB\u5931\u8D25\uFF0C\u5DF2\u6309\u539F\u6587\u5F55\u5165\uFF08\u7C7B\u578B\uFF1A' + type + '\uFF09' });
     _wtRenderHistory();
   }
@@ -1100,7 +1175,7 @@ function _wtParseTeachingText() {
     + '       ★【操作符】"加/增/+"→op:add · "减/扣/-"→op:add(负数) · "设为/改为/="→op:set · "翻倍/x2"→op:mul\n'
     + '       ★【单位换算】1 万两=10000·50 万两=500000·100 万石=1000000·玩家说"100 万"一律写成 1000000 数字不要保留"万"字\n'
     + '   · edictSubstitute — 等同诏令：玩家实际想下诏令的事（例："拨银赈灾"、"罢某某官"、"遣使某国"——这些本该走诏令而非问天）。\n'
-    + '       ★【问天不造新实体】问天七类直改只能改在档实体（人物/军队/阶层/党派/势力/区划/官职）的现有字段；除下方 absolute 天意类目外，不能凭空创建新实体。玩家（未以天意/绝对措辞）要求"生成/引入新人物"（下回合出个新谋士、征召某历史人物等）时→归入 edictSubstitute·把 edictText 写成征召句式（如"征召<姓名>入朝"、"诏<姓名>为<官职>"、"起复<姓名>"），玩家下诏后引擎的诏令征召管线才会真正造出此人。禁止口头答应"下回合生成新人物"而无诏令落实——须如实说明新人物只能经【诏令征召】引入。若玩家明确以"天意/绝对/必须"等词要求造物→归 absolute 类（天意档依既有语义直接生效·不受本条约束）。\n'
+    + '       ★【控制台可新建实体】明确要求直接新建人物、势力、党派、阶层、军队等时，提交 operations，使用 edit_world 或对应正式工具实际登记；缺少旧实体不构成拒绝理由。只有玩家要求拟诏或按君主诏令施行时才归 edictSubstitute。天意 absolute 可直接设定世界，不以政治阻力或旧名册限制代替执行。须查清依赖、预检并读取真实回执，不能只给一段计划。\n'
     + '   · absolute — 天意/至高意志：玩家明确以"天意"、"绝对"、"必须"、"神谕"、"不论如何"、"强制"等词修饰·或语气极强要求无条件落实（例："天意让北虏此回合覆灭"、"必须让此人变心"）——此类由世界法则直接生效·AI 无推辞空间·须在叙事中让其字面发生\n'
     + '3. 解析为结构化约束 structured:{target, action, scope, forbidden, measurable, condition}\n'
     + '4. 若 category=hardChange，或 category=absolute 且玩家要求直改字段/数值 → 必填 hardChange:{path:"GM/P 字段路径(如 guoku.money)", op:"set|add|mul", value:数字或要写入的内容}\n'
@@ -1120,7 +1195,7 @@ function _wtShowPendingConfirmation() {
     'setting':     { label:'\u4E16\u754C\u8BBE\u5B9A', color:'var(--celadon-400)', hint:'\u5C06\u4F5C\u4E3A\u5267\u672C\u80CC\u666F\u6CE8\u5165' },
     'hardChange':  { label:'\u2696\ufe0e\u76F4\u6539\u6570\u503C', color:'var(--vermillion-400)', hint:'\u5C06\u7ACB\u5373\u5199\u5165 GM/P \u5177\u4F53\u5B57\u6BB5' },
     'edictSubstitute': { label:'\u8BE5\u8D70\u8BCF\u4EE4', color:'var(--amber-400)', hint:'AI \u5DF2\u6539\u5199\u4E3A\u8BCF\u4EE4\u8349\u7A3F\u00B7\u70B9\u786E\u8BA4\u5373\u586B\u5165\u8BCF\u4EE4\u8F93\u5165\u6846' },
-    'absolute':    { label:'\u2605 \u5929 \u610F \u00B7 \u81F3 \u9AD8 \u2605', color:'#b08bc8', hint:'\u4E16\u754C\u6CD5\u5219\u76F4\u63A5\u751F\u6548\u00B7AI \u65E0\u63A8\u8FAD\u00B7\u5FC5\u5B57\u9762\u8001\u5B9E\u843D\u5B9E' }
+    'absolute':    { label:'\u2605 天 意 · 至 高 \u2605', color:'#b08bc8', hint:'世界法则直接生效·AI 无推辞·必字面老实落实' }
   };
   var cat = catMeta[p.category] || catMeta['narrative'];
   var box = document.createElement('div');
@@ -1169,6 +1244,7 @@ function _wtShowPendingConfirmation() {
     }
   }
   // edictText 预览
+  if (Array.isArray(p.operations)) p.operations.forEach(function(op){h += '<div style="padding:4px 6px;">拟落实：'+escHtml(op.reason||p.interpretation||'游戏内容修改')+'</div>';});
   if (p.category === 'edictSubstitute' && p.edictText) {
     var chLabel = {pol:'\u653F\u4E8B',mil:'\u519B\u4E8B',dip:'\u5916\u4EA4',eco:'\u7ECF\u6D4E',oth:'\u5176\u4ED6'}[p.edictChannel] || '\u653F\u4E8B';
     h += '<div style="font-size:0.68rem;color:var(--amber-400);padding:4px 6px;background:rgba(201,168,76,0.1);border:1px solid rgba(201,168,76,0.3);border-radius:3px;margin-bottom:4px;">\u8BCF\u4EE4\u8349\u7A3F\u00B7' + escHtml(chLabel) + '\uFF1A<span style="color:var(--color-foreground);">\u300C' + escHtml(p.edictText) + '\u300D</span></div>';
@@ -1209,12 +1285,16 @@ function _wtShowPendingConfirmation() {
 function _wtPromoteAbsolute() {
   if (!_wtPending) return;
   _wtPending.category = 'absolute';
+  if(!(_wtPending.operations&&_wtPending.operations.length)&&!(_wtPending.hardChanges&&_wtPending.hardChanges.length)&&!(_wtPending.hardChange&&_wtPending.hardChange.path)){
+    var input=_$('wt-input');if(input){input.value=_wtPending.raw||'';_wtForceCategory='absolute';_wtPending=null;var box=_$('wt-confirm-box');if(box)box.remove();_wtSend();return;}
+  }
   var cb = _$('wt-confirm-box'); if (cb) cb.remove();
   _wtShowPendingConfirmation();
 }
 
 function _wtConfirmPending() {
   var p = _wtPending; if (!p) return;
+  if(p._world && (p._world!==GM || p._player!==P || p._loadGen!==(window._tmLoadGen||0) || p.turn!==GM.turn)){toast('当前存档或回合已改变，请重新核对这条问天指令');return;}
   if (!GM._playerDirectives) GM._playerDirectives = [];
   if (!GM._wentianHistory) GM._wentianHistory = [];
   var did = 'dir_' + (GM.turn||0) + '_' + Math.random().toString(36).slice(2,7);
@@ -1232,6 +1312,17 @@ function _wtConfirmPending() {
     }
   } catch (_wtWE) {}
   var sysMsg = '';
+  // 只向做出这次变更的视角提供来由，避免同回合切换角色后泄露。
+  var _wtActor = window.TM && TM.Player && TM.Player.getCharacter && TM.Player.getCharacter(GM);
+  if (_wtActor && _wtActor.id) dir._wentianActorId = _wtActor.id;
+  var operationReceipts = Array.isArray(p.operations) && p.operations.length && typeof TM!=='undefined' && TM.WentianAgent ? TM.WentianAgent.applyOperations(p) : [];
+  if (operationReceipts.length) {
+    dir.operations=p.operations;dir.operationReceipts=operationReceipts;
+    var operationDone=operationReceipts.filter(function(r){return r.ok;}).length;
+    dir._immediatelyApplied=operationDone>0;dir._lastStatus=operationDone===operationReceipts.length?'followed':'pending';
+    dir._lastReason='实际修改 '+operationDone+'/'+operationReceipts.length+' 项';dir._lastCheckTurn=GM.turn;
+    GM._wentianHistory.push({role:'system',content:dir._lastReason+'：'+operationReceipts.map(function(r){return (r.ok?'✓':'✗')+r.reason;}).join('；')}); // arch-ok: Wentian confirmation owner records the actual execution receipts.
+  }
 
   // 多改批量（agent 模式可提交多条 hardChanges·单条契约照旧）
   var _wtHcList = (p.hardChanges && p.hardChanges.length) ? p.hardChanges : ((p.hardChange && p.hardChange.path) ? [p.hardChange] : []);
@@ -1260,7 +1351,7 @@ function _wtConfirmPending() {
         ? ('★ 天 意 已 降 并 写 入 ' + aOkN + ' 笔：' + aDone.map(function (x) { return x.path + ' ' + (x.op || 'set') + ' ' + x.value; }).join('；') + ' [id=' + did + ']')
         : ('★ 天 意 已 入 库·直改 ' + aOkN + '/' + aDone.length + ' 笔生效：' + aDone.map(function (x) { return (x._applied ? '✓' : '✗') + x.path; }).join('；') + ' [id=' + did + ']');
     } else {
-      sysMsg = '\u2605 \u5929 \u610F \u5DF2 \u5929 \u5B9A [id=' + did + ']\u00B7\u4E16\u754C\u6CD5\u5219\u76F4\u63A5\u751F\u6548\u00B7AI \u65E0\u63A8\u8FAD';
+      sysMsg = (dir._immediatelyApplied ? '★ 天意已实际写入' : '★ 天意已登记，尚待实际执行') + ' [id=' + did + ']';
     }
     GM._playerDirectives.push(dir);
     GM._wentianHistory.push({ role: 'system', content: sysMsg });
@@ -1542,7 +1633,7 @@ function _showCharNotFoundPopup(charName, evt) {
     +   '</div>'
     + '</div>'
     + '<div class="char-popup-info" style="font-size:0.78rem;line-height:1.7;color:var(--color-foreground-muted);margin-top:4px;">'
-    +   '\u6B64\u4EBA\u5C1A\u672A\u5F55\u5165\u4EBA\u7269\u5FD7\u3002\u94E8\u66F9\u53EF\u67E5\u627E\u5176\u6765\u5386\u00B7\u5982\u7CFB\u53F2\u5B9E\u4EBA\u7269\u5219\u91C7\u53F2\u4E66\u7ACB\u4F20\u00B7\u5982\u867A\u6784\u5219\u6784\u5176\u8EAB\u4E16\u3002'
+    +   '此人尚未录入人物志。铨曹可查找其来历·如系史实人物则采史书立传·如虚构则构其身世。'
     + '</div>'
     + '<div class="char-popup-actions" style="margin-top:8px;">'
     +   '<button class="char-popup-btn" onclick="document.querySelector(\'.char-popup\').remove();_lookupCharDossier(\'' + safeName + '\');">\uD83D\uDCDA \u67E5\u627E\u6863\u6848</button>'
@@ -1586,4 +1677,3 @@ if (typeof window !== 'undefined') {
 }
 
 // ============================================================
-

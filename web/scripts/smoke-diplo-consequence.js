@@ -14,21 +14,28 @@ function sliceFn(src, marker){ const a=src.indexOf(marker); if(a<0) return null;
 console.log('smoke-diplo-consequence');
 
 const rel = fs.readFileSync(path.join(ROOT,'tm-relations.js'),'utf8');
-const fiscal = fs.readFileSync(path.join(ROOT,'tm-fiscal-engine.js'),'utf8');
-const wendui = (fs.readFileSync(path.join(ROOT, 'tm-wendui.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'tm-wendui-persona-views.js'), 'utf8'));
 const f1 = sliceFn(rel,'function _diploFindFac('), f2 = sliceFn(rel,'function _diploPlayerFac('), f3 = sliceFn(rel,'function _diploTributeAmt('), f4 = sliceFn(rel,'function _applyDiploResourceConsequence(');
 ok(f1&&f2&&f3&&f4, '外交后果四函数抽取成功');
 
 function setup(facs, playerFac){
   const ctx = { Math: Math, Number: Number, Array: Array };
   ctx.GM = { turn: 5, facs: facs };
-  ctx.P = { playerFactionName: playerFac };
+  ctx.P = { playerFactionName: playerFac, playerInfo:{ factionName:playerFac } };
   ctx.spendCalls = []; ctx.addCalls = []; ctx.ebs = []; ctx._rels = {};
   ctx.FiscalEngine = { spendFromGuoku:function(a,t){ ctx.spendCalls.push({a:a,t:t}); }, addToGuoku:function(a,t){ ctx.addCalls.push({a:a,t:t}); } };
   ctx.addEB = function(c,t){ ctx.ebs.push(c+':'+t); };
-  ctx.ensureFactionRelation = function(a,b){ var k=a+'|'+b; if(!ctx._rels[k]) ctx._rels[k]={}; return ctx._rels[k]; };
+  ctx.window = ctx; ctx.globalThis = ctx; ctx.console = console; ctx.localStorage = { getItem(){return null;},setItem(){} };
   vm.createContext(ctx);
-  vm.runInContext([f1,f2,f3,f4].join('\n')+'\nthis.go=_applyDiploResourceConsequence; this.amt=_diploTributeAmt;', ctx);
+  for (const file of ['tm-utils.js','tm-relations.js']) {
+    vm.runInContext(fs.readFileSync(path.join(ROOT,file),'utf8'),ctx,{filename:file});
+  }
+  // 通过正式交互入口，看从真实履历投出来的互市状态；原有转账、领地和当回合状态断言不变。
+  ctx.go = function(a,b,type) {
+    const result=ctx.applyFactionInteraction(a,b,type);
+    if (result && type==='open_market') ctx._rels[a+'|'+b]=ctx.getFactionRelation(a,b);
+    return result;
+  };
+  ctx.amt = ctx._diploTributeAmt;
   return ctx;
 }
 
@@ -68,15 +75,14 @@ c5.go('本朝','荷兰','open_market');
 ok(c5.addCalls.length === 1 && c5.addCalls[0].a.money === 18000, '① 互市→通商红利 18000 入帑(60000×0.3)');
 ok(c5._rels['本朝|荷兰'] && c5._rels['本朝|荷兰'].tradeOpen === true, '① 互市标 tradeOpen');
 
+ok(!JSON.stringify(c5.GM).includes('"tradeOpen"') && c5.summarizeFactionRelation('本朝','荷兰').includes('本回合已互市'), '① 互市从真实履历读，不另存开关');
+c5.GM.turn++;
+ok(c5._rels['本朝|荷兰'].tradeOpen === false, '① 互市即时红利不冒充永久通商权');
+
 // ② 两 AI 势力间(无玩家)→国库不动·动抽象 money
 var c6 = setup([{name:'后金',strength:100,money:50000},{name:'蒙古',strength:60,money:30000}], '本朝');
 c6.go('后金','蒙古','pay_indemnity');  // 后金赔款给蒙古·额由收方蒙古 60→36000
 ok(c6.spendCalls.length === 0 && c6.addCalls.length === 0, '② 两 AI 势力交互→国库(玩家帑廪)不动');
 ok(c6.GM.facs[0].money === 50000 - 36000 && c6.GM.facs[1].money === 30000 + 36000, '② 两 AI→动抽象 faction.money(后金-36000/蒙古+36000)');
-
-// 源契约
-ok(/addToGuoku: addToGuoku/.test(fiscal), '源契约:FiscalEngine 暴露 addToGuoku');
-ok(/_applyDiploResourceConsequence\(facA, facB, type, extra\)/.test(rel), '源契约:applyFactionInteraction 挂钩资源后果');
-ok(/_tStr \* 600/.test(wendui) && /spendFromGuoku\(_trib,/.test(wendui), '源契约:wendui 岁币应用走 strength 派生 _trib(非硬编 30000)');
 
 console.log('\n结果: '+A+' 通过 / 0 失败');

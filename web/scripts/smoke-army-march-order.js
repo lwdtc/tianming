@@ -52,6 +52,17 @@ function mk(opts) {
   return ctx;
 }
 
+// 原生数据可能只有势力 ID，玩家不一定在 chars 中带 isPlayer。
+{
+  const c = mk(); c.GM.chars = []; c.GM.startContext = { playerFactionId: 'fac-ming' };
+  c.GM.facs = [{id:'fac-ming',name:'明'},{id:'fac-enemy',name:'建虏'}];
+  c.GM.armies[1].factionId = 'fac-enemy';
+  ok(c.MarchSystem.orderMarch('a2','保定府').ok === false, '无 isPlayer 人物时也拒绝指挥外国军队');
+  ok(c.MarchSystem.orderMarch('a1','保定府').ok === true, '本国名称与原生势力 ID 可相互匹配');
+  const missing = mk(); missing.GM.chars = [];
+  ok(missing.MarchSystem.orderMarch('a1','保定府').ok === false, '身份缺失时不能默认获得指挥权');
+}
+
 /* ── §a 引擎行为 ─────────────────────────────────────────────── */
 console.log('— §a · orderMarch 引擎行为 —');
 (function () {
@@ -59,10 +70,16 @@ console.log('— §a · orderMarch 引擎行为 —');
   var c1 = mk();
   ok(c1.MarchSystem._getConfig().enabled === true, 'P.conf.marchSystemEnabled=true 即开(设置开关旁路)');
   var c2 = mk({ confOn: false });
-  ok(c2.MarchSystem._getConfig().enabled === false, '双关=默认关(零回归)');
+  ok(c2.MarchSystem._getConfig().enabled === false, '显式关闭仍可退出行军机制');
   ok(c2.MarchSystem.orderMarch('京营', '保定府').ok === false, '闸关拒单');
   var c3 = mk({ confOn: false, battleConfig: { marchConfig: { enabled: true } } });
-  ok(c3.MarchSystem._getConfig().enabled === true, '剧本 battleConfig.marchConfig.enabled 原路仍通');
+  ok(c3.MarchSystem._getConfig().enabled === false, '玩家显式关闭优先于剧本开启');
+  delete c3.P.conf.marchSystemEnabled;
+  ok(c3.MarchSystem._getConfig().enabled === true, '未设置时采用剧本开启');
+  c3.P.battleConfig.marchConfig.enabled = false;
+  ok(c3.MarchSystem._getConfig().enabled === false, '未设置时保留剧本禁用');
+  delete c3.P.battleConfig.marchConfig.enabled;
+  ok(c3.MarchSystem._getConfig().enabled === true, '无设置及剧本限制时默认开启');
 
   // 无图估算下单
   var c4 = mk();
@@ -100,16 +117,37 @@ console.log('— §a · orderMarch 引擎行为 —');
   ok(c8.GM.marchOrders.length === 0, '到达单清理');
 })();
 
-/* ── §b 接线契约 ─────────────────────────────────────────────── */
-console.log('— §b · 接线契约 —');
+/* ── §c 有地块的剧本逐块行军（11-23 同志定乙）：移防、回执、势力事件经 createMarchOrder 立逐块令 ── */
+console.log('— §c · 有地块的剧本逐块行军 —');
 (function () {
-  ok(/orderMarch: orderMarch/.test(src), 'MarchSystem 导出 orderMarch');
-  ok(/P\.conf\.marchSystemEnabled/.test(src), '引擎闸带设置旁路');
-  var se = read('tm-shell-extras.js');
-  ok(/data-march-army/.test(se) && /_tmShellMarchPrompt/.test(se), '军事要务面板移防钮+目的地模态在');
-  ok(/addEventListener\('click', function\(ev\)\{[\s\S]{0,400}data-march-army[\s\S]{0,400}\}, true\)/.test(se), 'capture 段拦截(防触发整行详情 onclick)');
-  ok(/MarchSystem\.orderMarch/.test(se), 'UI 走引擎校验口(不绕闸)');
-  ok(/marchSystemEnabled/.test(read('tm-patches.js')), '设置面板开关在(玩法机制·深化)');
+  var edge = function (to, km) { return { to: to, km: km }; };
+  var rg = function (id, name, lon, edges) {
+    return { id: id, name: name, center: [lon * 10, 0], geographicCenter: [100 + lon, 30], routeEdges: edges, neighbors: edges.map(function (x) { return x.to; }) };
+  };
+  function mkRegion() {
+    var c = mk({ mapData: { regions: [
+      rg('r-sh', '顺天府', 0, [edge('r-bd', 150)]),
+      rg('r-bd', '保定府', 1, [edge('r-sh', 150), edge('r-zd', 200)]),
+      rg('r-zd', '真定府', 2, [edge('r-bd', 200)]),
+      rg('r-gz', '广州府', 20, [])
+    ] } });
+    ['tm-map-route-days.js', 'tm-map-locations.js', 'tm-army-march.js'].forEach(function (f) { vm.runInContext(read(f), c, { filename: f }); });
+    c.GM.armies.forEach(function (a) { c.TMMapLocations.sync(a, 'army', c.GM); });
+    return c;
+  }
+  var c = mkRegion();
+  var r = c.MarchSystem.orderMarch('京营', '真定府');
+  ok(r.ok === true && r.order.regionPath && r.order.regionPath.join(',') === 'r-sh,r-bd,r-zd', '移防立逐块令：经保定府到真定府');
+  ok(c.GM.marchOrders.length === 1 && c.GM.armies[0].destination === '真定府' && r.order.totalTurns === 1, '令记在 GM.marchOrders，350 公里约 21 日一回合');
+  c.MarchSystem.advanceAll();
+  ok(c.GM.armies[0].garrisonRegionId === 'r-sh' && c.GM.marchOrders.length === 1 && c.GM.marchOrders[0].progress === 0, 'MarchSystem 不再推进逐块令（不瞬移）');
+  c.TM.ArmyMarch.advance(c.GM, 30);
+  ok(c.GM.armies[0].location === '真定府' && c.GM.armies[0].state === 'garrison' && c.GM.marchOrders.length === 0, '逐块行军一回合抵达真定府');
+  var c2 = mkRegion();
+  ok(/^无路可达广州府/.test(c2.MarchSystem.orderMarch('京营', '广州府').reason || ''), '不通路的拒单，不造瞬移单');
+  ok(/认不出/.test(c2.MarchSystem.orderMarch('京营', '海外仙山').reason || ''), '舆图上认不出的拒单');
+  var o = c2.MarchSystem.createMarchOrder(c2.GM.armies[0], '顺天府', '保定府', null);
+  ok(!!(o && o.regionPath && o.toRegionId === 'r-bd' && o.to === '保定府'), '回执与势力事件走的 createMarchOrder 也立逐块令，令上照记原写的去处');
 })();
 
 console.log('\nsmoke-army-march-order ' + (F0 === 0 ? 'PASS' : 'FAIL') + ' ' + P0 + '/' + (P0 + F0));

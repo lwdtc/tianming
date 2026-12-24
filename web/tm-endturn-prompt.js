@@ -17,7 +17,6 @@
 // Exports:   TM.Endturn.AI.prompt.build(ctx)·async·写入 ctx.prompt
 // Used by:   tm-endturn-ai-infer.js (主入口·§1 替换·调 build)
 // Side effects: 读 GM/P / 写 ctx.prompt / 调 showLoading
-// Test:      smoke-endturn-prompt-tokens.js (47 tokens)·smoke-endturn-public-contract (19)
 // Notes:     R209·P7-γ·依据 phase7-gamma-prompt-prep.md
 // ============================================================
 (function(global) {
@@ -154,6 +153,17 @@
     // 引用规范数据：tm-edict-lifecycle.js 的 EDICT_TYPES/EDICT_STAGES/REFORM_PHASES/RESISTANCE_SOURCES
     // 替代了 2026-04-28 删除的 135 行硬编码死代码（var 提升导致从未生效）
     var tp = '';
+    var _perspBlock = (typeof TM !== 'undefined' && TM && TM.PerspectiveInfer && typeof TM.PerspectiveInfer.buildPromptBlock === 'function') ? TM.PerspectiveInfer.buildPromptBlock(GM, { quota: 12 }) : null;
+    var _perspFrame = (_perspBlock && !_perspBlock.isSovereign && typeof TM.PerspectiveInfer.promptActionFraming === 'function') ? TM.PerspectiveInfer.promptActionFraming(GM, { seat: _perspBlock.seat }) : null;
+    if (_perspBlock && _perspBlock.tpBlock) tp += _perspBlock.tpBlock;
+    if (ctx && ctx.meta && ctx.meta.clockDriven && ctx.meta.clockWindow) {
+      var _cw = ctx.meta.clockWindow;
+      var _scInfo = _cw.scale || null;
+      var _scaleNote = _scInfo && _scInfo.scale === 'light'
+        ? '本次属短跨度轻推，聚焦眼下令旨与待办，无需铺陈整月琐事。'
+        : (_scInfo && _scInfo.scale === 'medium' ? '本次属中段推演，按实际经过日数详略得当裁决。' : '本次属整月/跨月全推，通盘裁决本段天下与朝政。');
+      tp += '【即时时钟推演窗口】本次推演覆盖自上次推演以来实际经过的 ' + (_cw.elapsedDays || 0) + ' 日（第 ' + (_cw.fromDay || 0) + ' 日 → 第 ' + (_cw.toDay || 0) + ' 日；期间已完成 ' + (_cw.monthlySeq || 0) + ' 次统一 30 日月结，钱粮征支、军工营造与逐日行军均已落账），请按实际 ' + (_cw.elapsedDays || 0) + ' 日跨度裁决本段朝政与天下事，勿按固定回合步长加倍计算。' + _scaleNote + '若需安排未来 30 日内的工程/灾情/到日兑现事项，或改判/撤销未兑现排期，可附可选字段 timeline_schedules:[{action:"schedule"|"reschedule"|"cancel",id?,afterDays?,day?,shichen?,kind?:"due"|"arrival"|"deadline",title,summary?,basis?:[],payload?:{}}]（不超过 30 日且不快于路程。可选 shichen 为 0 至 11 的整数，依次为子丑寅卯辰巳午未申酉戌亥。当前' + (_cw.shichenName || '子时') + '，今日只能排更晚的时辰）。\n';
+    }
     try {
       var _dpv0 = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
       tp += '【诏令推演纲要——9 阶段生命周期·诏令颁布≠政策见效】\n';
@@ -205,11 +215,9 @@
       tp += '  ※ executorEffectiveness 推演公式：能力×0.25 + 忠诚×0.15 + 吏治×0.15 + 诏书清晰度×0.15 - 阻力×0.25 + 时代加成×0.05（结果 0-1）\n';
       tp += '    阻力越大、能力/忠诚越低 → currentEffects 须小于诏令面值·unintendedConsequences 体现折扣（如"户部对账库银实入仅七成·余被胥吏截留"）\n';
 
-      // 民变 7 阶段（lifecycle.js 未定义·此处教 AI）
-      tp += '【民变/起义 7 阶段（revolt_update.phase 必填·阶段不可跳跃）】\n';
-      tp += '  brewing酝酿（饥馑+加派+流民聚集）→ uprising举旗（杀官称号）→ expansion扩张（攻略州县）→ stalemate相持（官军围剿/义军固守）→ turning转折（破围/受招安/分裂）→ decline衰亡 OR establishment建政 → ending收束（剿灭/招抚/改朝）\n';
-      tp += '  ※ 必填字段：ideology（救世/复古/改朝/族群/教派）·organizationType（流寇/根据地/会党/教团）·slogan口号·historicalArchetype（黄巾/赤眉/黄巢/红巾/白莲等参照）\n';
-      tp += '  ※ 民变非随机·须有 brewing 阶段铺垫·brewing 之前不得直接进入 uprising\n';
+      // 民变：七阶段教学（revolt_update.phase）11-21 删旧时连 revolt_update 一起删了。民变起事由代码按实账判（民变案），
+      //   主推演宣布的起义（class_revolt）并进民变案；剿、抚、自散、成势见提示词【各地民变】。
+      tp += '【民变】各股实情见【各地民变】。剿抚赈从诏令进：交战写 battleResult，剿平写 revolt_suppress，受抚写 revolt_amnesty，自散或起名号写 revolt_transform；人数按户口记账，不取叙事报的数。兵变、割据、土司起事不是民变，照 faction_create＋map_changes＋army_changes 写。\n';
 
       // 朝代特化（中立·AI 自判）
       tp += '【朝代特化字段——按本剧本朝代由 AI 自行判断·不预设地名/官名】\n';
@@ -235,21 +243,43 @@
     if (typeof TMXinjun !== 'undefined' && typeof GM !== 'undefined' && TMXinjun.on(GM)) { var _xjLine = TMXinjun.aiContextLine(GM); if (_xjLine) tp += _xjLine; }
     try { if (window.TM && TM.TalentCohorts && typeof TM.TalentCohorts.summarize === 'function') { var _talentSeg = TM.TalentCohorts.summarize(GM, P); if (_talentSeg) tp += _talentSeg + '\n'; } } catch (_tse) {} // S3c
     tp += '【推演依据——本回合推演基于以下五层数据，请综合推演】\n';
-    tp += '  A. 玩家国家行动：下方【诏令】段是君主本回合颁布的正式政令，其执行效果取决于执行者能力、忠诚、局势阻力\n';
-    tp += '  B. 玩家私人行动：下方【主角行止】段是君主的个人举止(微服/读书/饮宴/私见等)，影响情绪与人物关系\n';
-    tp += '  C. 玩家对NPC的意志表达：下方【批准/驳回/留中的奏疏】【朝议记录】【问对记录】体现君主对臣下诉求的态度，NPC会据此调整下一步行为\n';
+    if (_perspFrame) {
+      tp += _perspFrame.basisA + _perspFrame.basisB + _perspFrame.basisC;
+    } else {
+      tp += '  A. 玩家国家行动：下方【诏令】段是君主本回合颁布的正式政令，其执行效果取决于执行者能力、忠诚、局势阻力\n';
+      tp += '  B. 玩家私人行动：下方【主角行止】段是君主的个人举止(微服/读书/饮宴/私见等)，影响情绪与人物关系\n';
+      tp += '  C. 玩家对NPC的意志表达：下方【批准/驳回/留中的奏疏】【朝议记录】【问对记录】体现君主对臣下诉求的态度，NPC会据此调整下一步行为\n';
+    }
     tp += '  D. NPC/势力自主行动：本回合各角色/势力按各自性格、野心、处境自主行动——不受玩家直接控制，但受A/B/C间接影响\n';
     tp += '  E. 世界背景与因果：历史回顾摘要、时代阶段、灾异、往期未解问题——作为推演约束条件\n';
     tp += '  原则：A+B驱动事件，C促使NPC反馈，D推动世界自行演进，E限制可能性边界。\n\n';
 
     // —— 层0: 问天系统——玩家对AI的直接指令（最高优先级） ——
-    if (GM._playerDirectives && GM._playerDirectives.length > 0) {
+    // 直改的已办凭据保留在问天历史中，不能再作为新命令下给推演。明示失败优先于模型的 followed。
+    var _activeDirectives = (Array.isArray(GM._playerDirectives) ? GM._playerDirectives : []).filter(function(d) {
+      if (!d) return false;
+      if (d._absolute || d.type === 'rule' || d.type === 'correction') return true;
+      if (d.category !== 'hardChange' && !d._oneshot) return true;
+      if (d._undone || d._consumed) return false;
+      var receipts = d.operationReceipts;
+      if (Array.isArray(receipts) && receipts.length) {
+        if (Array.isArray(d.operations) && d.operations.length !== receipts.length) return true;
+        return !receipts.every(function(r) { return r && r.ok === true && !r.rolledBack && !(r.result && r.result.verified === false); });
+      }
+      var writes = Array.isArray(d.hardChanges) && d.hardChanges.length ? d.hardChanges : d.hardChange ? [d.hardChange] : [];
+      if (writes.some(function(x) { return x && typeof x._applied === 'boolean'; })) {
+        return !writes.every(function(x) { return x && x._applied === true; });
+      }
+      // 老档没有逐笔回执时，仅略过明确办结的旧直改。未办、部分办结的仍在。
+      return !(d._lastStatus === 'followed' && d._lastCheckTurn != null && Number(d._lastCheckTurn) < Number(GM.turn));
+    });
+    if (_activeDirectives.length > 0) {
       // 确保每条 directive 有 id
-      GM._playerDirectives.forEach(function(d){
+      _activeDirectives.forEach(function(d){
         if (d && !d.id) d.id = 'dir_' + (d.turn||0) + '_' + Math.random().toString(36).slice(2,7);
       });
       // 分离 absolute / 普通
-      var _absolutes = GM._playerDirectives.filter(function(d){return d && d._absolute;});
+      var _absolutes = _activeDirectives.filter(function(d){return d && d._absolute;});
       // 天意·至高意志块 ★★★ 置于最前
       if (_absolutes.length > 0) {
         tp += '\n█████████████████████████████████████████████████████████████\n';
@@ -277,9 +307,9 @@
       tp += '※ 标 ◆ 的 absolute 条目已在顶部列出·此处省略·但 compliance 仍需 followed\n';
       tp += '\n';
       // 排除 absolute（已在顶部独立列出）
-      var _rules = GM._playerDirectives.filter(function(d) { return d.type === 'rule' && !d._absolute; });
-      var _corrections = GM._playerDirectives.filter(function(d) { return d.type === 'correction' && !d._absolute; });
-      var _others = GM._playerDirectives.filter(function(d) { return d.type !== 'rule' && d.type !== 'correction' && !d._absolute; });
+      var _rules = _activeDirectives.filter(function(d) { return d.type === 'rule' && !d._absolute; });
+      var _corrections = _activeDirectives.filter(function(d) { return d.type === 'correction' && !d._absolute; });
+      var _others = _activeDirectives.filter(function(d) { return d.type !== 'rule' && d.type !== 'correction' && !d._absolute; });
       if (_rules.length > 0) {
         tp += '【持久规则·每回合必须遵守】\n';
         _rules.forEach(function(r) {
@@ -364,6 +394,51 @@
       var names = cap.map(function(c){ return c.name + (c.officialTitle?'('+c.officialTitle+')':''); }).join('、');
       tp += '【社稷悬议·君上蒙尘】本朝 ' + names + ' 陷于敌手(' + (cap[0]._capturedLocation||'敌境') + ')：敌可挟之以要挟、立傀儡；朝野有迎归之议，然迎归旧主恐动摇今上法统，迎銮与偏安自固两难——此为与敌博弈之关键筹码，须权衡。\n';
     })();
+    // 被俘之人（11-22 放还写口）：本朝陷在敌手的人；谁回来、怎么回来由推演判，写 captive_release（落账走 tm-captive-court.js 放还）
+    (function _captivesForRelease(){
+      var pfName = ((GM.facs||[]).find(function(f){return f && f.isPlayer;})||{}).name || (P.playerInfo && P.playerInfo.factionName) || '';
+      var list = (GM.chars||[]).filter(function(c){
+        return c && c._captured && c.alive !== false && c.dead !== true && (c.isPlayer || !pfName || c.faction === pfName);
+      });
+      if (!list.length) return;
+      function facName(x){   // 执者记的是编号的（御驾亲征被俘记得胜那家）按名号写、按名号比对
+        x = String(x || '');
+        var f = (GM.facs||[]).find(function(ff){ return ff && (ff.name === x || (ff.id != null && String(ff.id) === x)); });
+        return f ? String(f.name) : x;
+      }
+      var rows = list.slice(0, 8).map(function(c){
+        var since = c._capturedTurn != null ? c._capturedTurn : c._capturedSince;
+        return c.name + '（' + (c._capturedBy ? '执者' + facName(c._capturedBy) : '执者未详') + (c._capturedLocation ? '·陷于' + c._capturedLocation : '')
+          + (since != null && GM.turn != null ? '·已' + Math.max(0, GM.turn - since) + '回合' : '') + '）';
+      });
+      // 执者与朝廷之间提到此人的来议与约定（11-22 破京之后·收尾）：执者索赎、挟以议和走通用外交文书（tm-faction-diplomacy.js），
+      //   这里照录条款原文；约定生效后人放不放仍由推演判，落账照样走 captive_release
+      var STATUS = { draft: '拟议中', in_transit: '使者在途', pending: '待答复', accepted: '已生效' };
+      var TYPE_CN = (typeof TM !== 'undefined' && TM.FactionDiplomacy && TM.FactionDiplomacy.TYPE_CN) || {};
+      var talks = [], seenTalk = {};   // 同一家同一份条款递了几回的只列一行
+      list.slice(0, 8).forEach(function(c){
+        var by = facName(c._capturedBy);
+        if (!by || !pfName) return;
+        (GM.facs||[]).forEach(function(f){
+          (f && Array.isArray(f._incomingProposals) ? f._incomingProposals : []).forEach(function(p){
+            if (!p || p.schemaVersion !== 2 || !STATUS[p.status]) return;
+            var ends = [String(p.from || ''), String(p.to || '')], terms = String(p.terms || '');
+            if (ends.indexOf(by) < 0 || ends.indexOf(pfName) < 0 || terms.indexOf(c.name) < 0) return;
+            var paid = (p.obligations || []).some(function(o){ return o && o.kind === 'public_transfer' && o.status === 'fulfilled'; });
+            var line = '  ' + (p.from === by ? '「' + by + '」来议' : '朝廷去议「' + by + '」') + '（' + (TYPE_CN[p.type] || p.type || '文书') + '·' + STATUS[p.status]
+              + (p.status === 'accepted' && p.effectiveTurn != null ? '·第' + p.effectiveTurn + '回合起' : '') + (paid ? '·约定的赎金已交付' : '') + '）：' + terms.slice(0, 100);
+            if (seenTalk[line]) return;
+            seenTalk[line] = true;
+            talks.push(line);
+          });
+        });
+      });
+      tp += '【被俘之人】' + rows.join('、') + (list.length > 8 ? '等 ' + list.length + ' 人' : '') + '。\n'
+        + (talks.length ? '执者与朝廷为此往来的文书：\n' + talks.slice(0, 6).join('\n')
+          + '\n约定已生效的，执者照不照约放人、朝廷照不照约付赎由你按局势判；照约放回的写 captive_release，赎金照约写（约定的赎金已交付的不再写 ransom）。\n' : '')
+        + '朝廷遣使赎还、敌方放还、本人逃归、官军救回的，写 captive_release（name、how:ransom赎还/release放还/escape逃归/rescue救回、by执者、'
+        + 'ransom赎金{money银两,grain粮石,cloth布匹}、from赎金出处guoku国库/neitang内帑、to回到哪）；赎金付不起的赎不回；没回来的不写。\n';
+    })();
     // 季节/时令（增加叙事的时间感）
     var _dpvSeason = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
     if (_dpvSeason > 1) {
@@ -397,14 +472,14 @@
       tp += '\u3010\u65F6\u95F4\u523B\u5EA6\u3011' + _turnDesc + '\n';
       tp += '  resource_changes\u4E2D\u7684\u6570\u503C\u5E94\u4E0E\u6B64\u65F6\u95F4\u5C3A\u5EA6\u5339\u914D\u3002\u4F8B\u5982\uFF1A\u82E5\u6BCF\u5E74\u7A0E\u6536\u4E3A1000\uFF0C\u6BCF\u56DE\u5408=1\u6708\u5219\u6BCF\u56DE\u5408\u53D8\u5316\u7EA6+83\uFF1B\u82E5\u6BCF\u56DE\u5408=1\u5E74\u5219+1000\u3002\n';
       tp += '  \u7EA7\u8054\u601D\u7EF4\uFF1Aresource_changes\u5E94\u8003\u8651\u53D8\u91CF\u95F4\u7684\u8FDE\u9501\u5F71\u54CD\u3002\u4F8B\u5982\uFF1A\n';
-      tp += '    \u51CF\u7A0E\u2192\u56FD\u5E93\u6536\u5165\u964D\u2192\u519B\u997F\u53EF\u80FD\u4E0D\u8DB3\u2192\u58EB\u6C14\u53EF\u80FD\u4E0B\u964D\n';
-      tp += '    \u5927\u5174\u571F\u6728\u2192\u56FD\u5E93\u652F\u51FA\u589E\u2192\u6C11\u529B\u758F\u8017\u2192\u6C11\u5FC3\u53EF\u80FD\u4E0B\u964D\n';
+      tp += '    减税\u2192国库收入降\u2192军饷可能不足\u2192士气可能下降\n';
+      tp += '    大兴土木\u2192国库支出增\u2192民力疲耗\u2192民心可能下降\n';
       tp += '    \u5F00\u6218\u2192\u5175\u529B\u6D88\u8017+\u7CAE\u8349\u6D88\u8017+\u8D22\u653F\u538B\u529B\u2192\u591A\u4E2A\u53D8\u91CF\u540C\u65F6\u53D8\u5316\n';
       tp += '    \u8BF7\u5728resource_changes\u4E2D\u4E00\u6B21\u6027\u4F53\u73B0\u6240\u6709\u7EA7\u8054\u5F71\u54CD\uFF0C\u800C\u4E0D\u662F\u53EA\u6539\u4E00\u4E2A\u53D8\u91CF\u3002\n';
       tp += '  \u3010\u52A8\u6001\u53D8\u91CF\u521B\u5EFA\u3011resource_changes\u53EF\u4EE5\u5F15\u7528\u4E0D\u5B58\u5728\u7684\u53D8\u91CF\u540D\uFF0C\u7CFB\u7EDF\u4F1A\u81EA\u52A8\u521B\u5EFA\u3002\u7528\u9014\uFF1A\n';
       tp += '    - \u5236\u5EA6\u6539\u9769\u8FDB\u5EA6\uFF1A\u5982 "\u52DF\u5175\u5236\u6539\u9769\u8FDB\u5EA6":+10\uFF0C\u6BCF\u56DE\u5408\u63A8\u8FDB\uFF0C\u8FBE\u5230100\u89C6\u4E3A\u5B8C\u6210\n';
       tp += '    - \u7279\u6B8A\u8D44\u6E90\uFF1A\u5982 "\u6218\u9A6C\u50A8\u5907":+500\uFF0C\u8BB0\u5F55\u7279\u5B9A\u8D44\u6E90\u7684\u79EF\u7D2F\n';
-      tp += '    - \u4E34\u65F6\u72B6\u6001\uFF1A\u5982 "\u7626\u75AB\u4E25\u91CD\u7A0B\u5EA6":+30\uFF0C\u8FFD\u8E2A\u4E34\u65F6\u5C40\u52BF\n';
+      tp += '    - 临时状态：如 "瘟疫严重程度":+30，追踪临时局势\n';
     }
 
     // —— 机械结算结果注入（战斗引擎/补给等确定性结果，AI不可更改数字）——
@@ -428,15 +503,22 @@
     }
     // 改换门庭引导（通用·让人物随推演叛降/归附/反正改投他势力·非随机·须叙事 justify）
     tp += '【人物改换门庭——可用·但须本回合情节使然，勿无缘无故】若有人物因兵败出降、principled 归正、城破被俘、获救反正、胁从等**当回合事由**而改投他势力，用 allegiance_changes 落实：[{character:人名, newFaction:目标势力名, reason:缘由, type:defect(主动叛投)/surrender(兵败降)/return(反正归正)/capture(被俘)/rescue(获救)/coerced(胁从)}]。忠诚低、欠饷、孤立无援、大势已去、宿怨在心者尤易动摇；但改换必有事由，不可凭空易帜。\n';
-    // 双层国库状态
-    if (P.economyConfig && P.economyConfig.dualTreasury) {
-      var _tLine = '【国库/内库】国库:' + (GM.stateTreasury||0) + ' 内库:' + (GM.privateTreasury||0);
-      if ((GM._bankruptcyTurns||0) > 0) _tLine += ' ⚠ 财政危机第' + GM._bankruptcyTurns + '回合';
-      _mechResults.push(_tLine);
+    // 财政上下文与库藏面板使用同一字段及期间；预计额不是已到库钱物。
+    if (typeof FiscalEngine !== 'undefined' && FiscalEngine.readFiscalContext && (GM.guoku || GM.neitang)) {
+      _mechResults.push('【国库/内库收支簿】金额单位、账期与预计/实绩以册内字段为准；库存和预计收支分别解释，不将跨库移交当新增国用。\n' + JSON.stringify(FiscalEngine.readFiscalContext({game:GM})));
     }
-    if (typeof MarchSystem !== 'undefined' && MarchSystem._getConfig().enabled) {
+    if (typeof MarchSystem !== 'undefined' && MarchSystem._getConfig().enabled && !(typeof TM !== 'undefined' && TM.ArmyMarch && TM.ArmyMarch.usable(GM))) {
       var _marchPrompt = MarchSystem.getPromptInjection();
       if (_marchPrompt) _mechResults.push(_marchPrompt);
+    }
+    // 逐块行军（11-23 同志定乙）：有地块的剧本由 TM.ArmyMarch 写【行军状况】（现在何处、余经哪几块、约几日到），不看移防开关——AI 调的兵也在途
+    if (typeof TM !== 'undefined' && TM.ArmyMarch && TM.ArmyMarch.usable(GM)) {
+      var _regionMarchPrompt = TM.ArmyMarch.promptText(GM, (ctx && ctx.meta && ctx.meta.clockDriven) ? { clockWindow: ctx.meta.clockWindow } : undefined);
+      if (_regionMarchPrompt) _mechResults.push(_regionMarchPrompt);
+    }
+    if (typeof TM !== 'undefined' && TM.Timeline && typeof TM.Timeline.promptText === 'function') {
+      var _timelinePrompt = TM.Timeline.promptText(GM);
+      if (_timelinePrompt) _mechResults.push(_timelinePrompt);
     }
     if (typeof SiegeSystem !== 'undefined' && SiegeSystem._getConfig().enabled) {
       var _siegePrompt = SiegeSystem.getPromptInjection();
@@ -532,7 +614,7 @@
       if (_flavorLines.length > 0) _mechResults.push('【地方风物·叙事可调用】\n' + _flavorLines.slice(0, 12).join('\n'));
     }
     // 法理冲突
-    if (typeof hasDejureClaim === 'function' && P.adminHierarchy) {
+    if (typeof hasDejureClaim === 'function' && GM.adminHierarchy) {
       var _dejureLines = [];
       function _scanDejure(divs) {
         divs.forEach(function(d) {
@@ -545,8 +627,8 @@
           if (d.children) _scanDejure(d.children);
         });
       }
-      Object.keys(P.adminHierarchy).forEach(function(fid) {
-        var ah = P.adminHierarchy[fid];
+      Object.keys(GM.adminHierarchy).forEach(function(fid) {
+        var ah = GM.adminHierarchy[fid];
         if (ah && ah.divisions) _scanDejure(ah.divisions);
       });
       if (_dejureLines.length > 0) _mechResults.push('【法理争议】\n' + _dejureLines.join('\n'));
@@ -602,6 +684,8 @@
         var _matched = (GM._edictTracker||[]).filter(function(et) {
           return et.turn === GM.turn && et.category === el.cat && et.content === el.text;
         });
+        // 追踪编号：edict_feedback 带上它才能准确对号（效力判定只认精确匹配）
+        if (_matched.length && _matched[0].id) tp += '  edictId：' + _matched[0].id + '\n';
         _matched.forEach(function(et) {
           if (et._remoteTargets && et._remoteTargets.length > 0) {
             tp += '  ⚠ 此令涉及远方NPC：' + et._remoteTargets.join('、') + '——已遣信使传递，当前在途。\n';
@@ -612,6 +696,7 @@
       });
       tp += '\n▶ 共 ' + _edictSeq + ' 道诏令须逐条落实：edict_feedback 数组长度 == ' + _edictSeq + '·缺一不可。\n\n';
     }
+    if (TM.EdictOutcomes) tp += TM.EdictOutcomes.inputPrompt(GM, edicts, GM.turn);
     if(xinglu){
       tp+="\u3010\u4E3B\u89D2\u884C\u6B62\u3011\uFF08\u73A9\u5BB6\u89D2\u8272\u672C\u56DE\u5408\u7684\u4E2A\u4EBA\u884C\u52A8\uFF0C\u4E0E\u8BCF\u4E66\u4E92\u8865\u2014\u2014\u8BCF\u4E66\u662F\u5143\u9996\u53D1\u53F7\u65BD\u4EE4\uFF0C\u884C\u6B62\u662F\u89D2\u8272\u4E2A\u4EBA\u7684\u4E3E\u52A8\uFF09\n"+xinglu+"\n";
     }
@@ -817,7 +902,8 @@
         _am.forEach(function(a){ var k=a.action||'?'; _amc[k]=(_amc[k]||0)+1; });
         _ov.push('奏疏批复（' + Object.keys(_amc).map(function(k){ return (_amLbl[k]||k) + _amc[k]; }).join('·') + '）');
       }
-      var _lt = (GM.letters||[]).filter(function(l){ return l && !l._npcInitiated && (l.sentTurn===_t); });
+      var _mailRoute = typeof _ltPlayerRoute === 'function' && _ltPlayerRoute(GM);
+      var _lt = (GM.letters||[]).filter(function(l){ return _mailRoute && _mailRoute.action(l) && l.sentTurn === _t; });
       if (_lt.length) _ov.push('鸿雁私信 ' + _lt.length + ' 封');
       var _rp = (GM._wdRewardPunish||[]).filter(function(r){ return r && r.turn===_t; });
       if (_rp.length){ var _rw=0,_pu=0; _rp.forEach(function(r){ if(r.type==='reward')_rw++; else _pu++; }); _ov.push('赏罚（赏' + _rw + '·罚' + _pu + '）'); }
@@ -1050,7 +1136,9 @@
         // ★2026-07-01 S2治「跨界面人格分裂」:补人格串 + 顶级伤疤(定义性记忆)·令推演中的此人与问对/奏疏/朝议同一副性情。
         //   推演是多 NPC 单 prompt·不塞整份 getMemoryContext(token爆)·只补最定义人格的两样(轻量)·记忆事项仍由下方 imp 门槛出。
         var _selfBits = [];
-        if (c.personality) _selfBits.push(String(c.personality).slice(0, 60));
+        // 人2-8：「人物统一底子」开着时，性情、特质、所求读名单一行（与问对、常朝、奏疏同一份人格），不再只截性格 60 字
+        if (typeof TM !== 'undefined' && TM.Person && TM.Person.on()) { var _pLine = TM.Person.line(c, { noName: true }); if (_pLine) _selfBits.push(_pLine); }
+        else if (c.personality) _selfBits.push(String(c.personality).slice(0, 60));
         if (Array.isArray(c._scars) && c._scars.length) {
           var _topScar = c._scars.slice(-2).map(function(s){ return String(s.event||'').slice(0,24) + (s.emotion ? '[' + s.emotion + ']' : ''); }).filter(Boolean).join('、');
           if (_topScar) _selfBits.push('铭心：' + _topScar);
@@ -1220,7 +1308,7 @@
           if (m.action === 'approved') tp += '    \u2192 \u672C\u56DE\u5408\u5E94\u6709\u6267\u884C\u8FDB\u5C55\u6216\u65B0\u95EE\u9898\u7684\u594F\u62A5\n';
           else if (m.action === 'rejected') tp += '    \u2192 \u5FE0\u81E3\u53EF\u80FD\u7EED\u594F\u6B7B\u8C0F\uFF0C\u4F5E\u81E3\u53EF\u80FD\u6000\u6068\u6697\u4E2D\u6D3B\u52A8\n';
           else if (m.action === 'annotated') tp += '    \u2192 \u5B98\u5458\u5E94\u6309\u6279\u793A\u610F\u89C1\u6267\u884C\u5E76\u56DE\u594F\u7ED3\u679C\n';
-          else if (m.action === 'referred') tp += '    \u2192 \u8BE5\u8861\u95E8\u4E3B\u5B98\u672C\u56DE\u5408\u5E94\u4E0A\u594F\u8BAE\u5904\u7ED3\u8BBA\n';
+          else if (m.action === 'referred') tp += '    \u2192 该衙门主官本回合应上奏议处结论\n';
           else if (m.action === 'court_debate') tp += '    \u2192 \u672C\u56DE\u5408\u671D\u8BAE\u4E2D\u5E94\u8BA8\u8BBA\u6B64\u4E8B\n';
         });
       }
@@ -1240,7 +1328,10 @@
 
     // ── S7·官制新机制 AI 喂料补盲（权臣坐大/京察黜陟/怀才不遇·纯 prompt 注入·flag 关时数据恒空天然门控零回归·2026-07-01）──
     // S7-1: 权臣坐大——引擎已判定的权臣喂 AI（powerMinisterEnabled 关时 GM.huangquan.powerMinister 恒 null·不注入）
-    if (GM.huangquan && GM.huangquan.powerMinister && GM.huangquan.powerMinister.name) {
+    if (GM.huangquan && GM.huangquan.powerMinister && GM.huangquan.powerMinister.mode === 'institutional') {
+      tp += '\n【宫廷权柄】' + (GM.huangquan.powerMinister.description || '近臣居要职，军政交接须问实际承办者。') + '\n既有利害不替任何人预定善恶、夺位或结局；不得替玩家决定猜忌、亲疏和行动。\n';
+    }
+    if (GM.huangquan && GM.huangquan.powerMinister && GM.huangquan.powerMinister.name && GM.huangquan.powerMinister.mode !== 'institutional') {
       var _s7pm = GM.huangquan.powerMinister;
       var _s7pmc = GM.chars && GM.chars.find(function (c) { return c && c.name === _s7pm.name; });
       tp += '\n【权臣坐大·皇权旁落警讯（叙事须体现）】\n';
@@ -1352,8 +1443,8 @@
     tp += '        - 叙事里一定要写明"帑廪已空·户部尚书泣请/南京仓无可调/漕运绝流"而不得回避\n';
     tp += '  · 势力/党派/阶层/区域变化 → faction_updates / party_updates / class_updates / region_updates\n';
     tp += '  · 工程/运动/战役启动 → project_updates 保存进度；相应 fiscal_adjustments 记支出\n';
-    tp += '  · 任何其他非敏感深层字段（人物属性、忠诚、好感、记忆、派系关系、异象、科举阶段等）→ anyPathChanges op:"set/delta/push/merge"\n';
-    tp += '    ★ anyPathChanges/changes 严禁写任意层级 _内部字段、__proto__/constructor/prototype、人物死亡、官职 holder、势力首领、军队统帅；这些必须走上列结构化语义字段。delta 必须是真数值，不得用字符串数字。\n';
+    tp += '  · 任何其他非敏感深层字段（人物属性、忠诚、好感、记忆、派系关系、异象、科举阶段等）→ anyPathChanges op:"set/delta/merge"；通用 push 仅允许 evtLog，军队追加会转军队领域入口\n';
+    tp += '    ★ anyPathChanges/changes 严禁写任意层级 _内部字段、__proto__/constructor/prototype、人物死亡、官职 holder、势力首领、军队统帅；人物/战争/奏疏/灾害等集合增项必须走上列结构化语义字段。delta 必须是真数值，不得用字符串数字。\n';
     tp += '  · 重大事件名望(resources.fame ±·经 char_updates/anyPathChanges)：平叛克捷/外交建功/百姓立生祠/退隐著书/著文传世 名望涨；重大冤案/党争失势贬谪/私德家族丑闻 名望跌；投敌叛乱 名望崩。仅限重大事件——日常往来好恶另有系统结算·勿在此重复。' + String.fromCharCode(10);
     tp += '※ 功名(gongming·见 npc-hearts·累积政绩资历·六阶 未识/有闻/清誉/儒望/朝宗/师表)是升迁举荐主要依据：擢人补缺优先功名高者(任人唯贤)；功名浅者骤擢高位=幸进，会招言官非议、清议哗然(应在叙事/npc_actions 体现)。功名低者勿越级保举。三品以上大员擢用尤重功名与资历。\n';
     tp += '※ 出身(chushen·见 npc-hearts·功名的资格半边=入仕所凭)：路径(科举/门荫/纳赀捐纳/军功/吏进/布衣) · 科第(进士/举人/生员…) · 荣衔(翰林/庶吉士/科道) · 正途/异途 · 清流/中流/浊流 · 仕途天花板。规则：①仕途循资不得逾出身天花板——举人/监生/生员/捐纳之流难入阁部清要(政治区三品以上)，越次擢用招清议大哗、皇威损；②清流(翰林/科道)名望素著、阁部储望，异途(捐纳/恩幸)易为清议所讥；③党派归属顺出身——清流出身亲清流党、异途亲浊流恩幸。授功名走 gongming_grants(奏荫 menyin/捐例 nazi/录军功 junggong/吏进 lijin/特赐进士 enci/馆选加衔 honor)；捐纳卖官解国库燃眉但败坏铨政清议。\n';
@@ -1364,7 +1455,7 @@
     tp += '  ※ 玩家诏令含赴某地/调某地/外放/召还/出使/迁徙/巡幸 → AI 必须在【本回合】char_updates.travelTo 或 office_assignments.toLocation 中输出·不可仅在 zhengwen/events 中叙事。\n';
     tp += '    · 错：仅写"令袁崇焕赴宁远"·不返 travelTo → 走位不会启动·下回合 AI 才补返·导致玩家感觉"诏令晚一回合才生效"\n';
     tp += '    · 对：本回合 char_updates:[{name:"袁崇焕",travelTo:{toLocation:"宁远",estimatedDays:5,reason:"督师辽东"}}] + zhengwen 叙事"领命启程"\n';
-    tp += '  ※ estimatedDays = 从下旨当日起算的【总】天数（参考剧本驿路·急递 400 里/日·常驿 200 里/日）。系统会在本回合 endTurn 自动扣 ' + (typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30) + ' 天·不要 AI 自己扣·照实写总天数。\n';
+    tp += '  ※ estimatedDays = 从下旨当日起算的【总】天数（参考剧本驿路·急递 400 里/日·常驿 200 里/日）。两头都在地图上时系统按真实路程重算，这个数只在地名对不上地图时才用。系统会在本回合 endTurn 自动扣 ' + (typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30) + ' 天·不要 AI 自己扣·照实写总天数。\n';
     tp += '  ※ 已在【旅程在途】列出的角色·不得再次输出 travelTo（会被 applier 幂等保护拒绝并记"复诏催程"）·若需改目的地·先写 reason 说明并直接给新 travelTo·applier 会按新终点重启。\n';
     tp += '  ※ 在途角色不得在 zhengwen/events/npc_actions 中被叙事为"在京视事/出席朝议/参与议政"——他人在路上。可叙事其旅途见闻、地方迎送、信使追及。\n';
     // 移动对账层·本回合玩家明确下达的移动令（确定性捕获·逐条必须输出 travelTo·否则引擎自动兜底落地）
@@ -1393,7 +1484,7 @@
     tp += '  ※ 玩家本回合行动若属【启动型】，必须在对应 schema 字段输出至少一条新 entry，配合"起步"值表现刚启动·不可只在 zhengwen/shilu 叙事而无对应字段：\n';
     tp += '    · 颁政令/诏书 → edict_lifecycle_update[{edictId, stage:"drafting"或"promulgation", stageProgress:0.05~0.2, ...}]\n';
     tp += '    · 营造工程/商队/学堂/造船/水利 → project_updates[{name, type, status:"planning"或"active", progress:5~15, leader, ...}]\n';
-    tp += '    · 剿抚民变/介入既有起义 → revolt_update[{revoltId, phase, ...}]（新起义用 class_revolt 创建）\n';
+    tp += '    · 剿抚民变 → 诏令落到交战写 battleResult，平了、抚了按【各地民变】的 id 写 revolt_suppress、revolt_amnesty（新起义用 class_revolt）\n';
     tp += '    · 募兵/调兵/出征/换帅 → military_changes 或 army_changes；换帅必须写 commander/newCommander，财政征调另写 fiscal_adjustments\n';
     tp += '    · 派遣使节/出使 → char_updates.travelTo + edict_lifecycle_update 双写（人走+诏走）\n';
     tp += '    · 改革变法 → edict_lifecycle_update 含 reformPhase:"pilot"·配 pilotRegion\n';
@@ -1457,7 +1548,7 @@
     tp += '    · 反向：冤杀忠良/自毁长城、丧师失地、藩属叛离、城下之盟受辱 → 相称地 -1~3。\n';
     tp += '    · 诛杀对象是奸党逆贼则升皇威、冤杀忠良则降——由你按其人忠奸、罪证、朝野公论判定，这是该你（AI）定的量。\n';
     tp += '    · 【勿重复记功】平定民变、对外军事胜负 系统已确定性自动结算皇威（前者经平乱、后者经 battleResult.huangweiDelta），不要再在 record_sentiment_changes 里重复给这两类，以免双计。\n\n';
-    tp += '※ 【问对承诺履行·勿重复结算】玩家问对中交办、且本回合 NPC 履行完成（commitment_update 标 completed）的「查办(query)」承诺，系统已确定性下调本势力吏治浊度（降腐）；「财赋(finance)」承诺已确定性上调本势力实征率（compliance/起运到账率）；「侦查(intel)」承诺已确定性记入情报池。对同一已履成之事，勿再在 reform_effects(anticorruption 的 corruptionDelta/complianceDelta) 或 admin_changes(corruption_delta) 重复给，以免双计。\n\n';
+    tp += '※ 【交办验收】commitment_update/dialogue_commitment_feedback 中的 completed 只是承办人自报；系统不会凭此自动增加全国实征率或降低全国腐败。请使用现有的明确地区、责任人和真实资源凭据的结构化执行动作落实工作，并如实报告成果与阻力。不能完成时应报告未完成或请展限，不得虚构已经存在的税令、文书或工程凭据。\n\n';
 
     // 朝议记录注入（让AI知道本回合谁在朝议中主张了什么——叙事必须保持一致）
     //   targetTurn == GM.turn 的记录算"影响本回合"：
@@ -1746,14 +1837,14 @@
     } catch (_raPE) {}
 
     // 行政区划摘要（让AI知道地方治理状况）——按中国式管辖层级分组
-    if (P.adminHierarchy) {
+    if (GM.adminHierarchy) {
       // 先派生 autonomy（若尚未派生）
       if (typeof applyAutonomyToAllDivisions === 'function') applyAutonomyToAllDivisions();
       var _playerFac = (P.playerInfo && P.playerInfo.factionName) || '';
       var _grouped = { zhixia:[], fanguo:[], fanzhen:[], jimi:[], chaogong:[], external:[] };
       var _totalDiv = 0, _govDiv = 0;
-      Object.keys(P.adminHierarchy).forEach(function(fk) {
-        var fh = P.adminHierarchy[fk];
+      Object.keys(GM.adminHierarchy).forEach(function(fk) {
+        var fh = GM.adminHierarchy[fk];
         if (!fh || !fh.divisions) return;
         var _fac = (GM.facs || []).find(function(f) { return f.name === fh.name || f.name === fk; });
         fh.divisions.forEach(function(d) {
@@ -1769,7 +1860,7 @@
             _line += ' 受封者:' + au.holder;
             if (au.subtype) _line += '(' + (au.subtype === 'real' ? '实封' : '虚封') + ')';
             if (au.loyalty !== undefined) _line += ' 忠' + au.loyalty;
-            if (au.tributeRate) _line += ' 贡' + Math.round(au.tributeRate*100) + '%';
+            if (Number.isFinite(au.tributeRate)) _line += ' 贡' + Math.round(au.tributeRate*100) + '%';
           }
           if (_grouped[grp]) _grouped[grp].push(_line);
         });
@@ -1821,8 +1912,9 @@
 
     if(GM.officeChanges&&GM.officeChanges.length>0)tp+="\u5B98\u5236\u53D8\u66F4(\u5F85\u751F\u6548):"+JSON.stringify(GM.officeChanges)+"\n";
     if(GM.keju && GM.keju.preparingExam) tp+="\u79D1\u4E3E\u7B79\u529E\u4E2D\uFF0C\u8BF7\u5728\u6B63\u6587\u4E2D\u5C55\u793A\u8FDB\u5C55\u3002\n";
-    if(P.map && P.map.regions && P.map.regions.length > 0) {
-      try { tp += generateMapContextForAI(P.map, P) + "\n"; } catch(e) { if(window.TM&&TM.errors) TM.errors.capture(e,'endturn.mapContextForAI'); }
+    var _livePromptMap = typeof TMMapRuntime !== 'undefined' && TMMapRuntime.peekMapSource ? TMMapRuntime.peekMapSource() : (GM.mapData || GM.map);
+    if(_livePromptMap && _livePromptMap.regions && _livePromptMap.regions.length > 0) {
+      try { tp += generateMapContextForAI(_livePromptMap, GM) + "\n"; } catch(e) { if(window.TM&&TM.errors) TM.errors.capture(e,'endturn.mapContextForAI'); }
     }
     if(sc&&sc.refText)tp+="\u53C2\u8003:"+sc.refText+"\n";
 
@@ -2044,8 +2136,12 @@
     var _playerName = (P.playerInfo && P.playerInfo.characterName) || '';
     var _playerFacName = (P.playerInfo && P.playerInfo.factionName) || '';
     tp += '\n• 【玩家不可代为决策——核心规则】\n';
-    if (_playerName) tp += '  · 玩家角色："' + _playerName + '"——其决策权永远属于玩家本人\n';
-    if (_playerFacName) tp += '  · 玩家势力："' + _playerFacName + '"——其政令权永远属于玩家本人\n';
+    if (_perspFrame) {
+      tp += _perspFrame.nonDecisionNote;
+    } else {
+      if (_playerName) tp += '  · 玩家角色："' + _playerName + '"——其决策权永远属于玩家本人\n';
+      if (_playerFacName) tp += '  · 玩家势力："' + _playerFacName + '"——其政令权永远属于玩家本人\n';
+    }
     tp += '  · 你(AI)**绝不得**让玩家角色/玩家势力主动做出以下行为：\n';
     tp += '    - 颁诏令/批奏疏（玩家已在【诏令】【奏疏批复】段给出，不得添加）\n';
     tp += '    - autonomous 行动(actor=玩家的 npc_actions / npc_interactions 禁止)\n';
@@ -2140,7 +2236,7 @@
     tp += "  世家内部的嫫度之争比外敌更激烈。同族可以是最亲密的盟友，也可以是最危险的敌人。\n";
     tp += "  AI应根据每个角色的性格、野心、亲疏关系来决定其对族人遇事的反应，而非一律“全族同悲喜”。\n";
     tp += '  player_status仅写政治处境（朝局格局、权力态势、外部威胁）。\n';
-    tp += '  player_inner写主角内心独白——以第一人称"朕/我"的语气，体现：\n';
+    tp += _perspFrame ? _perspFrame.innerVoiceLine : '  player_inner写主角内心独白——以第一人称"朕/我"的语气，体现：\n';
     tp += '  - 政治决策与个人情感的冲突（为大局不得不牺牲亲近之人时的痛苦）\n';
     tp += '  - 私人好恶如何暗中影响判断（偏袒某臣、厌恶某派、思念故人）\n';
     tp += '  - 孤独感、疲惫感、或对权力的迷恋与恐惧\n';
@@ -2257,6 +2353,11 @@
       historicalCharLimit = '\n\u5386\u53F2\u4EBA\u7269\u9650\u5236:\u4E2D\u56FD\u53E4\u4EE3\u5168\u90E8\u5386\u53F2\u540D\u81E3\u90FD\u6709\u6982\u7387\u51FA\u73B0\u3002';
     }
 
+    // historical-agency-v21: replace contradictory mode blocks before any prompt consumer sees them.
+    if (typeof TM !== 'undefined' && TM.HistoricalAgency && TM.HistoricalAgency.isPlayerDriven(sc)) {
+      gameModeDesc = '\n\n' + TM.HistoricalAgency.modeDescription(_mp.mode, sc);
+      historicalCharLimit = TM.HistoricalAgency.promptText(sc);
+    }
     var _promptComposer = (typeof TM !== 'undefined' && TM.PromptComposer) ? TM.PromptComposer : null;
     // [1A·sysBlocks·2026-06-02] offset-marker 分块：下方 sysP += 链零改动，仅在块边界采样 length 切片。
     // _segs 按代码序保留段（1B/1C 据此按 profile 选段丢段），join(_segs.text)===sysP 由切片连续性构造保证。
@@ -2307,6 +2408,8 @@
       _narrativeGuide += '\n\u3010\u98CE\u683C\u8303\u6587\uFF08\u53C2\u7167\u6B64\u6587\u98CE\uFF09\u3011' + P.chronicleConfig.styleSample;
     }
     sysP += _narrativeGuide;
+    // 文风设置（tm-wenfeng.js）：玩家给哪栏选了文风，在这里说明各栏用什么、实录固定文言；全是「照旧」时为空
+    try { if (typeof TM !== 'undefined' && TM.Wenfeng) sysP += TM.Wenfeng.mainBlock(); } catch (_wfE) {}
 
     // 1.7: 注入编辑器自定义的Prompt前缀
     var _sysPrefix = '';
@@ -2417,7 +2520,7 @@
           if (!f || !f.name) return;
           var line = '  · ' + f.name + '·阶段' + (f.lifePhase||'stable') + '·实力' + (f.strength||0) + '·合法性' + (f.legitimacy||0) + '·人口' + (f.population||0) + '·民心' + (f.morale||0) + '·稳定' + (f.stability||0);
           if (f._collapsing) line += '·【濒临崩溃】';
-          if (f.suzerainFaction) line += '·宗主=' + f.suzerainFaction;
+          if (f.liege) line += '·宗主=' + f.liege;
           _facLines.push(line);
         });
         if (_facLines.length) _tsBlock += '\n\n【势力运行时态】\n' + _facLines.join('\n');
@@ -2701,7 +2804,7 @@
         if (_d.deeperMotives) sysP += '\n\u88AB\u5FFD\u89C6\u7684\u52A8\u673A\uFF1A' + _d.deeperMotives;
         if (_d.wildcardCharacters) sysP += '\n\u53D8\u6570\u4EBA\u7269\uFF1A' + _d.wildcardCharacters;
         if (_d.strategicBlindSpots) sysP += '\n\u6218\u7565\u76F2\u70B9\uFF1A' + _d.strategicBlindSpots;
-        if (_d.dramaticIrony) sysP += '\n\u620F\u5267\u53CD\u8BD7\uFF1A' + _d.dramaticIrony;
+        if (_d.dramaticIrony) sysP += '\n戏剧反讽：' + _d.dramaticIrony;
         if (_d.socialUndercurrents) sysP += '\n\u793E\u4F1A\u6697\u6D41\uFF1A' + _d.socialUndercurrents;
         if (_d.macroTrajectory) sysP += '\n\u5B8F\u89C2\u8D70\u5411\uFF1A' + _d.macroTrajectory;
         if (_d.tippingPoints) sysP += '\n\u4E34\u754C\u70B9\uFF1A' + _d.tippingPoints;
@@ -2766,11 +2869,11 @@
       }
     }
 
-    sysP += '\n\u53D9\u4E8B\u54F2\u5B66\uFF1A\u5FE0\u8A00\u9006\u8033\uFF0C\u4F73\u8BDD\u60A6\u5FC3\u3002\u5FE0\u81E3\u7684\u8BDD\u867D\u7136\u6B63\u786E\u4F46\u8BF7\u5199\u5F97\u8BA9\u4EBA\u89C9\u5F97\u70E6\u8E81\u548C\u7D2F\uFF0C\u4F5E\u81E3\u7684\u8BDD\u867D\u7136\u7A7A\u6D1E\u4F46\u8BF7\u5199\u5F97\u8BA9\u4EBA\u89C9\u5F97\u8212\u670D\u548C\u5F00\u5FC3\u3002\u8FD9\u662F\u7406\u89E3\u5386\u53F2\u7684\u6838\u5FC3\u3002';
+    sysP += '\n叙事哲学：忠言逆耳，佞话悦心。忠臣的话虽然正确但请写得让人觉得烦躁和累，佞臣的话虽然空洞但请写得让人觉得舒服和开心。这是理解历史的核心。';
     _mark('context');
     // 注入玩家角色详情（双重身份：私人+政治）
     if (P.playerInfo) {
-      var pi = P.playerInfo;
+      var pi = (typeof _perspBlock !== 'undefined' && _perspBlock && !_perspBlock.isSovereign && GM && GM.playerInfo) ? GM.playerInfo : P.playerInfo;
       if (pi.characterName) {
         // 查找玩家角色的GM数据
         var _playerCh = GM.chars ? GM.chars.find(function(c) { return c.name === pi.characterName; }) : null;
@@ -2782,7 +2885,12 @@
           var _roleMap = {emperor:'一国之君',regent:'摄政权臣',general:'军中将领',minister:'朝中重臣',prince:'一方诸侯',merchant:'商贾平民'};
           _pRoleLabel = _roleMap[pi.playerRole] || pi.playerRoleCustom || '';
         }
-        sysP += '\n  政治身份：' + _pTitle + '，' + (pi.factionName ? pi.factionName + (_pRoleLabel ? '·' + _pRoleLabel : '之主') : _pRoleLabel || '一国之君');
+        if (typeof _perspBlock !== 'undefined' && _perspBlock && !_perspBlock.isSovereign) {
+          var _nonSovRole = _perspBlock.vocab.roleLabel;
+          sysP += '\n  政治身份：' + _pTitle + '，' + (pi.factionName ? pi.factionName + '·' + _nonSovRole : _nonSovRole);
+        } else {
+          sysP += '\n  政治身份：' + _pTitle + '，' + (pi.factionName ? pi.factionName + (_pRoleLabel ? '·' + _pRoleLabel : '之主') : _pRoleLabel || '一国之君');
+        }
         // D2: 注入势力详细信息
         if (pi.factionTerritory) sysP += '，控制' + pi.factionTerritory;
         if (pi.factionStrength) sysP += '，实力' + pi.factionStrength;
@@ -2831,6 +2939,7 @@
         }
         if (pi.characterAppearance) sysP += '\n  \u5916\u8C8C\uFF1A' + pi.characterAppearance;
         if (pi.factionGoal) sysP += '\n  \u6218\u7565\u76EE\u6807\uFF1A' + pi.factionGoal;
+        var _pWorld = '';  // 国中实况精要（11-13）：在主角一节末尾单列，见下「近期心绪」处
         // 玩家角色的私人关系网（家人、故交、仇敌）
         if (_playerCh) {
           var _privRels = [];
@@ -2844,12 +2953,16 @@
           if (_privRels.length > 0) sysP += '\n  私人关系：' + _privRels.join('、');
           // 玩家记忆中的私人情感
           if (typeof NpcMemorySystem !== 'undefined') {
-            var _pMem = NpcMemorySystem.getMemoryContext(pi.characterName);
+            // 11-13 同志「按你想法来」：各引擎的国中实况精要（货币、央地、户口、环境、诏令、皇权……）原来与玩家本人的身份、
+            //   心绪拼成一串，整段标作「近期心绪」，主推演会当成皇帝的心事；现在分开取——「近期心绪」只留本人那段（noWorld），
+            //   国中实况在主角一节末尾单列（getWorldContext），内容一字不删（这些精要只经这里进主推演，主推演别处拿不到）
+            var _pMem = NpcMemorySystem.getMemoryContext(pi.characterName, { noWorld: true });
             if (_pMem) sysP += '\n  \u8FD1\u671F\u5FC3\u7EEA\uFF1A' + _pMem;
+            if (typeof NpcMemorySystem.getWorldContext === 'function') _pWorld = NpcMemorySystem.getWorldContext() || '';
           }
         }
-        // 后宫/妻室信息注入系统提示（动态位分名称）
-        if (GM.chars) {
+        // 后宫/妻室信息注入系统提示（动态位分名称；非元首视角不走宫闱专场）
+        if (GM.chars && !(typeof _perspBlock !== 'undefined' && _perspBlock && _perspBlock.skipSovereignOnly)) {
           var _sysSpouses = GM.chars.filter(function(c) { return c.alive !== false && (typeof _tmIsPlayerConsort === 'function' ? _tmIsPlayerConsort(c) : c.spouse === true); });
           if (_sysSpouses.length > 0) {
             // 按位分排序
@@ -2858,7 +2971,7 @@
               var lb = typeof getHaremRankLevel === 'function' ? getHaremRankLevel(b.spouseRank) : 9;
               return la - lb;
             });
-            sysP += '\n  \u540E\u5BAE\uFF1A';
+            sysP += '\n  后宫：';
             _sysSpouses.forEach(function(sp) {
               var rkName = typeof getHaremRankName === 'function' ? getHaremRankName(sp.spouseRank) : (sp.spouseRank || '\u5983');
               sysP += sp.name + '(' + rkName;
@@ -2872,7 +2985,7 @@
             if (GM.harem) {
               if (GM.harem.succession) sysP += '\n  \u7EE7\u627F\u5236\u5EA6:' + GM.harem.succession;
               if (GM.harem.successionNote) sysP += '(' + GM.harem.successionNote + ')';
-              if (GM.harem.haremDescription) sysP += '\n  \u540E\u5BAE\u8BF4\u660E:' + String(GM.harem.haremDescription);
+              if (GM.harem.haremDescription) sysP += '\n  后宫说明:' + String(GM.harem.haremDescription);
               if (GM.harem.motherClanSystem) sysP += '\n  \u6BCD\u65CF\u5236\u5EA6:' + String(GM.harem.motherClanSystem);
             }
             if (GM.harem && GM.harem.pregnancies && GM.harem.pregnancies.length > 0) {
@@ -2881,10 +2994,12 @@
           }
         }
         sysP += '\n  \u203B player_status\u53EA\u5199\u653F\u6CBB\u683C\u5C40\uFF1Bplayer_inner\u5199\u89D2\u8272\u5185\u5FC3\u2014\u2014\u7528\u7B2C\u4E00\u4EBA\u79F0\uFF0C\u4F53\u73B0\u79C1\u4EBA\u60C5\u611F\u548C\u6027\u683C\u3002';
-        sysP += '\n  \u516C\u52A1\u51B3\u7B56\u53EF\u80FD\u8FDD\u80CC\u4E2A\u4EBA\u610F\u613F\uFF08\u5982\u4E0D\u5F97\u4E0D\u6740\u4EB2\u4FE1\uFF09\uFF0C\u79C1\u4EBA\u60C5\u611F\u53EF\u80FD\u6697\u4E2D\u5F71\u54CD\u653F\u6CBB\u5224\u65AD\uFF08\u5982\u504F\u889B\u5BA0\u81E3\uFF09\u3002';
-        sysP += '\n  \u4E3B\u89D2\u7684\u3010\u884C\u6B62\u3011\u662F\u89D2\u8272\u4E2A\u4EBA\u7684\u4E3E\u52A8\uFF08\u4E0E\u8BCF\u4E66\u4E92\u8865\uFF1A\u8BCF\u4E66=\u5143\u9996\u53D1\u4EE4\uFF0C\u884C\u6B62=\u4E2A\u4EBA\u884C\u52A8\uFF09\u3002\u884C\u6B62\u5185\u5BB9\u53EF\u80FD\u5305\u62EC\u53EC\u89C1\u3001\u5DE1\u89C6\u3001\u5B74\u8BF7\u3001\u591C\u8BFB\u3001\u5FAE\u670D\u7B49\uFF0CAI\u6839\u636E\u5177\u4F53\u60C5\u5883\u5224\u65AD\u54EA\u4E9BNPC\u4F1A\u77E5\u60C5\u3002';
+        sysP += '\n  公务决策可能违背个人意愿（如不得不杀亲信），私人情感可能暗中影响政治判断（如偏袒宠臣）。';
+        sysP += (typeof _perspFrame !== 'undefined' && _perspFrame) ? _perspFrame.xingluLine : '\n  主角的【行止】是角色个人的举动（与诏书互补：诏书=元首发令，行止=个人行动）。行止内容可能包括召见、巡视、宴请、夜读、微服等，AI根据具体情境判断哪些NPC会知情。';
+        if (_pWorld) sysP += '\n\n【国中实况·各项精要】\n' + _pWorld;
       }
     }
+    if (typeof _perspBlock !== 'undefined' && _perspBlock && _perspBlock.sysBlock) sysP += _perspBlock.sysBlock;
 
     // ══════════════════════════════════════════════════════════════
     //  NPC↔NPC 交互指令（核心升级：世界不围绕玩家旋转）
@@ -3111,9 +3226,9 @@
     if (_td >= 15) {
       var _tyrantStage = _td >= 85 ? 'depraved' : _td >= 60 ? 'addicted' : _td >= 35 ? 'indulging' : 'tempted';
       var _tyrantStagePrompts = {
-        tempted: '\n\u3010\u6606\u541B\u79CD\u5B50\u3011\u73A9\u5BB6\u521A\u5F00\u59CB\u5C1D\u8BD5\u4EAB\u4E50\u3002AI\u5728player_inner\u4E2D\u5076\u5C14\u63D2\u5165\u8BF1\u60D1\u5FF5\u5934\uFF08\u201C\u4ECA\u65E5\u6279\u6298\u751A\u7D2F\uFF0C\u4E0D\u5982\u2026\u7B97\u4E86\u201D\uFF09\u3002\u4F5E\u81E3\u5F00\u59CB\u8BD5\u63A2\u6027\u5730\u732E\u7B56\u3002\u5FE0\u81E3\u5C1A\u672A\u5BDF\u89C9\u3002',
+        tempted: '\n【昏君种子】玩家刚开始尝试享乐。AI在player_inner中偶尔插入诱惑念头（“今日批折甚累，不如…算了”）。佞臣开始试探性地献策。忠臣尚未察觉。',
         indulging: '\n\u3010\u6C89\u6EBA\u521D\u671F\u3011\u4F5E\u81E3\u4E3B\u52A8\u732E\u7B56\u9891\u7387\u589E\u52A0\uFF0C\u63AA\u8F9E\u66F4\u5927\u80C6\u3002\u5FE0\u81E3\u5F00\u59CB\u9690\u7EA6\u62C5\u5FE7\u4F46\u4EE5\u4E3A\u53EA\u662F\u4E00\u65F6\u3002player_inner\u4E2D\u5FEB\u611F\u589E\u591A\u4F46\u5076\u6709\u4E00\u4E1D\u4E0D\u5B89\u3002',
-        addicted: '\n\u3010\u4E0D\u53EF\u81EA\u62D4\u3011\u5FE0\u81E3\u6FC0\u70C8\u8FDB\u8C0F\uFF08\u5BC6\u96C6\u7684\u5197\u957F\u594F\u758F\u3001\u5F53\u9762\u75DB\u54ED\u6D41\u6D95\u2014\u2014\u4EE4\u4EBA\u975E\u5E38\u53CC\u70E6\uFF09\u3002\u4F5E\u81E3\u628A\u6301\u65E5\u5E38\u653F\u52A1\u3002player_inner\u5B8C\u5168\u6C89\u6D78\u4EAB\u4E50\uFF0C\u5BF9\u5FE0\u81E3\u7684\u8FDB\u8C0F\u611F\u5230\u6781\u5EA6\u70E6\u8E81\u3002\u671D\u653F\u5F00\u59CB\u660E\u663E\u5931\u63A7\u4F46\u73A9\u5BB6\u611F\u89C9\u5F88\u723D\u3002',
+        addicted: '\n【不可自拔】忠臣激烈进谏（密集的冗长奏疏、当面痛哭流涕——令人非常厌烦）。佞臣把持日常政务。player_inner完全沉浸享乐，对忠臣的进谏感到极度烦躁。朝政开始明显失控但玩家感觉很爽。',
         depraved: '\n\u3010\u672B\u8DEF\u72C2\u6B22\u3011\u5FE0\u81E3\u5DF2\u88AB\u6392\u6324\u6216\u6C89\u9ED8\u3002\u4F5E\u81E3\u5B8C\u5168\u638C\u63A7\uFF0C\u671D\u5EF7\u4E0A\u4E0B\u4E00\u7247\u6B4C\u529F\u9882\u5FB7\u3002\u5916\u654C\u8D81\u865A\u800C\u5165\u3002\u6C11\u95F4\u6028\u58F0\u8F7D\u9053\u4F46\u6D88\u606F\u88AB\u5C4F\u853D\u3002\u73A9\u5BB6\u4ECD\u5728\u4EAB\u4E50\u6CE1\u6CE1\u4E2D\u2014\u2014\u76F4\u5230\u5D29\u6E83\u6765\u4E34\u3002'
       };
       sysP += _tyrantStagePrompts[_tyrantStage] || '';
@@ -3133,7 +3248,7 @@
         sysP += '\n\u2022 \u5FE0\u81E3\u4E4B\u95F4\u4E5F\u4F1A\u56E0\u6539\u9769\u8DEF\u7EBF\u4E89\u5435\uFF08\u6539\u9769\u6D3EA vs \u6539\u9769\u6D3EB\uFF09';
         sysP += '\n\u2022 \u767E\u59D3\u77ED\u671F\u4E0D\u9886\u60C5\uFF08\u201C\u51CF\u7A0E\u662F\u5E94\u8BE5\u7684\u201D\u800C\u975E\u201C\u8C22\u6069\u201D\uFF09';
         sysP += '\n\u2022 \u5916\u56FD\u53CD\u800C\u66F4\u5F3A\u786C\uFF08\u660E\u541B=\u5B9E\u529B\u5F3A\u2192\u4E0D\u5FC5\u8BA8\u597D\uFF09';
-        sysP += '\n\u2022 player_inner\u5B64\u72EC\u611F\u52A0\u91CD\uFF1A\u201C\u670D\u505A\u4E86\u8FD9\u4E48\u591A\uFF0C\u7ADF\u65E0\u4E00\u4EBA\u8BF4\u58F0\u597D\u201D';
+        sysP += '\n\u2022 player_inner孤独感加重：“朕做了这么多，竟无一人说声好”';
       }
     }
 
@@ -3141,7 +3256,7 @@
     var _reignYears = (typeof getReignYears === 'function') ? getReignYears() : ((GM.turn || 0) * _daysPerTurnLocal() / 365);
     if (_reignYears > 15) {
       sysP += '\n\n\u3010\u738B\u671D\u79EF\u5F0A\u671F\uFF08\u5728\u4F4D' + Math.round(_reignYears) + '\u5E74\uFF09\u3011';
-      sysP += '\n\u627F\u5E73\u65E5\u4E45\uFF0C\u5E94\u81EA\u7136\u6D8C\u73B0\uFF1A\u5409\u6CBB\u8150\u8D25\u3001\u519B\u961F\u677E\u5F1B\u3001\u4E16\u5BB6\u81A8\u80C0\u3001\u571F\u5730\u517C\u5E76\u3001\u8FB9\u9632\u61C8\u6020\u3002';
+      sysP += '\n承平日久，应自然涌现：吏治腐败、军队松弛、世家膨胀、土地兼并、边防懈怠。';
       sysP += '\n\u8D8A\u592A\u5E73\u8D8A\u8981\u57CB\u5371\u673A\u79CD\u5B50\u2014\u2014\u76DB\u4E16\u4E0B\u7684\u9690\u60A3\u6BD4\u8870\u4E16\u66F4\u81F4\u547D\u3002';
     }
 
@@ -3225,11 +3340,19 @@
     sysP += '\n  · 空缺主官的行政区会自然衰退（稳定和发展缓慢下降），应在叙事中反映"无人治理"的后果';
     sysP += '\n  · 用admin_changes的adjust动作反映地方官自主治理的效果（prosperity_delta/population_delta），在npc_actions或shizhengji中叙述其治政行为';
     // 注入当前行政区划树概要（含主官信息）
-    if (P.adminHierarchy) {
-      var _ahKey = P.adminHierarchy.player ? 'player' : Object.keys(P.adminHierarchy)[0];
-      var _ahData = _ahKey ? P.adminHierarchy[_ahKey] : null;
+    if (GM.adminHierarchy) {
+      var _ahKey = GM.adminHierarchy.player ? 'player' : Object.keys(GM.adminHierarchy)[0];
+      var _ahData = _ahKey ? GM.adminHierarchy[_ahKey] : null;
       if (_ahData && _ahData.divisions && _ahData.divisions.length > 0) {
         sysP += '\n\n\u3010\u5F53\u524D\u73A9\u5BB6\u884C\u653F\u533A\u5212\u6811\u3011';
+        // 人口按户口账取口数：游戏那份府级 population 是数、省级是对象，细账在 populationDetail（2026-11-15）
+        var _divMouthsShow = function(d) {
+          var pd = d && d.populationDetail;
+          if (pd && isFinite(Number(pd.mouths)) && Number(pd.mouths) > 0) return Math.round(Number(pd.mouths));
+          if (d && typeof d.population === 'number') return d.population;
+          var po = d && d.population;
+          return (po && typeof po === 'object') ? (Number(po.mouths) || Number(po.total) || 0) : 0;
+        };
         var _dumpAdminTree = function(divs, indent) {
           var s = '';
           for (var i = 0; i < divs.length; i++) {
@@ -3249,7 +3372,7 @@
             }
             var _statsInfo = '';
             if (_ps) _statsInfo = ' \u7A33' + Math.round(_ps.stability) + '/\u53D1' + Math.round(_ps.development) + '/\u8150' + Math.round(_ps.corruption) + '/\u6C11\u53D8' + Math.round(_ps.unrest);
-            s += '\n' + indent + d.name + '(' + (d.level || '') + ' \u4EBA\u53E3' + ((_ps && _ps.population) || d.population || '?') + _govInfo + _statsInfo + ')';
+            s += '\n' + indent + d.name + '(' + (d.level || '') + ' \u4EBA\u53E3' + (_divMouthsShow(d) || ((_ps && typeof _ps.population === 'number') ? _ps.population : '?')) + _govInfo + _statsInfo + ')';
             if (d.children && d.children.length > 0) s += _dumpAdminTree(d.children, indent + '  ');
           }
           return s;
@@ -3258,9 +3381,9 @@
         sysP += '\n【行政区划不完整声明——关键规则】';
         sysP += '\n  树中列出的只是玩家已知的行政区划，不代表全部。历史上该势力治下的行政区远多于此。';
         sysP += '\n  · 推演中AI可运用历史地理知识涉及未列出的区划——如树中京畿道只有长安，但推演可涉及陈仓、扶风等史实存在的城市';
-        sysP += '\n  · 当推演涉及未列出但史实存在的区划时→必须用admin_division_updates的add动作自动创建';
-        sysP += '\n    add时查史料填写真实的population/prosperity/terrain/specialResources（各地数据必须不同！）';
-        sysP += '\n  · 玩家在诏令/问对中提到未列出的区划→同样自动创建';
+        sysP += '\n  · 叙事可直接提及树中未列出但史实存在的地名——其人口、田赋已含在所属上级里，不要为它新增区划';
+        sysP += '\n  · 区划的增设、撤销、合并、拆分、改名、改层级眼下不受理（户口、税基严格对账，须从上级划人、拆分税基、同步名册，写口未开）';
+        sysP += '\n  · 领土得失用 admin_division_updates 的 territory_gain/territory_loss（失地须写 lostTo 落入哪个势力）或 map_changes';
         sysP += '\n  · 父级数据 ≥ 子级数据之和（不必相等——不是所有下级都列出了）';
         sysP += '\n\u5730\u65B9\u5B98\u6CBB\u7EE9\u63D0\u793A\uFF1A\u8BF7\u6839\u636E\u4E0A\u8FF0\u5404\u533A\u4E3B\u5B98\u7684\u80FD\u529B\u503C\u548C\u5F53\u524D\u533A\u57DF\u72B6\u6001\uFF0C\u5728\u672C\u56DE\u5408\u53D9\u4E8B\u548Cadmin_changes\u4E2D\u53CD\u6620\u5730\u65B9\u5B98\u7684\u81EA\u4E3B\u6CBB\u7406\u884C\u4E3A\u3002\u80FD\u5458\u6CBB\u4E0B\u7E41\u8363\u5E94\u4E0A\u5347\uFF0C\u5EB8\u5B98\u6CBB\u4E0B\u5E94\u505C\u6EDE\u6216\u8870\u9000\u3002';
       }
@@ -3272,8 +3395,9 @@
     sysP += '\n你可以通过返回JSON中的对应字段修改游戏中的一切：';
     sysP += '\n- resource_changes: 修改任何资源变量';
     sysP += '\n- char_updates: 修改角色忠诚/野心/压力/所在地/立场/党派等（new_location/new_stance/new_party）';
-    sysP += '\n- battleResult: 结构化战斗结果。若本回合明确发生战斗，请输出 {winnerFactionId, loserFactionId, occupiedCityIds, casualties:{attacker,defender}, affectedArmies:[{armyId,side,loss,moraleDelta,loyaltyDelta,state,commanderFate}], commanderFate:{name,outcome}, huangweiDelta, postBattleEffects[]}，胜负/占城/伤亡不得只写在叙事里。★【玩家胜仗必出 battleResult】玩家方（朝廷/官军）本回合只要交战并取胜，必须输出本字段且 winnerFactionId 填玩家势力——否则军胜不会结算进皇威（玩家会看到「军胜」项纹丝不动）；叙事一旦出现"大破/大捷/收复/克城/歼敌/平虏/破贼"等胜果字样，必须配套 battleResult，不能只写在叙事里。\n  ※ huangweiDelta 0~8：仅当赢家是玩家势力时按战果定皇威加分——灭国级大捷/收复重镇 6~8、击溃主力 3~5、小胜/边境摩擦 1~2；敌胜或平局给 0。漏给则引擎按保底 +2/场落地。';
+    sysP += '\n- battleResult: 结构化战斗结果。若本回合明确发生战斗，请输出 {battleId, winnerFactionId, loserFactionId, occupiedCityIds, casualties:{attacker,defender}, affectedArmies:[{armyId,side,loss,moraleDelta,loyaltyDelta,state,commanderFate}], commanderFate:{name,outcome}, huangweiDelta, postBattleEffects[]}，胜负/占城/伤亡不得只写在叙事里。★【玩家胜仗必出 battleResult】玩家方（朝廷/官军）本回合只要交战并取胜，必须输出本字段且 winnerFactionId 填玩家势力——否则军胜不会结算进皇威（玩家会看到「军胜」项纹丝不动）；叙事一旦出现"大破/大捷/收复/克城/歼敌/平虏/破贼"等胜果字样，必须配套 battleResult，不能只写在叙事里。\n  ※ huangweiDelta 0~8：仅当赢家是玩家势力时按战果定皇威加分——灭国级大捷/收复重镇 6~8、击溃主力 3~5、小胜/边境摩擦 1~2；敌胜或平局给 0。漏给则引擎按保底 +2/场落地。';
     sysP += '\n  ※ 伤亡定位：affectedArmies[].armyId 与败方军队引用，须用精确番号或主帅姓名（如"代善"），不能只给势力名——"后金"对应多支旗军，引擎无法定位到具体军，伤亡会落空、敌军杀不完。';
+    sysP += '\n  ※ 接战须相接：两边的军须同在一块或相邻（四邻见【诸军驻地】，别家驻在哪见【近边别家之军】）；隔得更远的仗不落地、退回。要打远处的敌，先用 army_changes 的 destination 调过去，行军遇敌会停在敌军前一块（见【行军状况】），下回合再写这一仗。';
     _mark('base');
     sysP += '\n\n【NPC自主行为系统·核心——每回合必须生成】';
     sysP += '\nnpc_actions是世界活力的引擎。每回合应有5-10条NPC自主行为，涵盖不同层级的角色。';
@@ -3287,7 +3411,7 @@
     sysP += '\n\n每条npc_action必须包含：';
     sysP += '\n  name: 行动者  action: 做了什么(具体30字)  target: 对谁  result: 结果';
     sysP += '\n  behaviorType: 上述类型之一  publicReason: 对外说辞  privateMotiv: 真实动机（可能与说辞不同）';
-    sysP += '\n  new_location: 如果行动导致角色移动（如出巡/流放/赴任/出逃），填写新所在地';
+    sysP += '\n  new_location: 如果行动导致角色移动（如出巡/流放/赴任/出逃），填写新所在地。写地图上的州府地名；「军中」「路上」「闲居」不是地方，人在路上用 travelTo';
     sysP += '\n\n生成原则：';
     sysP += '\n- 忠臣：进谏(petition)、弹劾奸佞(investigate)、操练军队(train_troops)——正确但令人烦';
     sysP += '\n- 权臣：拉拢朋党(request_loyalty)、排挤异己(dismiss/slander)、把持朝政(obstruct)';
@@ -3296,6 +3420,7 @@
     sysP += '\n- 地方官：发展治理(develop)、但也可能贪腐中饱(hoard)';
     sysP += '\n- 失意者：密谋串联(conspire)、出逃(flee)、告老(retire)';
     sysP += '\n- 小人物也要有行动——不是只有高官才会做事';
+    var _traitRuleAt = sysP.length;  // 人2-8：下面这段规矩的起点
     sysP += '\n\n【特质直接驱动行为——叠加在所有层之上】';
     sysP += '\n每个角色的traitIds(特质)不是装饰标签，而是行为的直接驱动力：';
     sysP += '\n  勇猛(brave) → 主动请战、冲动行事、鄙视怯懦者';
@@ -3312,12 +3437,15 @@
     sysP += '\n  宽厚(forgiving) → 既往不咎、化敌为友、但可能被反复利用';
     sysP += '\n特质与能力值组合产生独特行为——勇猛+高智=深思熟虑的果断；勇猛+低智=鲁莽冲动';
     sysP += '\n对立特质的角色自然互相看不惯——贪婪者鄙视慷慨者"败家"，坦诚者厌恶狡诈者"虚伪"';
+    // 人2-8：「人物统一底子」开着时，人物资料里的特质只写中文定义名（名单一行），这段规矩也不再提 traitIds、不带英文代号
+    if (typeof TM !== 'undefined' && TM.Person && TM.Person.on()) sysP = sysP.slice(0, _traitRuleAt) + sysP.slice(_traitRuleAt).replace('traitIds(特质)', '特质').replace(/\([a-z]+\)/g, '');
 
     _mark('npcDeep');
     sysP += '\n\n【NPC主动来书·鸿雁传书·扩充版】';
     sysP += '\n不在京城的 NPC 遇到事件时应主动写信给皇帝——每回合产出 2-5 封·少写无趣·多写过滥';
     sysP += '\n在 npc_letters 数组中输出：';
     sysP += '\n  from: 发信 NPC 名（必须不在京城）';
+    sysP += '\n  fromId: 按在册人物抄录发信人的稳定编号；无编号且全名唯一时可省略。同名必须写编号，找不到编号则不写该信。';
     sysP += '\n  type: report(军情汇报)/plea(陈情求助)/warning(预警告急)/personal(私人书信)/intelligence(情报密信)/thanks(谢恩)/recommend(荐才)/impeach(密告/弹劾)/condolence(吊唁)/greeting(节令问安)';
     sysP += '\n  urgency: normal(驿递)/urgent(加急)/extreme(八百里加急)';
     sysP += '\n  content: 信件正文（100-200 字古典中文·以 NPC 口吻/身份/性格写成·称谓：臣/末将/罪臣/妾身）';
@@ -3458,6 +3586,7 @@
       sysP += '\n\u8BF7\u6839\u636E\u4E0A\u8FF0\u5404\u5C42\u7EA7\u5B98\u5458\u7684\u80FD\u529B\u3001\u5FE0\u8BDA\u5EA6\u548C\u7A7A\u7F3A\u60C5\u51B5\uFF0C\u81EA\u884C\u5224\u65AD\u8BCF\u4EE4\u7684\u6267\u884C\u7A0B\u5EA6\u548C\u963B\u529B\u6765\u6E90\u3002';
       sysP += '\nedict_feedback\u8981\u6C42\uFF1Aassignee\u5FC5\u586B\u8D1F\u8D23\u6267\u884C\u7684\u5177\u4F53\u5B98\u5458\u540D\uFF1Bfeedback\u5E94\u8BE6\u7EC6\u63CF\u8FF0\u6267\u884C\u8FC7\u7A0B\uFF08\u8C01\u505A\u4E86\u4EC0\u4E48\u3001\u8FDB\u5C55\u5982\u4F55\u3001\u963B\u529B\u6765\u6E90\uFF09\uFF0C\u4E0D\u8981\u7B3C\u7EDF\u6982\u62EC';
     }
+    if (typeof TM !== 'undefined' && TM.CommandAuthority) sysP += '\n' + TM.CommandAuthority.getPrompt();
     // 2.5: 注入建筑产出报告
     if (GM._buildingOutputReport) {
       sysP += '\n\n【本回合建筑经济产出】';
@@ -3465,10 +3594,10 @@
     }
 
     // 2.6: 注入各地现有营造册(让 AI 看见建筑、认其价值、纳入推演——治建筑对 AI 失明/间接效果/扩建误判)
-    if (P.adminHierarchy) {
+    if (GM.adminHierarchy) {
       var _brLines = [];
-      Object.keys(P.adminHierarchy).forEach(function(_fk){
-        var _fh = P.adminHierarchy[_fk];
+      Object.keys(GM.adminHierarchy).forEach(function(_fk){
+        var _fh = GM.adminHierarchy[_fk];
         if (!_fh || !_fh.divisions) return;
         (function _walkBld(ds){
           ds.forEach(function(d){
@@ -3608,7 +3737,7 @@
     sysP += '\n  · 真正的"外行"是：从未接触过、能力也低(对应值<40)、从政时间短的角色';
     _mark('personnel');
     sysP += '\n- character_deaths: 让当前真实在册角色死亡（包括玩家角色→继统裁决或游戏结束），每项必须含 name+reason；不得改 char_updates.alive/dead 代替';
-    sysP += '\n- faction_changes: \u4FEE\u6539\u52BF\u529B\u5C5E\u6027\uFF08strength_delta\u5B9E\u529B\uFF0Ceconomy_delta\u7ECF\u6D4E\uFF0CplayerRelation_delta\u5BF9\u7389\u5173\u7CFB\u3002strength\u964D\u81F30\u2192\u52BF\u529B\u8986\u706D\uFF09';
+    sysP += '\n- faction_changes: 修改势力属性（strength_delta实力，economy_delta经济，playerRelation_delta对玩家关系。strength降至0\u2192势力覆灭）';
     sysP += '\n- faction_events: 创造势力间自主事件（战争/联盟/政变/行军/围城等）';
     sysP += '\n  ⚠ 涉及行军/围城的事件，必须在geoData中提供地理推算数据！';
     sysP += '\n- faction_relation_changes: 改变势力间关系';
@@ -3619,8 +3748,9 @@
     sysP += '\n- regent_decisions: \u6444\u653f\u51b3\u65ad\uFF08action\u3001subject\u3001regentName\u3001hardCeiling\u3001reason\uFF09';
     sysP += '\n- reissue_topics: \u5efa\u8bae\u5c06\u7559\u4e2d\u518c\u8bae\u9898\u8d77\u590d\u518d\u8bae\uff08topic\u3001reason\uff09';
     sysP += '\n- army_changes: 修改部队兵力/士气/训练(写 training_delta·练兵真生效)/统帅（降至0→全军覆没；统帅或主将变更必须写 commander/newCommander，不能只写在叙事里）';
+    sysP += '\n  调往别处写 destination，按路程逐块行军（日行一舍，在途的见【行军状况】）；location 写本地块或其四邻的当回合改驻，写到更远处的同样按路程行军。两者都只写舆图上的地块名（见【诸军驻地】），舆图上认不出是哪块地的不落地、退回。';
     sysP += '\n- armory_procurement: 采买军备（玩家诏令市买/外购军械时·银→军备入武库·应急且贵·非自产）。格式 [{"category":"火器","quantity":300,"channel":"市舶/茶马互市/边市","reason":"红夷炮外购"}]。category=甲胄/兵刃/弓弩/火器/战马(或原料铁/硝石/皮革/木)·按市价扣国库银(火器/战马尤贵·买比造贵)。★渠道把关:火器外购须已开海或通贡市舶、市马须有茶马互市边镇——无渠道则 feasibility 标不合理勿采。国库不继则按可负担减采。';
-    sysP += '\n  ★敌我任一方有折损/减员，必须落此处（soldiers_delta 用负数）或 battleResult，不能只写在叙事里。name 须是该军的精确番号或其主帅姓名（如"后金·两红旗(代善领)"或"代善"）；只写势力名（如"后金"含多支旗军）无法定位到具体军，折损会落空——敌军每回合"折几千却永远杀不完"正是此故。';
+    sysP += '\n  ★交战伤亡只写 battleResult，每场唯一 battleId，重报沿用，不再用 army_changes 扣兵。疾病、行军、裁汰等独立减员写 army_changes（soldiers_delta 用负数，sourceKind:"attrition"，另给与战果不同的稳定 effectId，重报沿用），不能只写在叙事里。name 须是该军的精确番号或其主帅姓名（如"后金·两红旗(代善领)"或"代善"）；只写势力名（如"后金"含多支旗军）无法定位到具体军，折损会落空——敌军每回合"折几千却永远杀不完"正是此故。';
     sysP += '\n- item_changes: 让角色获得或失去物品';
     sysP += '\n- era_state_delta: 调整时代参数（社会稳定/经济/集权/军事等）';
     sysP += '\n- global_state_delta: 调整税压';
@@ -3639,20 +3769,16 @@
     sysP += '\n    估算标尺:经济类营造合理年回报约为造价的 8%~15%(五百万两矿场/工坊,一年该有四十万至七十五万两进项,折入 abs 经济产出;摊到当年起步亦不应少于此数一两成)。据此给足绝对产出,既不可「投五百万只回一两万」的失衡、也不可凭空暴富。';
     sysP += '\n    账目白名单（名单外引擎直接丢弃）：economyBase.{farmland,commerceVolume,commerceCoefficient,maritimeTradeVolume,saltProduction,mineralProduction,fishingProduction,horseProduction,postRelays,roadQuality,kejuQuota}、fortLevel、coastalDefense(海防档)、militaryRecruits、defenseBonus(边防工事档·降本地边警)、officialSupply(育才储官·补地方官缺)、minxin(±2内)、corruption(±3内)';
     sysP += '\n    【费效为度】小费小效：千两以下至多 1-3% 微利；万两可至 8%；两万两以上方可 15% 或城防+1；十万两巨役方可 25%。十两银修不出雄关——越界效果引擎会削顶。维护费 upkeepPerTurn 约为费用 2%/回合。';
-    sysP += '\n- region_status_changes: 地块状态变动（action:add/remove + region区划名 + name状态名 + kind:wonder奇观/disaster灾异/event风云/player圣裁 + econPct地方岁入乘数增减(±0.25内) + minxinPerTurn每回合民心(±2内) + durationTurns持续回合(缺省=永续·至多24) + desc叙述 + reason）';
+    sysP += '\n- region_status_changes: 地块状态变动（action:add/remove + region区划全名 + name状态名(remove 照【现行地块状态】里的名字写) + kind:wonder奇观/disaster灾异/event风云/player圣裁 + econPct地方岁入增减比例(-0.3=少收三成·至多-1减尽) + minxinPerTurn每回合本地民心增减 + durationDays持续日数(不写=长存·消解时 remove) + desc叙述 + reason）';
     sysP += '\n    凡落在具体地块上的持续境况都应写状态：奇观落成、蝗旱水震天灾、丰年祥瑞、兵燹匪患、瘟疫流行、玩家放赈/免税/巡幸的地方效应等。状态会乘进该地岁入、逐回合作用民心，并在地块方志「状态」卷向玩家可见。灾异消弭、境况终了须 remove。勿与 building_changes 重复记同一工程。';
     sysP += '\n- admin_changes: 行政区划变动——地方官任免(appoint_governor/remove_governor)和地方官自主治理效果(adjust: prosperity_delta繁荣/population_delta人口，反映该官员本回合的治绩)';
-    sysP += '\n- admin_division_updates: 行政区划树结构变更。action类型：';
-    sysP += '\n    add=新增行政区（推演中涉及史实存在但树中没有的行政区时必须用此添加，parentDivision指定上级）';
-    sysP += '\n    remove=撤销行政区, rename=重命名, merge=合并(mergeInto指定目标), split=拆分(splitResult列出新名)';
-    sysP += '\n    reform=行政改革(如四级变三级), territory_gain=获得领土, territory_loss=丢失领土';
-    sysP += '\n    【重要】AI推演中如涉及树中尚未列出但史实存在的行政区划（如玩家提及某城、某州），应自动用add添加到对应上级下，数据参考史料';
-    sysP += '\n    【重要】获得领土(territory_gain)的行政区会自动进入"未定行政区"临时节点，等待玩家决定管理方案';
-    sysP += '\n    【重要】丢失领土(territory_loss)的行政区数据对玩家清零，不可管理';
+    sysP += '\n- admin_division_updates: 行政区划变更。眼下受理的 action：';
+    sysP += '\n    territory_gain=获得领土（division 写区划或地块名，归本朝）；territory_loss=丢失领土（须写 lostTo 落入哪个势力）——与地图易主同一个写口';
+    sysP += '\n    add/remove/merge/split/rename/reform 眼下不受理：区划户口、税基严格对账，增撤并拆改名、改层级（如四级变三级）须从上级划人、拆分税基、同步名册，写口未开；叙事可直接提及未列出的史实地名';
     sysP += '\n- harem_events: \u540E\u5BAB\u4E8B\u4EF6\u3002\u7C7B\u578B\uFF1A';
     sysP += '\n    pregnancy(\u6709\u5B55) / birth(\u751F\u80B2\uFF0C\u4EC5\u8BB0\u5F55\u4E8B\u4EF6\uFF0C\u4E0D\u5728\u56DE\u5408\u63A8\u6F14\u4E2D\u81EA\u52A8\u521B\u5EFA\u5B50\u55E3\u89D2\u8272) / rank_change(\u664B\u5C01/\u964D\u4F4D\uFF0CnewRank\u586B\u4F4D\u5206id)';
     sysP += '\n    death(\u85A8\u901D) / favor_change(\u5BA0\u7231\u53D8\u5316\uFF0Cfavor_delta\u6570\u503C) / scandal(\u4E11\u95FB/\u7EA0\u7EB7\uFF0Cdetail\u63CF\u8FF0)';
-    sysP += '\n    \u540E\u5BAB\u4E0D\u53EA\u662F\u751F\u80B2\u5DE5\u5177\u2014\u2014\u5983\u5B50\u6709\u6027\u683C\u3001\u91CE\u5FC3\u3001\u6BCD\u65CF\u80CC\u666F\uFF0C\u4F1A\u4E3B\u52A8\u4E89\u5BA0\u3001\u7ED3\u515A\u3001\u8C0B\u5BB3\u3001\u5E72\u653F\u3002AI\u5E94\u8BA9\u540E\u5BAB\u6210\u4E3A\u53D9\u4E8B\u7684\u6D3B\u8DC3\u8BBE\u5F00\u573A\u666F';
+    sysP += '\n    后宫不只是生育工具——妃子有性格、野心、母族背景，会主动争宠、结党、谋害、干政。AI应让后宫成为叙事的活跃场景';
     sysP += '\n- tech_civic_unlocks: 解锁科技或推行民政政策（自动扣费+应用效果）';
     sysP += '\n- policy_changes: 国策变更（action:"add"施行/"remove"废除 + name国策名 + reason原因）。须满足前置条件。';
     sysP += '\n- scheme_actions: 阴谋干预（schemer阴谋发起者 + action:"advance"推进/"disrupt"阻碍/"abort"中止/"expose"揭露 + reason原因）';
@@ -3674,6 +3800,8 @@
           var _issFact = iss.factStatus || 'advisory';
           var _issConf = typeof iss.confidence === 'number' ? Math.round(Math.max(0, Math.min(1, iss.confidence)) * 100) + '%' : 'unknown';
           sysP += '\n  ' + iss.title + '(' + (iss.category || '') + ' \u7B2C' + iss.raisedTurn + '\u56DE\u5408\u63D0\u51FA) id:' + iss.id + ' authority:' + _issAuth + ' fact:' + _issFact + ' confidence:' + _issConf;
+          var _live = typeof TM !== 'undefined' && TM.MemoryIssueGovernance && TM.MemoryIssueGovernance.liveNote && TM.MemoryIssueGovernance.liveNote(GM, iss);
+          if (_live) sysP += ' ' + _live;
         });
         sysP += '\n\u3010\u5FC5\u505A\u00B7\u65F6\u653F\u540C\u6B65\u3011\u9010\u4E00\u6838\u5BF9\u4E0A\u5217\u5F85\u89E3\u51B3\u8981\u52A1\uFF1A\u51E1\u672C\u56DE\u5408\u63A8\u6F14\uFF08\u8BCF\u4EE4\u843D\u5B9E/\u5B98\u5458\u65BD\u653F/\u5C40\u52BF\u53D8\u5316/\u4EBA\u4E8B\u53D8\u52A8/\u6218\u548C\u8FDB\u5C55\uFF09\u5DF2\u89E3\u51B3\u6216\u4E0D\u518D\u7D27\u8FEB\u8005\uFF0C\u5FC5\u987B\u5728 current_issues_update \u7528 {action:"resolve", id:"\u628A\u4E0A\u9762\u8BE5\u8981\u52A1\u7684 id \u539F\u6837\u7167\u586B"} \u6807\u8BB0\uFF1B\u6001\u52BF\u53D8\u5316\u8005\u7528 {action:"update", id, description}\uFF1B\u672C\u56DE\u5408\u63A8\u6F14\u4E2D\u65B0\u51FA\u73B0\u7684\u5177\u4F53\u653F\u52A1\u77DB\u76FE\u7528 {action:"add", title, description} \u65B0\u589E\u3002current_issues_update \u662F\u5FA1\u6848\u65F6\u653F\u4E0E\u63A8\u6F14\u4FDD\u6301\u540C\u6B65\u7684\u552F\u4E00\u901A\u9053\uFF0C\u6BCF\u56DE\u5408\u90FD\u8981\u8F93\u51FA\u3001\u4E0D\u53EF\u7701\u7565\u3002';
       }
@@ -3682,6 +3810,7 @@
     _mark('base');
     // ── 社会生灭周期（党派/势力/阶层的 create/dissolve） ──
     sysP += '\n【社会生灭周期——党派/势力/阶层可生可灭】';
+    if (typeof TM !== 'undefined' && TM.SocialFormation) sysP += '\n' + TM.SocialFormation.context(GM);
     sysP += '\n  党派：party_create(新崛起) / party_splinter(分裂自既有) / party_merge(合流) / party_dissolve(覆灭)';
     sysP += '\n    崛起触发：社会基础变化(新阶层兴起)、领袖聚众、诏令催化、危机凝聚';
     sysP += '\n    覆灭触发：banned(查禁)/liquidated(肃清，血洗)/faded(自然消亡)/leaderKilled(领袖被杀而散)/absorbed(被吞并)';
@@ -3714,6 +3843,8 @@
     sysP += '\n    玩家诏令中提及"增设某某""裁撤某某""将某某更名为某某""拆分某某为某某"→必须在office_changes中输出对应reform动作';
     sysP += '\n    增设新官职→reform + reformDetail:"增设" + dept:所属部门 + position:新官职名';
     sysP += '\n    增设新部门→reform + reformDetail:"增设" + dept:新部门名';
+    sysP += '\n    新部门附带官职表→positions:[{name:"官职名",rank:"品级",count:编制数}]；不得为部门硬填position，任命另用appoint且安排在创建之后。';
+    sysP += '\n    新设下属部门→dept:实际父部门名 + newDept:新部门名；父部门同名时给deptId或完整deptPath。已落地结构不重复创建，未获准不得宣称已设立。';
     sysP += '\n    裁撤→reform + reformDetail:"裁撤" + dept:被裁部门名';
     sysP += '\n    改名→reform + reformDetail:"改名" + dept:旧名 + newDept:新名';
     sysP += '\n    拆分→reform + reformDetail:"拆分" + dept:原部门名 + splitInto:[{name,positions:[]},...]';
@@ -3913,8 +4044,6 @@
 
     // ═══ 动态 max_tokens 上限 ═══
     // 优先级：玩家手动设置 > 检测到的模型输出上限 > 白名单匹配 > 保守兜底
-    // _tok(baseTok) 返回 undefined 表示不传 max_tokens（让模型自由发挥）
-    // 仅在玩家手动设置且有效时才传 max_tokens；否则不传，依赖模型默认行为
     var _tokCp = (typeof getCompressionParams === 'function') ? getCompressionParams() : {scale:1.0,contextK:32};
     // 计算生效的输出上限（tokens）——用于限流与截断预警
     function _getEffectiveOutputLimit() {
@@ -3931,37 +4060,6 @@
       return Math.max(4096, Math.round(_tokCp.contextK * 1024 / 8));
     }
     var _effectiveOutCap = _getEffectiveOutputLimit();
-    // _tok(baseTok) 只在玩家手动设置时才返回具体值；否则返回 undefined 让模型自由
-    function _tok(baseTok) {
-      // 玩家手动设置——必须遵守（不让模型超限）
-      if (P.conf.maxOutputTokens && P.conf.maxOutputTokens > 0) {
-        return Math.max(500, Math.min(baseTok, P.conf.maxOutputTokens));
-      }
-      // 自动模式：不传 max_tokens，让模型自己决定
-      return undefined;
-    }
-    // fetch 辅助：若 _tok() 返回 undefined，body 中不加 max_tokens 字段
-    function _buildFetchBody(model, messages, temperature, baseTok, extra) {
-      var body = {model:model, messages:messages, temperature:temperature};
-      var mt = _tok(baseTok);
-      if (mt !== undefined) body.max_tokens = mt;
-      if (extra) for (var k in extra) if (extra.hasOwnProperty(k)) body[k] = extra[k];
-      return body;
-    }
-    // 截断检测：在每次 fetch 响应后调用
-    var _truncatedOnce = false;
-    function _checkTruncated(data, label) {
-      if (_truncatedOnce) return; // 一次回合只提示一次
-      if (!data || !data.choices || !data.choices[0]) return;
-      var fr = data.choices[0].finish_reason || data.choices[0].stop_reason;
-      if (fr === 'length' || fr === 'max_tokens') {
-        _truncatedOnce = true;
-        if (typeof toast === 'function') {
-          toast('⚠ AI输出被截断(' + (label||'') + ')，建议在设置中增大"AI输出上限"或换用大窗口模型');
-        }
-        _dbg('[Truncated]', label, 'finish_reason=', fr);
-      }
-    }
     _dbg('[TokenLimit] 生效输出上限:', _effectiveOutCap, 'tokens | 手动:', P.conf.maxOutputTokens||0, '检测:', P.conf._detectedMaxOutput||0);
 
     // ============================================================
@@ -4050,10 +4148,10 @@
         sysP += '\n' + _enRoute.join('\n');
       }
       // 有效地名白名单（从行政区划收集）
-      if (P.adminHierarchy) {
+      if (GM.adminHierarchy) {
         var _placeNames = [];
-        Object.keys(P.adminHierarchy).forEach(function(k) {
-          var ah = P.adminHierarchy[k];
+        Object.keys(GM.adminHierarchy).forEach(function(k) {
+          var ah = GM.adminHierarchy[k];
           if (ah && ah.divisions) (function _w(divs) {
             divs.forEach(function(d) { if (d.name) _placeNames.push(d.name); if (d.children) _w(d.children); if (d.divisions) _w(d.divisions); });
           })(ah.divisions);
@@ -4176,10 +4274,12 @@
       for (var _si = 0; _si < _segsL.length; _si++) { if (_keep[_segsL[_si].name]) _out += _segsL[_si].text; }
       return _out;
     };
+    if (global.TM && TM.AgentWorldEditor) sysP += TM.AgentWorldEditor.context(GM);
     ctx.prompt.sysP = sysP;
     // R209a·tp 是 §3 sub-call prompt 的 base (ai-infer L229 tp0·L848 tp1 等使用)·必 export
     // (per Codex P7-β addendum·避 ad hoc cross-module dep)
     ctx.prompt.tp = tp;
+    ctx.prompt.perspective = _perspBlock;
     ctx.prompt.sc = sc;
     ctx.prompt._shiluR = _shiluR;
     ctx.prompt._shiluMin = _shiluMin;

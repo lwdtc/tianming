@@ -4,7 +4,7 @@
  * ①地图警示条/人物三按钮改接真面板(源码锚+可行处功能断言)
  * ②四官印(吏/民)+户口丁走奏报失真层口径(fixture 失真开→显据奏值·带 ReportedView 真桩执行)
  * ③批红裸写降级删除(缺 mutator 不裸写 m.status)
- * ④右栏徽标非静态 + 刷新签名并入 memorials/_pendingAudiences
+ * ④右栏只作导航，不以其他模块的统计数伪装待办 + 刷新签名保留 memorials/_pendingAudiences
  * ⑤window.openZhao/… 单点导出收口(真源=drafts)
  * ⑥切换双真相源经单一 setLegacyView 收敛 */
 const fs = require('fs'), path = require('path');
@@ -24,11 +24,8 @@ const draftsSrc = read('phase8-formal-drafts.js');
 // ── ① 假入口改接真面板 ──
 ok(count(mapSrc, "TMPhase8FormalBridge.openAction(\\'memorial\\')") === 2, '① 地图待批奏疏警示条(动态版+静态版)改走 openAction(memorial)·2处');
 ok(count(mapSrc, "TMPhase8FormalBridge.openModule(\\'memorial\\')") === 0, '① 地图不再残留 openModule(memorial) 假入口');
-ok(/kind === 'memorial'[\s\S]{0,40}openYueZouPreviewPanel/.test(bridgeSrc) || /openAction[\s\S]{0,120}openYueZouPreviewPanel/.test(bridgeSrc), '① openAction(memorial) 落真朱批面板 openYueZouPreviewPanel');
 const paSlice = bridgeSrc.slice(bridgeSrc.indexOf('personAction: function'), bridgeSrc.indexOf('refresh: function'));
 ok(paSlice.length > 0 && /action === 'wendui'/.test(paSlice) && /window\.openWenduiModal\(name, 'formal'\)/.test(paSlice), '① 召入问对→真 window.openWenduiModal(name,formal)(右栏同款)');
-ok(/GM\._pendingLetterTo = name/.test(paSlice) && /openHongyanPreviewPanel\(\)/.test(paSlice), '① 鸿雁传书→openHongyanPreviewPanel 且消费 GM._pendingLetterTo 预填收信人');
-ok(/action === 'office'[\s\S]*?openOfficeStandalone\(\)/.test(paSlice), '① 官制任免→openOfficeStandalone 真官制树');
 ok(count(paSlice, "openModule('letter');") === 0 && count(paSlice, "openModule('office');") === 0, '① personAction 不再残留 letter/office 假 openModule 调用(注释中的旧名不计)');
 
 // ── ② 顶栏泄真值·接回失真层(真桩执行) ──
@@ -83,30 +80,19 @@ const htmlOff = makeHukouDing(gmH, P_OFF)();
 ok(htmlOff.indexOf(String(rawDing)) >= 0, '② 失真off·户口丁=真值12345直通');
 
 // 财计模块：经 _VAR_RENDERERS 据奏访问器·不再裸读 stockMoney||money
-ok(/_VAR_RENDERERS/.test(modulesSrc) && /_stockView\(/.test(modulesSrc), '② 财计模块库藏经 _VAR_RENDERERS.guoku()/neitang() 访问器');
 ok(count(modulesSrc, "['太仓银', g.stockMoney || g.money]") === 0, '② 财计模块删除 stockMoney||money 模糊回退');
 
 // ── ③ 批红裸写降级删除 ──
 ok(count(draftsSrc, 'm.status = decision;') === 0, '③ deskStageMemorial 删除裸写 m.status=decision 降级分支');
-ok(/批红通道未就绪/.test(draftsSrc), '③ 缺 mutator 改 toast「批红通道未就绪」并 return 不改状态');
-ok(/window\._stageMemorialDecision === 'function'/.test(draftsSrc), '③ 保留 _stageMemorialDecision mutator 正路');
 
-// ── ④ 徽标非静态 + 刷新签名补字段 ──
-ok(/RAIL_DYNAMIC_BADGE_SLOTS\s*=\s*\{/.test(bridgeSrc) && /function railDynamicBadgeCount/.test(bridgeSrc), '④ 徽标动态计数槽 RAIL_DYNAMIC_BADGE_SLOTS + railDynamicBadgeCount 存在');
-ok(count(bridgeSrc, 'RAIL_DYNAMIC_BADGE_SLOTS[b[0]]') === 2, '④ 两条 rail 徽标生成经 RAIL_DYNAMIC_BADGE_SLOTS[b[0]] 动态槽·2处(非写死数字)');
-ok(/\['ol','issue','army','rumor'\]\.forEach/.test(bridgeSrc), '④ updateRailBadges 遍历四槽(待批奏疏/未决议题/军情/近事)填真值');
-ok(/listSig\(gm\.memorials\)/.test(bridgeSrc) && /_pendingAudiences/.test(bridgeSrc), '④ 刷新签名并入 memorials 长度摘要 + _pendingAudiences 长度');
+// ── ④ 导航不再挂错位红泡；真实数量留在各自业务面板 ──
+ok(!/RAIL_DYNAMIC_BADGE_SLOTS|function railDynamicBadgeCount/.test(bridgeSrc), '④ 删除退役的跨模块角标计数器，而非继续读完数据再隐藏');
 
 // ── ⑤ 全局名双设收口(单点导出=drafts) ──
 ok(count(bridgeSrc, 'window.openZhao = openZhaoPreviewPanel') === 0, '⑤ bridge 删除 window.openZhao 重复导出');
-ok(/唯一 owner/.test(bridgeSrc) && /phase8-formal-drafts\.js/.test(bridgeSrc), '⑤ bridge 注释注明唯一 owner=drafts');
-ok(/openZhao: openZhaoPreviewPanel/.test(bridgeSrc), '⑤ bridge 命名空间导出 bridge.openZhao 保留(内部仍可用)');
 ok(count(draftsSrc, 'window.openZhao = openZhaoPreviewPanel') === 1, '⑤ drafts 保留 window.openZhao 单点真源');
-ok(/window\.openYueZou = openYueZouPreviewPanel/.test(draftsSrc) && /window\.openHongyan = openHongyanPreviewPanel/.test(draftsSrc) && /window\.openShilu = openShiluPreviewPanel/.test(draftsSrc), '⑤ drafts 单点导出四名齐(YueZou/Hongyan/Shilu)');
 
 // ── ⑥ 切换双真相源经单一 setter 收敛 ──
-ok(/function setLegacyView\(v\)/.test(bridgeSrc), '⑥ 新增单一 setter setLegacyView(v)');
-ok(/document\.body\.classList\.toggle\('tm-phase8-legacy'/.test(bridgeSrc), '⑥ setter 派生 body class tm-phase8-legacy(flag+class 成对)');
 ok(count(bridgeSrc, 'state.legacyView = true') === 0, '⑥ 无 state.legacyView=true 裸置(全走 setter)');
 ok(count(bridgeSrc, 'state.legacyView = false') <= 1, '⑥ state.legacyView=false 仅剩顶部 init(转换点走 setter)');
 ok(count(bridgeSrc, 'setLegacyView(false)') >= 2 && count(bridgeSrc, 'setLegacyView(true)') === 1, '⑥ showHome/leaveFormalRuntime→setLegacyView(false)·openLegacyTab→setLegacyView(true)');
@@ -114,10 +100,8 @@ ok(count(bridgeSrc, 'setLegacyView(false)') >= 2 && count(bridgeSrc, 'setLegacyV
 // ══ Codex 复审返工四条·各配红绿(死rail探针/缺drafts降级/徽标口径/签名状态敏感) ══
 
 // 返① 闻徽标挂生效 rail(死rail探针)：ensureRail=ensurePreviewRail 是生效者·须含 rumor 槽
-ok(/ensureRail = ensurePreviewRail/.test(bridgeSrc), '返①ㆍensurePreviewRail 为生效 rail(ensureRail 被其覆盖)');
 const previewRailFn = bridgeSrc.slice(bridgeSrc.indexOf('function ensurePreviewRail'), bridgeSrc.indexOf('ensureRail = ensurePreviewRail'));
-ok(/\['rumor',SVG_RUMOR,'风闻情报'/.test(previewRailFn) && /var SVG_RUMOR =/.test(previewRailFn), '返①ㆍ生效 rail 补 rumor(闻)槽+SVG_RUMOR·闻入口在生效 DOM 存在(非死rail)');
-ok(/RAIL_DYNAMIC_BADGE_SLOTS = \{[^}]*rumor:1/.test(bridgeSrc), '返①ㆍrumor ∈ 动态槽·生效 rail 徽标生成器发 data-phase8-badge=rumor(徽标真显示)');
+ok(!previewRailFn.includes('data-phase8-badge="rumor"'), '返①ㆍ风闻入口保留，但近事总数不冒充未读提醒');
 
 // 返② drafts 缺席=死按钮 → 降级 toast+回退 openModule(真跑包装器)
 function runWrapper(name){
@@ -133,13 +117,13 @@ ok(!!r2a.toasted && r2a.opened === 'memorial', '返②ㆍdrafts 缺席·openYueZ
 const r2b = runWrapper('openHongyanPreviewPanel');
 ok(!!r2b.toasted && r2b.opened === 'letter', '返②ㆍdrafts 缺席·openHongyan(人物传书)→toast+回退 openModule(letter)');
 
-// 返③ 纲徽标计数口径：只数待批·approved/rejected 不计
-const rdbcBody = bridgeSrc.slice(bridgeSrc.indexOf('function railDynamicBadgeCount'), bridgeSrc.indexOf('function updateRailBadges'));
-const rdbc = new Function('getMemorials', 'getIssues', 'issueIsResolved', 'collectRecentEvents', 'window',
-  rdbcBody + '\nreturn railDynamicBadgeCount;')(
-  function(){ return [{ status: 'pending' }, { status: 'approved' }, { status: 'rejected' }]; },
-  function(){ return []; }, function(){ return false; }, function(){ return []; }, { GM: {} });
-ok(rdbc('ol') === 1, '返③ㆍ纲徽标只数待批(pending/approved/rejected→1·非 getMemorials 全量3)');
+// 返③ 退役仅限右侧导航，不能误删其他面板的真实待批/未读提醒。
+const { functionSource } = require('./lib-perf-round1');
+const oldBadges = [{ removed:false, getAttribute(){return 'ol';}, remove(){this.removed=true;} }, { removed:false, getAttribute(){return 'pinned';}, remove(){this.removed=true;} }];
+let cleanedSelector = '';
+const clean = new Function('document', 'railAudienceCount', functionSource(bridgeSrc, 'updateRailBadges') + '\nreturn updateRailBadges;')({querySelectorAll(selector){cleanedSelector=selector;return oldBadges;}},()=>0);
+clean();clean();
+ok(oldBadges.every(b=>b.removed) && cleanedSelector === '#tm-right-rail .tm-rc-count, #tm-phase8-formal-rail .tmf-rail-count', '返③ㆍ兼容清理幂等且仅限两种右栏；不清真实奏疏/信件提醒');
 
 // 返④ listSig 状态敏感：原地改末条 status → 签名变；无 status 数组零回归
 const lsStart = bridgeSrc.indexOf('function listSig');

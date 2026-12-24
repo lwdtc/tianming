@@ -20,6 +20,222 @@
 // ============================================================
 // 科举考试系统（从 tm-audio-theme.js 移入）
 // ============================================================
+/** The configured tiers, not a dynasty label, determine the terminal examination. */
+function _kejuHasImperialExam(exam) {
+  var keju = P.keju || {};
+  var ceremony = Object.assign({}, (GM._kejuParadigm && GM._kejuParadigm.ceremony) || {},
+    (keju.paradigmOverrides && keju.paradigmOverrides.ceremony) || {});
+  if (ceremony.palaceTest === false) return false;
+  var tiers = exam && Array.isArray(exam.tiers) ? exam.tiers : keju.tiers;
+  if (Array.isArray(tiers)) return tiers.some(function(t) { return t && t.level === 'imperial'; });
+  return ceremony.palaceTest !== false; // Legacy saves without tiers retain their existing flow.
+}
+
+function _kejuStageTiers(exam, stage) {
+  var tiers = (exam && exam.tiers) || P.keju.tiers || _getDefaultTiers('');
+  var levels = stage === 'preliminary_local' ? ['local','county','prefecture','province_pre']
+    : stage === 'preliminary_provincial' ? ['province']
+    : stage === 'huishi' || stage === 'huishi_draft' ? ['national']
+    : stage === 'dianshi' || stage === 'dianshi_draft' ? ['imperial'] : [];
+  return tiers.filter(function(t) { return t && levels.indexOf(t.level) >= 0; });
+}
+
+function _kejuStagePlan(exam) {
+  var stages = [];
+  ['preliminary_local','preliminary_provincial'].forEach(function(stage) {
+    if (_kejuStageTiers(exam, stage).length) stages.push(stage);
+  });
+  stages.push('examiner_select','huishi_draft','huishi');
+  if (_kejuHasImperialExam(exam)) stages.push('dianshi_draft','dianshi');
+  stages.push('finished');
+  return stages;
+}
+
+function _kejuStageDays(exam, stage) {
+  var tiers = /_draft$/.test(stage) ? [] : _kejuStageTiers(exam, stage);
+  var days = tiers.reduce(function(sum, t) { return sum + Math.max(0, Number(t.daysCost) || 0); }, 0);
+  if (days > 0) return days;
+  var configured = P.keju.stageDurationDays && P.keju.stageDurationDays[stage];
+  return configured == null ? 30 : Math.max(0, Number(configured) || 0);
+}
+
+function _kejuStageName(exam, stage) {
+  var names = _kejuStageTiers(exam, stage).map(function(t) { return t.name; }).filter(Boolean);
+  if (names.length) return names.join('·') + (/_draft$/.test(stage) ? '拟题' : '');
+  return {examiner_select:'选任考官',huishi:'省试',huishi_draft:'省试拟题',dianshi:'殿试',dianshi_draft:'殿试拟题',finished:'放榜'}[stage] || '地方举送';
+}
+
+function _kejuGraduateTitle() {
+  var override = P.keju.paradigmOverrides || {};
+  return override.graduateTitle || (GM._kejuParadigm && GM._kejuParadigm.graduateTitle) || '及第出身';
+}
+
+function _kejuExamQuestion(exam) {
+  return (_kejuHasImperialExam(exam) ? exam.playerQuestion : exam.huishiTopic) || '';
+}
+
+/** National examinations without a palace tier end in a named roster, never an imperial ranking. */
+async function _kejuCompleteNationalExam(exam) {
+  if (!exam || _kejuHasImperialExam(exam)) return false;
+  if (exam._nationalResultsReady) { exam.stage = 'finished'; return true; }
+  if (exam._nationalResultsPromise) return exam._nationalResultsPromise;
+  if (!P.ai || !P.ai.key) return false;
+  var lease = _kejuCentralLease(exam);
+  var work = (async function() {
+    showLoading(_kejuStageName(exam, 'huishi') + '阅卷中…', 30);
+    try {
+      var input = exam === P.keju.currentExam && document.getElementById('huishi-topic');
+      if (input && input.value.trim()) exam.huishiTopic = input.value.trim();
+      if (!exam.huishiTopic && typeof _kejuGenChiefExaminerMemorial === 'function') {
+        await _kejuGenChiefExaminerMemorial(exam);
+        if (!_kejuLeaseValid(lease, { sameStage: true })) return false;
+        var first = (exam.huishiTopicCandidates || [])[0];
+        if (first) exam.huishiTopic = first.topic || first;
+      }
+      if (!exam.huishiTopic) throw new Error('本场试题尚未拟定');
+      await generateDianshiResults({exam: exam, lease: lease});
+      if (!_kejuLeaseValid(lease, { sameStage: true })) return false;
+      var results = exam.dianshiResults || [];
+      if (!results.length) throw new Error('尚无合格名录');
+      exam.huishiPassed = results.slice();
+      exam.dianshiCandidates = [];
+      exam.finalRanking = null;
+      var stats = exam.statistics || {};
+      stats.passedCount = results.length;
+      stats.dianshiCount = 0;
+      ['class','ethnicity','party'].forEach(function(field) {
+        var ratio = {};
+        results.forEach(function(c) { if (c[field]) ratio[c[field]] = (ratio[c[field]] || 0) + 1 / results.length; });
+        stats[field === 'ethnicity' ? 'ethnicRatio' : field + 'Ratio'] = ratio;
+      });
+      exam.statistics = stats;
+      if (typeof _kejuSettleCentralCost === 'function') _kejuSettleCentralCost(exam, 'huishi');
+      _kejuClearCentralRetry(exam);
+      exam.stage = 'finished';
+      exam.stageStartTurn = GM.turn;
+      exam.stageElapsedDays = 0;
+      exam._nationalResultsReady = true;
+      var summary = _kejuStageName(exam, 'huishi') + '放榜，取' + results.length + '人，取得' + _kejuGraduateTitle() + '，候铨叙用。';
+      if (typeof _kejuWriteJishi === 'function') _kejuWriteJishi('放榜', summary, exam.chiefExaminer ? '主考：' + exam.chiefExaminer : '');
+      toast(summary);
+      if (exam === P.keju.currentExam) renderKejuStage();
+      return true;
+    } catch (error) {
+      console.error('[科举] 放榜未完成', error);
+      toast('阅卷尚未完成：' + (error.message || '请稍后再试'));
+      return false;
+    } finally { hideLoading(); }
+  })();
+  Object.defineProperty(exam, '_nationalResultsPromise', {value: work, configurable: true});
+  try { return await work; } finally { delete exam._nationalResultsPromise; }
+}
+
+var _kejuFinalizingExams = typeof WeakSet === 'function' ? new WeakSet() : null;
+var _kejuCentralWork = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+function _kejuHasWork(set, exam) {
+  return !!(set && exam && typeof exam === 'object' && set.has(exam));
+}
+function _kejuMarkWork(set, exam) {
+  if (set && exam && typeof exam === 'object') set.add(exam);
+}
+function _kejuUnmarkWork(set, exam) {
+  if (set && exam && typeof exam === 'object') set.delete(exam);
+}
+function _kejuExamSlot(exam) {
+  if (!exam || typeof P === 'undefined' || !P || !P.keju) return '';
+  if (P.keju.currentExam === exam) return 'currentExam';
+  if (P.keju.currentEnke === exam) return 'currentEnke';
+  return '';
+}
+function _kejuCentralLease(exam, slot) {
+  return {
+    exam: exam,
+    slot: slot || _kejuExamSlot(exam),
+    world: typeof GM !== 'undefined' ? GM : null,
+    turn: (typeof GM !== 'undefined' && GM) ? GM.turn : null,
+    keju: (typeof P !== 'undefined' && P) ? P.keju : null,
+    loadGen: (typeof window !== 'undefined' && typeof window._tmLoadGen === 'number') ? window._tmLoadGen : 0,
+    stage: exam ? exam.stage : ''
+  };
+}
+function _kejuLeaseValid(lease, opts) {
+  if (!lease || !lease.exam) return false;
+  var curWorld = typeof GM !== 'undefined' ? GM : null;
+  if (curWorld !== lease.world) return false;
+  if ((curWorld ? curWorld.turn : null) !== lease.turn) return false;
+  if (((typeof P !== 'undefined' && P) ? P.keju : null) !== lease.keju) return false;
+  var curGen = (typeof window !== 'undefined' && typeof window._tmLoadGen === 'number') ? window._tmLoadGen : 0;
+  if (curGen !== lease.loadGen) return false;
+  if (lease.slot && (!lease.keju || lease.keju[lease.slot] !== lease.exam)) return false;
+  if (opts && opts.sameStage && lease.exam.stage !== lease.stage) return false;
+  return true;
+}
+function _kejuClearCentralRetry(exam) {
+  if (!exam || typeof exam !== 'object') return;
+  delete exam._centralRetryStage;
+  delete exam._centralRetryReason;
+}
+function _kejuMarkCentralRetry(exam, stage) {
+  if (!exam || typeof exam !== 'object') return;
+  exam._centralRetryStage = stage;
+  exam._centralRetryReason = (typeof P !== 'undefined' && P && P.ai && P.ai.key) ? 'failed' : 'offline';
+}
+function _kejuHuishiReady(exam) {
+  if (!exam || !Array.isArray(exam.huishiPassed) || !exam.huishiPassed.length) return false;
+  if (!_kejuHasImperialExam(exam)) return !!exam._nationalResultsReady;
+  return Array.isArray(exam.dianshiCandidates)
+    && exam.dianshiCandidates.length > 0
+    && exam.dianshiCandidates.length <= exam.huishiPassed.length;
+}
+function _kejuPalaceExpectedCount(exam) {
+  if (exam && Array.isArray(exam.dianshiCandidates) && exam.dianshiCandidates.length > 0) {
+    return exam.dianshiCandidates.length;
+  }
+  var statCount = Number(exam && exam.statistics && exam.statistics.dianshiCount);
+  if (Number.isFinite(statCount) && statCount >= 1) return Math.floor(statCount);
+  return 20;
+}
+function _kejuPalacePaperValid(row) {
+  if (!row || typeof row !== 'object') return false;
+  var name = typeof row.name === 'string' ? row.name.trim() : '';
+  var answer = typeof row.fullAnswer === 'string' ? row.fullAnswer.trim() : '';
+  if (!name || answer.length < 200) return false;
+  if (answer.indexOf('\u672C\u5377\u56E0\u63D0\u65E9\u6295\u5377') >= 0) return false;
+  return true;
+}
+function _kejuPalacePapersReady(exam) {
+  if (!exam || !Array.isArray(exam.dianshiResults) || !exam.dianshiResults.length) return false;
+  var seats = Array.isArray(exam.dianshiCandidates) ? exam.dianshiCandidates : [];
+  if (seats.length > 0 && exam.dianshiResults.length !== seats.length) return false;
+  var seenNames = Object.create(null);
+  var seenSeats = Object.create(null);
+  var seatIds = Object.create(null);
+  var namedSeats = [];
+  for (var si = 0; si < seats.length; si++) {
+    var seat = seats[si];
+    if (seat && seat.id != null && String(seat.id).trim()) seatIds[String(seat.id).trim()] = true;
+    if (seat && typeof seat.name === 'string' && seat.name.trim()) namedSeats.push(seat.name.trim());
+  }
+  for (var i = 0; i < exam.dianshiResults.length; i++) {
+    var row = exam.dianshiResults[i];
+    if (!_kejuPalacePaperValid(row)) return false;
+    var nm = row.name.trim();
+    if (seenNames[nm]) return false;
+    seenNames[nm] = true;
+    if (row._kejuAdmissionId != null && String(row._kejuAdmissionId).trim()) {
+      var sid = String(row._kejuAdmissionId).trim();
+      if (seenSeats[sid]) return false;
+      if (seats.length > 0 && Object.keys(seatIds).length > 0 && !seatIds[sid]) return false;
+      seenSeats[sid] = true;
+    }
+  }
+  for (var ni = 0; ni < namedSeats.length; ni++) {
+    if (!seenNames[namedSeats[ni]]) return false;
+  }
+  return true;
+}
+
 async function initKejuSystem(scenario) {
   var era = scenario.era || scenario.dynasty || '';
 
@@ -95,11 +311,12 @@ async function initKejuSystem(scenario) {
   // v7.1·audit P0·剧本明示 enabled (boolean) → 尊重·禁 LLM/preset 覆盖 (绍宋建炎元年八月案)
   var _scenarioEnabledExplicit = (scenario.keju && typeof scenario.keju.enabled === 'boolean');
 
-  if (!P.ai.key) {
+  var _scenarioTiersExplicit = !!(scenario.keju && Array.isArray(scenario.keju.tiers));
+  if (!P.ai.key || _scenarioTiersExplicit) {
     P.keju.enabled = _scenarioEnabledExplicit ? scenario.keju.enabled : (preset ? preset.enabled : isKejuEra(era));
     if (P.keju.enabled) {
-      P.keju.examIntervalNote = preset ? (preset.examIntervalNote || '\u672C\u671D\u4E09\u5E74\u4E00\u79D1') : '\u672C\u671D\u4E09\u5E74\u4E00\u79D1';
-      P.keju.tiers = (preset && preset.tiers && preset.tiers.length) ? preset.tiers : _getDefaultTiers(era);
+      P.keju.examIntervalNote = (scenario.keju && scenario.keju.examIntervalNote) || (preset && preset.examIntervalNote) || '依朝廷所定试期办理';
+      P.keju.tiers = _scenarioTiersExplicit ? JSON.parse(JSON.stringify(scenario.keju.tiers)) : ((preset && preset.tiers && preset.tiers.length) ? preset.tiers : _getDefaultTiers(era));
     }
     // v7.1\u00B7B1\u00B7tier \u5168\u5B57\u6BB5\u8865\u9F50 + \u6D3E\u751F stageDurationDays
     _kjFinalizeTiersAndDict(P.keju, scenario);
@@ -108,6 +325,7 @@ async function initKejuSystem(scenario) {
     // v7.1\u00B7E1\u00B7mentor \u53CD\u5411\u7D22\u5F15 namespace init
     if (typeof _kjInitMentorIndex === 'function') _kjInitMentorIndex();
     if (typeof _kjInitDiscipleGraph === 'function') _kjInitDiscipleGraph();
+    if (typeof _kjpInitParadigm === 'function') _kjpInitParadigm({ initBy: 'scenario' });
     return;
   }
 
@@ -122,15 +340,15 @@ async function initKejuSystem(scenario) {
       '  "tiers": [\n' +
       '    {"name":"\u89E3\u8BD5/\u4E61\u8BD5","level":"local","interactive":false,"desc":"\u5730\u65B9\u9009\u62D4\uFF0C\u81EA\u52A8\u6A21\u62DF"},\n' +
       '    {"name":"\u7701\u8BD5/\u4F1A\u8BD5","level":"national","interactive":true,"desc":"\u5168\u56FD\u8003\u8BD5\uFF0C\u73A9\u5BB6\u53EF\u53C2\u4E0E\u51FA\u9898"},\n' +
-      '    {"name":"\u6BBE\u8BD5","level":"imperial","interactive":true,"desc":"\u5929\u5B50\u4EB2\u7B56\uFF0C\u73A9\u5BB6\u51FA\u9898"}\n' +
+      '    {"name":"殿试","level":"imperial","interactive":true,"desc":"天子亲策，玩家出题"}\n' +
       '  ],\n' +
       '  "subjects": "\u8FDB\u58EB\u79D1/\u660E\u7ECF\u79D1\u7B49",\n' +
       '  "features": "\u7279\u8272\u63CF\u8FF050\u5B57(\u5982\u7CCA\u540D\u5236\u3001\u8A8A\u5F55\u5236\u7B49)"\n' +
       '}\n\n' +
-      '\u6CE8\u610F\uFF1A\n- \u5510\u4EE3\uFF1A\u89E3\u8BD5\u2192\u7701\u8BD5\u2192\u6BBE\u8BD5\uFF0C\u6BCF\u5E74\u4E00\u79D1\uFF0C\u4E0D\u7CCA\u540D\n' +
-      '- \u5B8B\u4EE3\uFF1A\u89E3\u8BD5\u2192\u7701\u8BD5\u2192\u6BBE\u8BD5\uFF0C\u4E09\u5E74\u4E00\u79D1\uFF0C\u5F00\u59CB\u7CCA\u540D\n' +
-      '- \u660E\u6E05\uFF1A\u53BF\u8BD5\u2192\u5E9C\u8BD5\u2192\u9662\u8BD5\u2192\u4E61\u8BD5\u2192\u4F1A\u8BD5\u2192\u6BBE\u8BD5\uFF0C\u4E09\u5E74\u4E00\u79D1\n' +
-      '- \u9699\u4EE5\u524D\uFF1Aenabled=false\uFF0C\u586B\u5199alternativeSystem\n' +
+      '注意：\n- 唐代：解试\u2192省试\u2192殿试，每年一科，不糊名\n' +
+      '- 宋代：解试\u2192省试\u2192殿试，三年一科，开始糊名\n' +
+      '- 明清：县试\u2192府试\u2192院试\u2192乡试\u2192会试\u2192殿试，三年一科\n' +
+      '- 隋以前：enabled=false，填写alternativeSystem\n' +
       '\u53EA\u8F93\u51FAJSON\u3002';
 
     // 时空约束·科举体系初始化配置(JSON·clauseOnly)（typeof守卫·防加载序）
@@ -224,17 +442,17 @@ function _getDefaultTiers(era) {
     {name:'\u9662\u8BD5',level:'province_pre',interactive:false,desc:'\u5B66\u653F\u4E3B\u6301'},
     {name:'\u4E61\u8BD5',level:'province',interactive:false,desc:'\u7701\u57CE\u4E3E\u4EBA\u8003\u8BD5'},
     {name:'\u4F1A\u8BD5',level:'national',interactive:true,desc:'\u793C\u90E8\u4E3B\u6301\uFF0C\u73A9\u5BB6\u53EF\u53C2\u4E0E'},
-    {name:'\u6BBE\u8BD5',level:'imperial',interactive:true,desc:'\u5929\u5B50\u4EB2\u7B56'}
+    {name:'殿试',level:'imperial',interactive:true,desc:'天子亲策'}
   ];
   if (/\u5510|\u5B8B|\u4E94\u4EE3|\u8FBD|\u91D1|\u5143/.test(era)) return [
     {name:'\u89E3\u8BD5',level:'local',interactive:false,desc:'\u5730\u65B9\u9009\u62D4'},
     {name:'\u7701\u8BD5',level:'national',interactive:true,desc:'\u5168\u56FD\u8003\u8BD5'},
-    {name:'\u6BBE\u8BD5',level:'imperial',interactive:true,desc:'\u5929\u5B50\u4EB2\u7B56'}
+    {name:'殿试',level:'imperial',interactive:true,desc:'天子亲策'}
   ];
   return [
     {name:'\u521D\u8BD5',level:'local',interactive:false,desc:'\u5730\u65B9\u9009\u62D4'},
     {name:'\u4F1A\u8BD5',level:'national',interactive:true,desc:'\u4E2D\u592E\u8003\u8BD5'},
-    {name:'\u6BBE\u8BD5',level:'imperial',interactive:true,desc:'\u5929\u5B50\u4EB2\u7B56'}
+    {name:'殿试',level:'imperial',interactive:true,desc:'天子亲策'}
   ];
 }
 
@@ -251,7 +469,10 @@ function isKejuEra(era) {
  * 由 AI 根据当前情况判断
  */
 async function checkKejuTrigger() {
-  if (!P.keju.enabled || !P.ai.key) return;
+  if (typeof P === 'undefined' || !P || !P.keju || !P.keju.enabled || !P.ai || !P.ai.key) return;
+  if (typeof GM === 'undefined' || !GM) return;
+  var world = GM, examState = P.keju, requestedTurn = GM.turn;
+  var vars = GM.vars || {};
 
   // 如果当前有科举正在进行，不触发新的
   if (P.keju.currentExam) return;
@@ -270,7 +491,7 @@ async function checkKejuTrigger() {
 
   try {
     var currentDate = {
-      year: GM.year || P.time.year,
+      year: GM.year || (P.time && P.time.year) || 0,
       month: GM.month || 1,
       day: GM.day || 1
     };
@@ -283,8 +504,8 @@ async function checkKejuTrigger() {
       '【当前时间】' + currentDate.year + '年' + currentDate.month + '月' + currentDate.day + '日\n' +
       '【上次科举】' + lastExam + '\n' +
       '【科举间隔】' + (P.keju.examIntervalNote || '三年一科') + '\n' +
-      '【国库】' + (GM.vars['国库'] ? GM.vars['国库'].value : '未知') + '\n' +
-      '【民心】' + (GM.vars['民心'] ? GM.vars['民心'].value : '未知') + '\n' +
+      '【国库】' + (vars['国库'] ? vars['国库'].value : '未知') + '\n' +
+      '【民心】' + (vars['民心'] ? vars['民心'].value : '未知') + '\n' +
       '【当前局势】' + (GM.situation || '正常') + '\n\n' +
       '【判断要求】\n' +
       '1. 根据科举间隔判断是否到期\n' +
@@ -302,7 +523,18 @@ async function checkKejuTrigger() {
       timeoutMs: 30000,
       fetchMaxRetries: 1
     });
-    var data = JSON.parse(result.replace(/```json|```/g, '').trim());
+    if (!P || P.keju !== examState || !examState.enabled || examState.currentExam || GM !== world || GM.turn !== requestedTurn) return;
+    // 这是非阻塞开科建议，不从截断、数组或多个相互矛盾的回答中猜一个结论。
+    if (typeof result !== 'string' || !result.trim()) return;
+    var raw = result.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+    var block = raw.match(/^[^{}\[\]]*(\{[\s\S]*\})[^{}\[\]]*$/);
+    var data = null;
+    try { if (block) data = JSON.parse(block[1]); }
+    catch (_) { /* 仅略过这次判定，下一回合仍可重试 */ }
+    if (!data || typeof data.shouldTrigger !== 'boolean') {
+      if (typeof _dbg === 'function') _dbg('[科举制度] 开科判定格式无效，本次略过');
+      return;
+    }
 
     if (data.shouldTrigger) {
       // v7.1·B3·改路径·不再直接 startKejuExam·改 spawn 邸报头条·让议政走 keyi
@@ -350,7 +582,7 @@ function startKejuExam(opts) {
     startTurn: GM.turn,
     startDate: { year: GM.year || P.time.year, month: GM.month || 1, day: GM.day || 1 },
     tiers: tiers,
-    stage: 'preliminary_local',     // v5 改为按天推进·从童试起
+    stage: _kejuStagePlan({tiers: tiers})[0],
     stageStartTurn: GM.turn,
     stageElapsedDays: 0,
     launchMethod: opts.launchMethod || 'council',    // council | edict | defy
@@ -360,6 +592,7 @@ function startKejuExam(opts) {
     preliminaryStats: null,
     preliminaryProvincialStats: null,
     // 考官
+    chiefExaminerId: '',
     chiefExaminer: '',
     examinerParty: '',
     examinerStance: '',
@@ -405,13 +638,13 @@ function startKejuExam(opts) {
   // （会试拟题/殿试代主/殿试钦定）会在 _finalizeStageAndAdvance 里各自弹窗
   var totalDays = 0;
   if (P.keju.stageDurationDays) {
-    ['preliminary_local','preliminary_provincial','examiner_select','huishi_draft','huishi','dianshi_draft','dianshi'].forEach(function(s){
-      totalDays += (P.keju.stageDurationDays[s]||0);
+    _kejuStagePlan(examObj).filter(function(s) { return s !== 'finished'; }).forEach(function(s){
+      totalDays += _kejuStageDays(examObj, s);
     });
   }
   var _dpt2 = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : ((P.time && P.time.daysPerTurn) || 30);
   var _turns = Math.ceil(totalDays / Math.max(1, _dpt2));
-  toast((isEnke ? '\uD83C\uDF89 \u6069\u79D1' : '\uD83D\uDCDC \u79D1\u4E3E') + '\u5F00\u59CB\u00B7\u9884\u8BA1 ' + totalDays + ' \u65E5 (\u7EA6 ' + _turns + ' \u56DE\u5408)\u00B7\u9700\u4E32\u4E8B\u7684\u6AAF\u6BB5\u4F1A\u9010\u6B21\u63D0\u8BF7\u9661\u4E0B\u5B9A\u593A');
+  toast((isEnke ? '\uD83C\uDF89 恩科' : '\uD83D\uDCDC 科举') + '开始·预计 ' + totalDays + ' 日 (约 ' + _turns + ' 回合)·需互动的阶段会逐次提请陛下定夺');
 }
 
 /**
@@ -449,6 +682,7 @@ function renderKejuStage() {
   if (!body || !exam) return;
 
   // v5 新阶段名→复用老 render 分支；无独立 render 的阶段走通用进度页
+  _kejuUpgradeExamSchema(exam);
   var stage = exam.stage;
   if (stage === 'preliminary' || stage === 'preliminary_local' || stage === 'preliminary_provincial') {
     renderPreliminaryStage(body);
@@ -486,8 +720,12 @@ function advanceKejuByDays(daysPassed) {
     // 老存档补全字段
     _kejuUpgradeExamSchema(exam);
     exam.stageElapsedDays = (exam.stageElapsedDays || 0) + (daysPassed || 0);
-    var need = (P.keju.stageDurationDays && P.keju.stageDurationDays[exam.stage]) || 30;
+    var need = _kejuStageDays(exam, exam.stage);
     if (exam.stageElapsedDays >= need) {
+      if (exam._centralRetryStage === exam.stage) {
+        var canRetryAfterOffline = exam._centralRetryReason === 'offline' && !!(P.ai && P.ai.key);
+        if (!canRetryAfterOffline) return;
+      }
       _finalizeStageAndAdvance(exam, slot);
     } else {
       // 仍在阶段内·若是需玩家决策阶段且浮条不在·补弹
@@ -515,6 +753,23 @@ function _kejuUpgradeExamSchema(exam) {
   if (exam.stageStartTurn == null) exam.stageStartTurn = exam.startTurn || GM.turn;
   if (!exam.launchMethod) exam.launchMethod = 'council';
   if (exam.libuSupport === undefined) exam.libuSupport = null;
+  if (exam.chiefExaminerId == null) exam.chiefExaminerId = '';
+  if (!exam.chiefExaminerId && exam.chiefExaminer && Array.isArray(GM.chars)) {
+    var legacyExaminerMatches = GM.chars.filter(function(character) {
+      return character && character.name === exam.chiefExaminer;
+    });
+    if (legacyExaminerMatches.length === 1 && legacyExaminerMatches[0].id != null
+        && String(legacyExaminerMatches[0].id).trim()) {
+      exam.chiefExaminerId = String(legacyExaminerMatches[0].id);
+    }
+  }
+  if (exam.chiefExaminerId && !exam.chiefExaminer && Array.isArray(GM.chars)) {
+    var examinerById = GM.chars.find(function(character) {
+      return character && character.id != null
+        && String(character.id) === String(exam.chiefExaminerId);
+    });
+    if (examinerById) exam.chiefExaminer = examinerById.name || '';
+  }
   if (!exam.chiefExaminerMemorial) exam.chiefExaminerMemorial = null;
   if (!Array.isArray(exam.subExaminers)) exam.subExaminers = [];
   if (!Array.isArray(exam.huishiTopicCandidates)) exam.huishiTopicCandidates = [];
@@ -525,13 +780,18 @@ function _kejuUpgradeExamSchema(exam) {
   if (!Array.isArray(exam.historicalHits)) exam.historicalHits = [];
   if (!exam.examinerSuggestions) exam.examinerSuggestions = {};
   if (exam.finalRanking === undefined) exam.finalRanking = null;
+  if (!_kejuHasImperialExam(exam)) {
+    exam.finalRanking = null;
+    if (exam.stage === 'dianshi' || exam.stage === 'dianshi_draft') exam.stage = exam._nationalResultsReady ? 'finished' : 'huishi';
+  }
+  if (/^preliminary_/.test(exam.stage) && _kejuStagePlan(exam).indexOf(exam.stage) < 0) exam.stage = _kejuStagePlan(exam)[0];
 }
 
 /** 通用进度页（用于 huishi_draft 等无独立 UI 的阶段） */
 function renderKejuProgressStage(container, title, subtitle) {
   var exam = P.keju.currentExam;
   if (!exam) return;
-  var need = (P.keju.stageDurationDays && P.keju.stageDurationDays[exam.stage]) || 30;
+  var need = _kejuStageDays(exam, exam.stage);
   var elapsed = exam.stageElapsedDays || 0;
   var pct = Math.min(100, Math.round(elapsed * 100 / need));
   container.innerHTML =
@@ -552,13 +812,15 @@ function renderKejuProgressStage(container, title, subtitle) {
 
 /** 阶段结束·执行终结动作+推进到下一阶段 */
 async function _finalizeStageAndAdvance(exam, slot) {
-  slot = slot || 'currentExam';
-  // 重入锁(2026-07-04 审查定罪)：内部 AI 调用可长于一回合·stageElapsedDays 继续累积曾令同阶段被二次终结(经费/皇威罚/AI 各双份)
-  if (!exam || exam._finalizing) return;
-  exam._finalizing = true;
+  slot = slot || _kejuExamSlot(exam) || 'currentExam';
+  // 重入锁（改用内存 WeakSet，绝不把瞬态锁字段落盘到存档）
+  if (!exam || _kejuHasWork(_kejuFinalizingExams, exam)) return;
+  _kejuMarkWork(_kejuFinalizingExams, exam);
   // 老阶段名兼容：旧存档 stage === 'preliminary' → 视为 'preliminary_local'
   if (exam.stage === 'preliminary') exam.stage = 'preliminary_local';
+  _kejuUpgradeExamSchema(exam);
   var fromStage = exam.stage;
+  var lease = _kejuCentralLease(exam, slot);
   _dbg('[科举·B2] 终结阶段:', fromStage, 'exam.id=', exam.id);
   // 清掉旧阶段的浮条（若新阶段需要·下方各 case 会重新弹出）
   if (typeof _kejuClearUrgentBanner === 'function') _kejuClearUrgentBanner();
@@ -567,18 +829,25 @@ async function _finalizeStageAndAdvance(exam, slot) {
     switch (fromStage) {
       case 'proposal':
         // 朝议筹办期结束·进入童试
-        exam.stage = 'preliminary_local';
+        exam.stage = _kejuStagePlan(exam)[0];
         break;
       case 'preliminary_local':
         // 童/府/院试·扣各县/府/省公库
         if (typeof _kejuSettleLocalCosts === 'function') _kejuSettleLocalCosts(exam);
-        exam.stage = 'preliminary_provincial';
+        var plan = _kejuStagePlan(exam);
+        exam.stage = plan[plan.indexOf('preliminary_local') + 1];
+        if (exam.stage === 'examiner_select') {
+          if (!exam.preliminaryStats) await runPreliminaryExams(exam);
+          if (!_kejuLeaseValid(lease)) return;
+          if (typeof _kejuNotifyUrgentStage === 'function') _kejuNotifyUrgentStage(exam, 'examiner_select');
+        }
         break;
       case 'preliminary_provincial':
         // 乡试·扣省级公库+生成举子数据
         if (typeof _kejuSettleProvincialCosts === 'function') _kejuSettleProvincialCosts(exam);
         if (typeof runPreliminaryExams === 'function' && !exam.preliminaryStats) {
-          try { await runPreliminaryExams(); } catch(_){}
+          try { await runPreliminaryExams(exam); } catch(_){}
+          if (!_kejuLeaseValid(lease)) return;
         }
         exam.stage = 'examiner_select';
         // 切入需玩家决策阶段·显著提醒
@@ -600,6 +869,7 @@ async function _finalizeStageAndAdvance(exam, slot) {
           _adjustHuangwei(-2, '科举·未亲定会试题·采主考首选');
         } else if (!exam.chiefExaminerMemorial && typeof _kejuGenChiefExaminerMemorial === 'function') {
           try { await _kejuGenChiefExaminerMemorial(exam); } catch(_){}
+          if (!_kejuLeaseValid(lease)) return;
           if (exam.huishiTopicCandidates && exam.huishiTopicCandidates.length) {
             exam.huishiTopic = exam.huishiTopicCandidates[0].topic || exam.huishiTopicCandidates[0];
           }
@@ -607,29 +877,67 @@ async function _finalizeStageAndAdvance(exam, slot) {
         exam.stage = 'huishi';
         break;
       case 'huishi':
-        // 会试·扣中央·AI 生成结果
-        if (typeof _kejuSettleCentralCost === 'function') _kejuSettleCentralCost(exam, 'huishi');
-        if (typeof generateHuishiResults === 'function' && !exam.huishiPassed.length) {
-          try { await generateHuishiResults(); } catch(_){}
+        if (!_kejuHasImperialExam(exam)) {
+          var natOk = await _kejuCompleteNationalExam(exam);
+          if (!_kejuLeaseValid(lease)) return;
+          if (!natOk) {
+            _kejuMarkCentralRetry(exam, 'huishi');
+          } else {
+            _kejuClearCentralRetry(exam);
+          }
+          return;
         }
+        // 会试：先确认有效录取与殿试入围名单，成功后再结中央会试经费并切入殿试拟题
+        if (!_kejuHuishiReady(exam)) {
+          var hsOk = false;
+          if (typeof generateHuishiResults === 'function') {
+            hsOk = await generateHuishiResults(exam, { timed: true, slot: slot });
+          }
+          if (!_kejuLeaseValid(lease)) return;
+          if (!hsOk || !_kejuHuishiReady(exam)) {
+            _kejuMarkCentralRetry(exam, 'huishi');
+            return;
+          }
+        } else if (typeof _kejuSettleCentralCost === 'function') {
+          _kejuSettleCentralCost(exam, 'huishi');
+        }
+        _kejuClearCentralRetry(exam);
         exam.stage = 'dianshi_draft';
         if (typeof _kejuNotifyUrgentStage === 'function') _kejuNotifyUrgentStage(exam, 'dianshi_draft');
         break;
       case 'dianshi_draft':
-        // 殿试拟题·玩家未写则 AI 代拟
-        if (!exam.playerQuestion && typeof generateDianshiQuestion === 'function') {
-          try { await generateDianshiQuestion(); } catch(_){}
+        // 殿试拟题：玩家未写则由 AI 代拟；离线或代拟失败停留在拟题阶段，不空扣皇威
+        if (!String(exam.playerQuestion || '').trim()) {
+          var qOk = false;
+          if (typeof generateDianshiQuestion === 'function') {
+            qOk = await generateDianshiQuestion(exam, { slot: slot });
+          }
+          if (!_kejuLeaseValid(lease)) return;
+          if (!qOk || !String(exam.playerQuestion || '').trim()) {
+            _kejuMarkCentralRetry(exam, 'dianshi_draft');
+            return;
+          }
           _adjustHuangwei(-2, '科举·未亲拟殿试策问·AI 代拟');
         }
+        _kejuClearCentralRetry(exam);
         exam.stage = 'dianshi';
         break;
       case 'dianshi':
-        // 殿试·扣中央+AI 生成前 20 卷答卷+考官建议
-        if (typeof _kejuSettleCentralCost === 'function') _kejuSettleCentralCost(exam, 'dianshi');
-        if (typeof startDianshi === 'function' && !exam.dianshiResults.length) {
-          try { await startDianshi(); } catch(_){}
+        // 殿试：必须全额收到合规答卷后才结中央殿试经费并放榜，绝不空扣费/发残榜
+        if (!_kejuPalacePapersReady(exam)) {
+          var dsOk = false;
+          if (typeof startDianshi === 'function') {
+            dsOk = await startDianshi(exam, { timed: true, slot: slot });
+          }
+          if (!_kejuLeaseValid(lease)) return;
+          if (!dsOk || !_kejuPalacePapersReady(exam)) {
+            _kejuMarkCentralRetry(exam, 'dianshi');
+            return;
+          }
+        } else if (typeof _kejuSettleCentralCost === 'function') {
+          _kejuSettleCentralCost(exam, 'dianshi');
         }
-        // 进入 finished 前若玩家没钦定·按综合分自动排
+        // 进入 finished 前若玩家没钦定且满三卷·按名次自动定三甲
         if (!exam.finalRanking && exam.dianshiResults && exam.dianshiResults.length >= 3) {
           exam.finalRanking = {
             zhuangyuan: exam.dianshiResults[0] && exam.dianshiResults[0].name,
@@ -639,6 +947,7 @@ async function _finalizeStageAndAdvance(exam, slot) {
           };
           _adjustHuangwei(-5, '科举·未亲钦三甲·按综合分默认');
         }
+        _kejuClearCentralRetry(exam);
         exam.stage = 'finished';
         break;
       case 'finished':
@@ -651,20 +960,12 @@ async function _finalizeStageAndAdvance(exam, slot) {
     exam.stageElapsedDays = 0;
 
     // 阶段切换 toast
-    var stageNames = {
-      preliminary_local: '童试·府试·院试',
-      preliminary_provincial: '乡试',
-      examiner_select: '选任考官',
-      huishi_draft: '会试拟题',
-      huishi: '会试',
-      dianshi_draft: '殿试拟题',
-      dianshi: '殿试阅卷',
-      finished: '金榜题名'
-    };
+    var stageNames = {};
+    stageNames[exam.stage] = _kejuStageName(exam, exam.stage);
     toast('\uD83D\uDCDC \u79D1\u4E3E\u8FDB\u5165\u300C' + (stageNames[exam.stage] || exam.stage) + '\u300D\u9636\u6BB5');
   } catch(e) {
     console.error('[科举·B2] 阶段切换异常', fromStage, '→', exam.stage, e);
-  } finally { exam._finalizing = false; }
+  } finally { _kejuUnmarkWork(_kejuFinalizingExams, exam); }
 }
 
 /** 辅助·调整皇威（注释一直说「若引擎可用」·2026-07-04 收口才真接上写口：按源封顶+台账+phase 迁移） */
@@ -686,6 +987,11 @@ function _adjustHuangwei(delta, reason) {
 
 /** 归档本场科举到 history */
 function _kejuArchiveExam(exam, slot) {
+  if (!exam || exam._archived) return;
+  if (!_kejuHasImperialExam(exam)) {
+    if (!exam._nationalResultsReady) return;
+    _kejuFinalizeNational(exam);
+  }
   if (!P.keju.history) P.keju.history = [];
   P.keju.history.push({
     id: exam.id,
@@ -693,6 +999,11 @@ function _kejuArchiveExam(exam, slot) {
     turn: exam.startTurn,
     date: exam.startDate,
     results: exam.dianshiResults,
+    passedCount: (exam.dianshiResults || []).length,
+    terminalLevel: _kejuHasImperialExam(exam) ? 'imperial' : 'national',
+    question: _kejuExamQuestion(exam),
+    gradPool: exam.gradPool,
+    chiefExaminer: exam.chiefExaminer || '',
     finalRanking: exam.finalRanking,
     launchMethod: exam.launchMethod,
     costsPaid: exam.costsPaid
@@ -700,6 +1011,7 @@ function _kejuArchiveExam(exam, slot) {
   P.keju.lastExamDate = { year: GM.year || P.time.year, month: GM.month || 1 };
   P.keju[slot] = null;
   if (typeof toast === 'function') toast('\uD83C\uDF8C \u672C\u79D1' + (exam.type === 'enke' ? '\u6069\u79D1' : '\u79D1\u4E3E') + '\u5DF2\u5B8C\u7ED3');
+  exam._archived = true;
 }
 
 // ── 新阶段：下层选拔模拟 ──
@@ -707,16 +1019,14 @@ function renderPreliminaryStage(container) {
   // v5·时间化改造后·此阶段纯只读进度（由 advanceKejuByDays 按天推进·无需玩家按键）
   var exam = P.keju.currentExam;
   if (!exam) return;
-  var isProv = exam.stage === 'preliminary_provincial';
-  var title = isProv ? '\u4E61\u8BD5' : '\u7AE5\u8BD5\u00B7\u5E9C\u8BD5\u00B7\u9662\u8BD5';
-  var subtitle = isProv
-    ? '\u5404\u7701\u8D21\u9662\u4E61\u8BD5\u5F00\u5F04\u00B7\u4E3E\u4EBA\u540D\u5355\u9010\u7701\u62A5\u9001\u793C\u90E8\uFF0C\u7B49\u5F85\u793C\u90E8\u6C47\u603B\u540E\u8FDB\u4F1A\u8BD5'
-    : '\u5404\u53BF\u5E9C\u9662\u5F00\u8003\u00B7\u751F\u5458\u9010\u5C42\u9009\u62D4\uFF0C\u8FDB\u8005\u53EF\u5165\u4E61\u8BD5';
+  var title = _kejuStageName(exam, exam.stage);
+  var subtitle = _kejuStageTiers(exam, exam.stage).map(function(t) { return t.desc || ''; }).filter(Boolean).join(' ');
   renderKejuProgressStage(container, title, subtitle);
 }
 
-async function runPreliminaryExams() {
-  var exam = P.keju.currentExam;
+async function runPreliminaryExams(examOverride) {
+  var exam = examOverride || P.keju.currentExam;
+  if (!exam) return;
   if (!exam || !P.ai.key) { exam.stage = 'examiner_select'; renderKejuStage(); return; }
 
   showLoading('\u5730\u65B9\u9009\u62D4\u4E2D...', 30);
@@ -826,8 +1136,13 @@ function selectExaminer(name) {
     toast('\u4e3b\u8003\u5b98\u5fc5\u987b\u4e3a\u73a9\u5bb6\u540c\u52bf\u529b\u7684\u5728\u4efb\u5b98\u5458');
     return;
   }
+  if (ch.id == null || !String(ch.id).trim()) {
+    toast('\u4E3B\u8003\u5B98\u7F3A\u5C11\u7A33\u5B9A\u4EBA\u7269 ID\uFF0C\u65E0\u6CD5\u4EFB\u547D');
+    return;
+  }
   if (typeof _kejuClearUrgentBanner === 'function') _kejuClearUrgentBanner();
-  exam.chiefExaminer = name;
+  exam.chiefExaminerId = String(ch.id);
+  exam.chiefExaminer = ch.name || name;
   exam.examinerParty = ch.party || '';
   exam.examinerStance = ch.stance || ch.personality || '';
   exam.examinerIntelligence = ch.intelligence || 50;
@@ -850,10 +1165,10 @@ function selectExaminer(name) {
   // v5·纪事 + NPC 记忆：主考官任命是重大荣誉
   if (typeof _kejuWriteJishi === 'function') _kejuWriteJishi('\u4EFB\u547D\u4E3B\u8003', name + '\u00B7' + (ch.officialTitle||ch.title||''), '\u515A:' + (ch.party||'\u65E0\u515A') + '\u00B7\u667A' + (ch.intelligence||0));
   if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.remember) {
-    NpcMemorySystem.remember(name, '\u8499\u7687\u5E1D\u4EFB\u547D\u4E3A\u79D1\u4E3E\u4F1A\u8BD5\u4E3B\u8003\u5B98\u00B7\u6B64\u4E3A\u6587\u81E3\u8363\u5BA0', '\u559C', 8, (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B');
+    NpcMemorySystem.remember(name, '蒙皇帝任命为科举会试主考官·此为文臣荣宠', '喜', 8, (P.playerInfo && P.playerInfo.characterName) || '陛下');
   }
   if (typeof AffinityMap !== 'undefined' && AffinityMap.add) {
-    AffinityMap.add(name, (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B', 5, '\u7687\u5E1D\u6388\u4E3B\u8003\u4E4B\u8363');
+    AffinityMap.add(name, (P.playerInfo && P.playerInfo.characterName) || '陛下', 5, '皇帝授主考之荣');
   }
 }
 
@@ -891,7 +1206,7 @@ function renderHuishiStage(container) {
   // 考官出题
   html += '<div style="background:linear-gradient(135deg,var(--bg-2),rgba(138,109,27,0.04));padding:1rem;border-radius:8px;border:1px solid var(--gold-d);margin-bottom:1rem;">';
   html += '<h4 style="color:var(--gold);margin-bottom:0.5rem;">\uD83D\uDCDC ' + escHtml(tierName) + '\u8BD5\u9898</h4>';
-  html += '<p style="color:var(--txt-d);font-size:0.82rem;margin-bottom:0.5rem;">\u4E3B\u8003\u5B98\u62DF\u9898\u5448\u62A5\u5FA1\u89C8\u3002\u966D\u4E0B\u53EF\u4FEE\u6539\u6216\u53E6\u62DF\uFF0C\u4EA6\u53EF\u51C6\u5949\u3002</p>';
+  html += '<p style="color:var(--txt-d);font-size:0.82rem;margin-bottom:0.5rem;">主考官拟题呈报御览。陛下可修改或另拟，亦可准奏。</p>';
   html += '<textarea id="huishi-topic" rows="4" oninput="if(typeof _kjUpdateAlignmentUI===\'function\')_kjUpdateAlignmentUI();" style="width:100%;padding:0.6rem;background:var(--bg-1);border:1px solid var(--bdr);border-radius:4px;color:var(--txt);font-family:inherit;line-height:1.7;font-size:0.92rem;" placeholder="\u8BF7\u7B49\u5F85\u8003\u5B98\u62DF\u9898\uFF0C\u6216\u76F4\u63A5\u8F93\u5165...">' + escHtml(exam && exam.huishiTopic ? exam.huishiTopic : '') + '</textarea>';
   // v7.1\u00B7C3\u00B7alignment warning div (oninput \u66F4\u65B0)
   html += '<div id="kj-alignment-warn"></div>';
@@ -947,10 +1262,19 @@ async function examinerProposeTopic() {
 /**
  * 生成会试结果（AI）
  */
-async function generateHuishiResults() {
-  var exam = P.keju.currentExam;
-  if (!exam || !P.ai.key) return;
+async function generateHuishiResults(examOverride, opts) {
+  var exam = examOverride || P.keju.currentExam;
+  if (exam && !_kejuHasImperialExam(exam)) return _kejuCompleteNationalExam(exam);
+  if (!exam) return false;
+  if (_kejuHasWork(_kejuCentralWork, exam)) return false;
+  if (!P.ai || !P.ai.key) {
+    if (!(opts && opts.timed)) toast('\u672A\u914D\u7F6E AI \u5BC6\u94A5\uFF0C\u65E0\u6CD5\u6279\u5377\u5F00\u699C');
+    return false;
+  }
 
+  var lease = _kejuCentralLease(exam, opts && opts.slot);
+  _kejuMarkWork(_kejuCentralWork, exam);
+  _kejuClearCentralRetry(exam);
   showLoading('\u4F1A\u8BD5\u6279\u5377\u4E2D...', 30);
 
   try {
@@ -976,7 +1300,7 @@ async function generateHuishiResults() {
 
     // 读取会试题目（玩家可能已修改）
     var _huishiTopic = '';
-    var _topicEl = document.getElementById('huishi-topic');
+    var _topicEl = exam === P.keju.currentExam ? document.getElementById('huishi-topic') : null;
     if (_topicEl && _topicEl.value.trim()) { _huishiTopic = _topicEl.value.trim(); exam.huishiTopic = _huishiTopic; }
     else if (exam.huishiTopic) _huishiTopic = exam.huishiTopic;
 
@@ -1006,20 +1330,36 @@ async function generateHuishiResults() {
       '\n\u3010\u751F\u6210\u8981\u6C42\u3011\n' +
       '1. passedCount: \u4F1A\u8BD5\u5F55\u53D6\u603B\u4EBA\u6570\uFF08\u6CBB\u7406\u597D\u2192200-300\uFF0C\u6CBB\u7406\u5DEE\u219280-150\uFF09\n' +
       '2. quality: \u8003\u751F\u6574\u4F53\u8D28\u91CF\uFF08\u4F18\u79C0/\u826F\u597D/\u4E00\u822C/\u8F83\u5DEE\uFF09\n' +
-      '3. dianshiCount: \u53D6\u591A\u5C11\u540D\u8FDB\u5165\u6BBE\u8BD5\uFF0815-40\u4EBA\uFF09\n' +
+      '3. dianshiCount: 取多少名进入殿试（15-40人）\n' +
       '4. ethnicRatio: \u6C11\u65CF\u5360\u6BD4\n5. classRatio: \u9636\u5C42\u5360\u6BD4\uFF08\u58EB\u65CF/\u5BD2\u95E8/\u5546\u8D3E\u7B49\uFF09\n' +
       '6. partyRatio: \u515A\u6D3E\u5360\u6BD4\uFF08\u8003\u5B98\u515A\u6D3E\u7684\u8003\u751F\u4F1A\u504F\u591A\uFF09\n' +
-      '7. localEffect: \u5F55\u53D6\u8005\u5206\u914D\u5730\u65B9\u5BF9\u5409\u6CBB\u7684\u5F71\u54CD\uFF0830\u5B57\uFF09\n' +
+      '7. localEffect: 录取者分配地方对吏治的影响（30字）\n' +
       '8. note: \u8003\u5B98\u8BC4\u8BED\uFF0840\u5B57\uFF09\n\n' +
       '\u8FD4\u56DEJSON\u3002\u53EA\u8F93\u51FAJSON\u3002';
 
     // 时空约束·扫描会试题面涉议人物·批卷统计(JSON·clauseOnly)（typeof守卫·防加载序）
     if (typeof _buildTemporalConstraint === 'function') { try { var _tcMHuishi = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames((_huishiTopic || ''), (exam && exam.chiefExaminer ? [exam.chiefExaminer] : []), 10) : (exam && exam.chiefExaminer ? [exam.chiefExaminer] : []); prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMHuishi }); } catch (_tcE) {} }
+    var topicAtRequest = exam.huishiTopic;
     var result = await callAISmart(prompt, 800, {maxRetries: 2});
-    var data = JSON.parse(result.replace(/```json|```/g, '').trim());
+    if (!_kejuLeaseValid(lease, { sameStage: true }) || exam.huishiTopic !== topicAtRequest) return false;
+    var cleaned = String(result || '').replace(/```json|```/g, '').trim();
+    var data = (typeof extractJSON === 'function') ? extractJSON(cleaned) : JSON.parse(cleaned);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('\u4F1A\u8BD5\u8FD4\u56DE\u6570\u636E\u65E0\u6548');
+    }
 
-    var passedCount = data.passedCount || 150;
-    var dianshiCount = data.dianshiCount || 20;
+    var passedCount = Math.floor(Number(data.passedCount));
+    var dianshiCount = Math.floor(Number(data.dianshiCount));
+    if (!Number.isFinite(passedCount) || passedCount < 1) {
+      throw new Error('\u4F1A\u8BD5\u5F55\u53D6\u4EBA\u6570\u65E0\u6548');
+    }
+    if (!Number.isFinite(dianshiCount) || dianshiCount < 1) {
+      throw new Error('\u6BBF\u8BD5\u5165\u56F4\u4EBA\u6570\u65E0\u6548');
+    }
+    dianshiCount = Math.min(dianshiCount, passedCount);
+
+    // 异步返回后核验租约，防止读档/切科串写
+    if (!_kejuLeaseValid(lease, { sameStage: true })) return false;
 
     exam.huishiPassed = [];
     for (var i = 0; i < passedCount; i++) {
@@ -1038,10 +1378,9 @@ async function generateHuishiResults() {
     };
 
     exam.dianshiCandidates = exam.huishiPassed.slice(0, dianshiCount);
-    // 手动开榜与 timed finalize 同责(2026-07-04 审查定罪)：结中央会试经费(settle 已按阶段幂等·不会与 finalize 双扣)
-    // +重置阶段计时(旧手动路径继承上一阶段天数·新阶段曾被提前终结)
-    if (typeof _kejuSettleCentralCost === 'function') { try { _kejuSettleCentralCost(exam, 'huishi'); } catch(_kc1){} }
-    exam.stage = 'dianshi';
+    // 结果生效后才结中央会试经费（settle 按阶段幂等），并重置阶段计时
+    if (typeof _kejuSettleCentralCost === 'function') { try { _kejuSettleCentralCost(exam, 'huishi'); } catch(_kc1){ console.warn('[科举] 结会试经费失败', _kc1); } }
+    exam.stage = (opts && opts.timed) ? 'dianshi_draft' : 'dianshi';
     exam.stageStartTurn = GM.turn; exam.stageElapsedDays = 0;
 
     // v7.1·C3·alignment event·开榜后若题目错配主考偏好·spawn warning + tension/affinity
@@ -1058,21 +1397,24 @@ async function generateHuishiResults() {
       var _qualBonus = data.quality === '\u4F18\u79C0' ? 0.03 : data.quality === '\u826F\u597D' ? 0.02 : data.quality === '\u4E00\u822C' ? 0.01 : 0;
       GM.eraState.bureaucracyStrength = Math.min(1, (GM.eraState.bureaucracyStrength || 0.5) + _qualBonus);
       if (_qualBonus > 0) {
-        addEB('\u79D1\u4E3E', '\u4F1A\u8BD5\u5F55\u53D6' + passedCount + '\u4EBA\u5206\u914D\u5730\u65B9\uFF0C\u5409\u6CBB\u6539\u5584(+' + Math.round(_qualBonus*100) + '%)');
+        addEB('科举', '会试录取' + passedCount + '人分配地方，吏治改善(+' + Math.round(_qualBonus*100) + '%)');
       }
     }
 
-    hideLoading();
-    toast('\u2705 \u4F1A\u8BD5\u7ED3\u675F\uFF0C\u5F55\u53D6' + passedCount + '\u4EBA\uFF0C\u524D' + dianshiCount + '\u540D\u8FDB\u5165\u6BBE\u8BD5');
+    toast('\u2705 会试结束，录取' + passedCount + '人，前' + dianshiCount + '名进入殿试');
     // v5·纪事
     if (typeof _kejuWriteJishi === 'function') {
-      _kejuWriteJishi('\u4F1A\u8BD5\u5F00\u699C', '\u5F55\u53D6' + passedCount + '\u4EBA\u00B7\u524D' + dianshiCount + '\u8FDB\u5165\u6BBE\u8BD5\u00B7\u8D28\u91CF\u300C' + (data.quality||'') + '\u300D', data.note || '');
+      _kejuWriteJishi('会试开榜', '录取' + passedCount + '人·前' + dianshiCount + '进入殿试·质量「' + (data.quality||'') + '」', data.note || '');
     }
-    renderKejuStage();
+    if (exam === P.keju.currentExam) renderKejuStage();
+    return true;
   } catch(e) {
     console.error('[\u79D1\u4E3E] \u751F\u6210\u4F1A\u8BD5\u7ED3\u679C\u5931\u8D25:', e);
-    hideLoading();
     toast('\u274C \u751F\u6210\u5931\u8D25');
+    return false;
+  } finally {
+    _kejuUnmarkWork(_kejuCentralWork, exam);
+    hideLoading();
   }
 }
 
@@ -1129,6 +1471,7 @@ function _fmtRatio(raw) {
 
 function renderDianshiStage(container) {
   var exam = P.keju.currentExam;
+  if (exam && !_kejuHasImperialExam(exam)) return exam.stage === 'finished' ? renderFinishedStage(container) : renderHuishiStage(container);
   var stats = exam.statistics || {};  // 防御：殿试阶段若 statistics 未填(codex 改动遗留)·下方 stats.passedCount 直读会崩"科举面板打不开"
   var dianshiCount = exam.dianshiCandidates ? exam.dianshiCandidates.length : 0;
 
@@ -1137,7 +1480,7 @@ function renderDianshiStage(container) {
     // 场景描写
     '<div style="text-align:center;margin-bottom:1rem;">' +
     '<div style="font-size:2rem;margin-bottom:0.3rem;">\uD83D\uDC51</div>' +
-    '<h3 style="color:var(--gold);margin-bottom:0.5rem;">\u6BBE\u8BD5</h3>' +
+    '<h3 style="color:var(--gold);margin-bottom:0.5rem;">殿试</h3>' +
     '<p style="color:var(--txt-d);font-size:0.85rem;line-height:1.7;max-width:500px;margin:0 auto;">' +
     '\u4F1A\u8BD5\u5DF2\u6BD5\uFF0C\u5F55\u53D6' + (stats.passedCount||0) + '\u4EBA\u3002' +
     '\u5176\u4E2D' + dianshiCount + '\u540D\u4F73\u58EB\u5C06\u5165\u5927\u6BBF\uFF0C\u5F85\u5929\u5B50\u4EB2\u81EA\u7B56\u95EE\uFF0C\u8BD5\u5176\u6CBB\u56FD\u7ECF\u4E16\u4E4B\u624D\u3002' +
@@ -1147,7 +1490,7 @@ function renderDianshiStage(container) {
     '<summary style="color:var(--gold);font-size:0.9rem;cursor:pointer;font-weight:700;">\u4F1A\u8BD5\u7EDF\u8BA1 \u00B7 \u5F55\u53D6' + (stats.passedCount||0) + '\u4EBA \u00B7 \u8D28\u91CF\u201C' + (stats.quality||'') + '\u201D</summary>' +
     '<div style="margin-top:0.5rem;font-size:0.85rem;">' +
     '<p>\u8003\u5B98\u8BC4\u8BED\uFF1A' + (stats.note||'') + '</p>' +
-    (stats.localEffect ? '<p style="color:var(--green);">\u5730\u65B9\u5409\u6CBB\u5F71\u54CD\uFF1A' + stats.localEffect + '</p>' : '') +
+    (stats.localEffect ? '<p style="color:var(--green);">地方吏治影响：' + stats.localEffect + '</p>' : '') +
     '<div style="display:flex;gap:2rem;margin-top:0.5rem;flex-wrap:wrap;">' +
     '<div><span style="font-weight:700;">\u6C11\u65CF</span>: ' + _fmtRatio(stats.ethnicRatio) + '</div>' +
     '<div><span style="font-weight:700;">\u9636\u5C42</span>: ' + _fmtRatio(stats.classRatio) + '</div>' +
@@ -1156,13 +1499,13 @@ function renderDianshiStage(container) {
     // 殿试出题
     '<div style="background:linear-gradient(135deg,var(--bg-2),rgba(138,109,27,0.06));padding:1.2rem;border-radius:8px;border:1px solid var(--gold-d);">' +
     '<h4 style="color:var(--gold);font-size:1rem;margin-bottom:0.8rem;">\uD83D\uDCDC \u5929\u5B50\u7B56\u95EE</h4>' +
-    '<p style="color:var(--txt-d);font-size:0.85rem;margin-bottom:0.6rem;">\u8BF7\u62DF\u5B9A\u6BBE\u8BD5\u7B56\u95EE\u9898\u76EE\u2014\u2014\u8003\u5BDF\u8003\u751F\u5BF9\u65F6\u5C40\u7684\u89C1\u89E3\u3001\u6CBB\u56FD\u7684\u65B9\u7565</p>' +
-    '<textarea id="dianshi-question" rows="6" oninput="if(typeof _kjUpdateAlignmentUI===\'function\')_kjUpdateAlignmentUI();" style="width:100%;padding:0.8rem;background:var(--bg-1);border:1px solid var(--bdr);border-radius:4px;color:var(--txt);font-family:inherit;resize:vertical;line-height:1.8;font-size:0.95rem;" placeholder="\u4F8B\uFF1A\u671D\u5EF7\u79EF\u5F0A\u65E5\u6DF1\uFF0C\u5916\u60A3\u672A\u5DF2\u3002\u6614\u7BA1\u4EF2\u76F8\u9F50\uFF0C\u5C0A\u738B\u653D\u5937\uFF0C\u4E5D\u5408\u8BF8\u4FAF...\u4F55\u4EE5\u6559\u8054\uFF1F">' + escHtml(exam.playerQuestion || '') + '</textarea>' +
+    '<p style="color:var(--txt-d);font-size:0.85rem;margin-bottom:0.6rem;">请拟定殿试策问题目——考察考生对时局的见解、治国的方略</p>' +
+    '<textarea id="dianshi-question" rows="6" oninput="if(typeof _kjUpdateAlignmentUI===\'function\')_kjUpdateAlignmentUI();" style="width:100%;padding:0.8rem;background:var(--bg-1);border:1px solid var(--bdr);border-radius:4px;color:var(--txt);font-family:inherit;resize:vertical;line-height:1.8;font-size:0.95rem;" placeholder="例：朝廷积弊日深，外患未已。昔管仲相齐，尊王攘夷，九合诸侯...何以教朕？">' + escHtml(exam.playerQuestion || '') + '</textarea>' +
     '<div id="kj-alignment-warn"></div>' +
     '<div style="display:flex;gap:0.5rem;margin-top:0.6rem;">' +
     '<button class="bt bp" onclick="generateDianshiQuestion()" style="flex:1;">\uD83E\uDD16 AI\u4EE3\u62DF\u7B56\u95EE</button>' +
     '<button class="bt" onclick="if(typeof _kjOpenLibuKeyi===\'function\')_kjOpenLibuKeyi();" style="flex:0.8;color:var(--gold);">\uD83D\uDCDC \u53EC\u793C\u90E8\u5546\u8BAE</button>' +
-    '<button class="bt bp" onclick="startDianshi()" style="flex:1;background:var(--gold-d);font-weight:700;">\uD83D\uDCDC \u5F00\u59CB\u6BBE\u8BD5</button>' +
+    '<button class="bt bp" onclick="startDianshi()" style="flex:1;background:var(--gold-d);font-weight:700;">\uD83D\uDCDC 开始殿试</button>' +
     '</div>' +
     '</div>' +
     '</div>';
@@ -1178,9 +1521,16 @@ function renderDianshiStage(container) {
 /**
  * AI生成殿试题目
  */
-async function generateDianshiQuestion() {
-  if (!P.ai.key) return;
+async function generateDianshiQuestion(examOverride, opts) {
+  var exam = examOverride || P.keju.currentExam;
+  if (!exam) return false;
+  if (!_kejuHasImperialExam(exam)) { toast('本场由主考取士，无御前亲试。'); return false; }
+  if (_kejuHasWork(_kejuCentralWork, exam)) return false;
+  if (!P.ai || !P.ai.key) return false;
 
+  var lease = _kejuCentralLease(exam, opts && opts.slot);
+  _kejuMarkWork(_kejuCentralWork, exam);
+  _kejuClearCentralRetry(exam);
   showLoading('生成殿试题目...', 50);
 
   try {
@@ -1204,37 +1554,41 @@ async function generateDianshiQuestion() {
       '2. \u8003\u5BDF\u8003\u751F\u7684\u6CBB\u56FD\u7406\u653F\u80FD\u529B\u548C\u5386\u53F2\u89C1\u89E3\n' +
       '3. \u9898\u76EE\u957F\u5EA6100-250\u5B57\uFF0C\u4EFF\u53E4\u6587\u7B56\u95EE\u4F53\n' +
       '4. \u7B56\u95EE\u5E94\u5F15\u7528\u5386\u53F2\u5148\u4F8B\uFF0C\u5982\u201C\u6614\u7BA1\u4EF2\u76F8\u9F50...\u201D\n' +
-      '5. \u7ED3\u5C3E\u4EE5\u201C\u5B50\u5176\u8BD5\u4E3A\u8054\u5BF9\u4E4B\u201D\u6216\u201C\u4F55\u4EE5\u6559\u8054\u201D\u53E5\u5F0F\u53D1\u95EE\n\n' +
+      '5. 结尾以“子其试为朕对之”或“何以教朕”句式发问\n\n' +
       '\u76F4\u63A5\u8F93\u51FA\u9898\u76EE\uFF0C\u4E0D\u8981JSON\u683C\u5F0F\u3002';
 
     // 时空约束·扫描近期事件涉议人物·殿试策问(JSON外自由文但改clauseOnly·天子亲策·防塞全朝无关活人名成正向姓名诱导)（typeof守卫·防加载序）
     if (typeof _buildTemporalConstraint === 'function') { try { var _tcMDianQ = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames((_recentEvents || ''), [], 10) : []; prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMDianQ }); } catch (_tcE) {} }
-    var question = await callAISmart(prompt, 500, {minLength: 80, maxRetries: 2});
-    var _dqEl = document.getElementById('dianshi-question');
-    if (_dqEl) _dqEl.value = question; // 弹窗未开时无此元素·裸赋值曾抛错被吞→playerQuestion 永不落→整场殿试空产(2026-07-04 审查定罪)
-    // v7.1·D2·AI 代拟后·写 playerQuestion + 算 alignment·错配 toast warning
-    var exam = P.keju.currentExam;
-    if (exam) {
-      exam.playerQuestion = question;
-      if (exam.chiefExaminer && typeof _kjCalcTopicAlignment === 'function' && typeof _kejuExaminerView === 'function') {
-        var ch = (typeof findCharByName === 'function') ? findCharByName(exam.chiefExaminer) : null;
-        if (ch) {
-          var view = _kejuExaminerView(ch);
-          var alignment = _kjCalcTopicAlignment(question, view);
-          exam._topicAlignment = alignment;
-          if (alignment < 40 && typeof toast === 'function') {
-            toast('⚠ AI 代拟与主考偏好略错配·可亲笔修改');
-          }
+    var beforeQuestion = exam.playerQuestion;
+    var rawQuestion = await callAISmart(prompt, 500, {minLength: 80, maxRetries: 2});
+    if (!_kejuLeaseValid(lease, { sameStage: true }) || exam.playerQuestion !== beforeQuestion) return false;
+    var question = String(rawQuestion || '').replace(/```[\s\S]*?```/g, '').trim();
+    if (!question) throw new Error('\u672A\u8FD4\u56DE\u6709\u6548\u7B56\u95EE\u9898\u76EE');
+
+    var _dqEl = exam === P.keju.currentExam ? document.getElementById('dianshi-question') : null;
+    if (_dqEl) _dqEl.value = question;
+    exam.playerQuestion = question;
+    if (exam.chiefExaminer && typeof _kjCalcTopicAlignment === 'function' && typeof _kejuExaminerView === 'function') {
+      var ch = (typeof findCharByName === 'function') ? findCharByName(exam.chiefExaminer) : null;
+      if (ch) {
+        var view = _kejuExaminerView(ch);
+        var alignment = _kjCalcTopicAlignment(question, view);
+        exam._topicAlignment = alignment;
+        if (alignment < 40 && typeof toast === 'function') {
+          toast('⚠ AI 代拟与主考偏好略错配·可亲笔修改');
         }
       }
-      if (typeof _kjUpdateAlignmentUI === 'function') _kjUpdateAlignmentUI();
     }
-    hideLoading();
+    if (exam === P.keju.currentExam && typeof _kjUpdateAlignmentUI === 'function') _kjUpdateAlignmentUI();
     toast('✅ 题目已生成');
+    return true;
   } catch(e) {
     console.error('[科举] 生成题目失败:', e);
-    hideLoading();
     toast('❌ 生成失败');
+    return false;
+  } finally {
+    _kejuUnmarkWork(_kejuCentralWork, exam);
+    hideLoading();
   }
 }
 
@@ -1243,6 +1597,7 @@ async function generateDianshiQuestion() {
  */
 /** 殿试进度弹窗·三次重试·实时刷新状态 */
 function _kejuOpenDianshiProgress() {
+  if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') return;
   var existing = document.getElementById('dianshi-progress-modal');
   if (existing) existing.remove();
   var m = document.createElement('div');
@@ -1252,7 +1607,7 @@ function _kejuOpenDianshiProgress() {
     '<div style="background:var(--bg-1);border:1px solid var(--gold-d);border-radius:12px;width:90%;max-width:560px;padding:1.5rem 1.8rem;">'
     + '<div style="text-align:center;margin-bottom:1rem;">'
     +   '<div style="font-size:2.2rem;margin-bottom:0.3rem;">\uD83D\uDCDC</div>'
-    +   '<div style="font-size:1.1rem;font-weight:700;color:var(--gold);letter-spacing:0.08em;">\u3014 \u6BBE\u8BD5 \u3015</div>'
+    +   '<div style="font-size:1.1rem;font-weight:700;color:var(--gold);letter-spacing:0.08em;">〔 殿试 〕</div>'
     +   '<div id="dianshi-progress-subtitle" style="font-size:0.82rem;color:var(--txt-d);margin-top:0.3rem;">\u6574\u7406\u8003\u751F\u7B54\u5377\u4E2D\u2026</div>'
     + '</div>'
     + '<div style="background:var(--bg-2);padding:0.9rem 1rem;border-radius:8px;">'
@@ -1266,6 +1621,7 @@ function _kejuOpenDianshiProgress() {
 }
 
 function _kejuUpdateDianshiProgress(status, pct) {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
   var bar = document.getElementById('dianshi-progress-bar');
   var st = document.getElementById('dianshi-progress-status');
   if (bar) bar.style.width = Math.max(0, Math.min(100, pct || 0)) + '%';
@@ -1273,19 +1629,31 @@ function _kejuUpdateDianshiProgress(status, pct) {
 }
 
 function _kejuCloseDianshiProgress() {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
   var m = document.getElementById('dianshi-progress-modal');
   if (m) m.remove();
 }
 
-async function startDianshi() {
-  var exam = P.keju.currentExam;
-  var _dqEl = document.getElementById('dianshi-question');
+async function startDianshi(examOverride, opts) {
+  var exam = examOverride || P.keju.currentExam;
+  if (!exam) return false;
+  if (!_kejuHasImperialExam(exam)) return generateHuishiResults(exam, opts);
+  if (_kejuHasWork(_kejuCentralWork, exam)) return false;
+  if (!P.ai || !P.ai.key) {
+    if (!(opts && opts.timed)) toast('\u672A\u914D\u7F6E AI \u5BC6\u94A5\uFF0C\u65E0\u6CD5\u5F00\u6BBF\u8BD5');
+    return false;
+  }
+  var _dqEl = exam === P.keju.currentExam ? document.getElementById('dianshi-question') : null;
   var question = _dqEl ? _dqEl.value.trim() : String((exam && exam.playerQuestion) || '').trim(); // 弹窗未开走 exam.playerQuestion(AI 代拟已落)·勿再依赖 DOM(2026-07-04 审查定罪)
 
   if (!question) {
-    toast('请先输入殿试题目');
-    return;
+    if (!(opts && opts.timed)) toast('请先输入殿试题目');
+    return false;
   }
+
+  var lease = _kejuCentralLease(exam, opts && opts.slot);
+  _kejuMarkWork(_kejuCentralWork, exam);
+  _kejuClearCentralRetry(exam);
 
   exam.playerQuestion = question;
   // v7.1·D3·确保 alignment 持久化 (textarea 未触发 oninput 时 fallback 派生)
@@ -1298,56 +1666,74 @@ async function startDianshi() {
       }
     } catch(_){}
   }
-  _kejuOpenDianshiProgress();
+  if (exam === P.keju.currentExam) _kejuOpenDianshiProgress();
 
   var maxRetries = 3;
   var lastErr = null;
-  for (var attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      // generateDianshiResults 内部自行推进进度条（5→95%）·此处仅标记尝试
-      _kejuUpdateDianshiProgress('\u7B2C ' + attempt + '/' + maxRetries + ' \u6B21\u5C1D\u8BD5\u00B7\u542F\u52A8\u6BBE\u8BD5\u2026', 2);
-      await generateDianshiResults();
-      if (!exam.dianshiResults || exam.dianshiResults.length < 3) {
-        throw new Error('\u6709\u6548\u7B54\u5377\u5C11\u4E8E 3 \u5377');
-      }
-      _kejuUpdateDianshiProgress('\u2705 \u5171 ' + exam.dianshiResults.length + ' \u5377\u7B54\u5377\u00B7\u4E3B\u8003\u6279\u8BED\u5DF2\u62DF\u00B7\u8BF7\u94A6\u5B9A\u4E09\u7532', 100);
-      await new Promise(function(r){ setTimeout(r, 700); });
-      _kejuCloseDianshiProgress();
-      // 手动开考与 timed finalize 同责：结殿试经费(按阶段幂等)+计时重置
-      if (typeof _kejuSettleCentralCost === 'function') { try { _kejuSettleCentralCost(exam, 'dianshi'); } catch(_kc2){} }
-      exam.stage = 'finished';
-      exam.stageStartTurn = GM.turn; exam.stageElapsedDays = 0;
-      renderKejuStage();
-      return;
-    } catch(e) {
-      lastErr = e;
-      console.error('[\u79D1\u4E3E\u00B7\u6BBE\u8BD5] \u7B2C' + attempt + '\u6B21\u5931\u8D25:', e);
-      if (attempt < maxRetries) {
-        _kejuUpdateDianshiProgress('\u26A0 \u7B2C ' + attempt + ' \u6B21\u5931\u8D25\u00B7' + ((e && e.message) || '\u672A\u77E5\u9519\u8BEF') + '\u00B7 2 \u79D2\u540E\u91CD\u8BD5\u2026', 50);
-        await new Promise(function(r){ setTimeout(r, 2000); });
-      } else {
-        _kejuUpdateDianshiProgress('\u274C \u5DF2\u91CD\u8BD5 ' + maxRetries + ' \u6B21\u7686\u5931\u8D25\u00B7\u8BF7\u68C0\u67E5 AI \u914D\u7F6E\u6216\u91CD\u8BD5', 100);
-        await new Promise(function(r){ setTimeout(r, 1600); });
+  try {
+    for (var attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        // generateDianshiResults 内部自行推进进度条（5→95%）·此处仅标记尝试
+        _kejuUpdateDianshiProgress('第 ' + attempt + '/' + maxRetries + ' 次尝试·启动殿试…', 2);
+        await generateDianshiResults({ exam: exam, lease: lease });
+        if (!_kejuLeaseValid(lease, { sameStage: true })) return false;
+        if (!_kejuPalacePapersReady(exam)) {
+          throw new Error('\u6BBF\u8BD5\u7B54\u5377\u4E0D\u5168\u6216\u540D\u989D\u4E0D\u7B26');
+        }
+        _kejuUpdateDianshiProgress('\u2705 \u5171 ' + exam.dianshiResults.length + ' \u5377\u7B54\u5377\u00B7\u4E3B\u8003\u6279\u8BED\u5DF2\u62DF\u00B7\u8BF7\u94A6\u5B9A\u4E09\u7532', 100);
+        await new Promise(function(r){ setTimeout(r, 700); });
+        if (!_kejuLeaseValid(lease, { sameStage: true })) return false;
         _kejuCloseDianshiProgress();
-        toast('\u274C \u6BBE\u8BD5\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ' + maxRetries + ' \u6B21\uFF09\uFF1A' + ((lastErr && lastErr.message) || '\u672A\u77E5\u9519\u8BEF'));
+        // 完整答卷收齐后才结中央殿试经费（按阶段幂等）并放榜
+        if (typeof _kejuSettleCentralCost === 'function') { try { _kejuSettleCentralCost(exam, 'dianshi'); } catch(_kc2){ console.warn('[科举] 结殿试经费失败', _kc2); } }
+        exam.stage = 'finished';
+        exam.stageStartTurn = GM.turn; exam.stageElapsedDays = 0;
+        if (exam === P.keju.currentExam) renderKejuStage();
+        return true;
+      } catch(e) {
+        lastErr = e;
+        console.error('[科举·殿试] 第' + attempt + '次失败:', e);
+        if (!_kejuLeaseValid(lease, { sameStage: true })) return false;
+        if (attempt < maxRetries) {
+          _kejuUpdateDianshiProgress('\u26A0 \u7B2C ' + attempt + ' \u6B21\u5931\u8D25\u00B7' + ((e && e.message) || '\u672A\u77E5\u9519\u8BEF') + '\u00B7 2 \u79D2\u540E\u91CD\u8BD5\u2026', 50);
+          await new Promise(function(r){ setTimeout(r, 2000); });
+        } else {
+          _kejuUpdateDianshiProgress('\u274C \u5DF2\u91CD\u8BD5 ' + maxRetries + ' \u6B21\u7686\u5931\u8D25\u00B7\u8BF7\u68C0\u67E5 AI \u914D\u7F6E\u6216\u91CD\u8BD5', 100);
+          await new Promise(function(r){ setTimeout(r, 1600); });
+          _kejuCloseDianshiProgress();
+          toast('\u274C 殿试失败（已重试 ' + maxRetries + ' 次）：' + ((lastErr && lastErr.message) || '未知错误'));
+        }
       }
     }
+    return false;
+  } finally {
+    _kejuUnmarkWork(_kejuCentralWork, exam);
+    _kejuCloseDianshiProgress();
   }
 }
 
 /**
  * 生成殿试结果（v6·多轮分批·每卷足额字数 + 主考官批语）
  * 流程：
- *   1) meta 调用：AI 生成 20 名考生的基本档案（无 fullAnswer），保证每人都有
- *   2) 分批答卷：4 批 × 5 人 = 20 卷，每批单独 AI 调用，保证 fullAnswer 足额
- *   3) 主考官批语：一次 AI 调用为 20 卷各批一则 30-80 字"批语"
+ *   1) meta 调用：AI 生成足额考生的基本档案（无 fullAnswer），保证每人都有
+ *   2) 分批答卷：按每批 5 人分批调用，保证 fullAnswer 足额
+ *   3) 主考官批语：一次 AI 调用为各卷批一则 30-80 字"批语"
  */
-async function generateDianshiResults() {
-  var exam = P.keju.currentExam;
+async function generateDianshiResults(options) {
+  var exam = (options && options.exam) || P.keju.currentExam;
   if (!exam) throw new Error('无当前科举');
   if (!P.ai || !P.ai.key) throw new Error('未配置 AI Key');
+  var lease = (options && options.lease) || _kejuCentralLease(exam);
 
-  var _topCount = Math.min(exam.dianshiCandidates ? exam.dianshiCandidates.length : 20, 20);
+  var _palace = _kejuHasImperialExam(exam);
+  var _examName = _kejuStageName(exam, _palace ? 'dianshi' : 'huishi');
+  var _question = _kejuExamQuestion(exam);
+  var _leaseAlive = function() { return _kejuLeaseValid(lease) && (!_palace || _kejuExamQuestion(exam) === _question); };
+  var _quota = (P.keju.paradigmOverrides && P.keju.paradigmOverrides.quota) || (GM._kejuParadigm && GM._kejuParadigm.quota) || {};
+  var _palaceSeats = _palace && Array.isArray(exam.dianshiCandidates) ? exam.dianshiCandidates.slice() : [];
+  var _topCount = _palace ? _kejuPalaceExpectedCount(exam)
+    : Math.max(1, Math.floor(Number(P.keju.quotaPerExam) || Number(_quota.total) || 30));
+  var _minimum = _topCount;
   var _subjects = P.keju.examSubjects || '';
   var _rules = P.keju.specialRules || '';
   var _dyn = P.dynasty || P.era || (typeof scriptData !== 'undefined' && scriptData && scriptData.dynasty) || '';
@@ -1356,6 +1742,7 @@ async function generateDianshiResults() {
   // ═══ F2·先检索历史名臣 ═══
   if (typeof _kejuUpdateDianshiProgress === 'function') _kejuUpdateDianshiProgress('\u68C0\u7D22\u5386\u53F2\u540D\u81E3\u79CD\u5B50\u2026', 5);
   var historicalCands = await pickHistoricalCandidates(exam);
+  if (!_leaseAlive()) return;
   var histNamesStr = historicalCands.length
     ? historicalCands.map(function(h){ return h.name + '(' + h.age + '\u5C81\u00B7' + h.class + '\u00B7' + (h.party||'\u65E0\u515A') + ')'; }).join('\u3001')
     : '\u65E0';
@@ -1387,57 +1774,92 @@ async function generateDianshiResults() {
     + '· 契合 >70 时·考生答卷质量整体加成 (理解策问深·应答契合)\n'
     + '· 错配 <40 时·主考评价倾向负面 (士林侧目·答卷不解题旨)\n';
 
+  var _namedSeats = _palaceSeats.map(function(s){ return s && typeof s.name === 'string' ? s.name.trim() : ''; }).filter(Boolean);
   var _ctxHeader =
-    '\u3010\u786C\u89C4\u5219\u3011\u8003\u751F\u5FC5\u987B\u662F\u5E03\u8863/\u76D1\u751F/\u4E3E\u4EBA/\u672A\u51FA\u4ED5\u7684\u4E66\u751F\u00B7\u7EDD\u4E0D\u53EF\u4E3A\u5DF2\u4EFB\u5B98\u8005\u3002\n'
+    '【应试资格】考生须符合本场章程，不可把已任官者或不合年龄的历史人物列入。历史人物必须提供真实生卒年。\n'
+    + (_namedSeats.length ? '【入殿名录】须与以下入围考生逐一对应：' + _namedSeats.join('\u3001') + '\n' : '')
     + (_officialNames.length ? '\u3010\u7981\u6B62\u59D3\u540D\u3011' + _officialNames.slice(0, 60).join('\u3001') + (_officialNames.length>60?'\u7B49':'') + '\n' : '')
-    + '\u3010\u6BBE\u8BD5\u9898\u76EE\u3011' + (exam.playerQuestion || '(\u7A7A)') + '\n'
+    + '【' + _examName + '题目】' + (_question || '') + '\n'
     + _examinerCtx + _alignmentCtx
     + (_subjects ? '\u3010\u8003\u8BD5\u79D1\u76EE\u3011' + _subjects + '\n' : '')
     + (_rules ? '\u3010\u8003\u8BD5\u89C4\u5219\u3011' + _rules + '\n' : '')
     + '\u3010\u5386\u53F2\u540D\u81E3\u79CD\u5B50\u3011' + histNamesStr + '\n'
-    + (historicalCands.length ? '\u5386\u53F2\u540D\u81E3\u5E94\u5206\u5E03\u524D 20 \u540D\u5185\u00B7\u4F7F\u7528\u5176\u771F\u5B9E\u5B57\u53F7\u7C4D\u8D2F\u5E74\u9F84\u7ACB\u573A\n' : '');
+    + (historicalCands.length ? '\u5386\u53F2\u540D\u81E3\u5E94\u5206\u5E03\u524D ' + _topCount + ' \u540D\u5185\u00B7\u4F7F\u7528\u5176\u771F\u5B9E\u5B57\u53F7\u7C4D\u8D2F\u5E74\u9F84\u7ACB\u573A\n' : '');
 
-  // ═══ Step 1: meta 调用 (20 人档案，无 fullAnswer) ═══
+  // ═══ Step 1: meta 调用 (足额考生档案，无 fullAnswer) ═══
   if (typeof _kejuUpdateDianshiProgress === 'function') _kejuUpdateDianshiProgress('\u751F\u6210 ' + _topCount + ' \u540D\u8003\u751F\u6863\u6848\u2026', 15);
-  var metaPrompt = '\u4F60\u662F' + _dyn + '\u79D1\u4E3E\u6BBE\u8BD5 AI\u3002\u4E3A ' + _year + ' \u5E74\u6BBE\u8BD5\u751F\u6210\u524D ' + _topCount + ' \u540D\u8003\u751F\u7684\u57FA\u672C\u6863\u6848\uFF08\u6682\u4E0D\u5199\u7B54\u5377\uFF09\u3002\n\n'
+  var _rankRule = _palace ? (_topCount >= 3 ? '第1为状元，第2为榜眼，第3为探花。' : '按名次列名。')
+    : '按主考评次列名，仅取得出身；不可称状元、榜眼、探花，不授官。';
+  var metaPrompt = '请为' + _dyn + _year + '年' + _examName + '生成' + _topCount + '名合格考生的档案，暂不写答卷。\n\n'
     + _ctxHeader
     + '\n\u3010\u8981\u6C42\u3011\n'
-    + '1. \u5171 ' + _topCount + ' \u540D\u8003\u751F\u3002\u7B2C1=\u72B6\u5143\uFF0C2=\u699C\u773C\uFF0C3=\u63A2\u82B1\u3002\n'
-    + '2. \u6BCF\u540D\uFF1Aname/age(20-55)/origin/ethnicity/class(\u58EB\u65CF|\u5BD2\u95E8|\u5546\u8D3E|\u5176\u4ED6)/party(\u53EF\u7A7A)/style(\u7B56\u8BBA/\u8BE6\u7ECF/\u660E\u7406/\u5F53\u4EE3)/personalityHint(20\u5B57)/score(0-100)/isHistorical/shiliao(\u5386\u53F2\u4EBA\u7269\u5FC5\u586B\u539F\u6587\u6458\u5F15)/nativeEra/timeAnomaly\n'
+    + '1. 共' + _topCount + '名考生。' + _rankRule + '\n'
+    + '2. \u6BCF\u540D\uFF1Aname/age(20-55)/origin/ethnicity/class(\u58EB\u65CF|\u5BD2\u95E8|\u5546\u8D3E|\u5176\u4ED6)/party(\u53EF\u7A7A)/style(\u7B56\u8BBA/\u8BE6\u7ECF/\u660E\u7406/\u5F53\u4EE3)/personalityHint(20\u5B57)/score(0-100)/isHistorical/birthYear/deathYear/shiliao(\u5386\u53F2\u4EBA\u7269\u5FC5\u586B\u539F\u6587\u6458\u5F15)/nativeEra/timeAnomaly\n'
     + '3. \u59D3\u540D\u7C4D\u8D2F\u9700\u7B26\u5408\u8BE5\u671D\u4EE3\u7279\u5F81\u3002\n\n'
     + '\u8FD4\u56DE JSON \u6570\u7EC4\uFF0C\u6309 rank 1..' + _topCount + ' \u6392\u5E8F\uFF0C\u53EA\u8F93\u51FA JSON\u3002';
-  var _metaTok = (P.conf && P.conf.maxOutputTokens > 0) ? P.conf.maxOutputTokens : 6000;
+  var _metaBudget = Math.min(16000, Math.max(6000, _topCount * 300));
+  var _metaTok = (P.conf && P.conf.maxOutputTokens > 0) ? Math.min(P.conf.maxOutputTokens, _metaBudget) : _metaBudget;
   // 时空约束·扫描殿试题面涉议人物·考生档案(JSON档案·clauseOnly)（typeof守卫·防加载序）
-  if (typeof _buildTemporalConstraint === 'function') { try { var _tcMMeta = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(((exam && exam.playerQuestion) || ''), (exam && exam.chiefExaminer ? [exam.chiefExaminer] : []), 10) : []; metaPrompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMMeta }); } catch (_tcE) {} }
-  var metaRaw = await callAISmart(metaPrompt, Math.min(_metaTok, 6000), { maxRetries: 2 });
+  if (typeof _buildTemporalConstraint === 'function') { try { var _tcMMeta = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_question, (exam && exam.chiefExaminer ? [exam.chiefExaminer] : []), 10) : []; metaPrompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMMeta }); } catch (_tcE) {} }
+  var metaRaw = await callAISmart(metaPrompt, _metaTok, { maxRetries: 2 });
+  if (!_leaseAlive()) return;
   var candidates = _parseJsonArr(metaRaw);
-  if (!Array.isArray(candidates) || candidates.length < 3) {
-    throw new Error('AI meta \u8FD4\u56DE\u65E0\u6548·\u8003\u751F\u6863\u6848\u751F\u6210\u5931\u8D25');
+  if (!Array.isArray(candidates) || candidates.length < _minimum) {
+    throw new Error('AI meta \u8FD4\u56DE\u65E0\u6548\u00B7\u8003\u751F\u6863\u6848\u751F\u6210\u5931\u8D25');
   }
   // 保证 rank 字段
-  candidates.forEach(function(c, i){ if (!c.rank) c.rank = i + 1; });
-  candidates.sort(function(a,b){ return (a.rank||99) - (b.rank||99); });
-  candidates = candidates.slice(0, _topCount);
+  candidates.forEach(function(c, i){ if (c && !c.rank) c.rank = i + 1; });
+  candidates.sort(function(a,b){ return ((a && a.rank)||9999) - ((b && b.rank)||9999); });
 
-  // 后过滤·剔除已任官员/后妃/玩家
+  // 后过滤·剔除已任官员/后妃/玩家/重名
   var _offSet = {};
   _officialNames.forEach(function(n){ _offSet[n] = true; });
   candidates = candidates.filter(function(c){
-    if (!c || !c.name) return false;
+    if (!c || typeof c.name !== 'string') return false;
+    var trimmedName = c.name.trim();
+    if (!trimmedName) return false;
+    c.name = trimmedName;
     if (_offSet[c.name]) {
-      console.warn('[\u6BBE\u8BD5\u00B7\u6EE4] \u4E22\u5F03\u5DF2\u4EFB\u5B98\u5019\u9009:', c.name);
+      console.warn('[殿试·滤] 丢弃已任官或重名候选:', c.name);
       return false;
     }
     var _ech = (typeof findCharByName === 'function') ? findCharByName(c.name) : null;
     if (_ech && (_ech.officialTitle || _ech.title || _ech.spouse || _ech.isPlayer)) {
-      console.warn('[\u6BBE\u8BD5\u00B7\u6EE4] \u4E22\u5F03\u5DF2\u4EFB\u5B98\u5019\u9009:', c.name);
+      console.warn('[殿试·滤] 丢弃已任官候选:', c.name);
       return false;
     }
+    if (_ech && _ech.alive === false) return false;
+    var agency = typeof TM !== 'undefined' && TM.HistoricalAgency;
+    if (agency && agency.isPlayerDriven() && (c.isHistorical || (agency.findProfile && agency.findProfile(c.name)))) {
+      var eligibility = agency.temporalEligibility(c, {year:_year, minAge:20, maxAge:70});
+      if (!eligibility.ok) return false;
+      c.age = eligibility.age;
+      c.isHistorical = true;
+    }
+    var age = Number(c.age);
+    if (!Number.isFinite(age) || age < 20 || age > 70) return false;
+    _offSet[c.name] = true;
     return true;
+  }).slice(0, _topCount);
+  if (candidates.length < _minimum) throw new Error('有效考生少于本场应取人数，请重新阅卷');
+  candidates.forEach(function(c, idx){
+    c.rank = idx + 1;
+    if (_palace && _palaceSeats[idx]) {
+      if (_palaceSeats[idx].id != null) c._kejuAdmissionId = String(_palaceSeats[idx].id);
+      if (_palaceSeats[idx].rank != null) c._kejuAdmissionRank = Number(_palaceSeats[idx].rank);
+    }
   });
-  if (candidates.length < 3) throw new Error('AI 返回有效考生不足 3 名（剔除已任官员后）');
+  if (_namedSeats.length) {
+    var _gotNames = Object.create(null);
+    candidates.forEach(function(c){ _gotNames[c.name] = true; });
+    for (var _nsi = 0; _nsi < _namedSeats.length; _nsi++) {
+      if (!_gotNames[_namedSeats[_nsi]]) throw new Error('入殿考生名录与会试入围名单不符，请重新阅卷');
+    }
+  }
+  // 档案阶段不视作正式答卷：清除模型可能顺手夹带的半截 fullAnswer，确保每卷均由下方答卷阶段实产。
+  candidates.forEach(function(c){ if (c) delete c.fullAnswer; });
 
-  // ═══ Step 2: 分批生成 fullAnswer（4 批 × 5 人 = 20） ═══
+  // ═══ Step 2: 分批生成 fullAnswer（每批 5 人） ═══
   var BATCH_SIZE = 5;
   var totalBatches = Math.ceil(candidates.length / BATCH_SIZE);
   for (var b = 0; b < totalBatches; b++) {
@@ -1446,31 +1868,35 @@ async function generateDianshiResults() {
     if (typeof _kejuUpdateDianshiProgress === 'function') {
       _kejuUpdateDianshiProgress('\u751F\u6210\u7B2C ' + (b+1) + '/' + totalBatches + ' \u6279\u7B54\u5377\uFF08\u7B2C ' + (b*BATCH_SIZE+1) + '-' + Math.min((b+1)*BATCH_SIZE, candidates.length) + ' \u540D\uFF09\u2026', batchPct);
     }
-    var batchPrompt = '\u4F60\u662F' + _dyn + '\u6BBE\u8BD5\u7B54\u5377 AI\u3002\u4E3A\u4EE5\u4E0B ' + batch.length + ' \u540D\u8003\u751F\u751F\u6210\u5B8C\u6574\u7B54\u5377\u3002\n\n'
-      + '\u3010\u6BBE\u8BD5\u9898\u76EE\u3011\n' + (exam.playerQuestion || '(\u7A7A)') + '\n\n'
+    var batchPrompt = '请按' + _dyn + _examName + '的科目与取士规矩，为以下' + batch.length + '名考生写完整答卷。\n\n'
+      + '【' + _examName + '题目】\n' + (_question || '') + '\n\n'
       + '\u3010\u8003\u751F\u540D\u5355\u3011\n'
       + batch.map(function(c){
           var h = '';
           if (c.isHistorical && c.shiliao) h = '\u2605\u5386\u53F2\u4EBA\u7269\u00B7\u53F2\u6599\uFF1A' + (c.shiliao||'').slice(0, 120);
-          return '\u7B2C' + c.rank + '\u540D\uFF1A' + c.name + '\uFF08' + (c.age||30) + '\u5C81\u00B7' + (c.origin||'') + '\u00B7' + (c.class||'\u5BD2\u95E8') + '\u00B7' + (c.party||'\u65E0\u515A') + '\u00B7\u98CE\u683C' + (c.style||'') + '\u00B7\u6027\u683C' + (c.personalityHint||'') + '\u00B7\u8BC4\u5206' + (c.score||75) + '\uFF09' + h;
+          var _candidateAge = typeof getValidAge === 'function' ? getValidAge(c, 30) : (Number.isFinite(c.age) && c.age >= 0 ? Math.floor(c.age) : 30);
+          return '\u7B2C' + c.rank + '\u540D\uFF1A' + c.name + '\uFF08' + _candidateAge + '\u5C81\u00B7' + (c.origin||'') + '\u00B7' + (c.class||'\u5BD2\u95E8') + '\u00B7' + (c.party||'\u65E0\u515A') + '\u00B7\u98CE\u683C' + (c.style||'') + '\u00B7\u6027\u683C' + (c.personalityHint||'') + '\u00B7\u8BC4\u5206' + (c.score||75) + '\uFF09' + h;
         }).join('\n') + '\n\n'
       + '\u3010\u8981\u6C42\u3011\n'
       + '1. \u4E3A\u6BCF\u540D\u751F\u6210 fullAnswer\uFF1A\u5B8C\u6574\u7B54\u5377 800-1500 \u5B57\uFF08\u624D\u534E\u4F73\u8005 1300-1500\uFF0C\u5BD2\u95E8\u82E6\u8BFB 1000-1200\uFF0C\u5E73\u5EB8 800-1000\uFF0C\u4F46\u4EFB\u4F55\u4EBA\u4E0D\u53EF\u77ED\u4E8E 600 \u5B57\uFF09\n'
       + '2. \u4E3A\u6BCF\u540D\u751F\u6210 evaluation\uFF1A\u8003\u5B98\u7B80\u8BC4 40-80 \u5B57\n'
       + '3. \u7B54\u5377\u987B\u53CD\u6620\u8003\u751F\u98CE\u683C/\u6027\u683C/\u7C4D\u8D2F/\u515A\u6D3E/\u8BC4\u5206\u7B49\u7EA7\n'
-      + '4. \u5386\u53F2\u4EBA\u7269\u6587\u98CE\u5FC5\u7B26\u5408\u53F2\u4E66\u8BB0\u8F7D\uFF08\u5982\u9752\u7490\u521A\u76F4\u3001\u9EC4\u9053\u5468\u5B66\u8005\u6C14\uFF09\n\n'
+      + '4. 历史人物须依本人的文章与当下经历写作；不得借用后世人物的文风与事迹。\n\n'
       + '\u8FD4\u56DE JSON \u6570\u7EC4\uFF1A[{"rank":1,"name":"...","fullAnswer":"...","evaluation":"..."}, ...]\u00B7\u53EA\u8F93\u51FA JSON\u3002';
     var _batchTok = (P.conf && P.conf.maxOutputTokens > 0) ? P.conf.maxOutputTokens : 16000;
     _batchTok = Math.min(_batchTok, 16000);
     try {
       // 时空约束·扫描殿试题面涉议人物·答卷essay(JSON数组·clauseOnly·防答卷引后世史实为既成)（typeof守卫·防加载序）
-      if (typeof _buildTemporalConstraint === 'function') { try { var _tcMBatch = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(((exam && exam.playerQuestion) || ''), [], 10) : []; batchPrompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMBatch }); } catch (_tcE) {} }
+      if (typeof _buildTemporalConstraint === 'function') { try { var _tcMBatch = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_question, [], 10) : []; batchPrompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMBatch }); } catch (_tcE) {} }
       var batchRaw = await callAISmart(batchPrompt, _batchTok, { maxRetries: 2 });
+      if (!_leaseAlive()) return;
       var batchArr = _parseJsonArr(batchRaw);
       if (Array.isArray(batchArr)) {
         batchArr.forEach(function(r){
           if (!r || !r.name) return;
-          var tgt = candidates.find(function(c){ return c.name === r.name || c.rank === r.rank; });
+          var rName = String(r.name || '').trim();
+          var tgt = candidates.find(function(c){ return rName && c.name === rName; })
+            || candidates.find(function(c){ return !c.fullAnswer && r.rank != null && Number(c.rank) === Number(r.rank); });
           if (tgt) {
             if (r.fullAnswer) tgt.fullAnswer = r.fullAnswer;
             if (r.evaluation) tgt.evaluation = r.evaluation;
@@ -1478,7 +1904,7 @@ async function generateDianshiResults() {
         });
       }
     } catch(e) {
-      console.warn('[\u6BBE\u8BD5\u00B7F3] \u7B2C ' + (b+1) + ' \u6279\u7B54\u5377\u751F\u6210\u5931\u8D25\uFF0C\u7EE7\u7EED\u4E0B\u4E00\u6279:', e.message||e);
+      console.warn('[殿试·F3] 第 ' + (b+1) + ' 批答卷生成失败，继续下一批:', e.message||e);
     }
   }
 
@@ -1487,24 +1913,42 @@ async function generateDianshiResults() {
   try {
     await _kejuGenChiefExaminerComments(exam, candidates);
   } catch(e) {
-    console.warn('[\u6BBE\u8BD5\u00B7\u4E3B\u8003\u6279\u8BED] \u751F\u6210\u5931\u8D25:', e);
+    console.warn('[殿试·主考批语] 生成失败:', e);
+  }
+  if (!_leaseAlive()) return;
+
+  // 严禁占位符凑卷：无论殿试还是省试，所有入围考生均须收齐足额有效答卷
+  if (candidates.length !== _topCount) {
+    throw new Error('有效考生人数与本场应试名额不符，请重新阅卷');
+  }
+  var _seenFinal = Object.create(null);
+  for (var _ci = 0; _ci < candidates.length; _ci++) {
+    var _cc = candidates[_ci];
+    if (!_kejuPalacePaperValid(_cc)) {
+      throw new Error('答卷尚未收齐或正文过短，请重新阅卷');
+    }
+    var _cn = _cc.name.trim();
+    if (_seenFinal[_cn]) {
+      throw new Error('考生名录存在重名，请重新阅卷');
+    }
+    _seenFinal[_cn] = true;
+    if (_palace) {
+      if (!_cc.evaluation) _cc.evaluation = '文词博雅，出入经典。';
+      if (!_cc.chiefExaminerComment) _cc.chiefExaminerComment = '批曰：中规中矩。';
+    }
   }
 
-  // 若有考生 fullAnswer 仍缺（某批失败）·补上占位·避免 UI 显示 undefined
-  candidates.forEach(function(c){
-    if (!c.fullAnswer || c.fullAnswer.length < 200) {
-      c.fullAnswer = (c.fullAnswer || '') + '\n\n\uFF08\u672C\u5377\u56E0\u629E\u65E9\u6295\u5377\u0020\u6216\u7B54\u7B80\u8981\uFF0C\u539F\u6587\u4EC5\u5B58\u6458\u8981\uFF09';
-    }
-    if (!c.evaluation) c.evaluation = '\u6587\u8BEF\u6355\u4F7F\uFF0C\u51FA\u5165\u7ECF\u5178\u3002';
-    if (!c.chiefExaminerComment) c.chiefExaminerComment = '\u6279\u66F0\uFF1A\u5370\u8BC1\u6CA1\u5199\u3002';
-  });
+  var _suggestions = null;
+  if (_palace) {
+    // v5·F4·先生成考官建议再与答卷一同落盘，避免途中读档或换题留下半截状态
+    if (typeof _kejuUpdateDianshiProgress === 'function') _kejuUpdateDianshiProgress('\u8BF8\u8003\u5B98\u5408\u8BAE\u63A8\u8350\u4E09\u7532\u2026', 92);
+    try { _suggestions = await _kejuGenExaminerSuggestions(exam, lease, candidates); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'F4] 考官建议失败') : console.warn('[F4] 考官建议失败', e); }
+    if (!_leaseAlive()) return;
+  }
 
   exam.dianshiResults = candidates;
+  if (_suggestions) exam.examinerSuggestions = _suggestions;
   _dbg('[科举·F3] 生成', candidates.length, '卷答卷·历史名臣', historicalCands.length, '人');
-
-  // v5·F4·生成考官建议（合议推荐三甲）
-  if (typeof _kejuUpdateDianshiProgress === 'function') _kejuUpdateDianshiProgress('\u8BF8\u8003\u5B98\u5408\u8BAE\u63A8\u8350\u4E09\u7532\u2026', 92);
-  try { await _kejuGenExaminerSuggestions(exam); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'F4] 考官建议失败') : console.warn('[F4] 考官建议失败', e); }
 }
 
 /** 解析 AI 返回的 JSON 数组·多级降级 */
@@ -1516,19 +1960,14 @@ function _parseJsonArr(raw) {
     if (parsed && Array.isArray(parsed.candidates)) return parsed.candidates;
     if (parsed && Array.isArray(parsed.results)) return parsed.results;
   } catch(_){}
-  var cleaned = raw.replace(/```json|```/g, '').trim();
-  var jm = cleaned.match(/\[[\s\S]*\]/);
-  if (jm) {
-    try { return JSON.parse(jm[0]); } catch(_){
-      try { return JSON.parse(jm[0].replace(/,\s*\]/g,']').replace(/,\s*\}/g,'}')); } catch(_){}
-    }
-  }
   return null;
 }
 
 /** 主考官逐卷批语（一次 AI 调用生成所有卷的批语） */
 async function _kejuGenChiefExaminerComments(exam, candidates) {
   if (!exam.chiefExaminer || !P.ai || !P.ai.key) return;
+  var _examName = _kejuStageName(exam, _kejuHasImperialExam(exam) ? 'dianshi' : 'huishi');
+  var _question = _kejuExamQuestion(exam);
   var chief = (typeof findCharByName === 'function') ? findCharByName(exam.chiefExaminer) : null;
   var chiefInfo = chief
     ? (chief.name + '\uFF08' + (chief.officialTitle||chief.title||'') + '\u00B7\u515A' + (chief.party||'\u65E0\u515A') + '\u00B7\u6027\u683C' + (chief.personality||'').slice(0,20) + '\u00B7\u7ACB\u573A' + (chief.stance||'').slice(0,20) + '\uFF09')
@@ -1536,18 +1975,18 @@ async function _kejuGenChiefExaminerComments(exam, candidates) {
   var listStr = candidates.map(function(c){
     return '\u7B2C' + c.rank + '\u540D ' + c.name + '\u00B7\u98CE\u683C' + (c.style||'') + '\u00B7\u7B54\u5377\u5F00\u5934\uFF1A' + (c.fullAnswer||'').slice(0, 80).replace(/\n/g,' ');
   }).join('\n');
-  var prompt = '\u4F60\u4EE5\u4E3B\u8003\u5B98 ' + chiefInfo + ' \u7684\u53E3\u543B\uFF0C\u4E3A\u4EE5\u4E0B ' + candidates.length + ' \u540D\u8003\u751F\u7684\u6BBF\u8BD5\u7B54\u5377\u5404\u5199\u4E00\u5219\u300C\u4E3B\u8003\u6279\u8BED\u300D\u3002\n\n'
-    + '\u6BBE\u8BD5\u9898\uFF1A' + (exam.playerQuestion||'').slice(0,150) + '\n\n'
-    + '\u5377\u4ECE\uFF1A\n' + listStr + '\n\n'
+  var prompt = '请以主考官' + chiefInfo + '的口吻，为以下' + candidates.length + '名考生的' + _examName + '答卷各写一则批语。\n\n'
+    + '题目：' + _question.slice(0,150) + '\n\n'
+    + '考卷：\n' + listStr + '\n\n'
     + '\u8981\u6C42\uFF1A\n'
-    + '1. \u6BCF\u5219\u6279\u8BED 40-100 \u5B57\uFF0C\u4EFF\u53E4\u4EE3\u4E3B\u8003\u5B98\u8BED\u6C14\uFF08\u201C\u7B56\u8BBA\u5BCF\u6377\u201D\u300C\u6587\u91CC\u6709\u675F\u300D\u300C\u8BED\u591A\u514F\u4E2D\u201D\u300C\u6C14\u6025\u672A\u7EAF\u201D\u7B49\uFF09\n'
-    + '2. \u6279\u8BED\u5FC5\u987B\u53CD\u6620\u4E3B\u8003\u672C\u4EBA\u7684\u515A\u6D3E\u4E0E\u6027\u683C\uFF08\u5982\u4E1C\u6797\u6E05\u6D41\u591A\u8D5E\u8BBA\u6587\u00B7\u9605\u515A\u8D2C\u6DF1\u6587\u00B7\u6B66\u5C06\u51FA\u8EAB\u4E0D\u61C2\u6587\u4F46\u79F0\u8D5E\u5FD7\u8282\uFF09\n'
+    + '1. 每则批语 40-100 字，仿古代主考官语气（“策论敏捷”「文理有条」「语多切中”「气息未纯”等）\n'
+    + '2. 批语须体现主考本人的性情与学问，对本卷具体论点有所褒贬，不可套用其他时代的党争。\n'
     + '3. \u6279\u8BED\u53EF\u5BBD\u53EF\u4E25\u00B7\u4F46\u5FC5\u987B\u5177\u4F53\u6307\u51FA\u4F18\u70B9\u6216\u7F3A\u5931\n'
     + '\u8FD4\u56DE JSON\uFF1A[{"rank":1,"name":"...","chiefExaminerComment":"..."}, ...]\u00B7\u53EA\u8F93\u51FA JSON\u3002';
   var _tokC = (P.conf && P.conf.maxOutputTokens > 0) ? P.conf.maxOutputTokens : 8000;
   _tokC = Math.min(_tokC, 8000);
   // 时空约束·扫描殿试题面涉议人物·主考逐卷批语(JSON·clauseOnly)（typeof守卫·防加载序）
-  if (typeof _buildTemporalConstraint === 'function') { try { var _tcMComments = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(((exam && exam.playerQuestion) || ''), (exam && exam.chiefExaminer ? [exam.chiefExaminer] : []), 10) : []; prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMComments }); } catch (_tcE) {} }
+  if (typeof _buildTemporalConstraint === 'function') { try { var _tcMComments = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_question, (exam && exam.chiefExaminer ? [exam.chiefExaminer] : []), 10) : []; prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMComments }); } catch (_tcE) {} }
   var rawC = await callAISmart(prompt, _tokC, { maxRetries: 2 });
   var arr = _parseJsonArr(rawC);
   if (!Array.isArray(arr)) return;
@@ -1562,9 +2001,11 @@ async function _kejuGenChiefExaminerComments(exam, candidates) {
 // v5·F4·考官建议 AI 生成
 // ══════════════════════════════════════════════════════════════════
 
-async function _kejuGenExaminerSuggestions(exam) {
-  if (!exam || !exam.dianshiResults || !exam.dianshiResults.length) return;
-  if (!P.ai || !P.ai.key) return;
+async function _kejuGenExaminerSuggestions(exam, lease, papersOverride) {
+  var papers = Array.isArray(papersOverride) ? papersOverride : (exam && exam.dianshiResults);
+  if (!exam || !papers || !papers.length) return null;
+  if (!P.ai || !P.ai.key) return null;
+  if (lease && !_kejuLeaseValid(lease)) return null;
 
   // 考官池：主考官 + 副考官 + 礼部评卷综合
   var examiners = [];
@@ -1587,41 +2028,45 @@ async function _kejuGenExaminerSuggestions(exam) {
   }
 
   if (!examiners.length) {
-    exam.examinerSuggestions = { '\u793C\u90E8\u7EFC\u5408': exam.dianshiResults.map(function(c){ return { name: c.name, reason: '\u6309\u7EFC\u5408\u5206' }; }) };
-    return;
+    var fallbackSuggestions = { '\u793C\u90E8\u7EFC\u5408': papers.map(function(c){ return { name: c.name, reason: '\u6309\u7EFC\u5408\u5206' }; }) };
+    if (!Array.isArray(papersOverride)) exam.examinerSuggestions = fallbackSuggestions;
+    return fallbackSuggestions;
   }
 
-  var candidateInfo = exam.dianshiResults.slice(0, 20).map(function(c, i){
+  var rosterCount = papers.length;
+  var candidateInfo = papers.map(function(c, i){
     return (i+1) + '. ' + c.name + '(' + (c.class||'?') + ',' + (c.party||'\u65E0\u515A') + ',\u5206' + (c.score||0) + ',\u98CE\u683C:' + (c.style||'?') + ')';
   }).join('\n');
 
   var suggestions = {};
   for (var i=0; i<examiners.length; i++) {
     var ex = examiners[i];
-    var prompt = '\u4F60\u662F\u6BBE\u8BD5\u9605\u5377\u5B98 ' + ex.name + '\uFF08' + (ex.officialTitle||ex.title||'') +
+    var prompt = '你是殿试阅卷官 ' + ex.name + '（' + (ex.officialTitle||ex.title||'') +
       '\u00B7\u515A\u6D3E:' + (ex.party||'\u65E0\u515A') + '\u00B7\u7ACB\u573A:' + (ex.stance||ex.personality||'') + '\u667A' + (ex.intelligence||70) + '\uFF09\u3002\n\n' +
-      '\u3010\u6BBE\u8BD5\u9898\u76EE\u3011' + (exam.playerQuestion||'').slice(0,200) + '\n\n' +
-      '\u3010\u524D 20 \u540D\u8003\u751F\u3011\n' + candidateInfo + '\n\n' +
-      '\u8BF7\u7ED9\u51FA\u4F60\u5BF9\u524D 20 \u540D\u7684\u6392\u5E8F\u5EFA\u8BAE\uFF08\u53D7\u81EA\u8EAB\u515A\u6D3E/\u7ACB\u573A/\u80FD\u529B\u504F\u5FC3\u5F71\u54CD\uFF0C\u4E0D\u4E00\u5B9A\u4F9D\u7EFC\u5408\u5206\uFF09\u3002\n' +
-      '\u8FD4\u56DE JSON\uFF1A[{"name":"\u59D3\u540D","reason":"\u63A8\u8350\u7406\u7531 30-50 \u5B57"}, ...] \u00B7 \u5171 20 \u9879 \u00B7 \u53EA\u8F93\u51FA JSON\u3002';
+      '【殿试题目】' + (exam.playerQuestion||'').slice(0,200) + '\n\n' +
+      '\u3010\u672C\u573A ' + rosterCount + ' \u540D\u8003\u751F\u3011\n' + candidateInfo + '\n\n' +
+      '\u8BF7\u7ED9\u51FA\u4F60\u5BF9\u5168\u90E8 ' + rosterCount + ' \u540D\u7684\u6392\u5E8F\u5EFA\u8BAE\uFF08\u53D7\u81EA\u8EAB\u515A\u6D3E/\u7ACB\u573A/\u80FD\u529B\u504F\u5FC3\u5F71\u54CD\uFF0C\u4E0D\u4E00\u5B9A\u4F9D\u7EFC\u5408\u5206\uFF09\u3002\n' +
+      '\u8FD4\u56DE JSON\uFF1A[{"name":"\u59D3\u540D","reason":"\u63A8\u8350\u7406\u7531 30-50 \u5B57"}, ...] \u00B7 \u5171 ' + rosterCount + ' \u9879 \u00B7 \u53EA\u8F93\u51FA JSON\u3002';
     try {
       // 时空约束·扫描殿试题面涉议人物·考官排序建议(JSON·clauseOnly)（typeof守卫·防加载序）
       if (typeof _buildTemporalConstraint === 'function') { try { var _tcMSug = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(((exam && exam.playerQuestion) || ''), (ex && ex.name ? [ex.name] : []), 10) : []; prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMSug }); } catch (_tcE) {} }
       var raw = await callAISmart(prompt, 3000, { maxRetries: 1 });
+      if (lease && !_kejuLeaseValid(lease)) return null;
       var parsed = (typeof extractJSON === 'function') ? extractJSON(raw) : null;
-      if (!parsed) { var m = raw.match(/\[[\s\S]*\]/); if (m) try { parsed = JSON.parse(m[0]); } catch(_){} }
       if (Array.isArray(parsed)) {
         suggestions[ex.name + '(' + (ex.party||'\u65E0\u515A') + ')'] = parsed;
       }
     } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'F4') : console.warn('[F4] 考官 ' + ex.name + ' 意见失败', e); }
   }
+  if (lease && !_kejuLeaseValid(lease)) return null;
 
   // 礼部综合分排序
-  suggestions['\u793C\u90E8\u7EFC\u5408'] = exam.dianshiResults.slice().sort(function(a,b){
+  suggestions['\u793C\u90E8\u7EFC\u5408'] = papers.slice().sort(function(a,b){
     return (b.score||0) - (a.score||0);
   }).map(function(c){ return { name: c.name, reason: '\u7EFC\u5408\u5206 ' + (c.score||0) }; });
 
-  exam.examinerSuggestions = suggestions;
+  if (!Array.isArray(papersOverride)) exam.examinerSuggestions = suggestions;
+  return suggestions;
 }
 
 /**
@@ -1634,14 +2079,15 @@ async function _kejuGenExaminerSuggestions(exam) {
 /** 钦定面板·考官意见全列+左侧卷号右侧拖拽/钦点 */
 function renderDianshiDecideStage(container) {
   var exam = P.keju.currentExam;
+  if (exam && !_kejuHasImperialExam(exam)) return exam.stage === 'finished' ? renderFinishedStage(container) : renderHuishiStage(container);
   var results = exam.dianshiResults || [];
   if (!exam._pendingRanking) exam._pendingRanking = { zhuangyuan: null, bangyan: null, tanhua: null };
   var pr = exam._pendingRanking;
 
   var html = '<div style="margin-bottom:1.2rem;text-align:center;">'+
     '<div style="font-size:2rem;">\uD83D\uDCDC</div>'+
-    '<h3 style="color:var(--gold);">\u6BBE\u8BD5\u8BFB\u5377\u00B7\u9661\u4E0B\u94A6\u5B9A\u4E09\u7532</h3>'+
-    '<p style="color:var(--txt-d);font-size:0.8rem;">\u6BBE\u8BD5\u9898\u76EE\uFF1A' + escHtml((exam.playerQuestion||'').slice(0,60)) + '...</p></div>';
+    '<h3 style="color:var(--gold);">殿试读卷·陛下钦定三甲</h3>'+
+    '<p style="color:var(--txt-d);font-size:0.8rem;">殿试题目：' + escHtml((exam.playerQuestion||'').slice(0,60)) + '...</p></div>';
 
   // 考官意见
   var sugs = exam.examinerSuggestions || {};
@@ -1672,7 +2118,7 @@ function renderDianshiDecideStage(container) {
     '</div>';
 
   // 20 卷列表
-  html += '<div style="font-size:0.85rem;color:var(--txt-d);margin-bottom:0.4rem;">\u00B7 20 \u5377\u8BFB\u5377\u5019\u6765\uFF08\u70B9\u51FB\u7B54\u5377\u00B7\u94A6\u70B9\u4F4D\u6B21\uFF09</div>';
+  html += '<div style="font-size:0.85rem;color:var(--txt-d);margin-bottom:0.4rem;">· 20 卷读卷候选（点击答卷·钦点位次）</div>';
   results.forEach(function(c, i){
     var slotTaken = pr.zhuangyuan === c.name ? '\uD83E\uDD47\u72B6\u5143' : pr.bangyan === c.name ? '\uD83E\uDD48\u699C\u773C' : pr.tanhua === c.name ? '\uD83E\uDD49\u63A2\u82B1' : '';
     var histMark = c.isHistorical ? ' <span style="color:var(--amber-400);font-size:0.7rem;">\u53F2</span>' : '';
@@ -1716,6 +2162,7 @@ function _qinDianPick(name, slot) {
 /** 确认钦定·触发后续 */
 function confirmFinalRanking() {
   var exam = P.keju.currentExam;
+  if (exam && !_kejuHasImperialExam(exam)) { renderKejuStage(); return; }
   if (!exam || !exam._pendingRanking) return;
   var pr = exam._pendingRanking;
   if (!pr.zhuangyuan || !pr.bangyan || !pr.tanhua) { toast('\u9700\u94A6\u5B9A\u4E09\u7532'); return; }
@@ -1738,14 +2185,14 @@ function confirmFinalRanking() {
 
   // v5·纪事 + 三甲 NPC 记忆
   if (typeof _kejuWriteJishi === 'function') {
-    _kejuWriteJishi('\u6BBE\u8BD5\u94A6\u5B9A\u4E09\u7532', pr.zhuangyuan + '/' + pr.bangyan + '/' + pr.tanhua, '\u9661\u4E0B\u4EB2\u5B9A\u72B6\u5143\u3001\u699C\u773C\u3001\u63A2\u82B1');
+    _kejuWriteJishi('殿试钦定三甲', pr.zhuangyuan + '/' + pr.bangyan + '/' + pr.tanhua, '陛下亲定状元、榜眼、探花');
   }
   if (typeof addEB === 'function') addEB('\u79D1\u4E3E', '\u94A6\u5B9A\u4E09\u7532\u00B7\u72B6\u5143' + pr.zhuangyuan + '\u00B7\u699C\u773C' + pr.bangyan + '\u00B7\u63A2\u82B1' + pr.tanhua);
   if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.remember) {
-    var playerName = (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B';
+    var playerName = (P.playerInfo && P.playerInfo.characterName) || '陛下';
     [pr.zhuangyuan, pr.bangyan, pr.tanhua].forEach(function(name, idx){
       var rankLbl = ['\u72B6\u5143','\u699C\u773C','\u63A2\u82B1'][idx];
-      NpcMemorySystem.remember(name, '\u6BBE\u8BD5\u53CA\u7B2C\u00B7\u8499' + playerName + '\u4EB2\u7B56\u94A6\u70B9\u4E3A' + rankLbl + '\u00B7\u5929\u5B50\u95E8\u751F\u4E4B\u8363', '\u656C', 9, playerName);
+      NpcMemorySystem.remember(name, '殿试及第·蒙' + playerName + '亲策钦点为' + rankLbl + '·天子门生之荣', '敬', 9, playerName);
     });
   }
 
@@ -1779,10 +2226,10 @@ function _kejuJudgeRankingControversy(exam) {
   if (totalEx > 0 && disagreeExaminers.length >= Math.ceil(totalEx / 2)) {
     disagreeExaminers.forEach(function(nm){
       if (typeof AffinityMap !== 'undefined' && AffinityMap.add) {
-        AffinityMap.add(nm, (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B', -15, '\u6BBE\u8BD5\u94A6\u5B9A\u8FDD\u80CC\u5176\u610F');
+        AffinityMap.add(nm, (P.playerInfo && P.playerInfo.characterName) || '陛下', -15, '殿试钦定违背其意');
       }
     });
-    _adjustHuangwei(-3, '\u72EC\u65AD\u94A6\u5B9A\u00B7\u8003\u5B98\u8865\u3D02');
+    _adjustHuangwei(-3, '独断钦定·考官不满');
     if (typeof addEB === 'function') addEB('\u79D1\u4E3E', '\u94A6\u5B9A\u8FDD\u591A\u6570\u8003\u5B98\u610F\u89C1\u00B7' + disagreeExaminers.slice(0,3).join('\u3001') + ' \u597D\u611F-15');
   }
 }
@@ -1791,6 +2238,7 @@ function _kejuJudgeRankingControversy(exam) {
 if (typeof window !== 'undefined') {
   window._qinDianPick = _qinDianPick;
   window.confirmFinalRanking = confirmFinalRanking;
+  window._kejuPalacePapersReady = _kejuPalacePapersReady;
 }
 // ═══════════════════════════════════════════════════════════════════════
 //  【立项拆分 2026-07-04】〔科议〕专属朝议+守恒上行流(原§1770-末) → tm-keju-runtime-keyi.js

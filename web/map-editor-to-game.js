@@ -44,9 +44,23 @@
     var splitExclaves = opts.splitExclaves !== false; // 默 true·飞地拆 sibling
     var simplifyTopology = !!opts.simplifyTopology;   // 拓扑顶点 cache·游戏端不需
 
-    meData.divisions.forEach(function(d){
+    var imported = meData.meta && meData.meta.scenarioMap;
+    var sourceDivisions = imported && imported.tier === 'all'
+      ? meData.divisions.filter(function(d){ return d.layerRole === 'prefecture'; }) : meData.divisions;
+    if (imported) {
+      gm.source = { scenario: imported.source, tier: imported.tier };
+      gm.factions = {};
+      (meData.factions || []).forEach(function(f){ gm.factions[f.id] = { id:f.id, name:f.name, color:f.color }; });
+      if (imported.tier === 'all') {
+        gm.circuitRegistry = meData.divisions.filter(function(d){ return d.layerRole === 'region'; }).map(function(d){
+          return { id:d.id, key:d.id, name:d.name, level:'province', memberRegionIds:(d.sourceRegionIds || []).slice(), geometrySource:'union-of-leaf-regions', accounting:'derived-view-only' };
+        });
+        gm.hierarchyPresentation = { version:1, levels:['realm','region','prefecture'], leafLevel:'prefecture', provinceMode:'circuitRegistry-union', ownershipPolicy:'partition-by-current-owner' };
+      }
+    }
+    sourceDivisions.forEach(function(d){
       gm.regions.push(divisionToRegion(d, meData));
-      if (splitExclaves && d.extraPolygons && d.extraPolygons.length){
+      if (splitExclaves && d.logicalRegionId !== d.id && d.extraPolygons && d.extraPolygons.length){
         d.extraPolygons.forEach(function(p, i){
           if (!p || p.length < 3) return;
           gm.regions.push(divisionToRegion(d, meData, {
@@ -108,9 +122,33 @@
       troops = d.publicTreasuryInit.troops;
     }
 
+    var compound = null;
+    if (d.logicalRegionId === d.id && !override.idSuffix) {
+      var parts = [[poly].concat(d.holes || [])];
+      (d.extraPolygons || []).forEach(function(p,i){
+        if (p && p.length >= 3) parts.push([p].concat((d.extraPolygonHoles || [])[i] || []));
+      });
+      compound={parts:parts,path:parts.reduce(function(out,p){
+        return out.concat(p.map(function(r){return 'M'+r.map(function(q){return q.join(',');}).join(' L')+' Z';}));
+      },[]).join(' ')};
+    }
     return {
+      logicalRegionId: compound ? d.id : undefined,
+      path: compound ? compound.path : undefined,
+      d: compound ? compound.path : undefined,
+      points: compound ? poly.map(function(p){return p.slice();}) : undefined,
+      holes: compound ? (d.holes || []) : undefined,
+      extraPolygons: compound ? (d.extraPolygons || []) : undefined,
+      extraPolygonHoles: compound ? (d.extraPolygonHoles || []) : undefined,
+      geometry: compound ? {type:compound.parts.length>1?'MultiPolygon':'Polygon',coordinates:compound.parts.length>1?compound.parts:compound.parts[0]} : undefined,
       id: d.id + (override.idSuffix || ''),
       name: d.name + (override.nameSuffix || ''),
+      level: d.layerRole ? d.level : undefined,
+      parentId: d.layerRole && meData.meta && meData.meta.scenarioMap && meData.meta.scenarioMap.tier === 'all' ? d.parentId : undefined,
+      circuitId: d.layerRole && meData.meta && meData.meta.scenarioMap && meData.meta.scenarioMap.tier === 'all' ? d.parentId : undefined,
+      ownerKey: d.layerRole ? d.factionId : undefined,
+      currentOwnerKey: d.layerRole ? d.factionId : undefined,
+      factionId: d.layerRole ? d.factionId : undefined,
       type: 'poly',
       coords: coordsFlat,
       center: d.centroid ? d.centroid.slice() : polygonCentroid(poly),
@@ -276,34 +314,70 @@
     var facById = {};
     (meData.factions || []).forEach(function(f){ if (f && f.id) facById[f.id] = f; });
 
-    // 先全转 admin 节点(divisionForAdmin 补 children:[])·按 id 索引·便于按 parentId 挂层级树
-    var nodeById = {};
-    var items = meData.divisions.map(function(d){
-      var node = divisionForAdmin(d);
-      if (d.id) nodeById[d.id] = node;
-      return { d: d, node: node };
+    // Some older exports contain both nested children and the same flat
+    // parentId rows. Build one fresh node per stable ID before linking edges;
+    // never append into the input children array or count the same leaf twice.
+    var nodeById = Object.create(null), records = [], visitedSources = [];
+    function hasId(value){ return value != null && value !== ''; }
+    function remember(d, flat){
+      if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('行政区划节点必须是对象');
+      var key = hasId(d.id) ? String(d.id) : null;
+      var rec = key != null ? nodeById[key] : null;
+      if (!rec) rec = records.filter(function(r){ return r.source === d; })[0];
+      if (rec) {
+        if (flat && rec.flat && rec.source !== d) throw new Error('地图存在重复行政区划 ID：' + key);
+        if (rec.node.name && d.name && rec.node.name !== d.name && (flat || !rec.flat || !rec.source.name)) throw new Error('行政区划 ID 对应多个名称：' + key);
+        // Flat editor rows contain the current edited values. Retain extra
+        // fields from a nested-only copy without overwriting those edits.
+        var extra = divisionForAdmin(d);
+        Object.keys(extra).forEach(function(k){ if (rec.node[k] === undefined) rec.node[k] = extra[k]; });
+        return rec;
+      }
+      rec = { source:d, node:divisionForAdmin(d), flat:!!flat, containers:[], factionId:d.factionId || null, parent:null };
+      records.push(rec);
+      if (key != null) nodeById[key] = rec;
+      return rec;
+    }
+    // Register flat rows first so map-editor changes take precedence over
+    // stale nested copies. Nested-only children are collected below as well.
+    meData.divisions.forEach(function(d){ remember(d, true); });
+    function collect(d, container, inheritedFaction){
+      var rec = remember(d, false);
+      if (container && rec.containers.indexOf(container) < 0) rec.containers.push(container);
+      if (!rec.factionId) rec.factionId = inheritedFaction || null;
+      if (visitedSources.indexOf(d) >= 0) return;
+      visitedSources.push(d);
+      if (d.children != null && !Array.isArray(d.children)) throw new Error('行政区划 children 必须是数组：' + (d.id || d.name || '?'));
+      (d.children || []).forEach(function(child){ collect(child, rec, rec.factionId); });
+    }
+    meData.divisions.forEach(function(d){ collect(d, null, d.factionId); });
+    records.forEach(function(rec){
+      if (hasId(rec.node.parentId)) {
+        // An explicit stable parent ID wins over a stale nested location.
+        // Retain the old top-level fallback when that parent is absent.
+        rec.parent = nodeById[String(rec.node.parentId)] || null;
+      } else {
+        if (rec.containers.length > 1) throw new Error('行政区划同时属于多个父级：' + (rec.node.id || rec.node.name || '?'));
+        rec.parent = rec.containers[0] || null;
+      }
     });
-
+    records.forEach(function(rec){
+      var seen = [], p = rec;
+      while (p) {
+        if (seen.indexOf(p) >= 0) throw new Error('行政区划父子关系形成循环：' + (rec.node.id || rec.node.name || '?'));
+        seen.push(p); p = p.parent;
+      }
+    });
     var byFac = {};
-    items.forEach(function(item){
-      var d = item.d, node = item.node;
-      // 子地块(府/县·parentId 指上级)→ 挂到父的 children·实现层级聚合(liveRegionVitals walk children
-      //   把府县数据加权汇到省)·而非与父并列。父不存在则回落顶层势力分组。
-      var par = d.parentId && nodeById[d.parentId];
-      if (par && par !== node){
-        par.children.push(node);
+    records.forEach(function(rec){
+      var node = rec.node;
+      if (rec.parent) {
+        rec.parent.node.children.push(node);
+        if (!hasId(node.parentId) && hasId(rec.parent.node.id)) node.parentId = rec.parent.node.id;
         return;
       }
-      // 顶层(省/路·无父)→ 按势力分组进 divisions
-      var facName;
-      if (d.factionId && facById[d.factionId]){
-        facName = facById[d.factionId].name || d.factionId;
-      } else {
-        facName = '未归属';
-      }
-      if (!byFac[facName]){
-        byFac[facName] = { name: facName, divisions: [] };
-      }
+      var facName = rec.factionId && facById[rec.factionId] ? (facById[rec.factionId].name || rec.factionId) : '未归属';
+      if (!byFac[facName]) byFac[facName] = { name:facName, divisions:[] };
       byFac[facName].divisions.push(node);
     });
     return byFac;
@@ -318,10 +392,10 @@
   function divisionForAdmin(d){
     var clone = {};
     for (var k in d){
-      if (GEOMETRY_KEYS[k]) continue;
-      clone[k] = d[k];
+      if (GEOMETRY_KEYS[k] || k === 'children') continue;
+      clone[k] = d[k] && typeof d[k] === 'object' ? JSON.parse(JSON.stringify(d[k])) : d[k];
     }
-    if (!clone.children) clone.children = [];
+    clone.children = [];
     // runtime _peRender* 兼容·div.minxin / div.corruption 优先于 *Local
     if (clone.minxin == null && typeof clone.minxinLocal === 'number') clone.minxin = clone.minxinLocal;
     if (clone.corruption == null && typeof clone.corruptionLocal === 'number') clone.corruption = clone.corruptionLocal;
@@ -401,10 +475,11 @@
     var ah = scenario.adminHierarchy;
 
     // 几何索引·多键登记·官方剧本 div↔region 是松链接(div.name 常等于 region.adminBinding)
-    var geomById = {};
+    var geomById = {}, logicalById = {};
     function regKey(k, poly){ if (k != null && k !== '' && geomById[k] == null && poly && poly.length >= 3) geomById[k] = poly; }
     regions.forEach(function(r){
       if (!r) return;
+      if (r.logicalRegionId === r.id) [r.id,r.mapRegionId,r.name,r.adminBinding].forEach(function(k){if(k)logicalById[k]=r;});
       var poly = regionToPolygon(r);
       if (!poly || poly.length < 3) return;
       regKey(r.id, poly); regKey(r.mapRegionId, poly); regKey(r.name, poly); regKey(r.adminBinding, poly); regKey(r.sourceId, poly);
@@ -421,16 +496,25 @@
     function attachGeom(nd){
       var g = geomById[nd.mapRegionId] || geomById[nd.id] || geomById[nd.name] || geomById[nd.adminBinding];
       if (g && g.length >= 3) nd.polygon = g;
+      var lr=logicalById[nd.mapRegionId] || logicalById[nd.id] || logicalById[nd.name];
+      if(lr){nd.logicalRegionId=nd.id;nd.holes=JSON.parse(JSON.stringify(lr.holes||[]));
+        nd.extraPolygons=JSON.parse(JSON.stringify(lr.extraPolygons||[]));
+        nd.extraPolygonHoles=JSON.parse(JSON.stringify(lr.extraPolygonHoles||[]));}
     }
-    function walkDivs(divs, facId){
+    // Keep the hierarchy edge when flattening for the map editor.  Older
+    // versions dropped `children` without materialising parentId, so the
+    // editor could only rebuild a flat list and a round trip lost all
+    // province/prefecture/county relationships (most visible in 绍宋).
+    function walkDivs(divs, facId, parentId){
       (divs || []).forEach(function(d){
         if (!d || typeof d !== 'object') return;
         var nd = {};
         for (var k in d){ if (k === 'children') continue; nd[k] = d[k]; }
         attachGeom(nd);
         if (facId && nd.factionId == null) nd.factionId = facId;
+        if (parentId != null && nd.parentId == null) nd.parentId = parentId;
         divisions.push(nd);
-        if (d.children && d.children.length) walkDivs(d.children, facId);
+        if (d.children && d.children.length) walkDivs(d.children, facId, nd.id || nd.name);
       });
     }
 

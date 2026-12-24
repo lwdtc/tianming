@@ -69,7 +69,7 @@
     if (!c.supervision.recentReports) c.supervision.recentReports = [];
     if (!c.sources) c.sources = {
       lowSalary:0, laxSupervision:0, emergencyLevy:0, officeSelling:0,
-      nepotism:0, innerCircle:0, redundancy:0, institutional:0, lumpSumSpending:0
+      nepotism:0, innerCircle:0, redundancy:0, institutional:0, lumpSumSpending:0, supervisionGap:0
     };
     if (!c.countermeasures) c.countermeasures = {
       standingSupervision: 0.35,
@@ -212,6 +212,63 @@
     return { byDept: byDept, sourceTotals: sourceTotals };
   }
 
+  // ─── 纠劾缺位（11-12 同志「三种结合」）───
+  // 没有辖区的纠劾官（六科、都察院堂官之类）出缺或失职，只削弱它所监察那一部的监察：
+  //   官制履职结算（ai-change-applier reconcile._applyOfficeDutyTick）每回合报来各部的监察缺口——每月压力，
+  //   力度照同志 6-20 定的对称档（出缺或履职<35 每职 2.5，称职 −1）。
+  //   本引擎把它当作那一部的一个腐败来源，与其他九源一样每月按 8% 推高该部腐败（原先每回合直接 +2.5 加到全国每个府）；
+  //   缺口推高的那一部分（lift）以 SUPERVISION_GAP_CAP 为限，越近上限涨得越慢；补人后压力归零，lift 随本引擎每月 0.5% 的自然回落退回。
+  //   报来的缺口只管紧接着的一回合：结算停了（开关关掉）就不再生效。lift 只用来算上限，该部腐败本身照常由本引擎结算。
+  var SUPERVISION_GAP_CAP = 20;
+  // 按官名里的监察对象判它监察哪一部（跨朝代：明六科、宋察院六察、唐监军使、各代按察巡按刺史……）；先看官名，再看所属官署，都不像的归中央。
+  var SUPERVISED_DEPT_RULES = [
+    [/兵科|兵察|兵房|兵部|枢密|监军|军/, 'military'],
+    [/刑科|刑察|刑房|刑部|大理|提刑|廷尉/, 'judicial'],
+    [/户科|户察|户房|户部|度支|盐铁|三司|转运|漕/, 'fiscal'],
+    [/司礼|东厂|西厂|锦衣|皇城司|内侍|宦/, 'imperial'],
+    [/道监察|巡按|按察|分巡|巡察|采访|观察|刺史|监司/, 'provincial']
+  ];
+  function supervisedDept(pos, dept) {
+    var names = [String(pos || ''), String(dept || '')];
+    for (var n = 0; n < names.length; n++) {
+      for (var i = 0; i < SUPERVISED_DEPT_RULES.length; i++) {
+        if (SUPERVISED_DEPT_RULES[i][0].test(names[n])) return SUPERVISED_DEPT_RULES[i][1];
+      }
+    }
+    return 'central';
+  }
+  function setSupervisionGap(pressure, meta) {
+    ensureCorruptionModel();
+    var g = GM.corruption.supervisionGap;
+    if (!g || typeof g !== 'object') g = GM.corruption.supervisionGap = { lift: {} }; // arch-ok: corruption owner keeps the supervision-gap ledger
+    if (!g.lift || typeof g.lift !== 'object') g.lift = {};
+    g.pressure = {};
+    CORR_DEPTS.forEach(function(k) {
+      var v = Number(pressure && pressure[k]);
+      if (isFinite(v) && v) g.pressure[k] = v;
+    });
+    g.turn = GM.turn || 0;
+    g.posts = (meta && Array.isArray(meta.posts)) ? meta.posts.slice(0, 40) : [];
+    return g;
+  }
+  function _applySupervisionGap(agg, mr) {
+    var g = GM.corruption.supervisionGap;
+    if (!g || !g.lift) return;
+    var fresh = g.pressure && typeof g.turn === 'number' && (GM.turn || 0) - g.turn <= 1;
+    var total = 0;
+    CORR_DEPTS.forEach(function(k) {
+      var lift = safe(g.lift[k], 0), p = fresh ? safe(g.pressure[k], 0) : 0;
+      var room = p > 0 ? Math.max(0, 1 - lift / SUPERVISION_GAP_CAP) : p < 0 ? Math.max(0, 1 + lift / SUPERVISION_GAP_CAP) : 0;
+      var eff = p * room;
+      agg.byDept[k] += eff;
+      total += eff;
+      var next = clamp(lift + eff * 0.08 * mr - lift * 0.005 * mr, -SUPERVISION_GAP_CAP, SUPERVISION_GAP_CAP);
+      if (Math.abs(next) < 1e-6) delete g.lift[k]; else g.lift[k] = next;
+    });
+    agg.sourceTotals.supervisionGap = total;
+    GM.corruption.sources.supervisionGap = total;
+  }
+
   // ═════════════════════════════════════════════════════════════
   // §3 七项后果传导
   // ═════════════════════════════════════════════════════════════
@@ -332,16 +389,88 @@
     // 全局感知（部门加权）
     var tot = 0, avg = 0;
     ['central','provincial','military','fiscal','judicial','imperial'].forEach(function(k) {
-      avg += c.subDepts[k].perceived;
-      tot++;
+      var w = _deptWeight(c, k);
+      avg += c.subDepts[k].perceived * w;
+      tot += w;
     });
     c.perceivedIndex = tot > 0 ? avg / tot : c.trueIndex;
+    _mirrorDeclaredDepts(c);
 
     // 可见性层
     c.visibilityTier = calcVisibilityTier();
   }
 
   var CORR_DEPTS = ['central','provincial','military','fiscal','judicial','imperial'];
+
+  // Explicit scenario accounts keep the six departments as the single source.
+  function _hasRuntimeDeclaredLedger() {
+    var state = global.GM;
+    return !!(state && state.corruption && state.corruption.accounting && state.corruption.accounting.schema === 'tm-corruption-ledger/2');
+  }
+
+  function _declaredScenarioCorruption() {
+    var state = global.GM, sc = null;
+    if (!state) return null;
+    try { sc = typeof global.findScenarioById === 'function' ? global.findScenarioById(state.sid) : null; } catch (_) {}
+    if (!sc && global.P && (!global.P.id || global.P.id === state.sid)) sc = global.P;
+    var config = sc && sc.corruption;
+    return config && config.accounting && config.accounting.schema === 'tm-corruption-ledger/2' ? config : null;
+  }
+
+  function isDeclaredLedger() {
+    return _hasRuntimeDeclaredLedger() || !!_declaredScenarioCorruption();
+  }
+
+  function ensureDeclaredLedger() {
+    if (!_hasRuntimeDeclaredLedger()) {
+      var config = _declaredScenarioCorruption();
+      if (config) initFromDynasty('', '', { corruption:config });
+    }
+    return _hasRuntimeDeclaredLedger();
+  }
+
+  function _deptWeight(c, key) {
+    if (!c || !c.accounting || c.accounting.schema !== 'tm-corruption-ledger/2') return 1;
+    var weights = c.accounting.departmentWeights || {};
+    var weight = typeof weights[key] === 'number' ? weights[key] : 1;
+    return isFinite(weight) && weight >= 0 ? weight : 1;
+  }
+
+  function _mirrorDeclaredDepts(c) {
+    if (!_hasRuntimeDeclaredLedger()) return;
+    var mirror = {};
+    CORR_DEPTS.forEach(function(key) { mirror[key] = c.subDepts[key].true; });
+    c.byDept = mirror; // arch-ok: corruption owner publishes six-department mirror only
+  }
+
+  function _reconcileDeclaredProvince(c) {
+    if (!_hasRuntimeDeclaredLedger()) return;
+    var bridge = global.IntegrationBridge;
+    if (!bridge || typeof bridge.getLeafDivisions !== 'function') return;
+    var leaves = bridge.getLeafDivisions(global.GM.adminHierarchy, 'player');
+    var sd = c.subDepts.provincial;
+    var last = c.accounting.provincialMirror;
+    // A legal department change applies to the existing regional conditions once.
+    // Initial regional data wins; an old saved mirror is never a scenario reset.
+    var delta = typeof last === 'number' && isFinite(last) ? sd.true - last : 0;
+    var total = 0, weight = 0;
+    leaves.forEach(function(div) {
+      var raw = typeof div.corruption === 'number' ? div.corruption : div.corruptionLocal;
+      if (typeof raw !== 'number' || !isFinite(raw)) return;
+      var pd = div.populationDetail || div.population || {};
+      var mouths = typeof pd.actualMouths === 'number' ? pd.actualMouths : pd.mouths;
+      if (typeof mouths !== 'number' && typeof div.population === 'number') mouths = div.population;
+      if (typeof mouths !== 'number' || !isFinite(mouths) || mouths <= 0) return;
+      var value = clamp(raw + (isFinite(delta) ? delta : 0), 0, 100);
+      if (delta) { div.corruption = value; div.corruptionLocal = value; }
+      total += value * mouths; weight += mouths;
+    });
+    if (!weight) return;
+    var bias = typeof sd.perceived === 'number' ? sd.true - sd.perceived : 0;
+    sd.true = total / weight;
+    sd.perceived = clamp(sd.true - bias, 0, sd.true);
+    c.accounting.provincialMirror = sd.true; // arch-ok: corruption owner tracks the last regional aggregate
+  }
 
   function _averageDeptTrue(c) {
     var total = 0, n = 0;
@@ -352,8 +481,9 @@
       if (!sd) return;
       var v = Number(sd.true);
       if (!isFinite(v)) return;
-      total += v;
-      n++;
+      var w = _deptWeight(c, k);
+      total += v * w;
+      n += w;
     });
     return n > 0 ? total / n : NaN;
   }
@@ -371,11 +501,13 @@
       }
       var p = Number(sd.perceived);
       if (!isFinite(p)) return;
-      total += p;
-      n++;
+      var w = _deptWeight(c, k);
+      total += p * w;
+      n += w;
     });
     c.perceivedIndex = n > 0 ? clamp(total / n, 0, 100) : fallback;
     c.visibilityTier = calcVisibilityTier();
+    _mirrorDeclaredDepts(c);
   }
 
   function _pushTurnReason(entry, reason) {
@@ -407,10 +539,31 @@
     GM.turnChanges.variables.push(entry);
   }
 
+  // AI edicts change departmental causes; the index is recomputed from those same causes.
+  function applyEdictDelta(delta, reason) {
+    if (typeof delta !== 'number' || !isFinite(delta)) return { ok:false, reason:'invalid-delta' };
+    ensureCorruptionModel();
+    var c=GM.corruption, before=c.trueIndex, amount=clamp(delta,-10,10), declared=isDeclaredLedger();
+    if(declared)syncIndexFromSubDepts('',{record:false,preserveTrend:true});
+    Object.keys(c.subDepts||{}).forEach(function(key){var d=c.subDepts[key];if(d&&typeof d.true==='number')d.true=clamp(d.true+amount,0,100);});
+    if(declared)syncIndexFromSubDepts(reason||'诏令整饬吏治');
+    else {
+      // Legacy scenarios use the bridge's byDept account and real regional leaves.
+      Object.keys(c.byDept||{}).forEach(function(key){var d=c.byDept[key];if(typeof d==='number')c.byDept[key]=clamp(d+amount,0,100);else if(d&&typeof d.true==='number')d.true=clamp(d.true+amount,0,100);else if(d&&typeof d.overall==='number')d.overall=clamp(d.overall+amount,0,100);}); // arch-ok: corruption domain owner applies the edict delta to the legacy departmental ledger
+      var bridge=global.IntegrationBridge;
+      if(bridge&&bridge.getLeafDivisions){bridge.getLeafDivisions(GM.adminHierarchy,'player').forEach(function(div){var n=typeof div.corruption==='number'?div.corruption:div.corruptionLocal;if(typeof n==='number'){div.corruption=clamp(n+amount,0,100);div.corruptionLocal=div.corruption;}});bridge.aggregateRegionsToVariables({strict:true});}
+      else syncIndexFromSubDepts(reason||'诏令整饬吏治');
+      _recordCorruptionIndexChange(before,c.trueIndex,reason||'诏令整饬吏治');
+    }
+    return {ok:true,old:before,new:c.trueIndex,delta:c.trueIndex-before};
+  }
+
   function syncIndexFromSubDepts(reason, opts) {
     opts = opts || {};
     ensureCorruptionModel();
+    ensureDeclaredLedger();
     var c = GM.corruption;
+    _reconcileDeclaredProvince(c);
     var oldIndex = Number(c.trueIndex);
     if (!isFinite(oldIndex)) oldIndex = _averageDeptTrue(c);
     var next = _averageDeptTrue(c);
@@ -420,8 +573,10 @@
     c.overall = next;
     _syncPerceivedAverage(c, next);
     var threshold = typeof opts.trendThreshold === 'number' ? opts.trendThreshold : 0.0001;
-    c.trend = next > oldIndex + threshold ? 'rising' :
-              next < oldIndex - threshold ? 'falling' : 'stable';
+    if (!(opts.preserveTrend && Math.abs(next - oldIndex) <= threshold)) {
+      c.trend = next > oldIndex + threshold ? 'rising' :
+                next < oldIndex - threshold ? 'falling' : 'stable';
+    }
     if (opts.record !== false) _recordCorruptionIndexChange(oldIndex, next, reason);
     return next;
   }
@@ -448,6 +603,8 @@
 
     // 1. 计算九源 → 按部门分摊
     var agg = aggregateSources();
+    // 1b. 纠劾缺位：只记到它监察的那一部（见 setSupervisionGap）
+    _applySupervisionGap(agg, mr);
 
     // 每部门自然衰减（无来源时回归）
     ['central','provincial','military','fiscal','judicial','imperial'].forEach(function(k) {
@@ -477,10 +634,12 @@
     });
 
     // 2. 总指数 = 部门加权平均
+    _reconcileDeclaredProvince(GM.corruption);
     var totalTrue = 0, n = 0;
     ['central','provincial','military','fiscal','judicial','imperial'].forEach(function(k) {
-      totalTrue += GM.corruption.subDepts[k].true;
-      n++;
+      var w = _deptWeight(GM.corruption, k);
+      totalTrue += GM.corruption.subDepts[k].true * w;
+      n += w;
     });
     var oldIndex = GM.corruption.trueIndex;
     GM.corruption.trueIndex = n > 0 ? totalTrue / n : oldIndex;
@@ -763,6 +922,29 @@
   //   entrenchedFactions: [{ name, dept, strength, years }]
   function initFromDynasty(dynasty, phase, scenarioOverride) {
     ensureCorruptionModel();
+    var declared = scenarioOverride && scenarioOverride.corruption;
+    if (declared && declared.accounting && declared.accounting.schema === 'tm-corruption-ledger/2') {
+      var c = GM.corruption;
+      var initialized = _hasRuntimeDeclaredLedger();
+      // Schema adoption on an existing save must preserve its evolved department values.
+      var preserve = initialized || Number(GM.turn) > 1;
+      if (!initialized) c.accounting = JSON.parse(JSON.stringify(declared.accounting)); // arch-ok: corruption owner adopts explicit schema once
+      if (!preserve) {
+        var baseValue = typeof declared.trueIndex === 'number' ? clamp(declared.trueIndex, 0, 100) : c.trueIndex;
+        var perceivedBase = typeof declared.perceivedIndex === 'number' ? clamp(declared.perceivedIndex, 0, 100) : baseValue;
+        CORR_DEPTS.forEach(function(key) {
+          var input = declared.subDepts && declared.subDepts[key] || {};
+          var value = typeof input.true === 'number' && isFinite(input.true) ? clamp(input.true, 0, 100) : baseValue;
+          var perceived = typeof input.perceived === 'number' && isFinite(input.perceived) ? clamp(input.perceived, 0, value) : Math.min(perceivedBase, value);
+          c.subDepts[key] = Object.assign({}, input, { true:value, perceived:perceived, trend:input.trend || 'stable' }); // arch-ok: scenario initialization at corruption owner
+        });
+        if (declared.supervision) c.supervision = Object.assign(c.supervision, JSON.parse(JSON.stringify(declared.supervision))); // arch-ok: scenario initialization at corruption owner
+        if (declared.countermeasures) c.countermeasures = Object.assign(c.countermeasures, JSON.parse(JSON.stringify(declared.countermeasures))); // arch-ok: scenario initialization at corruption owner
+        if (Array.isArray(declared.entrenchedFactions)) c.entrenchedFactions = JSON.parse(JSON.stringify(declared.entrenchedFactions)); // arch-ok: scenario initialization at corruption owner
+      }
+      syncIndexFromSubDepts('', { record:false, preserveTrend:true });
+      return { dynasty:dynasty, phase:phase, base:c.trueIndex, overridden:true, declared:true, preserved:preserve };
+    }
 
     // 先应用朝代预设作为基础
     var preset = DYNASTY_PRESETS[dynasty];
@@ -842,95 +1024,23 @@
   }
 
   // ═════════════════════════════════════════════════════════════
-  // §6.2 腐败集团凝聚（entrenched factions）
-  // 触发：某部门持续 > 60 腐败超过 60 月
+  // §6.2 腐败集团（entrenched factions）
+  // 只认剧本给的与名册上真人物结成的，不再凭空生成（见 checkFactionFormation）
   // ═════════════════════════════════════════════════════════════
 
-  // 历史腐败集团模板（按部门）
-  var FACTION_TEMPLATES = {
-    fiscal:     [
-      { name:'盐商党',     historical:'清代扬州盐商' },
-      { name:'钞关党',     historical:'明代钞关利益集团' },
-      { name:'漕运党',     historical:'清代漕帮' }
-    ],
-    military:   [
-      { name:'卫所党',     historical:'明代卫所军官世袭' },
-      { name:'九边将门',   historical:'明末辽东将门' },
-      { name:'禁军将勋',   historical:'宋初禁军利益集团' }
-    ],
-    central:    [
-      { name:'阉党',       historical:'魏忠贤阉党' },
-      { name:'严党',       historical:'嘉靖严嵩党' },
-      { name:'和珅一脉',   historical:'乾隆后期和珅集团' }
-    ],
-    provincial: [
-      { name:'豪强势族',   historical:'东汉门阀豪强' },
-      { name:'督抚私党',   historical:'清末地方督抚' },
-      { name:'土司党',     historical:'西南土司盘踞' }
-    ],
-    judicial:   [
-      { name:'讼师党',     historical:'明清讼师集团' },
-      { name:'刑部奸胥',   historical:'各代刑部书吏' }
-    ],
-    imperial:   [
-      { name:'宦官集团',   historical:'明代司礼监' },
-      { name:'外戚集团',   historical:'汉代外戚' },
-      { name:'后宫干政',   historical:'武韦之祸' }
-    ]
-  };
-
+  // 腐败集团只认剧本给的（如天启的阉党）与日后名册上真人物结成的（11-10 同志定）。原先某部门腐败连高过六十满五年，
+  // 每月 15% 从一张不分朝代的名单（盐商党、严党、和珅一脉、外戚集团……）里抽一个「集团」，势力、私财随机，
+  // 背后没有一个人——晚唐也能抽出和珅一脉。道理同已删的反噬、祥瑞，这里不再生成；已有的集团照旧逐月坐大。
   function checkFactionFormation(context) {
     ensureCorruptionModel();
-    if (!GM._corrDeptLongTerm) GM._corrDeptLongTerm = {};
-    var longTerm = GM._corrDeptLongTerm;
     var mr = (context && context._monthRatio) || getMonthRatio();
-
-    ['central','provincial','military','fiscal','judicial','imperial'].forEach(function(d) {
-      var sd = GM.corruption.subDepts[d];
-      if (sd.true > 60) {
-        // counter 追踪"月数"而非回合数
-        longTerm[d] = (longTerm[d] || 0) + mr;
-      } else {
-        longTerm[d] = Math.max(0, (longTerm[d] || 0) - 2 * mr);
-      }
-
-      // 持续 60 月以上 → 概率生成集团（概率按月随 mr 缩放）
-      if (longTerm[d] >= 60) {
-        var existing = GM.corruption.entrenchedFactions.filter(function(f) { return f.dept === d; });
-        if (existing.length === 0 && Math.random() < 0.15 * mr) {
-          var templates = FACTION_TEMPLATES[d] || [];
-          if (templates.length === 0) return;
-          var t = templates[Math.floor(Math.random() * templates.length)];
-          var faction = {
-            id: 'faction_' + GM.turn + '_' + d,
-            name: t.name,
-            historical: t.historical,
-            dept: d,
-            strength: 40 + Math.floor(Math.random() * 30),
-            years: Math.floor(longTerm[d] / 12),
-            wealthHoarded: 500000 + Math.floor(Math.random() * 2000000),
-            patrons: [],
-            formedTurn: GM.turn,
-            status: 'active'
-          };
-          GM.corruption.entrenchedFactions.push(faction);
-          if (typeof addEB === 'function') {
-            addEB('朝代', '「' + faction.name + '」盘根错节，已成气候', {
-              credibility: 'high', subject: faction.id
-            });
-          }
-          longTerm[d] = 0; // 触发后重置
-        }
-      }
-    });
 
     // 集团自身腐败加剧（每月速率 → 按回合）
     GM.corruption.entrenchedFactions.forEach(function(f) {
       if (f.status !== 'active') return;
       f.strength = Math.min(100, f.strength + 0.3 * mr);
-      // 按月数换算年
-      var monthsElapsed = (GM.turn - f.formedTurn) * mr;
-      f.years = monthsElapsed / 12;
+      // 历时按本回合的月数往上加，剧本给的「已成几年」接着算（原先按 formedTurn 重算，开局第一回合就把天启阉党的五年冲成零）
+      f.years = (Number(f.years) || 0) + mr / 12;
       if (GM.corruption.subDepts[f.dept]) {
         GM.corruption.subDepts[f.dept].true = Math.min(100,
           GM.corruption.subDepts[f.dept].true + 0.05 * mr);
@@ -942,113 +1052,13 @@
   // §6.3 反噬事件
   // ═════════════════════════════════════════════════════════════
 
-  function checkBacklash(context) {
+  // 反噬不再由代码掷骰子（11-09 同志定）。原先四处随机掷：腐败集团每月 2% 「遣党羽攻讦朝中正直」扣皇权 5，
+  // 厂卫腐败过六十满三年后每月 5% 「反噬朝廷」扣皇权 8，酷吏之策满两年后每月 5% 「来俊臣之流被清算」扣皇威 8，
+  // 党争之策满三年后每月 4% 「党祸连坐数百人」扣皇权 10、民心 8、随机让清流挂冠——都找不到是谁做的，道理同祥瑞。
+  // 这些事要由名册上的真人物去做（人物自主决策那条线），做了才有后果。保留此函数名，供旧调用处与测试。
+  function checkBacklash() {
     ensureCorruptionModel();
-    var cm = GM.corruption.countermeasures;
-    if (!GM._corrBacklashCounters) GM._corrBacklashCounters = {
-      harshAccum:0, factionFeudAccum:0, secretPoliceAccum:0, purgeHistory:0
-    };
-    var counters = GM._corrBacklashCounters;
-    var mr = (context && context._monthRatio) || getMonthRatio();
-
-    // 酷吏反噬：harshPunishment 持续 > 0.5 超过 24 月 → 反弹
-    if (cm.harshPunishment > 0.5) {
-      counters.harshAccum = (counters.harshAccum || 0) + mr;
-      if (counters.harshAccum > 24 && Math.random() < 0.05 * mr) {
-        _triggerBacklash('harshOfficialBacklash',
-          '酷吏来俊臣之流被清算，朝野方知冤狱之惨',
-          function() {
-            GM.corruption.subDepts.judicial.true += 15;
-            GM.corruption.countermeasures.harshPunishment = 0;
-            _mxApply(5, '清算酷吏·冤狱得雪', 'judicialFairness');
-            if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangwei) {
-              global.AuthorityEngines.adjustHuangwei('lostVirtueRumor', -8, '清算酷吏·冤狱曝于朝野');
-            } else if (GM.huangwei) GM.huangwei.index = Math.max(0, GM.huangwei.index - 8); // 沙箱回退
-          });
-        counters.harshAccum = 0;
-      }
-    } else {
-      counters.harshAccum = Math.max(0, (counters.harshAccum || 0) - mr);
-    }
-
-    // 党争祸：factionFeud 持续 > 0.5 超过 36 月 → 党祸
-    if (cm.factionFeud > 0.5) {
-      counters.factionFeudAccum = (counters.factionFeudAccum || 0) + mr;
-      if (counters.factionFeudAccum > 36 && Math.random() < 0.04 * mr) {
-        _triggerBacklash('partyFeudDisaster',
-          '党祸连坐数百人，朝政瘫痪',
-          function() {
-            GM.corruption.countermeasures.factionFeud = 0;
-            if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangquan) {
-              global.AuthorityEngines.adjustHuangquan('factionConsuming', -10, '\u53cd\u8150\u515a\u4e89\u5931\u63a7');
-            } else if (GM.huangquan) GM.huangquan.index = Math.max(0, GM.huangquan.index - 10);
-            _mxApply(-8, '反腐沦为党争·朝局动荡');
-            // 清流大批辞官
-            if (GM.chars) {
-              var quit = 0;
-              GM.chars.forEach(function(c) {
-                if (c.integrity > 70 && Math.random() < 0.1) { c.retired = true; quit++; }
-              });
-              if (quit > 0 && typeof addEB === 'function') {
-                addEB('人事', '党祸之后，清流挂冠者 ' + quit + ' 人', { credibility: 'high' });
-              }
-            }
-          });
-        counters.factionFeudAccum = 0;
-      }
-    } else {
-      counters.factionFeudAccum = Math.max(0, (counters.factionFeudAccum || 0) - mr);
-    }
-
-    // 特务机构反噬：机构自身腐败 > 60 持续 > 36 月
-    var spInsts = (GM.corruption.supervision.institutions || []).filter(function(i) {
-      return i.name === '锦衣卫' || i.name === '东厂' || i.name === '西厂';
-    });
-    if (spInsts.length > 0) {
-      var maxSpCorr = Math.max.apply(null, spInsts.map(function(i) { return i.corruption || 0; }));
-      if (maxSpCorr > 60) {
-        counters.secretPoliceAccum = (counters.secretPoliceAccum || 0) + mr;
-        if (counters.secretPoliceAccum > 36 && Math.random() < 0.05 * mr) {
-          _triggerBacklash('eunuchSupremacy',
-            '特务坐大，反噬朝廷；今见厂卫欺君，朝野震悚',
-            function() {
-              spInsts.forEach(function(i) { i.corruption += 15; });
-              GM.corruption.subDepts.imperial.true += 10;
-              if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangquan) {
-                global.AuthorityEngines.adjustHuangquan('eunuchsRelatives', -8, '\u5382\u536b\u5750\u5927\u53cd\u566c');
-              } else if (GM.huangquan) GM.huangquan.index = Math.max(0, GM.huangquan.index - 8);
-            });
-          counters.secretPoliceAccum = 0;
-        }
-      } else {
-        counters.secretPoliceAccum = Math.max(0, (counters.secretPoliceAccum || 0) - mr);
-      }
-    }
-
-    // 腐败集团坐大反咬（月概率 0.02 × mr）
-    GM.corruption.entrenchedFactions.forEach(function(f) {
-      if (f.status === 'active' && f.strength > 80 && Math.random() < 0.02 * mr) {
-        _triggerBacklash('factionRevealed',
-          '「' + f.name + '」竟遣党羽攻讦朝中正直',
-          function() {
-            f.strength = 100;
-            if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangquan) {
-              global.AuthorityEngines.adjustHuangquan('factionConsuming', -5, '\u8150\u8d25\u96c6\u56e2\u653b\u8ba6\u671d\u653f');
-            } else if (GM.huangquan) GM.huangquan.index = Math.max(0, GM.huangquan.index - 5);
-          });
-      }
-    });
-  }
-
-  function _triggerBacklash(type, message, effectFn) {
-    if (typeof addEB === 'function') {
-      addEB('朝代', message, { credibility: 'high' });
-    }
-    if (effectFn) try { effectFn(); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'corruption] backlash error:') : console.error('[corruption] backlash error:', e); }
-    GM.corruption.history.backlash.push({
-      type: type, turn: GM.turn, message: message
-    });
-    if (GM.corruption.history.backlash.length > 200) GM.corruption.history.backlash = GM.corruption.history.backlash.slice(-200);
+    return [];
   }
 
   // ═════════════════════════════════════════════════════════════
@@ -1141,6 +1151,12 @@
     ensureModel: ensureCorruptionModel,
     updatePerceived: updatePerceived,
     syncIndexFromSubDepts: syncIndexFromSubDepts,
+    applyEdictDelta: applyEdictDelta,
+    setSupervisionGap: setSupervisionGap,
+    supervisedDept: supervisedDept,
+    SUPERVISION_GAP_CAP: SUPERVISION_GAP_CAP,
+    isDeclaredLedger: isDeclaredLedger,
+    ensureDeclaredLedger: ensureDeclaredLedger,
     calcVisibilityTier: calcVisibilityTier,
     getMonthRatio: getMonthRatio,
     Sources: Sources,
@@ -1152,7 +1168,6 @@
     DYNASTY_PRESETS: DYNASTY_PRESETS,
     checkFactionFormation: checkFactionFormation,
     checkBacklash: checkBacklash,
-    applyCrossLinkage: applyCrossLinkage,
-    FACTION_TEMPLATES: FACTION_TEMPLATES
+    applyCrossLinkage: applyCrossLinkage
   };
 })(typeof window !== 'undefined' ? window : this);

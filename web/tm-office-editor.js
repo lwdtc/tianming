@@ -44,12 +44,12 @@ function buildScenarioResetEditorSnapshot(scnId) {
   scenario.role = scenario.role || scenario.emperor || '';
   scenario.background = scenario.background || scenario.overview || scenario.desc || '';
   ['characters', 'factions', 'parties', 'classes', 'items', 'relations', 'events', 'rigidHistoryEvents', 'timeline', 'families'].forEach(function(key) {
-    var rows = _tmEditorBridgeRows(scnId, scenario, key);
-    if (rows.length || !Array.isArray(scenario[key])) scenario[key] = rows;
+    // 自有集合（包括空数组、分组 events/timeline）原样保留；只补有 sid 归属的旧记录。
+    if (!Object.prototype.hasOwnProperty.call(scenario, key)) scenario[key] = _tmEditorBridgeRows(scnId, scenario, key);
   });
-  ['map', 'mapData', 'adminHierarchy', 'officeTree', 'officeConfig', 'government', 'fiscalConfig', 'economyConfig', 'military', 'techTree', 'civicTree', 'variables', 'rules', 'mechanicsConfig'].forEach(function(key) {
-    if (scenario[key] == null && typeof P !== 'undefined' && P && P[key] != null) scenario[key] = _tmEditorBridgeClone(P[key]);
-  });
+  // P 的全局配置没有剧本归属证明，可能仍是上次载入的明代区划/官制。
+  // 新建入口会先改 GM.sid，故也不能以当前 sid 或显示名当作配置归属。
+  // 缺失配置保持缺失，由本卷创作补齐；不猜测迁移或清理已有案卷/P 中的数据。
   return scenario;
 }
 
@@ -130,12 +130,13 @@ window.openScenarioResetEditor = openScenarioResetEditor;
 window.buildScenarioResetEditorSnapshot = buildScenarioResetEditorSnapshot;
 
 function openEditorHtml(scnId){
+  if(globalThis.TM?.RefereeRehearsalStorage?.name)return;
   var scn=findScenarioById(scnId);
   if(!scn){toast('找不到剧本');return;}
 
   // 确保 API 配置同步到 localStorage
   try{
-    localStorage.setItem('tm_api',JSON.stringify(P.ai));
+    (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem('tm_api',JSON.stringify(P.ai));
   }catch(e){ console.warn("[catch] 静默异常:", e.message || e); }
 
   // 把 index.html 的剧本数据映射成 editor.js 的 scriptData 格式
@@ -228,6 +229,7 @@ function openEditorHtml(scnId){
 
 // 页面加载时：若从 editor.html 返回，同步数据回 P.scenarios
 (function syncFromEditor(){
+  if(globalThis.TM?.RefereeRehearsalStorage?.name)return;
   try{
     var metaRaw=localStorage.getItem('tianming_editor_meta');
     var scriptRaw=localStorage.getItem('tianming_script');
@@ -380,6 +382,7 @@ function openEditorHtml(scnId){
 // autosave 次之：上回合正常完成的快照
 (function _checkAutoRestore() {
   try {
+    var localStorage=globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage;
     var preMark = null;
     var preInfo = null;
     try {
@@ -413,14 +416,16 @@ function openEditorHtml(scnId){
         preMsg += '）·恢复至本回合操作前？\n（本回合的诏令/批复/对话/调动将保留·AI推演需重新执行）';
         if (confirm(preMsg)) {
           showLoading('展卷恢复中……', 40);
-          TM_SaveDB.load('pre_endturn').then(function(record) {
+          TM_SaveDB.load('pre_endturn').then(async function(record) {
             var _preCheck = (typeof _validatePreEndturnSnapshot === 'function')
               ? _validatePreEndturnSnapshot(record, preInfo, true)
               : { ok: false, reason: 'validator-missing' };
             if (_preCheck.ok) {
               if (typeof fullLoadGame === 'function') {
                 try {
-                  fullLoadGame({ gameState: record.gameState });
+                  var preOptions = typeof _preEndturnLoadOptions==='function'
+                    ? _preEndturnLoadOptions(record, 'startup-pre-endturn') : { source: 'startup-pre-endturn' };
+                  await fullLoadGame({ gameState: record.gameState }, preOptions);
                   toast('已恢复至过回合前·第' + _preCheck.turn + '回合');
                   try { localStorage.removeItem('tm_pre_endturn_mark'); } catch(_){}
                 } catch (_psrE) {
@@ -464,10 +469,15 @@ function openEditorHtml(scnId){
     msg += '），是否改为读取？';
     if (confirm(msg)) {
       showLoading('展卷恢复中……', 40);
-      TM_SaveDB.load('autosave').then(function(record) {
+      TM_SaveDB.load('autosave').then(async function(record) {
         if (record && record.gameState) {
           if (typeof fullLoadGame === 'function') {
-            try { fullLoadGame({ gameState: record.gameState }); toast('已恢复：第' + info.turn + '回合'); }
+            try {
+              var wrapper = { gameState: record.gameState }, autoOptions = { source: 'startup-autosave' };
+              if (record.id==='autosave' && record.type==='auto' && typeof _tmOriginalSaveOptions==='function')
+                autoOptions = _tmOriginalSaveOptions(wrapper, autoOptions);
+              await fullLoadGame(wrapper, autoOptions); toast('已恢复：第' + info.turn + '回合');
+            }
             catch (_asE) { console.error('[autosave] 恢复失败', _asE); toast('恢复失败: ' + (_asE.message||_asE)); }
             finally { hideLoading(); }
           } else { hideLoading(); }
@@ -571,7 +581,7 @@ async function _osmConfirm(){
 // Helper: build style+refText prefix for prompts
 function _aiStylePrefix(styleVal, refVal) {
   var parts = [];
-  if (styleVal) parts.push('\u5399\u4e8b\u98ce\u683c\uff1a' + styleVal + '\u3002');
+  if (styleVal) parts.push('叙事风格：' + styleVal + '。');
   if (refVal) parts.push('\u53c2\u8003\u8d44\u6599\uff1a' + refVal + '\u3002');
   return parts.join('');
 }
@@ -596,7 +606,7 @@ function _aiGenOptionsHTML(containerId, showMode) {
   return modeHtml +
     '<details style="margin-bottom:0.4rem;"><summary style="font-size:0.82rem;color:var(--txt-d);cursor:pointer;">\u2699\ufe0f \u9ad8\u7ea7\u9009\u9879</summary>'+
     '<div style="padding:0.4rem 0;">'+
-    '<div style="margin-bottom:0.3rem;"><label style="font-size:0.8rem;color:var(--txt-d);">\u5399\u4e8b\u98ce\u683c\u8986\u76d6 <span style="font-size:0.75rem;">(\u7a7a\u5219\u7528\u5168\u5c40\u8bbe\u7f6e: '+((typeof P!=='undefined'&&P.conf&&P.conf.style)||'\u6587\u5b66\u5316')+')</span></label>'+
+    '<div style="margin-bottom:0.3rem;"><label style="font-size:0.8rem;color:var(--txt-d);">叙事风格覆盖 <span style="font-size:0.75rem;">(空则用全局设置: '+_officeEditorEsc((typeof P!=='undefined'&&P.conf&&P.conf.style)||'文学化')+')</span></label>'+
     '<input id="'+containerId+'-style" placeholder="\u5982\uff1a\u5c0f\u8bf4\u98ce\u683c/\u8bf4\u4e66\u4eba\u98ce\u683c/\u6b63\u53f2\u98ce\u683c" style="width:100%;font-size:0.82rem;"></div>'+
     '<div><label style="font-size:0.8rem;color:var(--txt-d);">\u53c2\u8003\u8d44\u6599\u8986\u76d6 <span style="font-size:0.75rem;">(\u7a7a\u5219\u7528\u5168\u5c40\u53c2\u8003\u6587\u672c)</span></label>'+
     '<textarea id="'+containerId+'-ref" rows="2" placeholder="\u53ef\u8d34\u5165\u53c2\u8003\u6587\u672c\u3001\u53f2\u4e66\u6bb5\u843d\u7b49\u2026" style="width:100%;font-size:0.82rem;"></textarea></div>'+
@@ -664,15 +674,15 @@ window.aiGenChr = async function() {
         var scnName = ctx ? ctx.name : '';
         var promptBody;
         if (mode === 'manual' && manualDesc) {
-          promptBody = '\u8bf7\u6839\u636e\u4ee5\u4e0b\u63cf\u8ff0\u751f\u62125\u4e2a\u89d2\u8272\uff1a' + manualDesc + '\u3002\u8fd4\u56dejson:[{"name":"","title":"","desc":"","personality":"","stats":{},"loyalty":70,"ambition":50,"benevolence":50,"intelligence":70,"valor":60,"morale":75,"stance":"","faction":"","isHistorical":false}]';
+          promptBody = '请根据以下描述生成5个角色：' + manualDesc + '。返回json:[{"name":"","title":"","desc":"","personality":"","stats":{},"loyalty":70,"ambition":50,"benevolence":50,"intelligence":70,"valor":60,"morale":75,"stance":"","faction":"","isHistorical":false}]';
         } else {
           var histReq = '\u300a\u8981\u6c42\u300b\u4eba\u7269\u5fc5\u987b\u662f' + era + '\u65f6\u671f\u5b9e\u9645\u5b58\u5728\u7684\u5386\u53f2\u4eba\u7269\uff0c\u4e0d\u5f97\u865a\u6784\u3002';
-          promptBody = '\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002' + histReq + '\u8bf7\u4e3a\u5267\u672c\u300a' + scnName + '\u300b(' + era + ')\u751f\u62125\u4e2a\u5386\u53f2\u4eba\u7269\uff0c\u4e25\u683c\u6309\u6b63\u53f2\u8fd8\u539f\u3002\u8fd4\u56dejson:[{"name":"","title":"","desc":"","personality":"","stats":{},"loyalty":70,"ambition":50,"benevolence":50,"intelligence":70,"valor":60,"morale":75,"stance":"","faction":"","isHistorical":true}]';
+          promptBody = '你是中国历史专家。' + histReq + '请为剧本《' + scnName + '》(' + era + ')生成5个历史人物，严格按正史还原。返回json:[{"name":"","title":"","desc":"","personality":"","stats":{},"loyalty":70,"ambition":50,"benevolence":50,"intelligence":70,"valor":60,"morale":75,"stance":"","faction":"","isHistorical":true}]';
         }
-        var content = await callAISmart(prefix + promptBody, 2500,{minLength:200,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=5;}catch(e){return false;}}});
-        var jm = content.match(/\[[\s\S]*\]/);
-        if (jm) {
-          JSON.parse(jm[0]).forEach(function(c) {
+        var content = await callAISmart(prefix + promptBody, 2500,{minLength:200,maxRetries:3,validator:function(c){try{var arr=extractJSON(c);return Array.isArray(arr)&&arr.length>=5;}catch(e){return false;}}});
+        var generatedCharacters = extractJSON(content);
+        if (Array.isArray(generatedCharacters)) {
+          generatedCharacters.forEach(function(c) {
             P.characters.push({sid:editingScenarioId,name:c.name||'',title:c.title||'',desc:c.desc||'',stats:c.stats||{},stance:c.stance||'',playable:false,personality:c.personality||'',appearance:'',skills:[],loyalty:c.loyalty!=null?c.loyalty:70,morale:c.morale!=null?c.morale:75,ambition:c.ambition!=null?c.ambition:50,benevolence:c.benevolence!=null?c.benevolence:50,intelligence:c.intelligence!=null?c.intelligence:70,valor:c.valor!=null?c.valor:60,dialogues:[],secret:'',faction:c.faction||'',aiPersonaText:'',behaviorMode:'',valueSystem:'',speechStyle:'',rels:[],isHistorical:c.isHistorical||false,age:30,gender:'\u7537'});
           });
           renderEdTab('t-chr'); hideLoading(); toast('\u2705 \u5df2\u751f\u6210');
@@ -703,15 +713,15 @@ window.aiGenFac = async function() {
         var scnName = ctx ? ctx.name : '';
         var promptBody;
         if (mode === 'manual' && manualDesc) {
-          promptBody = '\u8bf7\u6839\u636e\u4ee5\u4e0b\u63cf\u8ff0\u751f\u62123-5\u4e2a\u6d3e\u7cfb\uff1a' + manualDesc + '\u3002\u8fd4\u56dejson:[{"name":"","leader":"","desc":"","strength":50,"ideology":"","territory":"","traits":[]}]';
+          promptBody = '请根据以下描述生成3-5个派系：' + manualDesc + '。返回json:[{"name":"","leader":"","desc":"","strength":50,"ideology":"","territory":"","traits":[]}]';
         } else {
-          var histReq = '\u300a\u8981\u6c42\u300b\u6d3e\u7cfb\u5fc5\u987b\u662f' + era + '\u65f6\u671f\u771f\u5b9e\u5b58\u5728\u7684\u5386\u53f2\u6d3e\u7cfb\u3001\u5355\u8425\u6216\u653f\u6cbb\u96c6\u56e2\uff0c\u9886\u8896\u4eba\u7269\u5fc5\u987b\u662f\u8be5\u65f6\u671f\u5b9e\u6709\u5176\u4eba\uff0c\u4e0d\u5f97\u865a\u6784\u3002';
-          promptBody = '\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002' + histReq + '\u8bf7\u4e3a\u5267\u672c\u300a' + scnName + '\u300b(' + era + ')\u751f\u62123-5\u4e2a\u5386\u53f2\u4e0a\u5b9e\u9645\u5b58\u5728\u7684\u6d3e\u7cfb\u6216\u653f\u6cbb\u96c6\u56e2\uff0c\u4e25\u683c\u6309\u6b63\u53f2\u8fd8\u539f\u3002\u8fd4\u56dejson:[{"name":"","leader":"","desc":"","strength":50,"ideology":"","territory":"","traits":[]}]';
+          var histReq = '《要求》派系必须是' + era + '时期真实存在的历史派系、阵营或政治集团，领袖人物必须是该时期实有其人，不得虚构。';
+          promptBody = '你是中国历史专家。' + histReq + '请为剧本《' + scnName + '》(' + era + ')生成3-5个历史上实际存在的派系或政治集团，严格按正史还原。返回json:[{"name":"","leader":"","desc":"","strength":50,"ideology":"","territory":"","traits":[]}]';
         }
-        var c = await callAISmart(prefix + promptBody, 2000,{minLength:150,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
-        var jm = c.match(/\[[\s\S]*\]/);
-        if (jm) {
-          JSON.parse(jm[0]).forEach(function(f) {
+        var c = await callAISmart(prefix + promptBody, 2000,{minLength:150,maxRetries:3,validator:function(c){try{var arr=extractJSON(c);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
+        var generatedFactions = extractJSON(c);
+        if (Array.isArray(generatedFactions)) {
+          generatedFactions.forEach(function(f) {
             P.factions.push({sid:editingScenarioId,name:f.name||'',leader:f.leader||'',desc:f.desc||'',color:'#'+Math.floor(random()*16777215).toString(16).padStart(6,'0'),traits:f.traits||[],strength:f.strength||50,territory:f.territory||'',ideology:f.ideology||''});
           });
           renderEdTab('t-fac'); hideLoading(); toast('\u2705 \u5386\u53f2\u6d3e\u7cfb\u5df2\u751f\u6210');
@@ -741,9 +751,9 @@ window.aiGenVar = async function() {
       var ctx = (scn.name||'') + (scn.era ? ',' + scn.era : '') + (scn.background ? ',' + scn.background.slice(0,80) : '');
       var promptBody;
       if (mode === 'manual' && manualDesc) {
-        promptBody = '\u8bf7\u6839\u636e\u4ee5\u4e0b\u63cf\u8ff0\u751f\u62126\u4e2a\u53d8\u91cf\u548c5\u4e2a\u5173\u7cfb\uff1a' + manualDesc + '\u3002\u8fd4\u56dejson:{"variables":[{"name":"","value":50,"min":0,"max":100,"desc":""}],"relations":[{"name":"","from":"","to":"","type":"","value":50}]}';
+        promptBody = '请根据以下描述生成6个变量和5个关系：' + manualDesc + '。返回json:{"variables":[{"name":"","value":50,"min":0,"max":100,"desc":""}],"relations":[{"name":"","from":"","to":"","type":"","value":50}]}';
       } else {
-        promptBody = '\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002\u5267\u672c\u80cc\u666f\uff1a' + ctx + '\n\u8bf7\u751f\u62126\u4e2a\u5168\u5c40\u53d8\u91cf\u548c5\u4e2a\u4eba\u7269\u5173\u7cfb\u3002\u53d8\u91cf\u5e94\u53cd\u6620\u8be5\u65f6\u671f\u771f\u5b9e\u653f\u6cbb\u3001\u519b\u4e8b\u3001\u7ecf\u6d4e\u3001\u6c11\u5fc3\u72b6\u51b5\u3002\n\u8fd4\u56dejson:{"variables":[{"name":"","value":50,"min":0,"max":100,"desc":""}],"relations":[{"name":"","from":"","to":"","type":"","value":50}]}';
+        promptBody = '你是中国历史专家。剧本背景：' + ctx + '\n请生成6个全局变量和5个人物关系。变量应反映该时期真实政治、军事、经济、民心状况。\n返回json:{"variables":[{"name":"","value":50,"min":0,"max":100,"desc":""}],"relations":[{"name":"","from":"","to":"","type":"","value":50}]}';
       }
       showLoading('\u751f\u6210\u53d8\u91cf\u4e0e\u5173\u7cfb...');
       try {
@@ -786,14 +796,14 @@ window.aiGenTech = async function() {
         var era = ctx ? ctx.era : '';
         var promptBody;
         if (mode === 'manual' && manualDesc) {
-          promptBody = '\u8bf7\u6839\u636e\u4ee5\u4e0b\u63cf\u8ff0\u751f\u62128\u4e2a\u79d1\u6280\uff1a' + manualDesc + '\u3002\u8fd4\u56dejson:[{"name":"","desc":"","prereqs":[],"costs":[],"effect":{},"era":""}]';
+          promptBody = '请根据以下描述生成8个科技：' + manualDesc + '。返回json:[{"name":"","desc":"","prereqs":[],"costs":[],"effect":{},"era":""}]';
         } else {
-          promptBody = '\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002\u8bf7\u4e3a\u5267\u672c\u300a' + scnName + '\u300b(' + era + ')\u751f\u62128\u4e2a\u8be5\u65f6\u671f\u5b9e\u9645\u5b58\u5728\u7684\u5386\u53f2\u79d1\u6280\u6216\u5236\u5ea6\u521b\u65b0\u3002\u8fd4\u56dejson:[{"name":"","desc":"","prereqs":[],"costs":[{"variable":"\u7ecf\u6d4e\u5b9e\u529b","amount":20}],"effect":{},"era":"\u521d\u7ea7/\u4e2d\u7ea7/\u9ad8\u7ea7"}]';
+          promptBody = '你是中国历史专家。请为剧本《' + scnName + '》(' + era + ')生成8个该时期实际存在的历史科技或制度创新。返回json:[{"name":"","desc":"","prereqs":[],"costs":[{"variable":"经济实力","amount":20}],"effect":{},"era":"初级/中级/高级"}]';
         }
-        var c = await callAISmart(prefix + promptBody, 2000,{minLength:200,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=8;}catch(e){return false;}}});
-        var jm = c.match(/\[[\s\S]*\]/);
-        if (jm) {
-          JSON.parse(jm[0]).forEach(function(t) {
+        var c = await callAISmart(prefix + promptBody, 2000,{minLength:200,maxRetries:3,validator:function(c){try{var arr=extractJSON(c);return Array.isArray(arr)&&arr.length>=8;}catch(e){return false;}}});
+        var generatedTechs = extractJSON(c);
+        if (Array.isArray(generatedTechs)) {
+          generatedTechs.forEach(function(t) {
             P.techTree.push({sid:editingScenarioId,name:t.name||'',desc:t.desc||'',prereqs:t.prereqs||[],costs:t.costs||[],effect:t.effect||{},era:t.era||'\u521d\u7ea7',unlocked:false});
           });
           renderEdTab('t-tech'); hideLoading(); toast('\u2705 \u79d1\u6280\u5df2\u751f\u6210');
@@ -824,14 +834,14 @@ window.aiGenCivic = async function() {
         var scnName = ctx ? ctx.name : '';
         var promptBody;
         if (mode === 'manual' && manualDesc) {
-          promptBody = '\u8bf7\u6839\u636e\u4ee5\u4e0b\u63cf\u8ff0\u751f\u62123-5\u4e2a\u5e02\u653f\u6216\u5236\u5ea6\uff1a' + manualDesc + '\u3002\u8fd4\u56dejson:[{"name":"","desc":"","era":"","prereqs":[],"effect":{},"costs":[]}]';
+          promptBody = '请根据以下描述生成3-5个市政或制度：' + manualDesc + '。返回json:[{"name":"","desc":"","era":"","prereqs":[],"effect":{},"costs":[]}]';
         } else {
-          promptBody = '\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002\u8bf7\u4e3a\u5267\u672c\u300a' + scnName + '\u300b(' + era + ')\u751f\u62123-5\u4e2a\u5e02\u653f\u6b63\u7b56\u6216\u5236\u5ea6\uff0c\u5fc5\u987b\u662f\u8be5\u65f6\u671f\u5386\u53f2\u4e0a\u5b9e\u9645\u5b58\u5728\u7684\u3002\u8fd4\u56dejson:[{"name":"","desc":"","era":"","prereqs":[],"effect":{},"costs":[]}]';
+          promptBody = '你是中国历史专家。请为剧本《' + scnName + '》(' + era + ')生成3-5个市政政策或制度，必须是该时期历史上实际存在的。返回json:[{"name":"","desc":"","era":"","prereqs":[],"effect":{},"costs":[]}]';
         }
-        var c = await callAISmart(prefix + promptBody, 2000,{minLength:150,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
-        var jm = c.match(/\[[\s\S]*\]/);
-        if (jm) {
-          JSON.parse(jm[0]).forEach(function(v) {
+        var c = await callAISmart(prefix + promptBody, 2000,{minLength:150,maxRetries:3,validator:function(c){try{var arr=extractJSON(c);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
+        var generatedCivics = extractJSON(c);
+        if (Array.isArray(generatedCivics)) {
+          generatedCivics.forEach(function(v) {
             P.civicTree.push({sid:editingScenarioId,name:v.name||'',desc:v.desc||'',era:v.era||era,prereqs:v.prereqs||[],costs:v.costs||[],effect:v.effect||{},adopted:false});
           });
           renderEdTab('t-civic'); hideLoading(); toast('\u2705 \u5e02\u653f\u5df2\u751f\u6210');
@@ -862,14 +872,14 @@ window.aiGenItems = async function() {
         var era = ctx ? ctx.era : '';
         var promptBody;
         if (mode === 'manual' && manualDesc) {
-          promptBody = '\u8bf7\u6839\u636e\u4ee5\u4e0b\u63cf\u8ff0\u751f\u62123-5\u4e2a\u7269\u54c1\uff1a' + manualDesc + '\u3002\u8fd4\u56dejson:[{"name":"","type":"item/tech/policy","desc":"","effect":{},"prerequisite":""}]';
+          promptBody = '请根据以下描述生成3-5个物品：' + manualDesc + '。返回json:[{"name":"","type":"item/tech/policy","desc":"","effect":{},"prerequisite":""}]';
         } else {
-          promptBody = '\u4e3a\u5267\u672c\u300a' + scnName + '\u300b(' + era + ')\u751f\u62123-5\u4e2a\u5177\u6709\u5386\u53f2\u611f\u7684\u7269\u54c1\u6216\u5b9d\u7269\u3002\u8fd4\u56dejson:[{"name":"","type":"item","desc":"","effect":{},"prerequisite":""}]';
+          promptBody = '为剧本《' + scnName + '》(' + era + ')生成3-5个具有历史感的物品或宝物。返回json:[{"name":"","type":"item","desc":"","effect":{},"prerequisite":""}]';
         }
-        var c = await callAISmart(prefix + promptBody, 1500,{minLength:100,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
-        var jm = c.match(/\[[\s\S]*\]/);
-        if (jm) {
-          JSON.parse(jm[0]).forEach(function(t) {
+        var c = await callAISmart(prefix + promptBody, 1500,{minLength:100,maxRetries:3,validator:function(c){try{var arr=extractJSON(c);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
+        var generatedItems = extractJSON(c);
+        if (Array.isArray(generatedItems)) {
+          generatedItems.forEach(function(t) {
             P.items.push({sid:editingScenarioId,name:t.name||'',type:t.type||'item',desc:t.desc||'',effect:t.effect||{},prereq:t.prerequisite||'',acquired:false});
           });
           renderEdTab('t-itm'); hideLoading(); toast('\u2705 \u7269\u54c1\u5df2\u751f\u6210');
@@ -889,14 +899,16 @@ window.aiGenFullScenario = function() {
   panel.innerHTML =
     '<div class="cd"><h4 style="color:var(--gold);">\uD83E\uDD16 AI\u751f\u6210\u5386\u53f2\u5267\u672c</h4>'+
     '<div class="rw"><div class="fd full"><label>\u671d\u4ee3 / \u7687\u5e1d <span style="color:var(--txt-d);font-size:0.8rem;">\uff08\u5fc5\u586b\uff09</span></label>'+
-    '<input id="fg-dynasty" placeholder="\u5982\uff1a\u660e\u671d\u5d07\u797a\u7687\u5e1d / \u5510\u671d\u674e\u4e16\u6c11" style="width:100%;"></div></div>'+
+    '<input id="fg-dynasty" placeholder="如：明朝崇祯皇帝 / 唐朝李世民" style="width:100%;"></div></div>'+
     '<div class="rw"><div class="fd full"><label>\u8865\u5145\u63cf\u8ff0 <span style="color:var(--txt-d);font-size:0.8rem;">\uff08\u53ef\u9009\uff0c\u6307\u5b9a\u80cc\u666f\u3001\u4e8b\u4ef6\uff09</span></label>'+
-    '<textarea id="fg-desc" rows="2" placeholder="\u5982\uff1a\u5d07\u797a\u5341\u4e03\u5e74\uff0c\u674e\u81ea\u6210\u5175\u4e34\u57ce\u4e0b\uff0c\u671d\u5c40\u52a8\u8361\u2026"></textarea></div></div>'+
+    '<textarea id="fg-desc" rows="2" placeholder="如：崇祯十七年，李自成兵临城下，朝局动荡…"></textarea></div></div>'+
     '<div class="rw"><div class="fd"><label>\u751f\u6210\u8be6\u7ec6\u7a0b\u5ea6</label>'+
-    '<select id="fg-words"><option value="brief">\u7b80\u7565\uff08\u5feb\u901f\uff09</option><option value="normal" selected>\u6807\u51c6\uff08\u63a8\u8350\uff09</option><option value="detailed">\u8be6\u7ec6\uff08\u5185\u5bb9\u4e30\u5bcc\uff09</option><option value="full">\u5b8c\u6574\uff08\u6700\u8be6\u5c3d\uff09</option></select></div></div>'+
+    '<select id="fg-words"><option value="brief">\u7b80\u7565\uff08\u5feb\u901f\uff09</option><option value="normal" selected>\u6807\u51c6\uff08\u63a8\u8350\uff09</option><option value="detailed">\u8be6\u7ec6\uff08\u5185\u5bb9\u4e30\u5bcc\uff09</option><option value="full">\u5b8c\u6574\uff08\u6700\u8be6\u5c3d\uff09</option></select></div>'+
+    '<div class="fd"><label>世界类型</label>'+
+    '<select id="fg-worldkind"><option value="historical" selected>史实（按正史考据）</option><option value="fictional">虚构（架空/奇幻/武侠/未来·原创世界观）</option></select></div></div>'+
     '<details style="margin:0.4rem 0;"><summary style="font-size:0.82rem;color:var(--txt-d);cursor:pointer;">\u2699\ufe0f \u9ad8\u7ea7\u9009\u9879</summary>'+
     '<div style="padding:0.4rem 0;">'+
-    '<div style="margin-bottom:0.3rem;"><label style="font-size:0.8rem;color:var(--txt-d);">\u5399\u4e8b\u98ce\u683c\u8986\u76d6 <span style="font-size:0.75rem;">(\u7a7a\u5219\u7528\u5168\u5c40: ' + globalStyle + ')</span></label>'+
+    '<div style="margin-bottom:0.3rem;"><label style="font-size:0.8rem;color:var(--txt-d);">叙事风格覆盖 <span style="font-size:0.75rem;">(空则用全局: ' + _officeEditorEsc(globalStyle) + ')</span></label>'+
     '<input id="fg-style" placeholder="\u5982\uff1a\u5c0f\u8bf4\u98ce\u683c/\u8bf4\u4e66\u4eba\u98ce\u683c/\u6b63\u53f2\u98ce\u683c" style="width:100%;font-size:0.82rem;"></div>'+
     '<div><label style="font-size:0.8rem;color:var(--txt-d);">\u53c2\u8003\u8d44\u6599\u8986\u76d6 <span style="font-size:0.75rem;">(\u7a7a\u5219\u7528\u5168\u5c40\u53c2\u8003\u6587\u672c)</span></label>'+
     '<textarea id="fg-ref" rows="2" placeholder="\u53ef\u8d34\u5165\u53c2\u8003\u6587\u672c\u3001\u53f2\u4e66\u6bb5\u843d\u7b49\u2026" style="width:100%;font-size:0.82rem;"></textarea></div>'+
@@ -935,6 +947,12 @@ window.execFullGen = async function() {
 // Phase 6: editTech / editFac / editRul / editEvt
 // + render overrides with edit buttons
 // ========================================================
+function _officeEditorEsc(value) {
+  if (typeof escHtml === 'function') return escHtml(String(value == null ? '' : value));
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
 // ---- editTech(i) ----
 function editTech(i) {
@@ -942,11 +960,11 @@ function editTech(i) {
   if (!t) return;
   openGenericModal(
     '\u7F16\u8F91\u79D1\u6280',
-    '<div class="form-group"><label>\u540D\u79F0</label><input id="etk-name" value="' + (t.name||'') + '"></div>'+
-    '<div class="form-group"><label>\u63CF\u8FF0</label><textarea id="etk-desc" rows="2">' + (t.desc||'') + '</textarea></div>'+
+    '<div class="form-group"><label>\u540D\u79F0</label><input id="etk-name" value="' + _officeEditorEsc(t.name||'') + '"></div>'+
+    '<div class="form-group"><label>\u63CF\u8FF0</label><textarea id="etk-desc" rows="2">' + _officeEditorEsc(t.desc||'') + '</textarea></div>'+
     '<div class="form-group"><label>\u65F6\u4EE3</label><select id="etk-era"><option value="\u521D\u7EA7"' + (t.era==='\u521D\u7EA7'?' selected':'') + '>\u521D\u7EA7</option><option value="\u4E2D\u7EA7"' + (t.era==='\u4E2D\u7EA7'?' selected':'') + '>\u4E2D\u7EA7</option><option value="\u9AD8\u7EA7"' + (t.era==='\u9AD8\u7EA7'?' selected':'') + '>\u9AD8\u7EA7</option></select></div>'+
-    '<div class="form-group"><label>\u524D\u7F6E\u6761\u4EF6(\u9017\u53F7\u5206\u9694)</label><input id="etk-prereqs" value="' + (t.prereqs||[]).join(',') + '"></div>'+
-    '<div class="form-group"><label>\u6548\u679C(JSON)</label><input id="etk-effect" value="' + JSON.stringify(t.effect||{}) + '"></div>',
+    '<div class="form-group"><label>\u524D\u7F6E\u6761\u4EF6(\u9017\u53F7\u5206\u9694)</label><input id="etk-prereqs" value="' + _officeEditorEsc((t.prereqs||[]).join(',')) + '"></div>'+
+    '<div class="form-group"><label>\u6548\u679C(JSON)</label><input id="etk-effect" value="' + _officeEditorEsc(JSON.stringify(t.effect||{})) + '"></div>',
     function() {
       var tk = P.techTree[i];
       if (!tk) return;
@@ -960,39 +978,18 @@ function editTech(i) {
   );
 }
 
-// ---- override renderTechTab with edit buttons ----
-function renderTechTab(em, sid) {
-  var list = P.techTree.filter(function(t){ return t.sid===sid; });
-  em.innerHTML =
-    '<h4 style="color:var(--gold);">\u79D1\u6280\u6811 (' + list.length + ')</h4>'+
-    '<div style="display:flex;gap:0.5rem;margin-bottom:0.5rem;">'+
-    '<button class="bt bp" onclick="openGenericModal(\u0027\u6DFB\u52A0\u79D1\u6280\u0027,'+
-    '\u0027<div class=\\"form-group\\"><label>\u540D\u79F0</label><input id=\\"ntk-name\\" placeholder=\"\u65B0\u79D1\u6280\"></div><div class=\\"form-group\\"><label>\u63CF\u8FF0</label><textarea id=\\"ntk-desc\\" rows=\\"2\\"></textarea></div><div class=\\"form-group\\"><label>\u65F6\u4EE3</label><select id=\\"ntk-era\\"><option value=\\"\u521D\u7EA7\\" selected>\u521D\u7EA7</option><option value=\\"\u4E2D\u7EA7\\">\u4E2D\u7EA7</option><option value=\\"\u9AD8\u7EA7\\">\u9AD8\u7EA7</option></select></div>\u0027,'+
-    'function(){P.techTree.push({sid:editingScenarioId,name:gv(\u0027ntk-name\u0027)||\u0027\u65B0\u79D1\u6280\u0027,desc:gv(\u0027ntk-desc\u0027),prereqs:[],costs:[],effect:{},era:gv(\u0027ntk-era\u0027),unlocked:false});renderEdTab(\u0027t-tech\u0027);});">\uFF0B</button>'+
-    '<button class="bai" onclick="aiGenTech()">\uD83E\uDD16 AI\u751F\u6210</button></div>'+
-    list.map(function(t) {
-      var i = P.techTree.indexOf(t);
-      return '<div class="cd"><div style="display:flex;justify-content:space-between;align-items:center;">'+
-        '<span><strong>' + t.name + '</strong> <span class="tg">' + (t.era||'') + '</span></span>'+
-        '<span><button class="bt bsm" onclick="editTech(' + i + ')">\u7F16\u8F91</button>'+
-        '<button class="bd bsm" onclick="P.techTree.splice(' + i + ',1);renderEdTab(\u0027t-tech\u0027);">\u2715</button></span></div>'+
-        (t.desc ? '<div style="font-size:0.82rem;color:var(--txt-d);margin-top:0.3rem;">' + t.desc + '</div>' : '') +
-        '</div>';
-    }).join('') || '<div style="color:var(--txt-d);font-size:0.85rem;">\u6682\u65E0</div>';
-}
-
 // ---- editFac(i) ----
 function editFac(i) {
   var f = P.factions[i];
   if (!f) return;
   openGenericModal(
     '\u7F16\u8F91\u6D3E\u7CFB',
-    '<div class="form-group"><label>\u540D\u79F0</label><input id="efc-name" value="' + (f.name||'') + '"></div>'+
-    '<div class="form-group"><label>\u9886\u8896</label><input id="efc-leader" value="' + (f.leader||'') + '"></div>'+
-    '<div class="form-group"><label>\u63CF\u8FF0</label><textarea id="efc-desc" rows="2">' + (f.desc||'') + '</textarea></div>'+
-    '<div class="form-group"><label>\u610F\u8BC6\u5F62\u6001</label><input id="efc-ideology" value="' + (f.ideology||'') + '"></div>'+
-    '<div class="form-group"><label>\u5730\u76D8</label><input id="efc-territory" value="' + (f.territory||'') + '"></div>'+
-    '<div class="form-group"><label>\u5B9E\u529B (0-100)</label><input type="range" id="efc-strength" min="0" max="100" value="' + (f.strength!=null?f.strength:50) + '" oninput="document.getElementById(\u0027efc-strength-v\u0027).textContent=this.value"> <span id="efc-strength-v">' + (f.strength!=null?f.strength:50) + '</span></div>',
+    '<div class="form-group"><label>\u540D\u79F0</label><input id="efc-name" value="' + _officeEditorEsc(f.name||'') + '"></div>'+
+    '<div class="form-group"><label>\u9886\u8896</label><input id="efc-leader" value="' + _officeEditorEsc(f.leader||'') + '"></div>'+
+    '<div class="form-group"><label>\u63CF\u8FF0</label><textarea id="efc-desc" rows="2">' + _officeEditorEsc(f.desc||'') + '</textarea></div>'+
+    '<div class="form-group"><label>\u610F\u8BC6\u5F62\u6001</label><input id="efc-ideology" value="' + _officeEditorEsc(f.ideology||'') + '"></div>'+
+    '<div class="form-group"><label>\u5730\u76D8</label><input id="efc-territory" value="' + _officeEditorEsc(f.territory||'') + '"></div>'+
+    '<div class="form-group"><label>\u5B9E\u529B (0-100)</label><input type="range" id="efc-strength" min="0" max="100" value="' + _officeEditorEsc(f.strength!=null?f.strength:50) + '" oninput="document.getElementById(\u0027efc-strength-v\u0027).textContent=this.value"> <span id="efc-strength-v">' + _officeEditorEsc(f.strength!=null?f.strength:50) + '</span></div>',
     function() {
       var fc = P.factions[i];
       if (!fc) return;
@@ -1007,39 +1004,20 @@ function editFac(i) {
   );
 }
 
-// ---- override renderFacTab with edit buttons ----
-function renderFacTab(em, sid) {
-  var list = P.factions.filter(function(f){ return f.sid===sid; });
-  em.innerHTML =
-    '<h4 style="color:var(--gold);">\uD83C\uDFDB \u6D3E\u7CFB (' + list.length + ')</h4>'+
-    '<div style="display:flex;gap:0.5rem;margin-bottom:0.5rem;">'+
-    '<button class="bt bp" onclick="P.factions.push({sid:editingScenarioId,name:\u0027\u65B0\u6D3E\u7CFB\u0027,leader:\u0027\u0027,desc:\u0027\u0027,color:\u0027#888\u0027,traits:[],strength:50,territory:\u0027\u0027,ideology:\u0027\u0027,courtInfluence:50,popularInfluence:30});renderEdTab(\u0027t-fac\u0027);">\uFF0B</button>'+
-    '<button class="bai" onclick="aiGenFac()">\uD83E\uDD16 AI\u751F\u6210</button></div>'+
-    list.map(function(f) {
-      var i = P.factions.indexOf(f);
-      return '<div class="cd"><div style="display:flex;justify-content:space-between;align-items:center;">'+
-        '<strong>' + f.name + '</strong>'+
-        '<span><button class="bt bsm" onclick="editFac(' + i + ')">\u7F16\u8F91</button>'+
-        '<button class="bd bsm" onclick="P.factions.splice(' + i + ',1);renderEdTab(\u0027t-fac\u0027);">\u2715</button></span></div>'+
-        (f.desc ? '<div style="font-size:0.82rem;color:var(--txt-d);margin-top:0.2rem;">' + f.desc + '</div>' : '') +
-        '</div>';
-    }).join('') || '<div style="color:var(--txt-d);font-size:0.85rem;">\u6682\u65E0</div>';
-}
-
 // ---- editRul(i) ----
 function editRul(i) {
   var r = P.rules[i];
   if (!r) return;
   openGenericModal(
     '\u7F16\u8F91\u89C4\u5219',
-    '<div class="form-group"><label>\u540D\u79F0</label><input id="erl-name" value="' + (r.name||'') + '"></div>'+
-    '<div class="form-group"><label>\u89E6\u53D1\u53D8\u91CF</label><input id="erl-var" value="' + (r.trigger&&r.trigger.variable||'') + '"></div>'+
+    '<div class="form-group"><label>\u540D\u79F0</label><input id="erl-name" value="' + _officeEditorEsc(r.name||'') + '"></div>'+
+    '<div class="form-group"><label>\u89E6\u53D1\u53D8\u91CF</label><input id="erl-var" value="' + _officeEditorEsc(r.trigger&&r.trigger.variable||'') + '"></div>'+
     '<div class="form-group"><label>\u89E6\u53D1\u6761\u4EF6</label>'+
     '<select id="erl-op"><option value="&lt;"' + ((r.trigger&&r.trigger.op)==='<'?' selected':'') + '>&lt;</option>'+
     '<option value="&gt;"' + ((r.trigger&&r.trigger.op)==='>'?' selected':'') + '>&gt;</option>'+
     '<option value="=="' + ((r.trigger&&r.trigger.op)==='=='?' selected':'') + '>&gt;=</option></select>'+
-    ' <input id="erl-val" type="number" value="' + (r.trigger&&r.trigger.value!=null?r.trigger.value:20) + '" style="width:60px;"></div>'+
-    '<div class="form-group"><label>\u53D9\u4E8B\u6548\u679C</label><textarea id="erl-narrative" rows="2">' + (r.effect&&r.effect.narrative||'') + '</textarea></div>'+
+    ' <input id="erl-val" type="number" value="' + _officeEditorEsc(r.trigger&&r.trigger.value!=null?r.trigger.value:20) + '" style="width:60px;"></div>'+
+    '<div class="form-group"><label>\u53D9\u4E8B\u6548\u679C</label><textarea id="erl-narrative" rows="2">' + _officeEditorEsc(r.effect&&r.effect.narrative||'') + '</textarea></div>'+
     '<div class="form-group"><label>\u542F\u7528</label><input type="checkbox" id="erl-enabled"' + (r.enabled?' checked':'') + '></div>',
     function() {
       var rl = P.rules[i];
@@ -1057,35 +1035,18 @@ function editRul(i) {
   );
 }
 
-// ---- override renderRulTab with edit buttons ----
-function renderRulTab(em, sid) {
-  var list = P.rules.filter(function(r){ return r.sid===sid; });
-  em.innerHTML =
-    '<h4 style="color:var(--gold);">\u89C4\u5219 (' + list.length + ')</h4>'+
-    '<button class="bt bp" style="margin-bottom:0.5rem;" onclick="P.rules.push({sid:editingScenarioId,name:\u0027\u65B0\u89C4\u5219\u0027,enabled:true,trigger:{type:\u0027threshold\u0027,variable:\u0027\u0027,op:\u0027<\u0027,value:20},effect:{narrative:\u0027\u0027,varChg:{},event:null}});renderEdTab(\u0027t-rul\u0027);">\uFF0B</button>'+
-    list.map(function(r) {
-      var i = P.rules.indexOf(r);
-      return '<div class="cd"><div style="display:flex;justify-content:space-between;align-items:center;">'+
-        '<strong>' + r.name + '</strong>'+
-        '<span><button class="bt bsm" onclick="editRul(' + i + ')">\u7F16\u8F91</button>'+
-        '<button class="bd bsm" onclick="P.rules.splice(' + i + ',1);renderEdTab(\u0027t-rul\u0027);">\u2715</button></span></div>'+
-        '<div style="font-size:0.78rem;color:var(--txt-d);">' + (r.trigger&&r.trigger.variable?r.trigger.variable+' '+r.trigger.op+' '+r.trigger.value:'') + '</div>'+
-        '</div>';
-    }).join('') || '<div style="color:var(--txt-d);font-size:0.85rem;">\u6682\u65E0</div>';
-}
-
 // ---- editEvt(i) ----
 function editEvt(i) {
   var ev = P.events[i];
   if (!ev) return;
   openGenericModal(
     '\u7F16\u8F91\u4E8B\u4EF6',
-    '<div class="form-group"><label>\u540D\u79F0</label><input id="evt-name" value="' + (ev.name||'') + '"></div>'+
-    '<div class="form-group"><label>\u89E6\u53D1\u56DE\u5408</label><input type="number" id="evt-turn" value="' + (ev.triggerTurn||0) + '"></div>'+
+    '<div class="form-group"><label>\u540D\u79F0</label><input id="evt-name" value="' + _officeEditorEsc(ev.name||'') + '"></div>'+
+    '<div class="form-group"><label>\u89E6\u53D1\u56DE\u5408</label><input type="number" id="evt-turn" value="' + _officeEditorEsc(ev.triggerTurn||0) + '"></div>'+
     '<div class="form-group"><label>\u7C7B\u578B</label>'+
     '<select id="evt-type"><option value="scripted"' + (ev.type==='scripted'?' selected':'') + '>scripted</option>'+
     '<option value="random"' + (ev.type==='random'?' selected':'') + '>random</option></select></div>'+
-    '<div class="form-group"><label>\u53D9\u4E8B</label><textarea id="evt-narrative" rows="3">' + (ev.narrative||'') + '</textarea></div>'+
+    '<div class="form-group"><label>\u53D9\u4E8B</label><textarea id="evt-narrative" rows="3">' + _officeEditorEsc(ev.narrative||'') + '</textarea></div>'+
     '<div class="form-group"><label><input type="checkbox" id="evt-onetime"' + (ev.oneTime?' checked':'') + '> \u4EC5\u89E6\u53D1\u4E00\u6B21</label></div>',
     function() {
       var ev2 = P.events[i];
@@ -1098,23 +1059,6 @@ function editEvt(i) {
       renderEdTab('t-evt');
     }
   );
-}
-
-// ---- override renderEvtTab with edit buttons ----
-function renderEvtTab(em, sid) {
-  var list = P.events.filter(function(ev){ return ev.sid===sid; });
-  em.innerHTML =
-    '<h4 style="color:var(--gold);">\u4E8B\u4EF6 (' + list.length + ')</h4>'+
-    '<button class="bt bp" style="margin-bottom:0.5rem;" onclick="P.events.push({sid:editingScenarioId,id:uid(),name:\u0027\u65B0\u4E8B\u4EF6\u0027,type:\u0027scripted\u0027,triggerTurn:0,oneTime:true,triggered:false,narrative:\u0027\u0027,choices:[]});renderEdTab(\u0027t-evt\u0027);">\uFF0B</button>'+
-    list.map(function(ev) {
-      var i = P.events.indexOf(ev);
-      return '<div class="cd"><div style="display:flex;justify-content:space-between;align-items:center;">'+
-        '<strong>' + ev.name + '</strong>'+
-        '<span><button class="bt bsm" onclick="editEvt(' + i + ')">\u7F16\u8F91</button>'+
-        '<button class="bd bsm" onclick="P.events.splice(' + i + ',1);renderEdTab(\u0027t-evt\u0027);">\u2715</button></span></div>'+
-        '<div style="font-size:0.78rem;color:var(--txt-d);">\u7B2C ' + (ev.triggerTurn||0) + ' \u56DE\u5408 | ' + (ev.type||'scripted') + (ev.oneTime?' | \u5355\u6B21':'') + '</div>'+
-        '</div>';
-    }).join('') || '<div style="color:var(--txt-d);font-size:0.85rem;">\u6682\u65E0</div>';
 }
 
 // ---- Feature 7: Enhanced game modes — pre-turn prompt injection ----
@@ -1136,7 +1080,7 @@ function renderEvtTab(em, sid) {
       '<div style="font-size:0.8rem;color:var(--txt-d);margin-bottom:0.5rem;">全局参考资料，供 AI 生成和史实模式使用。</div>'+
       '<div class="fd full">'+
       '<label>参考资料（可粘贴史书段落、论文等）</label>'+
-      '<textarea id="wld-ref-text" rows="6" style="width:100%;" placeholder="在此粘贴参考文本…">' + (refVal.replace(/</g,'&lt;').replace(/>/g,'&gt;')) + '</textarea>'+
+      '<textarea id="wld-ref-text" rows="6" style="width:100%;" placeholder="在此粘贴参考文本…">' + _officeEditorEsc(refVal) + '</textarea>'+
       '</div>'+
       '<div style="display:flex;gap:0.4rem;margin-top:0.4rem;">'+
       '<button class="bt bp" onclick="_wldSaveRef()">✅ 保存参考资料</button>'+
@@ -1190,11 +1134,11 @@ function renderCivicTab(em) {
     if (c.sid !== sid) return '';
     return '<div class="card" style="margin-bottom:6px;">'+
       '<div style="display:flex;justify-content:space-between;align-items:center;">'+
-      '<strong>' + (c.name || '') + '</strong>'+
+      '<strong>' + _officeEditorEsc(c.name || '') + '</strong>'+
       '<span><button class="bt bsm" onclick="editCivic(' + i + ')">' + '\u7F16\u8F91</button>'+
       '<button class="bd bsm" onclick="P.civicTree.splice(' + i + ',1);renderEdTab(\'t-civic\');">\u2715</button></span>'+
       '</div>'+
-      '<div style="font-size:12px;color:var(--txt-d);margin-top:2px;">' + (c.desc || '') + '</div>'+
+      '<div style="font-size:12px;color:var(--txt-d);margin-top:2px;">' + _officeEditorEsc(c.desc || '') + '</div>'+
       '</div>';
   }).join('');
   em.innerHTML = '<h4 style="color:var(--gold);">\u5E02\u653F\u6811</h4>'+
@@ -1344,7 +1288,7 @@ function _officeBuildTree(collapsed, opts) {
           nodeW: W, nodeH: H};
 }
 
-// v10·嵌套群组四层树 Emperor → Group → Dept → Pos（群组纵叠）
+// v10·群组纵叠，部门递归展开 subs 与 positions（沿用正式 s/p 路径）。
 // opts: { courtKey, subTab, collapsed, W_DEPT, W_POS, H_DEPT, H_POS, H_GROUP, H_EMP }
 function _officeBuildTreeV10(opts) {
   opts = opts || {};
@@ -1366,7 +1310,6 @@ function _officeBuildTreeV10(opts) {
 
   // 优先用 opts.officeTree（GM.officeTree），fallback 到 P.officeTree 以兼容旧调用
   var depts = opts.officeTree || P.officeTree || [];
-  var _collapseMap = opts.collapsedSrc || collapsed || {};
   // 分类（不在 tm-audio-theme.js 中硬编 map·依赖 window._officeClassifyDept）
   var classify = (typeof _officeClassifyDept === 'function') ? _officeClassifyDept : function(){ return { court:'central', group:'sijian' }; };
 
@@ -1393,6 +1336,31 @@ function _officeBuildTreeV10(opts) {
   // Emperor 虚根
   var emperor = { type:'emperor', node:null, children:[], parent:null, w:EMP_W, h:EMP_H, depth:0, path:[] };
 
+  function buildDept(dept, path, parent, ancestors) {
+    if (!dept || typeof dept !== 'object' || ancestors.indexOf(dept) !== -1) return null;
+    var isCollapsed = !!collapsed[JSON.stringify(path)];
+    var node = {
+      type:'dept', node:dept, path:path, deptIdx:path[0],
+      collapsed:isCollapsed, children:[], parent:parent,
+      w:DEPT_W, h:DEPT_H, depth:parent.depth + 1
+    };
+    if (!isCollapsed) {
+      (Array.isArray(dept.positions) ? dept.positions : []).forEach(function(p, pi){
+        if (!p || typeof p !== 'object') return;
+        node.children.push({
+          type:'pos', node:p, deptName:dept.name, deptIdx:path[0], posIdx:pi,
+          path:path.concat(['p', pi]), children:[], parent:node,
+          w:POS_W, h:POS_H, depth:node.depth + 1
+        });
+      });
+      (Array.isArray(dept.subs) ? dept.subs : []).forEach(function(sub, si){
+        var child = buildDept(sub, path.concat(['s', si]), node, ancestors.concat([dept]));
+        if (child) node.children.push(child);
+      });
+    }
+    return node;
+  }
+
   // 构造群组子树
   var groupNodes = [];
   GROUP_ORDER.forEach(function(g){
@@ -1403,23 +1371,8 @@ function _officeBuildTreeV10(opts) {
       children:[], parent:emperor, w:0, h:GROUP_H, depth:1
     };
     bucket.forEach(function(cd){
-      var key = JSON.stringify([cd.idx]);
-      var isCollapsed = !!collapsed[key];
-      var deptNode = {
-        type:'dept', node:cd.dept, path:[cd.idx], deptIdx:cd.idx,
-        collapsed:isCollapsed, children:[], parent:gNode,
-        w:DEPT_W, h:DEPT_H, depth:2
-      };
-      if (!isCollapsed) {
-        (cd.dept.positions || []).forEach(function(p, pi){
-          deptNode.children.push({
-            type:'pos', node:p, deptName:cd.dept.name, deptIdx:cd.idx, posIdx:pi,
-            path:[cd.idx, 'p', pi], children:[], parent:deptNode,
-            w:POS_W, h:POS_H, depth:3
-          });
-        });
-      }
-      gNode.children.push(deptNode);
+      var deptNode = buildDept(cd.dept, [cd.idx], gNode, []);
+      if (deptNode) gNode.children.push(deptNode);
     });
     groupNodes.push(gNode);
   });
@@ -1439,14 +1392,12 @@ function _officeBuildTreeV10(opts) {
   var yCursor = EMP_H + V_GAP;
   groupNodes.forEach(function(gNode) {
     var groupY = yCursor;
-    var deptY = groupY + GROUP_H + V_GAP_GROUP;
-    var posY = deptY + DEPT_H + V_GAP;
-    var hasExp = gNode.children.some(function(d){ return d.children.length > 0; });
+    var groupBottom = groupY + GROUP_H;
 
     function assignXY(n, leftX) {
       if (n.type === 'group') n.y = groupY;
-      else if (n.type === 'dept') n.y = deptY;
-      else if (n.type === 'pos') n.y = posY;
+      else n.y = n.parent.y + n.parent.h + (n.parent.type === 'group' ? V_GAP_GROUP : V_GAP);
+      groupBottom = Math.max(groupBottom, n.y + n.h);
 
       if (!n.children.length) {
         var slotW = (n.type === 'pos') ? (POS_W + H_GAP) : (DEPT_W + DEPT_GAP);
@@ -1469,8 +1420,15 @@ function _officeBuildTreeV10(opts) {
     }
     assignXY(gNode, 0);
 
-    if (hasExp) yCursor = posY + POS_H + V_GAP * 1.4;
-    else yCursor = deptY + DEPT_H + V_GAP * 1.4;
+    // 子部门的子树可能比直属部门卡宽；群组边框与画布必须包住全部后代。
+    var minX = Infinity, maxX = -Infinity;
+    function measure(n) {
+      minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x + n.w);
+      n.children.forEach(measure);
+    }
+    gNode.children.forEach(measure);
+    if (isFinite(minX)) { gNode.x = minX - 20; gNode.w = maxX - minX + 40; }
+    yCursor = groupBottom + V_GAP * 1.4;
   });
 
   // 水平居中所有群组到同一 cx（等于皇帝 cx）
@@ -1492,13 +1450,8 @@ function _officeBuildTreeV10(opts) {
   var canvasHeight = groupNodes.length > 0 ? yCursor : (EMP_H + V_GAP * 2);
 
   var flat = [emperor];
-  groupNodes.forEach(function(gNode){
-    flat.push(gNode);
-    gNode.children.forEach(function(d){
-      flat.push(d);
-      d.children.forEach(function(p){ flat.push(p); });
-    });
-  });
+  function flatten(n) { flat.push(n); n.children.forEach(flatten); }
+  groupNodes.forEach(flatten);
 
   return {
     flat: flat,
@@ -1641,11 +1594,11 @@ function renderOfficeTab(em) {
       }
       nodesDivs +=
         '<div style="font-size:12px;color:#9ac870;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
-        + (nd.name || '?') + _svgSuccLabel + '</div>';
+         + _officeEditorEsc(nd.name || '?') + _svgSuccLabel + '</div>';
       if (nd.rank || nd.holder) {
         nodesDivs += '<div style="font-size:11px;color:#5a7a42;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">';
-        if (nd.rank)   nodesDivs += nd.rank;
-        if (nd.holder) nodesDivs += (nd.rank ? ' \u2013 ' : '') + nd.holder;
+        if (nd.rank)   nodesDivs += _officeEditorEsc(nd.rank);
+        if (nd.holder) nodesDivs += (nd.rank ? ' \u2013 ' : '') + _officeEditorEsc(nd.holder);
         nodesDivs += '</div>';
       }
       nodesDivs += '</div>';
@@ -1698,7 +1651,7 @@ function renderOfficeTab(em) {
         + 'font-size:12px;color:' + nameClr + ';flex-shrink:0">' + icon + '</div>';
       nodesDivs +=
         '<span style="flex:1;font-size:12px;font-weight:bold;color:' + nameClr + ';'
-        + 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (nd.name || '?') + '</span>';
+        + 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + _officeEditorEsc(nd.name || '?') + '</span>';
       nodesDivs += colBtn;
       if (!isEmperor) {
         nodesDivs +=
@@ -1721,7 +1674,7 @@ function renderOfficeTab(em) {
       nodesDivs +=
         '<div style="display:flex;align-items:center;gap:4px;padding:2px 5px;font-size:10px;color:#6a5020">';
       nodesDivs += (descText4
-        ? '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + descText4 + '</span>'
+        ? '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + _officeEditorEsc(descText4) + '</span>'
         : '<span style="flex:1"></span>');
       if (statsText4)
         nodesDivs += '<span>' + statsText4 + '</span>';
@@ -1835,19 +1788,19 @@ function _renderOfficeDept(dept, path, depth) {
       fns.map(function(fn, fi) {
         return '<span style="background:var(--bg-4,#2a2a2a);color:var(--txt-d);font-size:12px;'
           + 'padding:1px 6px;border-radius:10px;cursor:pointer" '
-          + 'onclick="_officeFnDel(' + pathStr + ',' + fi + ')" title="点击删除">× ' + fn + '</span>';
+          + 'onclick="_officeFnDel(' + pathStr + ',' + fi + ')" title="点击删除">× ' + _officeEditorEsc(fn) + '</span>';
       }).join('') + '</div>'
     : '';
   var posHTML = ps.map(function(p, pi) {
     return '<div style="display:flex;align-items:center;gap:6px;padding:3px 8px;border-top:1px solid var(--bg-4,#333)">'
       + '<span style="flex:1;font-size:12px;color:var(--txt-s)">'
-      + (p.name||'')
-      + (p.rank ? ' <span style="color:var(--txt-d);font-size:12px">('+p.rank+')</span>' : '')
+      + _officeEditorEsc(p.name||'')
+      + (p.rank ? ' <span style="color:var(--txt-d);font-size:12px">('+_officeEditorEsc(p.rank)+')</span>' : '')
       + (function(){var _sl={appointment:'\u6D41',hereditary:'\u88AD',examination:'\u79D1',military:'\u519B',recommendation:'\u8350'};return p.succession&&_sl[p.succession]?' <span style="font-size:10px;background:var(--bg-4);padding:0 3px;border-radius:2px;color:var(--txt-d)">'+_sl[p.succession]+'</span>':'';})()
-      + (p.holder ? ' <span style="color:var(--gold);font-size:12px">&mdash;'+p.holder+'</span>' : '')
+      + (p.holder ? ' <span style="color:var(--gold);font-size:12px">&mdash;'+_officeEditorEsc(p.holder)+'</span>' : '')
       + '</span>'
       + '<span style="font-size:12px;color:var(--txt-d);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
-      + (p.desc||'') + '</span>'
+      + _officeEditorEsc(p.desc||'') + '</span>'
       + '<button class="bd bsm" onclick="_officeEditPos(' + pathStr + ',' + pi + ')">✎</button>'
       + '<button class="bd bsm" onclick="_officeDelPos(' + pathStr + ',' + pi + ')">✕</button>'
       + '</div>';
@@ -1857,9 +1810,9 @@ function _renderOfficeDept(dept, path, depth) {
   }).join('');
   return '<div style="' + borderStyle + 'overflow:hidden">'
     + '<div style="display:flex;align-items:center;gap:6px;padding:6px 8px;background:' + bgColor + '">'
-    + '<strong style="flex:0 0 auto;color:var(--gold)">' + (depth===0?'▶':'▸') + ' ' + (dept.name||'') + '</strong>'
+    + '<strong style="flex:0 0 auto;color:var(--gold)">' + (depth===0?'▶':'▸') + ' ' + _officeEditorEsc(dept.name||'') + '</strong>'
     + (dept.desc
-        ? '<span style="font-size:12px;color:var(--txt-d);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + dept.desc + '</span>'
+        ? '<span style="font-size:12px;color:var(--txt-d);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + _officeEditorEsc(dept.desc) + '</span>'
         : '<span style="flex:1"></span>')
     + '<button class="bt bsm" onclick="_officeEditDept(' + pathStr + ')">✎ 编辑</button>'
     + '<button class="bt bsm" onclick="_officeAddFn(' + pathStr + ')">＋ 职能</button>'
@@ -1888,10 +1841,10 @@ function _officeEditDept(path) {
   if (!dept) return;
   var fns = dept.functions || [];
   openGenericModal('编辑部门',
-    '<div class="form-group"><label>部门名</label><input id="gmf-name" value="' + (dept.name||'') + '"></div>'+
-    '<div class="form-group"><label>简介</label><input id="gmf-desc" value="' + (dept.desc||'') + '"></div>'+
+    '<div class="form-group"><label>部门名</label><input id="gmf-name" value="' + _officeEditorEsc(dept.name||'') + '"></div>'+
+    '<div class="form-group"><label>简介</label><input id="gmf-desc" value="' + _officeEditorEsc(dept.desc||'') + '"></div>'+
     '<div class="form-group"><label>现有职能（共 ' + fns.length + ' 项，在部门卡头点『＋职能』添加）</label>'+
-    '<div style="font-size:12px;color:var(--txt-d)">' + (fns.length ? fns.join('、') : '暂无') + '</div></div>',
+    '<div style="font-size:12px;color:var(--txt-d)">' + _officeEditorEsc(fns.length ? fns.join('、') : '暂无') + '</div></div>',
     function() {
       dept.name = gv('gmf-name') || dept.name;
       dept.desc = gv('gmf-desc');
@@ -1958,10 +1911,10 @@ function _officeEditPos(path, pi) {
   if (!dept || !dept.positions[pi]) return;
   var p = dept.positions[pi];
   openGenericModal('编辑官职',
-    '<div class="form-group"><label>官职名</label><input id="gmf-name" value="' + (p.name||'') + '"></div>'+
-    '<div class="form-group"><label>任职者</label><input id="gmf-holder" value="' + (p.holder||'') + '"></div>'+
-    '<div class="form-group"><label>品级</label><input id="gmf-rank" value="' + (p.rank||'') + '"></div>'+
-    '<div class="form-group"><label>职能描述</label><textarea id="gmf-desc">' + (p.desc||'') + '</textarea></div>',
+    '<div class="form-group"><label>官职名</label><input id="gmf-name" value="' + _officeEditorEsc(p.name||'') + '"></div>'+
+    '<div class="form-group"><label>任职者</label><input id="gmf-holder" value="' + _officeEditorEsc(p.holder||'') + '"></div>'+
+    '<div class="form-group"><label>品级</label><input id="gmf-rank" value="' + _officeEditorEsc(p.rank||'') + '"></div>'+
+    '<div class="form-group"><label>职能描述</label><textarea id="gmf-desc">' + _officeEditorEsc(p.desc||'') + '</textarea></div>',
     function() {
       p.name = gv('gmf-name') || p.name;
       p.holder = gv('gmf-holder');
@@ -1988,7 +1941,7 @@ function aiGenOfficeEd() {
   }
   openGenericModal('\uD83E\uDD16 AI\u751F\u6210\u5B98\u5236\uFF08\u5B8C\u6574\u7248\uFF09',
     '<div class="form-group"><label>\u671D\u4EE3 / \u5386\u53F2\u80CC\u666F\u65F6\u671F</label>'
-    +'<input id="gmf-dynasty" placeholder="\u5982\uFF1A\u5510\u671D\u5F00\u5143\u5E74\u95F4\u3001\u660E\u671D\u5D07\u797A\u5341\u4E03\u5E74" value="' + escHtml(_scnBg) + '"></div>'
+    +'<input id="gmf-dynasty" placeholder="如：唐朝开元年间、明朝崇祯十七年" value="' + escHtml(_scnBg) + '"></div>'
     +'<div class="form-group"><label>\u751F\u6210\u8303\u56F4</label>'
     +'<select id="gmf-scope"><option value="full">\u5B8C\u6574\u5B98\u5236\uFF08\u6240\u6709\u90E8\u95E8+\u5173\u952E\u89D2\u8272\uFF09</option><option value="skeleton">\u4EC5\u9AA8\u67B6\uFF08\u4E0D\u751F\u6210\u89D2\u8272\uFF09</option></select></div>'
     +'<div style="font-size:0.75rem;color:var(--txt-d);margin-top:0.3rem;">AI\u5C06\u67E5\u8BE2\u8BE5\u671D\u4EE3\u804C\u5B98\u5FD7/\u767E\u5B98\u5FD7\uFF0C\u5B8C\u6574\u751F\u6210\u6240\u6709\u90E8\u95E8\u548C\u5B98\u804C\u3002\u53EF\u80FD\u9700\u8981\u591A\u6B21API\u8C03\u7528\u3002</div>',
@@ -2020,14 +1973,11 @@ function aiGenOfficeEd() {
           var c = await callAISmart(promptA, 8000, {
             minLength: 500, maxRetries: 2,
             validator: function(ct) {
-              try { var jm = ct.match(/\[[\s\S]*\]/); if (!jm) return false; var arr = JSON.parse(jm[0]); return Array.isArray(arr) && arr.length >= 1; } catch(e) { return false; }
+              try { var arr = extractJSON(ct); return Array.isArray(arr) && arr.length >= 1; } catch(e) { return false; }
             }
           });
-          var cleaned = c.replace(/```json|```/g,'').trim();
-          var jm = cleaned.match(/\[[\s\S]*?\](?=\s*$)/) || cleaned.match(/\[[\s\S]*\]/);
-          if (jm) {
-            var newDepts;
-            try { newDepts = JSON.parse(jm[0]); } catch(pe) { newDepts = JSON.parse(jm[0].replace(/,\s*\]/g,']').replace(/,\s*\}/g,'}')); }
+          var newDepts = extractJSON(c);
+          if (Array.isArray(newDepts)) {
             // 合并——不覆盖已有部门
             newDepts.forEach(function(nd) {
               var existing = P.officeTree.find(function(d) { return d.name === nd.name; });
@@ -2084,13 +2034,10 @@ function aiGenOfficeEd() {
             + '\n\n返回JSON数组：[{"dept":"部门","pos":"官职","holder":"人名（空缺则空）","vacant":false,"historical":true,"personality":"性格简述","intelligence":65,"administration":70,"loyalty":60,"ambition":50}]';
           var c2 = await callAISmart(promptB, 6000, {
             minLength: 200, maxRetries: 2,
-            validator: function(ct) { try { var jm = ct.match(/\[[\s\S]*\]/); return jm && JSON.parse(jm[0]).length >= 1; } catch(e) { return false; } }
+            validator: function(ct) { try { var arr = extractJSON(ct); return Array.isArray(arr) && arr.length >= 1; } catch(e) { return false; } }
           });
-          var cleaned2 = c2.replace(/```json|```/g,'').trim();
-          var jm2 = cleaned2.match(/\[[\s\S]*?\](?=\s*$)/) || cleaned2.match(/\[[\s\S]*\]/);
-          if (jm2) {
-            var appointments;
-            try { appointments = JSON.parse(jm2[0]); } catch(pe2) { appointments = JSON.parse(jm2[0].replace(/,\s*\]/g,']').replace(/,\s*\}/g,'}')); }
+          var appointments = extractJSON(c2);
+          if (Array.isArray(appointments)) {
             var _assigned = 0;
             appointments.forEach(function(a) {
               if (!a.holder || a.vacant) return;
@@ -2138,56 +2085,6 @@ function _osmFillOfficeHolder(nodes, a) {
     if (n.subs) _assigned += _osmFillOfficeHolder(n.subs, a);
   });
   return _assigned;
-}
-
-/** 编辑器：为某部门AI补充生成角色（阶段C） */
-function aiGenOfficeStaff(deptPath) {
-  var dept = _officeGetByPath(deptPath);
-  if (!dept) { toast('找不到部门'); return; }
-  var _scnBg = '';
-  if (typeof editingScenarioId !== 'undefined') {
-    var _sc = (typeof findScenarioById === 'function') ? findScenarioById(editingScenarioId) : null;
-    if (_sc) _scnBg = (_sc.era||'') + ' ' + (_sc.dynasty||'');
-  }
-  var _unfilled = (dept.positions||[]).filter(function(p) {
-    var m = (p.holder ? 1 : 0) + (p.additionalHolders ? p.additionalHolders.length : 0);
-    return (p.actualCount||0) > m; // 有未具象的在任者
-  });
-  if (_unfilled.length === 0) { toast('该部门所有在任者已具象'); return; }
-  (async function() {
-    try {
-      showLoading('为' + dept.name + '补充人员...', 30);
-      var _existChars = (P.characters||[]).map(function(c) { return c.name; });
-      var prompt = '背景：' + (_scnBg || '中国古代') + '。\n'
-        + '为' + dept.name + '的以下官职生成任职者角色。\n'
-        + '优先使用真实历史人物，找不到再虚构。\n'
-        + (_existChars.length > 0 ? '已有角色：' + _existChars.slice(0,20).join('、') + '\n' : '')
-        + _unfilled.map(function(p, i) {
-          var need = (p.actualCount||0) - ((p.holder?1:0) + (p.additionalHolders||[]).length);
-          return (i+1) + '. ' + p.name + '（' + (p.rank||'') + '），需补' + need + '人';
-        }).join('\n')
-        + '\n返回JSON：[{"pos":"官职名","name":"人名","personality":"性格","intelligence":60,"administration":60,"loyalty":60}]';
-      var c = await callAISmart(prompt, 4000, { minLength: 100, maxRetries: 2 });
-      var jm = (c.replace(/```json|```/g,'').trim().match(/\[[\s\S]*\]/) || ['[]'])[0];
-      var chars = JSON.parse(jm.replace(/,\s*\]/g,']').replace(/,\s*\}/g,'}'));
-      var added = 0;
-      chars.forEach(function(ch) {
-        if (!ch.name || !ch.pos) return;
-        var p = (dept.positions||[]).find(function(pp) { return pp.name === ch.pos; });
-        if (!p) return;
-        if (!p.additionalHolders) p.additionalHolders = [];
-        p.additionalHolders.push(ch.name);
-        if (!P.characters) P.characters = [];
-        if (!P.characters.find(function(c2) { return c2.name === ch.name; })) {
-          P.characters.push({ name: ch.name, title: ch.pos, role: dept.name + ch.pos, personality: ch.personality||'', intelligence: ch.intelligence||55, administration: ch.administration||55, loyalty: ch.loyalty||55, ambition: ch.ambition||45, officialTitle: ch.pos, alive: true });
-        }
-        added++;
-      });
-      hideLoading();
-      renderEdTab('t-office');
-      toast('已补充' + added + '名角色');
-    } catch(e) { hideLoading(); toast('失败: ' + (e.message||e)); }
-  })();
 }
 
 // ============================================================
@@ -2284,6 +2181,6 @@ if (document.readyState === 'loading') {
 // Byte-equal to the former inline logic; hoisted to file tail so the nesting scanner
 // stops mis-counting the inline fence-regex backticks as a brace-depth phantom.
 function _osmExtractOfficeArrText(content){
-  var cleaned=content.replace(/```json|```/g,'').trim();var jm=cleaned.match(/\[[\s\S]*?\](?=\s*$)/);if(!jm){jm=cleaned.match(/\[[\s\S]*\]/);}
-  return jm;
+  var parsed=extractJSON(content);
+  return Array.isArray(parsed)?[JSON.stringify(parsed)]:null;
 }

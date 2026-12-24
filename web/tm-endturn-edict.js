@@ -14,10 +14,49 @@
 // 加载顺序：必须在 tm-endturn.js 之前（index.html 顺序已调整）
 // ============================================================
 
-function extractEdictActions(edictText) {
+// 官制点任已即时授职。仅在政令栏取出本回合按钮写入的整句，保留原编号和席位；
+// 其他栏、同一行的后续命令（甚至同一人的免职）仍由原解析器处理。原诏全文照常入档。
+function _officePickerEdicts(text, political, appointments) {
+  if (!political || !Array.isArray(GM._edictTracker)) return text;
+  function findClause(body, clause, from) {
+    var at = body.indexOf(clause,from);
+    while (at > 0 && !/(?:^|[。；;！!\n\r])[ \t]*$/.test(body.slice(0,at))) at = body.indexOf(clause,at+1);
+    return at;
+  }
+  GM._edictTracker.forEach(function(t) {
+    var a = t && t._offTreeAppoint && t._appointmentAction;
+    if (!a || t.turn !== GM.turn || !t.id || !t.content || !a.character || !a.dept || !a.position) return;
+    if (findClause(political,t.content,0) < 0) return;
+    // 同一原句可能在整道诏书/其他栏目中镜像；认同一编号一次，不把镜像当新任命。
+    var at = findClause(text,t.content,0);
+    if (at < 0) return;
+    while (at >= 0) {
+      text = text.slice(0,at) + '。' + text.slice(at + t.content.length);
+      at = findClause(text,t.content,at+1);
+    }
+    appointments.push({source:'office-tree', edictId:t.id, character:a.character, characterId:a.characterId,
+      dept:a.dept, departmentId:a.departmentId, position:a.position, positionId:a.positionId, concurrent:a.mode==='concurrent'});
+  });
+  return text;
+}
+
+// 旧式诏令任命按姓名写回。查名会命中生者或故人，故同名一律不能自动授职。
+function _edictAmbiguousAppointmentName(name) {
+  var seen = false;
+  return (GM.chars || []).some(function(ch) {
+    if (!ch || ch.name !== name) return false;
+    if (seen) return true;
+    seen = true;
+    return false;
+  });
+}
+
+function extractEdictActions(edictText, political) {
   if (!edictText || edictText.length < 4) return { appointments: [], dismissals: [], deaths: [], rewards: [], armyBuilds: [], payArrears: [], pardons: [] };
   var actions = { appointments: [], dismissals: [], deaths: [], rewards: [], armyBuilds: [], payArrears: [], pardons: [] };
   var text = edictText.replace(/\s+/g, '');
+  var picker = [], personnelText = _officePickerEdicts(edictText, political, picker);
+  var appointText = personnelText.replace(/\s+/g, '');
 
   // 预构建已知姓名集（含字号）——用于扫名优先
   var knownChars = [];
@@ -37,16 +76,18 @@ function extractEdictActions(edictText) {
   var knownRx = knownChars.length ? new RegExp('(' + knownChars.map(function(n){return n.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}).join('|') + ')', 'g') : null;
 
   // 已知职位（从 officeTree 收集）——用于更精确的 position 边界识别
-  var knownPosts = [];
+  var knownPosts = [], depts = [];
   function _collectPosts(nodes) {
     (nodes||[]).forEach(function(n){
       if (!n) return;
+      if (n.name && depts.indexOf(n.name)<0) depts.push(n.name);
       (n.positions||[]).forEach(function(p){ if (p && p.name && knownPosts.indexOf(p.name)<0) knownPosts.push(p.name); });
       if (n.subs) _collectPosts(n.subs);
     });
   }
   _collectPosts(GM.officeTree || []);
   knownPosts.sort(function(a,b){ return b.length - a.length; });
+  depts.sort(function(a,b){ return b.length - a.length; });
 
   function _findKnownPosition(raw) {
     if (!raw) return null;
@@ -62,11 +103,36 @@ function extractEdictActions(edictText) {
   // 动词：任/命/擢/拜/召/授/令/起用/起复/加/封/册/迁/进/升/改任/转/除
   var appointVerbs = '(?:任命|擢升|擢任|擢拜|改任|起用|起复|授任|着任|特命|特授|授|命|令|擢|拜|召|迁|进|升|加|封|册封|册立|加封|除授|除|转)';
   var appointLinks = '(?:为|任|出任|担任|兼任|兼|领|主|掌|督|统|行|权|摄)';
+  var namedOrder = new RegExp('(' + appointVerbs + ')([\\u4e00-\\u9fa5]{2,6}?)' + appointLinks + '([\\u4e00-\\u9fa5]{2,14})', 'g');
+  var titledOrderLink = /^(改任|调任|迁任|转任|出任|担任|就任|加兼|兼任|兼职|兼领|兼署|兼管|兼摄|为|任|兼|领|主|掌|督|统|行|权|摄)([\u4e00-\u9fa5]{2,14})/;
+
+  // 非贪婪兜底可能把现职中的「督/掌」截成任命连接词。仅凭现职和姓名连续命中纠正。
+  function _splitTitledAppointee(text, nameLength) {
+    var best = null;
+    (GM.chars || []).forEach(function(ch) {
+      if (!ch || !ch.name || ch.alive === false) return;
+      var titles = String(ch.officialTitle || '').split(/[·、，,；;\s]+/)
+        .concat(ch.officialTitles || [], ch.concurrentTitles || []);
+      titles.forEach(function(title) {
+        title = String(title || '').replace(/^兼(?:任)?/, '');
+        if (title.length <= nameLength || !text.startsWith(title)) return;
+        var tail = text.slice(title.length);
+        [ch.name, ch.zi, ch.haoName, ch.milkName].concat(ch.aliases || []).forEach(function(name) {
+          if (!name || name.length < 2 || !tail.startsWith(name)) return;
+          var length = title.length + name.length;
+          if (!best || length > best.length) best = { ch: ch, length: length, ambiguous: false };
+          else if (length === best.length && best.ch !== ch) best.ambiguous = true;
+        });
+      });
+    });
+    return best;
+  }
+
   var appointPatterns = [
     // 兼任/加兼：命 X 以旧职加兼新职 / X 兼任新职
     new RegExp('(?:命|令|着|使|诏)?([\\u4e00-\\u9fa5]{2,6}?)(?:以[\\u4e00-\\u9fa5]{2,14})?(?:加兼|兼任|兼职|兼领|兼署|兼管|兼摄|兼)([\\u4e00-\\u9fa5]{2,14})', 'g'),
     // V + 名 + 连接词 + 职
-    new RegExp(appointVerbs + '([\\u4e00-\\u9fa5]{2,6}?)' + appointLinks + '([\\u4e00-\\u9fa5]{2,14})', 'g'),
+    namedOrder,
     // 着/令 + 名 + 职（无连接词·如"着韩爌内阁首辅"）
     new RegExp('(?:着|令|使)([\\u4e00-\\u9fa5]{2,6}?)((?:内阁|翰林|都察|五军|六部|中书|礼部|户部|吏部|兵部|刑部|工部|司礼|锦衣|光禄|太仆|鸿胪|国子)[\\u4e00-\\u9fa5]{2,12})', 'g'),
     // 名 + 连接词 + 职（"韩爌出任首辅"）
@@ -75,9 +141,10 @@ function extractEdictActions(edictText) {
   var _appointSet = {};
   appointPatterns.forEach(function(pat) {
     var m;
-    while ((m = pat.exec(text)) !== null) {
-      var rawName = m[1].replace(/[，。、的]/g, '');
-      var rawPos = m[2].replace(/[，。、]/g, '');
+    while ((m = pat.exec(appointText)) !== null) {
+      var named = pat === namedOrder, rawMatch = m[0];
+      var rawName = m[named ? 2 : 1].replace(/[，。、的]/g, '');
+      var rawPos = m[named ? 3 : 2].replace(/[，。、]/g, '');
       // 已知名字匹配 — 若原 regex 截长了·取最末的已知名
       var char = rawName;
       if (knownChars.length) {
@@ -87,18 +154,36 @@ function extractEdictActions(edictText) {
         }
         if (best) char = knownMap[best]; // 字号→主名
       }
+      if (named && !knownMap[rawName]) {
+        var start = m.index + m[1].length;
+        var titled = _splitTitledAppointee(appointText.slice(start), m[2].length);
+        if (titled) {
+          var suffix = titledOrderLink.exec(appointText.slice(start + titled.length));
+          if (!suffix || titled.ambiguous) continue;
+          if (typeof findCharByName === 'function' && findCharByName(titled.ch.name) !== titled.ch) continue;
+          // 「督办赈务」等是交办；弱连接词只有确切的新职才能表示任命。
+          if (/^[领主掌督统行权摄]$/.test(suffix[1]) && knownPosts.indexOf(suffix[2]) < 0 &&
+              !depts.some(function(d) { return suffix[2].startsWith(d) && knownPosts.indexOf(suffix[2].slice(d.length)) >= 0; })) continue;
+          char = titled.ch.name;
+          rawPos = suffix[2];
+          rawMatch = m[1] + char + suffix[0];
+          pat.lastIndex = Math.max(pat.lastIndex, start + titled.length + suffix[0].length);
+        }
+      }
       // 已知职位匹配
       var pos = _findKnownPosition(rawPos);
-      if (char.length < 2 || pos.length < 2) continue;
-      var key = char + '→' + pos;
+      // 全部匹配式共用，同一句不能由兼任/出任等另一匹配式补回同名者。
+      if (char.length < 2 || pos.length < 2 || _edictAmbiguousAppointmentName(char)) continue;
+      var dept = depts.find(function(d){ return rawPos.indexOf(d) === 0 && (pos.indexOf(d) === 0 || rawPos.indexOf(pos) === d.length); });
+      var key = char + '→' + (dept || '') + '/' + pos;
       if (_appointSet[key]) continue;
       _appointSet[key] = true;
       actions.appointments.push({
         character: char,
-        position: pos,
+        position: pos, dept:dept,
         concurrent: (typeof _offIsConcurrentAppointment === 'function')
-          ? _offIsConcurrentAppointment({ raw: m[0] }, m[0])
-          : /兼任|兼职|加兼|兼领|兼署|兼管|兼摄/.test(m[0])
+          ? _offIsConcurrentAppointment({ raw: rawMatch }, rawMatch)
+          : /兼任|兼职|加兼|兼领|兼署|兼管|兼摄/.test(rawMatch)
       });
     }
   });
@@ -130,7 +215,7 @@ function extractEdictActions(edictText) {
   var _NEG_MARKERS = ['切勿','不得','不可','不必','不要','避免','以免','暂缓','姑免','宽宥','赦免','释放','开释','勿','毋'];
   // 规则③·边界集合:空白 + ASCII/中文句读 + ——/…/（）/()/斜杠/【】/《》 → 硬边界(锚定窗口永不跨越);顿号"、"作枚举连接符保留
   var _BND = '\n';
-  var _dtext = String(edictText || '')
+  var _dtext = String(personnelText || '')
     .replace(/\s+/g, _BND)
     .replace(/[,.;:!?，。；：！？·…—－()（）【】《》〈〉「」『』〔〕|\/\\-]+/g, _BND);
   var _segs = _dtext.split(_BND).filter(function(s){ return s && s.length; });
@@ -261,6 +346,9 @@ function extractEdictActions(edictText) {
     actions.dismissals = actions.dismissals.filter(function(d){ return !(d && d.character && _appointedNames[d.character]); });
   }
 
+  // 仅手写的升迁能抵消同一命令中的“免旧职”。已办点任不能吞掉其后另下的免职令。
+  actions.appointments = picker.concat(actions.appointments);
+
   // ═══ 赦免/起复/官复原职 模式（治玩家报"下诏放人/官复原职没用"·此前诏令解析无释放类→全靠 LLM）═══
   //   release: 释放/赦免/开释/出狱/昭雪/平反 → 确定性清 _imprisoned/_exiled 等羁束
   //   restore: 官复原职/复职/起复/复用 → 额外从下狱时保存的 _origOfficialTitle 复官并回座 officeTree
@@ -362,24 +450,10 @@ function extractEdictActions(edictText) {
   //   只认明确"创建"动词 + 军名后缀，避免把"调某军/提到某军"误判成建军；已在册同名军视作扩编留给 AI。
   //   兵力规模与招募成本不在此定：诏书写明则解析备用、没写交回合内 sc18 军事推演 AI 估（确定性层只保"军必入册"）。
   function _bldCnNum(s) {
-    if (!s) return null;
-    if (/^[0-9]+$/.test(s)) return parseInt(s, 10);
-    var map = { '零':0,'〇':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9 };
-    var unit = { '十':10,'百':100,'千':1000,'万':10000,'亿':100000000 };
-    var total = 0, section = 0, num = 0, ok = false;
-    for (var _ci = 0; _ci < s.length; _ci++) {
-      var _ch = s.charAt(_ci);
-      if (map[_ch] != null) { num = map[_ch]; ok = true; }
-      else if (unit[_ch] != null) {
-        ok = true; var _u = unit[_ch];
-        if (_u >= 10000) { section = (section + (num || 0)) * _u; total += section; section = 0; }
-        else { section += (num === 0 ? 1 : num) * _u; }
-        num = 0;
-      } else if (/[0-9]/.test(_ch)) { num = num * 10 + parseInt(_ch, 10); ok = true; }
-      else { return null; }
-    }
-    var _r = total + section + num;
-    return ok && _r > 0 ? _r : null;
+    var parser = typeof TMNumberParser !== 'undefined' ? TMNumberParser : null;
+    if (!parser || typeof parser.parseNumber !== 'function') return null;
+    var parsed = parser.parseNumber(s, { max: 1000000000 });
+    return parsed && parsed.ok && parsed.value > 0 ? parsed.value : null;
   }
   var _buildVerbs = '(?:组建|新建|新设|增设|增置|设立|创设|创立|创建|筹建|编练|编组|编立|建立)';
   var _armySuffix = '(?:军|营|卫|镇|师|标|旅|水师|铁骑|马队|乡勇|团练|新军)';
@@ -403,22 +477,56 @@ function extractEdictActions(edictText) {
     actions.armyBuilds.push({ name: _aName, strength: _strength, special: _special });
   }
 
-  // ═══ 补饷/发饷 模式（确定性结算欠饷·apply 时走 settleArmyArrears 真扣国库）═══
-  //   只认明确"发/补/拨…饷"动宾·避免把"欠饷三月"这种纯陈述误判成补饷指令。target：点名某军 / 全军·九边·边军 等泛指。
-  var _payIntentRx = /(?:补发|补给|补|发放|发|拨给|拨发|拨|关给|关|给|清还|清偿|清)[一-龥]{0,4}?(?:欠饷|积欠军饷|积欠饷银|军饷|饷银|月饷|饷)/;
-  // 否定门(2026-07-04 审查定罪)：「暂停发放军饷」的"发…饷"曾被裸匹配成给全军结清欠饷
-  var _payNeg = /(暂停|停发|缓发|停放|不发|停支|缓支|欠着)[一-龥]{0,4}?(欠饷|军饷|饷银|月饷|饷)/;
-  if (_payIntentRx.test(text) && !_payNeg.test(text)) {
-    var _payAll = /九边|全军|各军|诸军|三军|各镇|诸镇|边军|各营|众军|诸营/.test(text);
-    // 点名军：roster-anchored——只认确实在册、且名字出现在诏书里的军（避免从动词/连词里抠出假军名）
-    var _payNames = {};
-    (GM.armies || []).forEach(function(a) {
-      if (a && a.name && String(a.name).length >= 2 && text.indexOf(a.name) >= 0) _payNames[a.name] = true;
-    });
-    var _payNameList = Object.keys(_payNames);
-    // 有补饷意图但既没点名也没泛指 → 默认补所有欠饷军（"着户部发饷"泛指）
-    actions.payArrears.push({ all: _payAll || _payNameList.length === 0, names: _payNameList });
-  }
+  // 补饷只能交割可确定范围的完整命令。原文保留分栏换行；不从条件、引语、限额或未来计划里截取“发饷”。
+  var _payBook = typeof TM !== 'undefined' && TM.MilitaryArrears;
+  var _payParts = edictText.split(/[。；;！!\n\r]+/).map(function(s){return s.replace(/\s+/g,'');}).filter(Boolean);
+  _payParts.forEach(function(part, index) {
+    if (/(?:若|倘|待|须待|严禁|不得|暂缓|暂停|下月|明年|日后|以后|届时)$/.test(_payParts[index-1] || '') ||
+        /^(?:暂缓执行|暂不执行|此令作废|待命再发|(?:下月|来年|明年|日后)(?:再)?执行)/.test(_payParts[index+1] || '')) return;
+    var clause = part.replace(/(?:[，,·](?:以安军心|安定军心|先济京师|钦此))$/,'');
+    var order = clause.match(/^(?:朕命|朕令|着令|敕令|责成|着|著|命|令)/);
+    if (order) clause = clause.slice(order[0].length);
+    clause = clause.replace(/^(?:户部尚书|户部|兵部|度支|有司)[，,]?/, '');
+    if (order) {
+      var officer = knownChars.find(function(name){return name.length >= 2 && clause.indexOf(name) === 0;});
+      if (officer) clause = clause.slice(officer.length).replace(/^[，,]/, '');
+    }
+    clause = clause.replace(/^(?:即刻|立即|立刻|火速|尽快|速|即)?(?:将|把)?/, '');
+    var quantifier = /^(?:全数|尽数|全部|所有|悉数|一并|如数|一概|一律)/;
+    var verb = /^(?:补发|补给|发放|拨给|拨发|关给|清还|清偿|结清|补足|发清|付清|清付|补|发|拨|关|给)/;
+    var subject = clause.replace(quantifier, '');
+    if (verb.test(subject)) subject = subject.replace(verb, '').replace(quantifier, '');
+    else {
+      var end = subject.match(/(?:全数|尽数|全部|悉数|一并|如数|一概|一律)?(?:结清|付清|发清|补清|清偿|清还|补足|补发|发放|拨发|发给)$/);
+      if (!end) return;
+      subject = subject.slice(0, -end[0].length);
+    }
+    var noun = subject.match(/^(.*?)(?:之|的)?(?:所欠|积欠|拖欠|欠发|历欠|欠)?(?:军饷|粮饷|月饷|饷银|饷)$/);
+    if (!noun) return;
+    var target = noun[1], entry = {all:false,names:[],command:part};
+    if (!target && /先济京师$/.test(part)) {
+      entry.all = true; entry.scope = '京师';
+    } else if (!target || /^(?:全军|各军|诸军|三军|众军|全国各军)$/.test(target)) {
+      entry.all = true;
+    } else if (target === '九边' || _payBook && _payBook.scopeAccounts && _payBook.scopeAccounts(GM,target).length) {
+      // “九边”不是全军；没有该剧本的科目映射时，执行层不得把它扩成全军。
+      entry.all = true; entry.scope = target;
+    } else {
+      var names = (GM.armies || []).some(function(a){return a && a.name === target;}) ? [target] : target.split(/[、及与和]/);
+      var valid = names.every(function(name){
+        if (name.length < 2) return false;
+        var matched = (GM.armies || []).filter(function(a){
+          return a && a.name && (a.name === name || /镇$/.test(name) && a.name === name+'军' ||
+            name.length >= 3 && String(a.name).endsWith('·'+name));
+        });
+        if (matched.length !== 1 || _payBook && _payBook.payable && !_payBook.payable(GM,matched[0])) return false;
+        if (entry.names.indexOf(matched[0].name) < 0) entry.names.push(matched[0].name);
+        return true;
+      });
+      if (!valid) return;
+    }
+    actions.payArrears.push(entry);
+  });
 
   if (actions.appointments.length || actions.dismissals.length || actions.deaths.length || actions.armyBuilds.length || actions.payArrears.length) {
     _dbg('[Edict] 从诏令提取:', JSON.stringify(actions));
@@ -426,39 +534,125 @@ function extractEdictActions(edictText) {
   return actions;
 }
 
-/** 在 officeTree 中按职位名（模糊/后缀）找到第一个 position 对象（并返回其父节点路径用于记录）*/
-function _findPositionInOfficeTree(posName) {
+// 手写任命保留部门提示；全树先精确后模糊，同分多席不能按遍历顺序挑第一席。
+function _findPositionInOfficeTree(posName, dept, result) {
   if (!posName || !GM.officeTree) return null;
-  var found = null;
+  var exact = [], partial = [];
+  var title = dept && posName.indexOf(dept) === 0 && posName.length > dept.length ? posName.slice(dept.length) : posName;
   function walk(nodes, deptPath) {
     (nodes || []).forEach(function(n) {
-      if (found) return;
-      if (!n) return;
+      if (!n || n._offDynamic) return;
       var dp = (deptPath ? deptPath + '·' : '') + (n.name || '');
-      (n.positions || []).forEach(function(p) {
-        if (found || !p || !p.name) return;
-        // 精确匹配
-        if (p.name === posName) { found = { pos: p, deptPath: dp }; return; }
+      if (!dept || n.name === dept) (n.positions || []).forEach(function(p) {
+        if (!p || !p.name || p._offDynamicPos) return;
+        var entry = {pos:p, dept:n.name, deptPath:dp};
+        if (p.name === posName || p.name === title || n.name + p.name === posName) exact.push(entry);
+        else if (p.name.indexOf(title) >= 0 || title.indexOf(p.name) >= 0) partial.push(entry);
       });
-      // 再做一次模糊匹配（包含关系）
-      if (!found) {
-        (n.positions || []).forEach(function(p) {
-          if (found || !p || !p.name) return;
-          if (p.name.indexOf(posName) >= 0 || posName.indexOf(p.name) >= 0) {
-            found = { pos: p, deptPath: dp };
-          }
-        });
-      }
-      if (!found && n.subs) walk(n.subs, dp);
+      if (n.subs) walk(n.subs,dp);
     });
   }
   walk(GM.officeTree, '');
-  return found;
+  var matches = exact.length ? exact : partial;
+  if (result) result.ambiguous = matches.length > 1;
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function _edictCloneState(value) {
+  if (value == null || typeof value !== 'object') return value;
+  // GM/P 事务回滚快照：剔掉运行期不可序列化字段再 clone——
+  // _postTurnJobs/_postTurnDetachedJobs/_turnAiResults 内含 Promise·structuredClone 抛后
+  // JSON.stringify 回退会遇 Promise→{}→…→循环引用 TypeError(报 _postTurnJobs.pending.N.*.gmRef)。
+  // 参考 tm-endturn-core.js _tmCaptureEndTurnObject 对同名键的处理。
+  if (value === (typeof GM !== 'undefined' ? GM : null) || value === (typeof P !== 'undefined' ? P : null)) {
+    var _stripped = {};
+    try {
+      Object.keys(value).forEach(function(k) {
+        if (k === '_postTurnJobs' || k === '_postTurnDetachedJobs' || k === '_turnAiResults') return;
+        _stripped[k] = value[k];
+      });
+    } catch (_sE) { _stripped = value; }
+    if (typeof deepClone === 'function') return deepClone(_stripped);
+    return JSON.parse(JSON.stringify(_stripped));
+  }
+  if (typeof deepClone === 'function') return deepClone(value);
+  return JSON.parse(JSON.stringify(value));
+}
+
+function _edictRestoreState(target, snapshot) {
+  if (Array.isArray(target) && Array.isArray(snapshot)) {
+    while (target.length > snapshot.length) target.pop();
+    for (var i = 0; i < snapshot.length; i++) {
+      var srcItem = snapshot[i], dstItem = target[i];
+      if (srcItem && dstItem && typeof srcItem === 'object' && typeof dstItem === 'object'
+          && Array.isArray(srcItem) === Array.isArray(dstItem)) {
+        _edictRestoreState(dstItem, srcItem);
+      } else {
+        target[i] = _edictCloneState(srcItem);
+      }
+    }
+    return target;
+  }
+  var preserveRuntime = target === (typeof GM !== 'undefined' ? GM : null) || target === (typeof P !== 'undefined' ? P : null);
+  Object.keys(target || {}).forEach(function(key) {
+    if (preserveRuntime && (key === '_postTurnJobs' || key === '_postTurnDetachedJobs' || key === '_turnAiResults')) return;
+    if (!Object.prototype.hasOwnProperty.call(snapshot || {}, key)) delete target[key];
+  });
+  Object.keys(snapshot || {}).forEach(function(key) {
+    var src = snapshot[key], dst = target[key];
+    if (src && dst && typeof src === 'object' && typeof dst === 'object'
+        && Array.isArray(src) === Array.isArray(dst)) {
+      _edictRestoreState(dst, src);
+    } else {
+      target[key] = _edictCloneState(src);
+    }
+  });
+  return target;
 }
 
 /** 执行从诏令中提取的操作（在AI推演前执行，确保状态一致） */
 function applyEdictActions(actions) {
-  if (!actions) return;
+  if (!actions) return { ok: true, applied: false };
+  var _edictTxn = {
+    gmRef: GM,
+    pRef: P,
+    gm: _edictCloneState(GM),
+    p: _edictCloneState(P)
+  };
+  actions = Object.assign({}, actions);
+  ['appointments', 'dismissals', 'deaths', 'armyBuilds', 'rewards', 'payArrears', 'pardons'].forEach(function(key) {
+    actions[key] = Array.isArray(actions[key]) ? actions[key].slice() : [];
+  });
+  try {
+  // Agent 在引擎前走此口，LLM 在 SC1 后走此口。只核实按钮已授的官，不按短衔授第二次。
+  function officeFailure(kind, ref, reason) {
+    var ai = typeof TM !== 'undefined' && TM.Endturn && TM.Endturn.AI;
+    if (ai && ai.apply && ai.apply.recordUnappliedChange) ai.apply.recordUnappliedChange({kind:kind,ref:ref,reason:reason}, 'edict');
+    if (typeof addEB === 'function') addEB('人事待核', reason);
+  }
+  var picker = actions.appointments.filter(function(a){return a && a.source === 'office-tree';});
+  var pickerEffects = [];
+  if (picker.length && typeof _offPlayerAppointmentPlan === 'function') {
+    var plan = _offPlayerAppointmentPlan(GM);
+    if (plan) pickerEffects = plan.postEdict(picker, officeFailure);
+  }
+  actions.appointments = actions.appointments.filter(function(a) {
+    if (!a || a.source === 'office-tree') return false;
+    if (_edictAmbiguousAppointmentName(a.character)) {
+      officeFailure('edict_appointment', a.character, a.character + '有同名者，未能确定任命对象，未更改任职。');
+      return false;
+    }
+    var result = {}, hit = _findPositionInOfficeTree(a.position, a.dept, result);
+    if (result.ambiguous || (a.dept && !hit)) {
+      officeFailure('edict_appointment', a.character, a.character + '所授“' + (a.dept || '') + a.position + '”未能唯一确定官署与职位，未更改任职。');
+      return false;
+    }
+    if (hit && typeof _offCheckAppointment === 'function' && !_offCheckAppointment(hit.pos,a.character).ok) {
+      officeFailure('edict_appointment', a.character, a.character + '任职资格或权限未通过，未更改任职。');
+      return false;
+    }
+    return true;
+  });
   var appointedThisEdict = {};
   (actions.appointments || []).forEach(function(a){
     if (a && a.character) appointedThisEdict[a.character] = true;
@@ -479,7 +673,7 @@ function applyEdictActions(actions) {
     }
     var done = false;
     // Path 1: postSystem 动态岗位（地方封疆大员等）
-    if (typeof PostTransfer !== 'undefined' && GM.postSystem && GM.postSystem.posts && GM.postSystem.posts.length) {
+    if (!a.dept && typeof PostTransfer !== 'undefined' && GM.postSystem && GM.postSystem.posts && GM.postSystem.posts.length) {
       var post = null;
       GM.postSystem.posts.forEach(function(p) { if (!post && p.name === a.position) post = p; });
       if (post) {
@@ -495,12 +689,12 @@ function applyEdictActions(actions) {
     }
     // Path 2: 主路径 — officeTree 中找 position.name 并直接改 holder（这是游戏内官制的真正来源）
     if (!done) {
-      var hit = _findPositionInOfficeTree(a.position);
+      var hit = _findPositionInOfficeTree(a.position, a.dept);
       if (hit) {
         var prevHolder = hit.pos.holder || ((typeof _offAllHolders === 'function' && _offAllHolders(hit.pos)[0]) || '');
         var isConcurrent = !!a.concurrent || (typeof _offIsConcurrentAppointment === 'function' && _offIsConcurrentAppointment(a, a.raw || ''));
         if (!isConcurrent && typeof _offVacateByCharName === 'function') {
-          try { _offVacateByCharName(a.character, 'edict-appointment'); } catch(_vacE) {}
+          _offVacateByCharName(a.character, 'edict-appointment');
         }
         if (typeof _offSeatPersonInPosition === 'function') {
           _offSeatPersonInPosition(hit.pos, a.character, { oldHolder: prevHolder, replace: true });
@@ -512,7 +706,8 @@ function applyEdictActions(actions) {
         }
         // 更新 char 元数据
         if (typeof _offAddCharOfficeTitle === 'function') {
-          _offAddCharOfficeTitle(char, a.position, { concurrent: isConcurrent });
+          var seat = typeof _offExactPlayerSeat === 'function' && _offExactPlayerSeat(GM,{dept:hit.dept,position:hit.pos.name,positionId:hit.pos.id});
+          _offAddCharOfficeTitle(char, seat ? seat.title : a.position, { concurrent: isConcurrent });
         } else if (!isConcurrent || !char.officialTitle) {
           char.officialTitle = a.position;
           char.position = a.position;
@@ -544,7 +739,7 @@ function applyEdictActions(actions) {
         if (hit.pos.publicTreasury) hit.pos.publicTreasury.currentHead = a.character;
         if (typeof recordCharacterArc === 'function') recordCharacterArc(a.character, 'appointment', '奉诏就任' + a.position);
         // ★2026-07-04 交互双向性·受任者留一条"奉诏就任"知情记忆(imp7)·此前只进 careerHistory/arc/AffinityMap 不入 _memory→推演看不到这桩定义性擢升。relatedPerson=天子(玩家)
-        if (typeof NpcMemorySystem !== 'undefined') { try { NpcMemorySystem.remember(a.character, '奉诏' + (isConcurrent ? '加兼' : '就任') + a.position, '敬', 7, (P.playerInfo && P.playerInfo.characterName) || '天子', { source: 'witnessed', type: 'career', _noMirror: true }); } catch(_apM) {} }
+        if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(a.character, '奉诏' + (isConcurrent ? '加兼' : '就任') + a.position, '敬', 7, (P.playerInfo && P.playerInfo.characterName) || '天子', { source: 'witnessed', type: 'career', _noMirror: true });
         if (typeof CorruptionEngine !== 'undefined' && CorruptionEngine.markAsRecentAppointment) CorruptionEngine.markAsRecentAppointment(char);
         addEB('人事', a.character + (isConcurrent ? '奉诏加兼' : '奉诏就任') + a.position + '（' + hit.deptPath + '）', { credibility: 'high' });
         if (typeof AffinityMap !== 'undefined') AffinityMap.add(a.character, P.playerInfo.characterName || '玩家', 5, '被委以重任');
@@ -564,7 +759,7 @@ function applyEdictActions(actions) {
             char._travelRemainingDays = _daysE;
             char._travelArrival = GM.turn + Math.max(1, Math.ceil(_daysE / _dpvE));
             char._travelReason = '奉诏赴任 ' + a.position;
-            char._travelAssignPost = (hit.deptPath || '') + '/' + a.position;
+            char._travelAssignPost = char._travelSeatedPost = (hit.dept || '') + '/' + hit.pos.name;
             char._travelAssignConcurrent = !!isConcurrent;
             // 编年史走 TM.Chronicle 写口(2026-07-04 收口)·时序 push 归一(原 unshift 混写破序)
             if (typeof TM !== 'undefined' && TM.Chronicle) TM.Chronicle.record({
@@ -599,38 +794,32 @@ function applyEdictActions(actions) {
     }
   });
   // 1a·奉诏任命/委以重任 → 确定性小幅抬该员 loyalty（被信用则效忠·君恩进"驱动抗命"的那本账·与 affinity 同步累积）
-  try {
-    if (typeof adjustCharacterLoyalty === 'function') actions.appointments.forEach(function(_ap) {
-      var _ac = (_ap && _ap.character) ? findCharByName(_ap.character) : null;
-      if (_ac) adjustCharacterLoyalty(_ac, 3, '奉诏委以重任·君恩', { source: 'edict-appointment-loyalty', oncePerTurn: true });
-    });
-  } catch (_apLoyE) {}
+  var officeEffects = actions.appointments.concat(pickerEffects);
+  if (typeof adjustCharacterLoyalty === 'function') officeEffects.forEach(function(_ap) {
+    var _ac = (_ap && _ap.character) ? findCharByName(_ap.character) : null;
+    if (_ac) adjustCharacterLoyalty(_ac, 3, '奉诏委以重任·君恩', { source: 'edict-appointment-loyalty', oncePerTurn: true });
+  });
   // 1b·奉诏犒赏/封赏/加俸 → 玩家亲自施恩确定性抬该员 loyalty + affinity（让"发钱真有用"·不再全靠 AI 看心情演 reward）
-  try {
-    var _pNameRw = (P.playerInfo && P.playerInfo.characterName) || '玩家';
-    (actions.rewards || []).forEach(function(_rw) {
-      var _rc = (_rw && _rw.character) ? findCharByName(_rw.character) : null;
-      if (!_rc) return;
-      if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(_rc, 4, '奉诏受赏·君恩', { source: 'edict-reward-loyalty', oncePerTurn: true });
-      else _rc.loyalty = Math.min(100, ((typeof _rc.loyalty === 'number' && isFinite(_rc.loyalty)) ? _rc.loyalty : 50) + 4);
-      if (typeof AffinityMap !== 'undefined') AffinityMap.add(_rw.character, _pNameRw, 8, '奉诏受赏');
-      if (typeof recordCharacterArc === 'function') recordCharacterArc(_rw.character, 'reward', '奉诏受赏·君恩');
-      addEB('人事', _rw.character + ' 奉诏受赏，感恩戴德', { credibility: 'high' });
-    });
-  } catch (_rwLoyE) {}
+  var _pNameRw = (P.playerInfo && P.playerInfo.characterName) || '玩家';
+  actions.rewards.forEach(function(_rw) {
+    var _rc = (_rw && _rw.character) ? findCharByName(_rw.character) : null;
+    if (!_rc) return;
+    if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(_rc, 4, '奉诏受赏·君恩', { source: 'edict-reward-loyalty', oncePerTurn: true });
+    else _rc.loyalty = Math.min(100, ((typeof _rc.loyalty === 'number' && isFinite(_rc.loyalty)) ? _rc.loyalty : 50) + 4);
+    if (typeof AffinityMap !== 'undefined') AffinityMap.add(_rw.character, _pNameRw, 8, '奉诏受赏');
+    if (typeof recordCharacterArc === 'function') recordCharacterArc(_rw.character, 'reward', '奉诏受赏·君恩');
+    addEB('人事', _rw.character + ' 奉诏受赏，感恩戴德', { credibility: 'high' });
+  });
   // 下诏任免主帅·确定性补绑：含军职(督师/总兵/提督…)的任命，额外把 army.commander 绑到对应部队（不取代官制任命·在其上补绑兵权）
-  try {
-    if (typeof TM !== 'undefined' && TM.AIChange && TM.AIChange.Army && typeof TM.AIChange.Army.bindCommanderFromAppointment === 'function') {
-      actions.appointments.forEach(function(_ap) {
-        if (_ap && _ap.character && _ap.position) {
-          try { TM.AIChange.Army.bindCommanderFromAppointment(_ap.character, _ap.position, { source: 'edict.appoint_commander' }); } catch (_bcOneE) {}
-        }
-      });
-    }
-  } catch (_bcE) {}
+  if (typeof TM !== 'undefined' && TM.AIChange && TM.AIChange.Army && typeof TM.AIChange.Army.bindCommanderFromAppointment === 'function') {
+    officeEffects.forEach(function(_ap) {
+      if (_ap && _ap.character && _ap.position) {
+        TM.AIChange.Army.bindCommanderFromAppointment(_ap.character, _ap.position, { source: 'edict.appoint_commander' });
+      }
+    });
+  }
   // 下诏建军·确定性落名册（操作不蒸发；实际兵力规模与招募成本交回合内 sc18 军事推演 AI 估）
-  try {
-    var _ab = (actions && Array.isArray(actions.armyBuilds)) ? actions.armyBuilds : [];
+    var _ab = actions.armyBuilds;
     var _applyArmy = (typeof TM !== 'undefined' && TM.AIChange && TM.AIChange.Army && TM.AIChange.Army.applyAIArmyChange)
       ? TM.AIChange.Army.applyAIArmyChange
       : (typeof applyAIArmyChange === 'function' ? applyAIArmyChange : null);
@@ -638,16 +827,14 @@ function applyEdictActions(actions) {
       _ab.forEach(function(b) {
         if (!b || !b.name) return;
         var _pending = (b.strength == null);
-        var _res = null;
-        try {
-          _res = _applyArmy({
+        var _res = _applyArmy({
             name: b.name, action: 'create',
             soldiers: _pending ? 0 : b.strength,
             branch: '募兵',
             state: _pending ? 'recruiting' : 'garrison',
             reason: '奉诏组建'
           }, { source: 'edict.build_army', silentEB: true });
-        } catch (_aE) {}
+        if (!_res || _res.ok === false || !_res.army) throw new Error('奉诏建军失败: ' + b.name + '·' + String(_res && _res.reason || '未创建军队'));
         var _army = _res && _res.army;
         if (_army) {
           _army._edictBuilt = true;
@@ -660,42 +847,40 @@ function applyEdictActions(actions) {
         }
       });
     }
-  } catch (_abErr) {}
   // 下诏补饷·确定性结算欠饷（走 settleArmyArrears 真扣国库·不再免费清欠；与 UI 发饷按钮靠 settleArmyArrears 读当前欠饷月数幂等·不双结算）
-  try {
-    var _pa = (actions && Array.isArray(actions.payArrears)) ? actions.payArrears : [];
+    var _pa = actions.payArrears;
     var _paMS = (typeof MilitarySystems !== 'undefined' && MilitarySystems) || (typeof TM !== 'undefined' && TM.MilitarySystems) || (typeof global !== 'undefined' && global.MilitarySystems) || null;
     if (_pa.length && _paMS && typeof _paMS.settleArmyArrears === 'function' && Array.isArray(GM.armies)) {
-      var _pfPay = (P.playerInfo && P.playerInfo.factionName) || '';
-      _pa.forEach(function(entry) {
+      var _book = typeof TM !== 'undefined' && TM.MilitaryArrears;
+      if (_book && _book.payable) _pa.forEach(function(entry) {
         if (!entry) return;
-        var _targets = [];
-        if (entry.all) {
-          GM.armies.forEach(function(a) {
-            if (a && (a.payArrearsMonths || 0) > 0 && (!a.faction || a.faction === _pfPay)) _targets.push(a);
-          });
-        }
-        (entry.names || []).forEach(function(nm) {
-          var a = GM.armies.find(function(x) { return x && x.name && (x.name === nm || x.name.indexOf(nm) >= 0 || nm.indexOf(x.name) >= 0); });
-          if (a && _targets.indexOf(a) < 0) _targets.push(a);
-        });
-        _targets.forEach(function(a) {
-          if (!a || (a.payArrearsMonths || 0) <= 0) return;
-          var _r = _paMS.settleArmyArrears(a, {});
-          if (_r && _r.monthsCleared > 0 && typeof addEB === 'function') {
-            var _c = _r.cost || {};
-            addEB('军务', '奉诏补饷·' + a.name + '·清欠 ' + _r.monthsCleared + ' 月·耗银 ' + (_c.money || 0) + (_r.shortfall > 0 ? '（国库不足·欠 ' + Math.round(_r.shortfall) + '）' : ''), { credibility: 'high' });
+        var sources = entry.command ? _book.paymentSources(GM,entry.command,GM.turn) : [];
+        if (sources.length > 1 || sources.length && (!_book.deliverable(GM,sources[0]) ||
+          _book.receiptForCommand(sources[0],GM.turn,entry.command))) return;
+        var targets = _book.payTargets(GM,entry);
+        if (!targets.length) return;
+        var rows = [];
+        targets.filter(function(a){return _book.outstanding(GM,a);}).forEach(function(a) {
+          var result = _paMS.settleArmyArrears(a, {});
+          if (!result || result.ok === false) throw new Error('奉诏补饷失败: ' + a.name + '·' + String(result && result.reason || '未知错误'));
+          var pending = _book.outstanding(GM,a);
+          rows.push({army:a,result:result,pending:pending});
+          if (!result.skipped && !result.duplicate && typeof addEB === 'function') {
+            var detail = _book.formatAmounts(GM,result.paid || {});
+            addEB('军务', '奉诏补饷·' + a.name + '·' + (detail ? '实拨' + detail : '未拨') + (pending ? '·仍有余欠' : '·账面已清'), { credibility:'high' });
           }
         });
+        var source = sources[0];
+        if (source) _book.recordPayment(GM,source,rows,entry.command);
       });
     }
-  } catch (_paErr) {}
   // 免职——双路径：postSystem + officeTree
   actions.dismissals.forEach(function(a) {
     var char = findCharByName(a.character);
     var didAny = false;
     if (typeof PostTransfer !== 'undefined' && GM.postSystem && GM.postSystem.posts && GM.postSystem.posts.length) {
-      try { PostTransfer.cascadeVacate(a.character); didAny = true; } catch(e){ if(window.TM&&TM.errors) TM.errors.capture(e,'endturn.cascadeVacate'); }
+      PostTransfer.cascadeVacate(a.character);
+      didAny = true;
     }
     // 同时扫 officeTree 把所有 holder===name 的 position 清空
     if (GM.officeTree) {
@@ -725,7 +910,7 @@ function applyEdictActions(actions) {
       char.concurrentTitles = [];
       char.concurrentTitle = '';
       // 免职须斩在途赴任链(同 onDismissal)：否则到期自动就任翻案
-      delete char._travelAssignPost; delete char._travelTo; delete char._travelRemainingDays;
+      delete char._travelAssignPost; delete char._travelSeatedPost; delete char._travelTo; delete char._travelRemainingDays;
       if (!char.careerHistory) char.careerHistory = [];
       char.careerHistory.push({ turn: GM.turn, event: '奉诏免职' });
     }
@@ -733,11 +918,9 @@ function applyEdictActions(actions) {
     addEB('人事', a.character + '被免职', { credibility: didAny ? 'high' : 'medium' });
     if (typeof AffinityMap !== 'undefined') AffinityMap.add(a.character, P.playerInfo.characterName || '玩家', -10, '被免职');
     // 免职即解兵权：被免者若正挂某军主帅，确定性摘帅留空缺（角色仍在世·按死活扫的 reconciler 抓不到这条，须显式摘）
-    try {
-      if (typeof TM !== 'undefined' && TM.AIChange && TM.AIChange.Army && typeof TM.AIChange.Army.vacateArmiesByCommander === 'function') {
-        TM.AIChange.Army.vacateArmiesByCommander(a.character, { moraleHit: 10, markLost: true, eb: '{army}主帅{name}奉诏去职、兵权交卸，军中暂缺主将，待下诏补任' });
-      }
-    } catch (_vcE) {}
+    if (typeof TM !== 'undefined' && TM.AIChange && TM.AIChange.Army && typeof TM.AIChange.Army.vacateArmiesByCommander === 'function') {
+      TM.AIChange.Army.vacateArmiesByCommander(a.character, { moraleHit: 10, markLost: true, eb: '{army}主帅{name}奉诏去职、兵权交卸，军中暂缺主将，待下诏补任' });
+    }
   });
   // 赦免/起复——清羁押/流放/致仕/逃亡·按需从 _origOfficialTitle 复官回座(治"下诏放人/官复原职没用")
   if (Array.isArray(actions.pardons)) actions.pardons.forEach(function(a) {
@@ -757,10 +940,10 @@ function applyEdictActions(actions) {
       var _orig = char._origOfficialTitle;
       var _hit = (typeof _findPositionInOfficeTree === 'function') ? _findPositionInOfficeTree(_orig) : null;
       if (_hit && _hit.pos && typeof _offSeatPersonInPosition === 'function') {
-        try { _offSeatPersonInPosition(_hit.pos, char.name, { replace: false }); } catch(_seatE){}
+        _offSeatPersonInPosition(_hit.pos, char.name, { replace: false });
       }
       if (typeof _offAddCharOfficeTitle === 'function') {
-        try { _offAddCharOfficeTitle(char, _orig, {}); } catch(_atE){ char.officialTitle = _orig; char.position = _orig; }
+        _offAddCharOfficeTitle(char, _orig, {});
       } else { char.officialTitle = _orig; char.position = _orig; }
       if (!char.officialTitle) { char.officialTitle = _orig; char.position = _orig; }
       char.title = char.officialTitle || _orig;
@@ -768,9 +951,9 @@ function applyEdictActions(actions) {
     }
     if (!char.careerHistory) char.careerHistory = [];
     char.careerHistory.push({ turn: GM.turn, event: a.restore ? ('奉诏起复' + (_restoredTitle ? '·复任' + _restoredTitle : '·官复原职')) : '奉诏赦免开释' });
-    if (typeof recordCharacterArc === 'function') { try { recordCharacterArc(a.character, 'recall', char._releaseReason); } catch(_arcE){} }
+    if (typeof recordCharacterArc === 'function') recordCharacterArc(a.character, 'recall', char._releaseReason);
     if (typeof addEB === 'function') addEB('人事', a.character + '·' + char._releaseReason + (_restoredTitle ? '（复任' + _restoredTitle + '）' : ''), { credibility: 'high' });
-    if (typeof AffinityMap !== 'undefined') { try { AffinityMap.add(a.character, P.playerInfo.characterName || '玩家', 12, a.restore ? '被起复复职·感恩' : '蒙赦释放·感恩'); } catch(_afE){} }
+    if (typeof AffinityMap !== 'undefined') AffinityMap.add(a.character, P.playerInfo.characterName || '玩家', 12, a.restore ? '被起复复职·感恩' : '蒙赦释放·感恩');
   });
   // 大赦天下·群体放归（第七轮G·flag massAmnestyEnabled 默认关·个体赦免不受此闸影响）
   //   在押人犯尽数放归田里(不复官·与个体"起复"有别)·谋逆/通敌/已定罪逆党十恶不赦·
@@ -787,7 +970,7 @@ function applyEdictActions(actions) {
       ch._releaseReason = '恩诏大赦·放归田里';
       if (!ch.careerHistory) ch.careerHistory = [];
       ch.careerHistory.push({ turn: GM.turn, event: '蒙恩诏大赦放归' });
-      if (typeof AffinityMap !== 'undefined') { try { AffinityMap.add(ch.name, P.playerInfo.characterName || '玩家', 8, '蒙大赦放归·感恩'); } catch(_amAf){} }
+      if (typeof AffinityMap !== 'undefined') AffinityMap.add(ch.name, P.playerInfo.characterName || '玩家', 8, '蒙大赦放归·感恩');
       _amReleased.push(ch.name);
     });
     if (typeof addEB === 'function') addEB('恩诏', '大赦天下：放归' + _amReleased.length + '人' + (_amHeld.length ? '·谋逆重犯' + _amHeld.length + '人不在赦列' : ''), { credibility: 'high' });
@@ -812,13 +995,11 @@ function applyEdictActions(actions) {
     addEB('人事', a.character + '被赐死');
         // P-QAM·诛逆确定性 floor：赐死的若是【系统已定罪的逆党】(char._conspiracyConvicted·镇压谋反时 apply 标记)，确定性给小额皇威——
         //   诛除已坐实奸党正法是立威之举·此为不含糊的质判定(已定罪 yes/no)·小额保底；其余 赐死(可能忠良/未定罪)不在此硬给·忠奸交 AI 经 record_sentiment_changes 判。系统每回合 ±5 净封顶兜住与 AI 的叠加。
-        try {
           if (char._conspiracyConvicted || a.treasonCited) {
             var _AEx = (typeof AuthorityEngines !== 'undefined' && AuthorityEngines) || (typeof window !== 'undefined' && window.AuthorityEngines) || null;
             var _zhuniWhy = (char._conspiracyConvicted ? '诛除已定罪逆党 ' : '诛除通敌奸佞 ') + a.character + '·正法立威';
             if (_AEx && typeof _AEx.adjustHuangwei === 'function') _AEx.adjustHuangwei('executeRebelMinister', 3, _zhuniWhy);
           }
-        } catch (_exHwE) {}
         // 赐死某人会让其亲近者对玩家产生怨恨
         if (typeof AffinityMap !== 'undefined') {
           var deadRels = AffinityMap.getRelations(a.character);
@@ -828,7 +1009,6 @@ function applyEdictActions(actions) {
         //   非地方官部门(fiscal/military/judicial/central/imperial) 直降 subDepts[dept].true（aggregate 不覆盖这几口·持久）；
         //   地方官(provincial)或推不出 → 降全势力 div.corruption 源头（FE.adjustPlayerDivisionCorruption·cascade + 回合末 aggregate 都吃·持久）。
         //   量 = 保守保底 P_EXEC_CORR_DROP（可调·处决走诏书确定性通道·不走 AI reform_effects）。
-        try {
           var _title = String((char.officialTitle || char.position || '')).trim();
           var P_EXEC_CORR_DROP = 5; // 处决一名官员对其部门的震慑降浊度·保守保底·可调
           var _dept = '';
@@ -848,8 +1028,18 @@ function applyEdictActions(actions) {
             var _ne = _FEe.adjustPlayerDivisionCorruption(_pFacE, -P_EXEC_CORR_DROP, 0, 100);
             if (_ne === 0) _FEe.adjustPlayerDivisionCorruption('', -P_EXEC_CORR_DROP, 0, 100);
           }
-        } catch (_execCorrE) {}
   });
+  return { ok: true, applied: true };
+  } catch (error) {
+    _edictRestoreState(_edictTxn.gmRef, _edictTxn.gm);
+    _edictRestoreState(_edictTxn.pRef, _edictTxn.p);
+    try {
+      if (typeof window !== 'undefined' && window.TM && TM.errors && typeof TM.errors.capture === 'function') {
+        TM.errors.capture(error, 'applyEdictActions.atomic');
+      }
+    } catch (_) {}
+    throw error;
+  }
 }
 
 // ============================================================
@@ -973,21 +1163,243 @@ function extractEdictFiscalActions(edictText) {
   var CN = { '一':0.1,'二':0.2,'两':0.2,'三':0.3,'四':0.4,'五':0.5,'六':0.6,'七':0.7,'八':0.8,'九':0.9,'十':1.0 };
   // 加派赋税（一次性临时加征）
   // 否定门(2026-07-04 审查定罪)：「蠲免辽饷/罢三饷/停加派」是减免非开征·裸关键词曾把玩家减税诏反向执行成加征
-  var _fisNeg = /(蠲免|蠲除|豁免|减免|免征|罢停|停征|停派|停止|裁撤|裁革|废止|废除|罢|停|免|减)[^。；！\n]{0,8}(加派|三饷|辽饷|剿饷|练饷)|(加派|三饷|辽饷|剿饷|练饷)[^。；！\n]{0,8}(蠲免|蠲除|豁免|减免|免征|停征|停派|裁撤|裁革|废止|废除|尽罢|悉罢|皆罢|俱免|尽免)/;
-  if (/加派|三饷|辽饷|剿饷|练饷/.test(text) && !_fisNeg.test(text)) {
-    var rate = 0.5;
-    var rm = text.match(/([一二两三四五六七八九十])成/);
-    if (rm && CN[rm[1]] != null) rate = CN[rm[1]];
-    else if (/十成|全饷|尽数加派/.test(text)) rate = 1.0;
-    else if (/薄赋|二成|两成/.test(text)) rate = 0.2;
-    rate = Math.max(0.05, Math.min(1, rate));
-    out.push({ type: 'extraTax', tier: rate, raw: '加派' + Math.round(rate * 100) + '%' });
+  // 2026-10-13 根治（玩家「取消三饷」「不要向农民加派辽饷」被执行成加派五成）：
+  //   ① 否定/废止词表补齐：取消·撤销·革除·免除·不要·不得·不许·不准·勿·毋·禁止·严禁·永不·不再……；
+  //   ② 只认写明征派动作的那一句，否定门按句判，成数也只从这一句读——
+  //      「蠲免辽饷；加派剿饷二成」两句各算各的，不再整篇一把抓；
+  //   ③ 没写成数不再按五成猜：tier 留空，prep 落效时请户部回奏「未写明成数」。
+  var _fisNegBefore = '蠲免|蠲除|蠲|豁免|减免|免征|免收|免除|免去|罢停|停征|停派|停收|停止|裁撤|裁革|废止|废除|废|取消|撤销|撤除|革除|革去|严禁|禁止|禁|勿|毋|莫|不要|不得|不许|不准|不可|不再|不复|永不|罢|停|免|减';
+  var _fisNegAfter = '蠲免|蠲除|豁免|减免|免征|免除|停征|停派|停收|裁撤|裁革|废止|废除|取消|撤销|革除|尽罢|悉罢|皆罢|俱免|尽免';
+  // 2026-10-17 二次复审（Astra 6·R2-1/2/3/7）起：否定范围由 actionMood 判，与税政同一份；判不准的不执行，交回请旨（三次复审 R3 定下的取舍）。
+  //   成数（三次复审 R3-3/R3-4、四次复审 R4-5）：用共用的 rateTokens 整段读数（见其注释），认不得的整段请旨，不从中间另起，不在解析时取整；
+  //   「二成五」是 25%、「十分之二」是 20%，「二成五厘」认不准；「一成不变」「八九成」之类不当成数。来源只认：加派子句本身；其后整句只是成数补语的子句（「以二成为率」「每亩加征二成」，
+  //   中间可隔不带税目的说明子句）；紧挨着的前一子句「辽饷二成」且饷名与本次一致。所有来源一起比对，几个不同成数、带负号、
+  //   为零、超过十成都不猜。
+  // 诏令里一个动作是照办、被禁止还是说不清（2026-10-17 二次复审 R2-1/R2-7 起；三次复审 R3-1/R3-2/R3-6 定下「判不准就请旨」）。
+  // 加派（tm-endturn-edict.js·extractEdictFiscalActions 内）与税政（tm-tax-policy.js）各一份、逐字相同，smoke-edict-levy-negation 比对两份源码。
+  // 取舍：加派、免税都是动民生的重手，机器只在没有歧义时代办；判不准的一律交回请旨——宁可让玩家把话说清楚再下一次，也不反向执行。
+  //   ① 同一子句里禁令词在动作前面 → 禁止。中间夹着「并 / 且 / 另」时：禁令先落在一件具体罪行上、连词后另起命令
+  //      （「严禁贪污并命户部加派……」「严禁贪污且由户部加派……」）→ 照办；否则（「禁止地方官员另令属员加派……」
+  //      「严禁私征杂税并加派辽饷」）→ 说不清。动作前有「是否 / 若 / 未经 / 俟」之类 → 说不清。
+  //   ② 紧挨着的前一子句只有禁令词（「严禁：」「全国严禁，」），或上一句只有禁令词（「严禁；」「严禁」换行）→ 禁止。
+  //   ③ 紧跟动作的下一子句是纯收回（「著即停止 / 作罢 / 毋庸议」），或同一子句「……之事……停止」，或动作在句末而下一句只有收回 → 收回。
+  //   ④ 句中别处的禁令、停止、条件字样：禁令落在一件具体罪行上（「严禁贪污军粮」「不得扰民」）或另一处同类动作上
+  //      （「严禁私自加派，户部加派……」）→ 不相干；其余（「未经朕批准不得执行」「至秋收后停止」
+  //      「不得以筹饷为由，向……」）一律说不清；收回句紧挨着另一件事的话题（「修建宫室之议，著即停止」）→ 收的是那件事，不相干。
+  // 「不得已 / 不得不 / 不论 / 禁军 / 以免 / 民力不支」之类不是否定，「不得停止 / 不必停止」是双重否定（照办），都先抹掉。
+  // 问句（句末问号、「吗 / 乎」）一律说不清（四次复审 R4-2：原来分句时把问号丢了，「加派辽饷二成？」照征）。
+  // 罪名只是线索：罪名后面接「的」、或以「官员 / 属员 / 之徒」之类收尾（「禁止贪污军粮的官员另令属员加派」），或罪名只是借口（「以贪污为由」），
+  // 禁令的宾语还没收住，不算落在罪行上（R4-4）。疑问、提议、条件、斟酌这几类用宽口径字词类（「请 / 拟 / 奏 / 岂 / 否 / 视 / 酌 / 待 / 方可」），
+  // 宁可多请旨，也不靠枚举否定词（四次复审探索语料：「臣请 / 如蒙允准则 / 须经批准方可 / 视灾情 / 岂有……之理」）；上一句、下一句有疑义也请旨。
+  // 其中提议 / 拖延类（请 / 拟 / 奏 / 待 / 然后……）只在动作之前算：动作之后的「三回合内具奏」「然后命甲臣……」是交办与回报。
+  // from：从第几个子句起找动作（同句前一处被禁止时接着看后一处）；prevSentence / nextSentence：上一句、下一句（看单独成句的禁令与收回）。
+  // 返回 { mood: 'do' | 'ban' | 'unclear' | 'none', clauses: 抹过的子句, at: 动作所在子句, hit: 动作在子句里的位置, layer: 本层命令里动作前的文字 }。
+  function actionMood(sentence, actionRe, nextSentence, from, prevSentence) {
+    var asked = /[？?][\s。；;！!]*$|[吗么乎耶欤][\s。；;！!？?]*$/.test(String(sentence == null ? '' : sentence));
+    var mask = function(s) {
+      return String(s == null ? '' : s).replace(/\s+/g, '').replace(/[。；;！!？?]+$/, '')
+        .replace(/迫不得已|不得已|不得不|不可不|不能不|不容不|莫不|无不|不论|无论|毋论|不拘|不问|不管|不惜|不计|不日|不时|不久|不分|不止|不足|不敷|不继|不支|不少|不等|不一|不妨|不仅|不但|不独|不惟|不啻|不外|以免|免得|未免|若干|如数|如例|如期|否则|准奏|依议|依所请|准其所请|准[^，,：:]{0,6}所请/g, function(w) { return w.replace(/./g, '＃'); })
+        .replace(/(?:不得|不准|不可|不许|不要|不必|毋得|勿得|毋庸)(?:停止|中止|终止|作罢|撤回|收回|延缓|缓行|停办|搁置|暂停)/g, function(w) { return w.replace(/./g, '＃'); })
+        .replace(/(^|[^严查厉明饬勿不永])禁(?=军|卫|旅|苑)/g, '$1＃');
+    };
+    var BAN_LONG = /禁止|严禁|不得|不许|不准|不要|不可|不必|不宜|不予|不再|不复|永不|毋得|毋庸|毋再|勿得|勿再|切勿|切莫|休得|暂缓|暂不|叫停|中断|拒绝|否决|驳回|不执行|不施行|不实行|不推行|不实施|勿行|毋行|不允|不容|不让|不使|不肯|不能|不应|不该|无需|无须|毋需|毋须|不需|不用|无庸|毋用|免予|免于|休要|别再|切忌|杜绝|制止|防止|严防|禁绝|根绝|遏止|遏制|取缔|查禁|严惩|惩办|究办|参处|治罪|岂可|岂能|岂得|焉能|焉可|安可|何必|何须|何苦|绝不|决不|断不|万不可|万勿/;
+    var BAN_NEAR = /(?:[勿毋莫禁]|不(?=[向对在于为给再必应宜可得许准要能肯愿敢欲另又]))[^，,：:]{0,4}$|不[^，,：:]{0,2}$|未[^，,：:]?$/;
+    var STOP = '停止|中止|终止|搁置|暂停|停办|停罢|作罢|罢之|罢议|免议|毋庸议|撤回|收回|作废|寝之|缓行|从缓|缓办|缓议';
+    var NOT_DO = '(?:不|勿|毋|莫|别|未)[^，,：:]{0,8}?(?:执行|施行|实行|推行|举行|办理|奉行|照办|遵行|实施|批准|准行|获准|允准)';
+    var COND = new RegExp(STOP + '|未经|若|倘|假如|是否|可否|能否|应否|宜否|要否|与否|何不|再议|另议|研议|商议|会议|集议|廷议|酌议|奏议|候旨|请旨|听候|俟|一旦|万一|如遇|如有|遇有|如果|如若|如蒙|如获|如准|如允|除非|只要|要是|倘使|设若' +
+      '|[否岂焉视酌]|难道|何以|何必|何须|何故|为何|如何|怎|方可|方能|方得|方许|才可|才能|才得|须经|经核准|经批准|获准后|批准后|核准后|允准后|不获|未获|未准');
+    var COND_BEFORE = /[请拟奏呈禀候待]|(?<!之)议|奏请|请求|建议|提议|拟议|条陈|奏称|有人|据奏|据报|据称|据呈|议请|请准|拟请|后再|之后|以后|然后|等到|届时/;
+    var DOUBT = new RegExp(BAN_LONG.source + '|[勿毋莫禁罢]|' + NOT_DO + '|' + COND.source);
+    var HEADER = /^(?:全国|天下|各地|各省|地方|内外|中外|朝野|一律|一概|著即|着即|著|着|即|今|兹|特|再|永远|永|务必|务|须|亦|仍)*(?:禁止|严禁|不得|不许|不准|不要|不可|毋得|勿得|永不|切勿|切莫|禁|勿|毋|莫)$/;
+    var CONJ = /并|且|另|又|同时|随后|然后/;
+    var LINK = /^(?:并|且|另|又|同时|随后|然后)[^，,：:]{0,4}?(?:命|令|著|着|饬|敕|谕|责成|准予|准|照章|依例|按例|照例|如例|依制|按制|照数|由|交)/;
+    var OFFENSE = /贪污|贪墨|贪赃|贪腐|侵吞|侵占|侵渔|侵蚀|侵冒|冒领|冒支|冒滥|虚报|谎报|瞒报|隐匿|隐瞒|克扣|扣减|中饱|勒索|敲诈|讹诈|需索|索取|苛索|苛派|苛敛|苛征|科敛|科派|摊派|私派|私征|滥征|滥派|滥收|滥支|滥用|滥刑|浮收|浮征|多征|多收|多派|加耗|火耗|骚扰|扰民|滋扰|扰害|扰累|欺压|鱼肉|害民|病民|虐民|盗窃|偷盗|盗卖|抢劫|抢掠|劫掠|掳掠|奸淫|杀掠|擅杀|杀人|伤人|放火|纵火|强占|霸占|拐卖|通敌|谋反|作乱|械斗|聚众|赌博|聚赌|酗酒|舞弊|作弊|徇私|营私|结党|包揽|把持|挪用|走私|私铸|私贩|私收|私加|私扣|私吞|囤积|哄抬|拖欠|延误|迟误|迟延|拖延|耽延|推延|观望|受贿|行贿|索贿|纳贿|贿赂|贪贿|阳奉阴违|敷衍|塞责|延宕|怠慢|欺瞒|蒙蔽|虚应|搪塞|徇情|徇庇|偏袒|擅改|走漏|泄露|推诿|懈怠|废弛|玩忽|渎职|擅离|逃匿|飞洒|诡寄|欺隐|隐漏|折勒|勒派|勒捐|派累|刁难/;
+    var PRETEXT = /(?:为由|为名|之名|为辞|借口|名义|擅自|私自|任意|随意|再行|向|对|于|把|将|以|借|藉|因|凭)$/;
+    var RETRACT = new RegExp('^(?:著即|着即|即行|应即|立即|立刻|著|着|即|速|一律|均|俱|亦|仍|一概|暂|姑|此事|此议|此令|前令|前旨|所议|所请|其|之)*(?:' + STOP + '|罢|毋庸|不必|不准|不允|不行|勿行|毋行|暂缓|' + NOT_DO + '|(?:永不|不再|不复|勿再|毋再|不得|不准|不许)(?:施行|举行|执行|实行|推行|行|议|办))(?:之|行|办|议|其事)?$');
+    var TOPIC = /(?:之议|之事|一事|之令|之举|之役|工程|事宜)$/;
+    var TAIL_STOP = new RegExp('(?:之事|之议|一事|此事|此议|之令|之举)[^，,：:]*(?:' + STOP + ')(?:之|行|办|议)?$');
+    // 禁令的宾语落在一件具体罪行上、已经收住：罪名之后没有「的」，也不以「官员 / 属员 / 之徒」之类收尾
+    var closed = function(seg) {
+      var o = seg.search(OFFENSE);
+      return o >= 0 && !/的/.test(seg.slice(o)) && !/(?:官员|官吏|胥吏|属员|属吏|有司|人员|人等|之人|之徒|等人|者|辈)$/.test(seg) && !/为由|为名|之名|为辞|名义/.test(seg.slice(o));
+    };
+    // 别处子句是否不相干：没有禁令、停止、条件字样；或禁令落在具体罪行 / 另一处同类动作上，且不带停止、条件字样，也不以「为由 / 向……」之类悬空收尾
+    var unrelated = function(c, before) {
+      var b = c.search(before ? new RegExp(DOUBT.source + '|' + COND_BEFORE.source) : DOUBT);
+      if (b < 0) return true;
+      if (COND.test(c) || (before && COND_BEFORE.test(c)) || new RegExp(NOT_DO).test(c)) return false;
+      return (closed(c.slice(b)) || actionRe.test(c.slice(b))) && !PRETEXT.test(c);
+    };
+    var clauses = mask(sentence).split(/[，,：:]/), at = -1, hit = -1;
+    for (var i = from || 0; i < clauses.length && at < 0; i++) { hit = clauses[i].search(actionRe); if (hit >= 0) at = i; }
+    var head = at >= 0 ? clauses[at].slice(0, hit) : '', layer = head, doubt = false;
+    var result = function(mood) { return { mood: mood, clauses: clauses, at: at, hit: hit, layer: layer }; };
+    if (at < 0) return result('none');
+    // ① 同一子句、动作之前
+    if (BAN_LONG.test(head) || BAN_NEAR.test(head)) {
+      var bi = Math.max(0, head.search(new RegExp(BAN_LONG.source + '|[勿毋莫禁]'))), ci = head.slice(bi).search(CONJ);
+      if (ci < 0) return result('ban');
+      layer = head.slice(bi + ci);
+      if (!LINK.test(layer) || !closed(head.slice(0, bi + ci)) || BAN_LONG.test(layer) || BAN_NEAR.test(layer)) doubt = true;
+    }
+    if (COND.test(head) || COND_BEFORE.test(head) || asked) doubt = true;
+    // ③ 动作之后：同一子句、紧跟的子句、下一句
+    var tail = clauses[at].slice(hit);
+    if (TAIL_STOP.test(tail) && !BAN_LONG.test(tail)) return result('ban');
+    if (!unrelated(tail.replace(actionRe, ''))) doubt = true;
+    for (var j = at + 1; j < clauses.length; j++) {
+      if (RETRACT.test(clauses[j])) { if (j === at + 1) return result('ban'); if (!(TOPIC.test(clauses[j - 1]) && !actionRe.test(clauses[j - 1]))) doubt = true; }
+      else if (!unrelated(clauses[j])) doubt = true;
+    }
+    var last = clauses[clauses.length - 1];
+    if (nextSentence != null && !RETRACT.test(mask(nextSentence)) && !unrelated(mask(nextSentence))) doubt = true;  // 下一句另有疑义（「加派辽饷二成。未经批准不得实施」）
+    if (nextSentence != null && RETRACT.test(mask(nextSentence))) { if (at === clauses.length - 1) return result('ban'); if (!(TOPIC.test(last) && !actionRe.test(last))) doubt = true; }
+    // ② ④ 动作之前的子句、上一句
+    if (prevSentence != null && HEADER.test(mask(prevSentence))) { if (at === 0) return result('ban'); doubt = true; }
+    else if (prevSentence != null && !unrelated(mask(prevSentence))) doubt = true;  // 上一句另有疑义（「若获批准；加派……」「是否；加派……」）；上一句的「具奏」是它自己的回报要求，不算提议
+    for (var k = at - 1; k >= 0; k--) {
+      if (HEADER.test(clauses[k])) { if (k === at - 1) return result('ban'); doubt = true; }
+      else if (!unrelated(clauses[k], true)) doubt = true;
+    }
+    return result(doubt ? 'unclear' : 'do');
+  }
+  // 成数 / 百分数整段读数（2026-10-17 四次复审 R4-5/R4-7）。加派（tm-endturn-edict.js·extractEdictFiscalActions 内）与税政（tm-tax-policy.js）
+  // 各一份、逐字相同，smoke-edict-levy-negation 比对两份源码。
+  // 先把「像数字的一整段」连同单位、余数、区间字样一起取出，再按严格写法整段校验：认得的给出比例，认不得的给 NaN（调用方一律请旨）；
+  // 不从一段的中间或后半截另起（原来「廿五%」读成 5%、「二至三成」读成三成、「負二成」读成二成、「二成五五」读成二成五）。
+  // 认得：二成 / 2成 / 两成 / 二成半 / 二成五（25%）/ 零点五成 / 百分之二点五 / 2.5% / 十分之二 / 半成，可带「上下 / 左右」；带正负号的一律无效；
+  // 成数后面紧跟「又 / 零 / 另加」再接数字（「二成又半成」）整段认不准。
+  // 只返回带单位（成、%、百分之、十分之）的段；「二十万两」「三饷」之类不算。全角数字、％、負先归一（逐字替换，位置不变）。
+  // 返回 [{ v: 比例或 NaN, index: 在原文中的位置, raw: 该段原文 }]。
+  function rateTokens(text) {
+    var s = String(text == null ? '' : text)
+      .replace(/[０-９]/g, function(d) { return String.fromCharCode(d.charCodeAt(0) - 0xFEE0); })
+      .replace(/％/g, '%').replace(/．/g, '.').replace(/負/g, '负').replace(/一成不变/g, '＃＃＃＃');
+    var digit = { '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+    function num(t) {
+      if (/^\d+(?:\.\d+)?$/.test(t)) return parseFloat(t);
+      t = t.replace(/\./g, '点');
+      var dot = t.indexOf('点');
+      if (dot >= 0) {  // 中文小数：点前照常读整数，点后逐位
+        var whole = num(t.slice(0, dot)), frac = t.slice(dot + 1), digits = '';
+        if (!frac || !isFinite(whole)) return NaN;
+        for (var q = 0; q < frac.length; q++) {
+          var fc = frac.charAt(q), fv = /\d/.test(fc) ? Number(fc) : digit[fc];
+          if (fv == null) return NaN;
+          digits += fv;
+        }
+        return parseFloat(whole + '.' + digits);
+      }
+      var total = 0, cur = -1, lastUnit = 1000, seen = false;
+      for (var k = 0; k < t.length; k++) {
+        var ch = t.charAt(k), unit = ch === '十' ? 10 : ch === '百' ? 100 : 0;
+        if (digit[ch] != null) {
+          if ((ch === '零' || ch === '〇') && total > 0 && cur < 0) continue;  // 「一百零五」的零只占位
+          if (cur >= 0) return NaN;  // 「八九成」是约数
+          cur = digit[ch]; seen = true;
+        } else if (unit) {
+          if (unit >= lastUnit) return NaN;
+          total += (cur >= 0 ? cur : 1) * unit; cur = -1; lastUnit = unit; seen = true;
+        } else return NaN;
+      }
+      return seen ? total + (cur >= 0 ? cur : 0) : NaN;
+    }
+    //  小数点后接中文数字（「二．五成」）也认，按「点」读（原来点后只认阿拉伯数字，从「五成」另起读成五成）
+    var N = '(?:[零〇一二两三四五六七八九十百千万廿卅\\d点]|\\.(?=[\\d零〇一二两三四五六七八九]))+';
+    var B = '(?:[零〇一二两三四五六七八九十百\\d点]|\\.(?=[\\d零〇一二两三四五六七八九]))+';
+    var SPAN = new RegExp('半成|(?:[-−－﹣]|负)?(?:百分之|十分之)?' + N + '(?:(?:至|到|~|～|或)' + N + ')?(?:成[半零〇一二两三四五六七八九十百千万廿卅\\d点厘分毫]*|%[零〇一二两三四五六七八九\\d]*)?(?:有奇|有余|余|多|许|上下|左右)?', 'g');
+    var STRICT = new RegExp('^([-−－﹣]|负)?(?:百分之(' + B + ')|十分之(' + B + ')|(' + B + ')%|(' + B + ')成(半|[一二三四五六七八九\\d])?)(?:上下|左右)?$');
+    var out = [], m;
+    while ((m = SPAN.exec(s))) {
+      var raw = m[0];
+      if (!/成|%|百分之|十分之/.test(raw)) continue;
+      var x = raw.match(STRICT), v = raw === '半成' ? 0.05 : NaN;
+      // 「二成又半成」「二成零五厘」：后面还接着数，整段认不准
+      var joined = /^(?:又|零|另加|另|外加|加)[半零〇一二两三四五六七八九十百\d]/.test(s.slice(m.index + raw.length));
+      if (x && !x[1] && !joined) {
+        var tail = x[6] ? (x[6] === '半' ? 0.5 : num(x[6]) / 10) : 0;
+        v = x[2] != null ? num(x[2]) / 100 : x[3] != null ? num(x[3]) / 10 : x[4] != null ? num(x[4]) / 100 : (num(x[5]) + tail) / 10;
+      }
+      out.push({ v: v, index: m.index, raw: raw });
+    }
+    return out;
+  }
+  function _fisRates(s) { return rateTokens(s).map(function(t) { return t.v; }); }
+  function _fisShape(s) {  // 成数换成占位符后的整句形状，看是不是纯成数补语
+    var out = String(s);
+    rateTokens(out).reverse().forEach(function(t) { out = out.slice(0, t.index) + '⁂' + out.slice(t.index + t.raw.length); });
+    return out;
+  }
+  var _fisFill = '(?:按|照|以|每亩|每两|每石|每丁|每户|每口|计亩|按亩|照亩|按田|照田|按丁|照丁|约|定为|为|著|着|即|酌|共|合计|统按|一律)*(?:加征|加派|加|派征|征收|征|增)?';
+  var _fisFillEnd = '(?:为限|为率|为度|为准|为止|上下|左右|之数|以内)?';
+  var _fisRateOnly = new RegExp('^' + _fisFill + '⁂' + _fisFillEnd + '$');
+  var _fisRatePrev = new RegExp('^(三饷|辽饷|剿饷|练饷)?' + _fisFill + '⁂' + _fisFillEnd + '$');
+  var _levyStrong = /加派|加征|加赋|增派|派征|开征/;
+  var _levyWeak = /征收|征派|(?:征|派)(?=[^，,：:]{0,4}(?:三饷|辽饷|剿饷|练饷))|(?:三饷|辽饷|剿饷|练饷)(?=[^，,：:]{0,6}每亩)/;
+  var _fisOppBefore = new RegExp('(?:' + _fisNegBefore + ')[^，,：:]{0,8}$');
+  var _fisOppAfter = new RegExp('^(?:加派|加征|加赋|增派|派征|开征|征收|征派|征|派|三饷|辽饷|剿饷|练饷)[^，,：:]{0,8}(?:' + _fisNegAfter + ')');
+  var _fisOppElsewhere = new RegExp('(?:' + _fisNegAfter + '|罢|停|免)[^，,：:]{0,8}(?:加派|加征|三饷|辽饷|剿饷|练饷)|(?:加派|加征|三饷|辽饷|剿饷|练饷)[^，,：:]{0,8}(?:' + _fisNegAfter + ')');
+  // 分句保留句末标点：问号要交给 actionMood 判疑问（四次复审 R4-2：原来分句时把问号丢了）
+  var _levySentences = String(edictText).split(/(?<=[。；;！!？?\n])/).map(function(s) { return s.replace(/\s+/g, ''); });
+  for (var si = 0; si < _levySentences.length; si++) {
+    var _sent = _levySentences[si];
+    if (!(/加派/.test(_sent) || /(加征|增派|派征|开征|征收|征)[^。；！\n，,]{0,4}(三饷|辽饷|剿饷|练饷)|(三饷|辽饷|剿饷|练饷)[^。；！\n]{0,6}(加派|加征|增派|每亩)/.test(_sent))) continue;
+    // 同句里这一处被禁止或说的是蠲免停罢，接着看后面还有没有另一处加派（「严禁私自加派，户部加派辽饷二成」）
+    var _mood = null;
+    for (var _from = 0; ; ) {
+      var _m = actionMood(_sent, _levyStrong, _levySentences[si + 1], _from, _levySentences[si - 1]);
+      if (_m.mood === 'none' && _from === 0) _m = actionMood(_sent, _levyWeak, _levySentences[si + 1], 0, _levySentences[si - 1]);
+      if (_m.mood === 'none') break;
+      if (_m.mood !== 'ban' && !_fisOppBefore.test(_m.layer) && !_fisOppAfter.test(_m.clauses[_m.at].slice(_m.hit))) { _mood = _m; break; }
+      _from = _m.at + 1;
+    }
+    if (!_mood) continue;
+    var _cl = _mood.clauses, _act = _cl[_mood.at], _own = (_act.match(/三饷|辽饷|剿饷|练饷/) || [])[0];
+    // 前面子句蠲免停罢的正是这项加派（同名饷、三饷，或本处没写饷名）才算抵触；「蠲免辽饷，加派剿饷二成」各算各的
+    var _why = _cl.slice(0, _mood.at).some(function(c) { return _fisOppElsewhere.test(c) && (!_own || c.indexOf(_own) >= 0 || /三饷|加派|加征/.test(c)); })
+      ? '同一句里先蠲免停罢、又加派，两相抵触' : (_mood.mood === 'unclear' ? '同句另有禁止、停止或条件字样，管不管到这次加派说不清' : null);
+    var _rates = _fisRates(_act), _stray = false, _crossed = false;
+    for (var cj = _mood.at + 1; cj < _cl.length; cj++) {
+      var _r = _fisRates(_cl[cj]);
+      if (_r.length && _crossed) { _stray = true; break; }  // 隔着别的税目之后又出现成数（「田赋照旧，以三成为率」），归属说不清
+      if (_r.length) {
+        if (_fisRateOnly.test(_fisShape(_cl[cj]))) { _rates = _rates.concat(_r); continue; }
+        // 后面另有成数：明写了别的税目才算别处的；没写税目或写的正是本次的饷（「辽饷改为三成」），归不了属（四次复审 R4-6）
+        var _other = (_cl[cj].match(/三饷|辽饷|剿饷|练饷/) || [])[0];
+        _stray = !(/田赋|丁|漕|盐|商税|关税|榷|赋|税|课/.test(_cl[cj]) || (_other && _other !== _own));
+        break;
+      }
+      if (/田赋|丁|漕|盐|商税|关税|榷|赋|税|课|饷|减|免|蠲|停|罢|加派|加征/.test(_cl[cj])) _crossed = true;
+    }
+    var _prev = _mood.at > 0 ? _fisShape(_cl[_mood.at - 1]).match(_fisRatePrev) : null;
+    if (_prev && (!_prev[1] || !_own || _prev[1] === _own)) _rates = _fisRates(_cl[_mood.at - 1]).concat(_rates);
+    if (!_why && _stray && _rates.length) _why = '同一句另有成数，归属说不清';
+    var rate = null;
+    if (!_why && _rates.length) {
+      if (_rates.some(function(v) { return !(v > 0 && v <= 1); })) _why = '成数不合：负数、为零、超过十成或数字写法认不出';
+      else if (_rates.some(function(v) { return Math.abs(v - _rates[0]) > 1e-9; })) _why = '同一句写了几个不同的成数';
+      else rate = _rates[0];
+    } else if (!_why && /全饷|尽数加派/.test(_act)) rate = 1.0;
+    else if (!_why && /薄赋/.test(_act)) rate = 0.2;
+    var _fa = { type: 'extraTax', tier: rate, raw: rate != null ? '加派' + Math.round(rate * 10000) / 100 + '%' : '加派（' + (_why || '未写明成数') + '）', clause: _sent };
+    if (_why) _fa.why = _why;
+    out.push(_fa);
+    break;
   }
   // 开仓赈济（一次性花库银济灾）
-  if (/开仓|赈济|赈灾|放粮/.test(text)) {
+  // 明示银钱的赈令无论成功、待核或被拒，都不可回退到默认开仓档。
+  var granaryText = String(edictText).split(/[。；;！!\n]/).filter(function(s) {
+    // 户部菜单的三档开仓建议有固定的估价说明，不属于另行拨给某地的赈款。
+    // 匹配完整档位与原定估价，玩家改过金额、地区或语气后仍走赈款校验。
+    if (/^(?:(?:诏令|诏书)[：:]|【(?:诏书|诏令|经济)】)?开仓赈济(?:州县，由帑廪拨赈款约五万|一省，由帑廪拨赈款约十五万|普天，由帑廪拨赈款约五十万)[两贯钱文]以济饥民$/.test(s.trim())) return true;
+    var grant = typeof EdictParser !== 'undefined' && EdictParser.reliefGrant
+      ? EdictParser.reliefGrant(s) : /赈济|赈灾|赈恤|救荒/.test(s) && /银|帑|拨款|拨付|钱款|[0-9一二两三四五六七八九十百千万亿]\s*[两贯文]/.test(s);
+    return !grant && !/不得|禁止|严禁|取消|暂缓|不准|不许|不可|勿|拟|计划|考虑|是否|[？?]/.test(s);
+  }).join('。');
+  if (/开仓|赈济|赈灾|放粮/.test(granaryText)) {
     var scale = 'regional';
-    if (/普天|天下|举国|全国/.test(text)) scale = 'national';
-    else if (/州县|一州|一县/.test(text)) scale = 'county';
+    if (/普天|天下|举国|全国/.test(granaryText)) scale = 'national';
+    else if (/州县|一州|一县/.test(granaryText)) scale = 'county';
     out.push({ type: 'openGranary', tier: scale, raw: '开仓·' + scale });
   }
   // 借贷（一次性举债·金额带进措辞）
@@ -1089,7 +1501,7 @@ function computeExecutionPipeline(edictText, edictCategory) {
     var fKey = stage.functionKey;
     if (!fKey && edictCategory) {
       var catMap = { '政令': 'central_admin', '军令': 'military', '外交': 'diplomacy', '经济': 'finance' };
-      fKey = catMap[edictCategory] || null;
+      fKey = (stage.functionKeyByCategory || catMap)[edictCategory] || null;
     }
 
     // 查找对口官员——仅收集信息，不计算通过率
@@ -1099,8 +1511,10 @@ function computeExecutionPipeline(edictText, edictCategory) {
         var ch = (typeof findCharByName === 'function') ? findCharByName(officer.holder) : null;
         if (ch) {
           officerName = ch.name;
-          ability = ch.ability || ch.intelligence || 50;
-          loyalty = ch.loyalty || 50;
+          var skill = fKey === 'military' || (!stage.functionKey && edictCategory === '军令') ? 'military' : 'administration';
+          ability = ch[skill] != null ? Number(ch[skill]) : (ch.ability != null ? Number(ch.ability) : (ch.intelligence != null ? Number(ch.intelligence) : 50));
+          if (!isFinite(ability)) ability = 50;
+          loyalty = ch.loyalty != null && isFinite(Number(ch.loyalty)) ? Number(ch.loyalty) : 50;
         }
       } else {
         note = '空缺';
@@ -1116,8 +1530,10 @@ function computeExecutionPipeline(edictText, edictCategory) {
     });
   }
 
+  if (typeof TM !== 'undefined' && TM.CommandAuthority) stages = stages.concat(TM.CommandAuthority.pipeline(edictText));
   // 生成摘要字符串——纯信息，供AI判断
   var summary = stages.map(function(s) {
+    if (s.authoritySummary) return s.authoritySummary;
     var desc = s.name + '(';
     if (s.officer) desc += s.officer + ' 能力' + s.ability + ' 忠诚' + s.loyalty;
     else if (s.note) desc += s.note;
@@ -1134,31 +1550,51 @@ function computeExecutionPipeline(edictText, edictCategory) {
 // 天命核心理念：诏令效果完全由AI根据剧本背景+官制+角色判断
 // 此函数只收集执行环境信息注入AI prompt，帮助AI做出更好的判断
 // ============================================================
-function processEdictEffects(allEdictText, edictCategory) {
+function processEdictEffects(allEdictText, edictCategory, submitted) {
   if (!allEdictText || !allEdictText.trim()) return { summary: '', executionSummary: '' };
+
+  if (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.recordActionMemory === 'function') {
+    TM.Player.recordActionMemory(GM, {
+      type: 'edict',
+      emotion: '平',
+      importance: 6,
+      event: '颁行令谕' + (edictCategory ? '（' + edictCategory + '）' : '') + '：' + allEdictText.trim().slice(0, 100)
+    });
+  }
 
   // v5·人物生成 A：诏令征召识别（异步 fire-and-forget）
   try {
     if (typeof handleEdictTextForRecruit === 'function') {
-      handleEdictTextForRecruit(allEdictText).catch(function(e){ (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, '\u8BCF\u4EE4\u5F81\u8BCF] \u5F02\u5E38') : console.warn('[\u8BCF\u4EE4\u5F81\u8BCF] \u5F02\u5E38', e); });
+      handleEdictTextForRecruit(allEdictText).catch(function(e){ (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, '诏令征召] 异常') : console.warn('[诏令征召] 异常', e); });
     }
-  } catch(_rE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_rE, '\u8BCF\u4EE4\u5F81\u8BCF') : console.warn('[\u8BCF\u4EE4\u5F81\u8BCF]', _rE); }
+  } catch(_rE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_rE, '诏令征召') : console.warn('[诏令征召]', _rE); }
 
+  if (typeof TM !== 'undefined' && TM.CommandAuthority) TM.CommandAuthority.observeEdict(allEdictText);
   // 收集执行管线信息（如果有配置）
   var execResult = computeExecutionPipeline(allEdictText, edictCategory);
 
   // 保存到 GM 供 AI prompt 注入（纯信息，无机械效果）
   GM._edictMechanicalReport = '';
-  GM._edictExecutionReport = execResult.summary;
+
 
   // 制度类诏令自动识别 + 分流（货币/税种/户籍/徭役/兵制/官制 + P1）
   try {
     if (typeof EdictParser !== 'undefined' && typeof EdictParser.tryExecute === 'function') {
-      var edictResult = EdictParser.tryExecute(allEdictText, {}, { category: edictCategory });
+      var instructions = EdictParser.playerInstructions ? EdictParser.playerInstructions(allEdictText, edictCategory, submitted)
+        : [EdictParser.tryExecute(allEdictText, {}, { category: edictCategory })];
+      instructions.forEach(function(edictResult) {
       if (edictResult && edictResult.pathway) {
         GM._lastEdictClassification = edictResult;
-        var typeLabel = edictResult.typeKey ? (EdictParser.EDICT_TYPES[edictResult.typeKey] ? EdictParser.EDICT_TYPES[edictResult.typeKey].name : edictResult.typeKey) : '';
-        if (edictResult.pathway === 'memorial') {
+        var classification = edictResult.classification || edictResult;
+        var typeLabel = classification.typeKey ? (EdictParser.EDICT_TYPES[classification.typeKey] ? EdictParser.EDICT_TYPES[classification.typeKey].name : classification.typeKey) : '';
+        if (edictResult.amountError) {
+          var amountMessage = edictResult.message || '货币诏令数额无法唯一确定，尚未落账；请明确总额或拆分指令。';
+          var amountReport = amountMessage + ' 原诏令仍保留供推演核实；不得将准备金、兑换比例或期限视作发行数额，不得叙述为已施行。';
+
+          execResult.summary += '\n' + amountReport;
+          if (typeof addEB === 'function') addEB('诏令待核实', amountMessage);
+          if (typeof toast === 'function') toast(amountMessage);
+        } else if (edictResult.pathway === 'memorial') {
           var drafter = edictResult.memo && edictResult.memo.drafter || '有司';
           var msg1 = '〔' + typeLabel + '〕旨意已下，' + drafter + ' 下回合具奏';
           if (typeof addEB === 'function') addEB('诏令', msg1);
@@ -1167,12 +1603,27 @@ function processEdictEffects(allEdictText, edictCategory) {
           var q = (edictResult.clarification && edictResult.clarification.questions && edictResult.clarification.questions[0]) || '圣意具体如何？';
           if (typeof addEB === 'function') addEB('诏令', '侍臣问疑：' + q);
           if (typeof toast === 'function') toast('诏令需细化：' + q);
+        } else if (edictResult.ok && edictResult.executionResult && edictResult.executionResult.pending) {
+          if (typeof addEB === 'function') addEB('诏令', '〔' + typeLabel + '〕已入拟制，待廷议裁定；尚未正式设立');
+          if (typeof toast === 'function') toast('官制之议待廷议裁定');
+        } else if (!edictResult.ok && classification.typeKey === 'office_reform' && edictResult.executionResult && edictResult.executionResult.reason) {
+          if (typeof addEB === 'function') addEB('官制未施行', edictResult.executionResult.reason);
+          if (typeof toast === 'function') toast('官制未施行：' + edictResult.executionResult.reason);
+        } else if (!edictResult.ok && edictResult.executionResult && edictResult.executionResult.reason) {
+          var notExecuted='诏令尚未施行：'+edictResult.executionResult.reason+'。不得将未扣款或未落地的事项叙述为已经完成。';
+          execResult.summary += '\n'+notExecuted;
+          if (typeof addEB === 'function') addEB('诏令待核实',notExecuted);
         } else if (edictResult.ok && edictResult.pathway === 'direct') {
+          var paidOrder=edictResult.executionResult&&edictResult.executionResult.order;
+          if(paidOrder&&edictResult.executionResult.success===true&&Array.isArray(GM.transferOrders)&&GM.transferOrders.indexOf(paidOrder)>=0){
+            execResult.summary += '\n【已落账调拨回执】'+JSON.stringify({id:paidOrder.id,edictId:paidOrder.edictId,fromAccount:paidOrder.fromAccount,toRegion:paidOrder.toRegion,regionName:paidOrder.regionName,amount:paidOrder.amount,delivered:paidOrder.deliveredAmount})+'；这笔款项已由指定账库扣除，后续推演不得再次扣款或改扣另一账库。';
+          }
           var msg2 = '〔' + typeLabel + '〕已直断施行' + (edictResult.isP1 ? '（P1 特殊）' : '');
           if (typeof addEB === 'function') addEB('诏令', msg2);
           if (typeof toast === 'function') toast('诏令已施行：' + typeLabel);
         }
       }
+      });
     }
     // 技术类诏令识别
     if (typeof EnvRecoveryFill !== 'undefined' && typeof EnvRecoveryFill.parseTechDecree === 'function') {
@@ -1198,6 +1649,7 @@ function processEdictEffects(allEdictText, edictCategory) {
     if (typeof applyEdictTypedIncidence === 'function') applyEdictTypedIncidence(GM, allEdictText, { turn: GM.turn });
   } catch (_fE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_fE, 'edict] typed-incidence 失败') : console.error('[edict] typed-incidence 失败:', _fE); }
 
+  GM._edictExecutionReport = execResult.summary;
   return { summary: '', executionSummary: execResult.summary };
 }
 
@@ -1257,7 +1709,7 @@ function applyEdictDiplomacy(actions) {
       if (a.type === 'peace') {
         var w = ((typeof GM !== 'undefined' && GM.activeWars) || []).find(function (x) { return x && ((x.attacker === pf && x.defender === a.target) || (x.attacker === a.target && x.defender === pf)); });
         if (w && typeof CasusBelliSystem !== 'undefined' && CasusBelliSystem.endWar) {
-          CasusBelliSystem.endWar(w.id);   // 真止战上停战期（镜像问对 sue_for_peace 准奏路径）
+          CasusBelliSystem.endWar(w);   // 真止战上停战期（镜像问对 sue_for_peace 准奏路径）
           if (typeof _adjAuthority === 'function') _adjAuthority('huangwei', -4, '主动请和·屈己安边', { source: 'diplomacy' });
           if (typeof setFactionRelation === 'function') setFactionRelation(pf, a.target, { delta: 12, desc: '罢兵议和' });
           if (typeof addEB === 'function') addEB('外交', '奉诏遣使赴' + a.target + '议和·罢兵息争');

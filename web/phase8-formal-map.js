@@ -61,10 +61,6 @@
 
   // ── late-bound wrappers (orchestration into bridge / window) ───────
   function openPanel(slot){ return bridge.openPanel(slot); }
-  function openModule(kind, options){ return bridge.openModule(kind, options); }
-  function openGuoku(){ return bridge.openGuoku(); }
-  function closeModule(){ return bridge._closeModule && bridge._closeModule(); }
-  function moduleShell(kind, title, sub, left, main, right){ return bridge._moduleShell ? bridge._moduleShell(kind, title, sub, left, main, right) : ''; }
 
   // ── module body (P3 Wave 6 迁入·2606 行·body 0 改动) ─────────────
 
@@ -86,11 +82,11 @@
           '<div class="map-bg"></div><div class="map-board-corner c1"></div><div class="map-board-corner c2"></div><div class="map-board-corner c3"></div><div class="map-board-corner c4"></div>' +
           '<div class="desk-prop paperweight"></div><div class="desk-prop counter"></div><div class="desk-prop seal"></div>' +
           '<div id="ming-map-layer" class="ming-map-layer tmf-map-stage" aria-label="天下舆图"></div>' +
-          '<div class="map-zoom-tools" aria-label="舆图缩放"><button type="button" class="mz-btn" data-map-zoom="1.22" title="放大">+</button><button type="button" class="mz-btn reset" data-map-reset="1" title="复位">◎</button><button type="button" class="mz-btn" data-map-zoom="0.82" title="缩小">−</button></div>' +
+          '<div class="map-zoom-tools" aria-label="舆图缩放（最高128倍）"><output data-map-zoom-value style="font-size:12px;min-width:3em;text-align:center" aria-label="当前地图倍率">1.0×</output><button type="button" class="mz-btn" data-map-zoom="1.22" title="放大">+</button><button type="button" class="mz-btn reset" data-map-reset="1" title="复位">◎</button><button type="button" class="mz-btn" data-map-zoom="0.82" title="缩小">−</button></div>' +
           '<div class="ming-map-wash"></div>' +
           '<button type="button" class="renwu-tuzhi-entry" data-tmf-action="renwu" title="人物图志"><img class="renwu-tuzhi-img" src="' + esc(asset('renwu-tuzhi-card-ui.png')) + '" alt="人物图志"></button>' +
           '<div class="map-tools-dock open" id="map-tools-dock"><button type="button" class="map-tools-toggle" id="map-tools-toggle" data-map-tools-toggle="1" aria-expanded="true"><span>舆图工具</span><span class="map-tools-mode" id="map-tools-mode">势力</span><span class="map-tools-caret">▾</span></button><div class="map-tools-pop" id="map-tools-pop"><div class="map-layer-bar"><button class="map-layer" data-map-mode="mood">民情</button><button class="map-layer" data-map-mode="classPressure">阶层</button><button class="map-layer" data-map-mode="tax">财赋</button><button class="map-layer" data-map-mode="army">军务</button><button class="map-layer" data-map-mode="office">官守</button><button class="map-layer" data-map-mode="yizheng">役政</button><button class="map-layer on" data-map-mode="owner">势力</button></div><div class="map-nav-panel"><div class="map-search-row"><span class="map-search-label">检索</span><input id="map-search" class="map-search" list="map-region-list" autocomplete="off" placeholder="地名 / 势力 / 主官"><datalist id="map-region-list"></datalist></div><div id="map-search-results" class="map-search-results"></div></div></div></div>' +
-          '<div class="map-scale-strip" aria-label="舆图层级"><button type="button" class="map-scale" data-map-scale="realm" aria-pressed="false">天下</button><button type="button" class="map-scale" data-map-scale="region" aria-pressed="true">省道</button><button type="button" class="map-scale" data-map-scale="prefecture" aria-pressed="false">府州</button></div>' +
+          '<div class="map-scale-strip" aria-label="舆图层级"><button type="button" class="map-scale" data-map-scale="realm" aria-pressed="false">天下</button><button type="button" class="map-scale" data-map-scale="region" aria-pressed="true">省道</button><button type="button" class="map-scale" data-map-scale="prefecture" aria-pressed="false">府州</button><button type="button" class="map-scale" data-map-tier-lock="1" aria-pressed="false" title="锁定后，缩放不会自动改变地图层级">缩放联动</button><button type="button" class="map-scale" data-map-fit-all="1" title="保持当前层级并查看完整地图">全图</button></div>' +
           '<div class="map-alert-strip"><button type="button" class="map-alert hot" onclick="TMPhase8FormalBridge.openAction(\'memorial\')">待批奏疏</button><button type="button" class="map-alert" onclick="TMPhase8FormalBridge.openPanel(\'issue\')">朝议待核</button><button type="button" class="map-alert ok" onclick="TMPhase8FormalBridge.openPanel(\'finance\')">财赋入库</button></div>' +
           '<div id="tmf-map-legend" class="map-legend tmf-map-legend"></div>' +
           '<div class="map-hint" id="tmf-map-hint">滚轮缩放，拖拽移图，点击地块查看档案。</div>' +
@@ -120,6 +116,18 @@
           if (dock) dock.classList.toggle('open');
           toggle.setAttribute('aria-expanded', String(!!(dock && dock.classList.contains('open'))));
           return;
+        }
+        var lockButton = e.target && e.target.closest ? e.target.closest('[data-map-tier-lock]') : null;
+        var fitButton = e.target && e.target.closest ? e.target.closest('[data-map-fit-all]') : null;
+        if (lockButton || fitButton) {
+          var controlMap = getMapData();
+          if (!controlMap) return;
+          e.preventDefault(); e.stopPropagation();
+          state._zoomLevelLinkOff = fitButton ? true : !state._zoomLevelLinkOff;
+          state._tierLockMapId = controlMap.id;
+          if (fitButton) resetMapView();
+          else if (!state._zoomLevelLinkOff) _syncScaleLevelFromZoom();
+          updateMapChrome(); renderFormalMapSoon(); return;
         }
         var zoom = e.target && e.target.closest ? e.target.closest('[data-map-zoom]') : null;
         if (zoom) {
@@ -155,7 +163,7 @@
           state.mapView = state.mapView || { scale: 1, tx: 0, ty: 0 };
           // 以视口中心为锚重算平移(2026-07-03)：原先只改 scale 留 tx/ty 残余→切档后画面甩向左上/漂出纸面
           var _s1 = Number(state.mapView.scale) || 1;
-          var _s2 = bandToScale(state.mapScale);
+          var _s2 = state._zoomLevelLinkOff ? _s1 : bandToScale(state.mapScale);
           var _cw = (Number(state._mapVBW) || 1200) / 2, _ch = (Number(state._mapVBH) || 720) / 2;
           state.mapView.tx = _cw - (_cw - (Number(state.mapView.tx) || 0)) * (_s2 / _s1);
           state.mapView.ty = _ch - (_ch - (Number(state.mapView.ty) || 0)) * (_s2 / _s1);
@@ -223,6 +231,7 @@
   }
 
   function getMapData(){
+    if (window.GM && GM._useAIGeo === true) return null; // Explicit geography mode must not be changed by a read-only map panel.
     if (window.TMMapRuntime && typeof TMMapRuntime.getMap === 'function') {
       try {
         var live = TMMapRuntime.getMap();
@@ -350,28 +359,21 @@
     if (!r) return '';
     if (r.d) return r.d;
     if (r.path) return r.path;
-    var pts = [];
-    if (Array.isArray(r.points)) pts = r.points.map(function(p){ return Array.isArray(p) ? {x:p[0], y:p[1]} : p; });
-    else if (Array.isArray(r.polygon)) pts = r.polygon;
-    else if (Array.isArray(r.coords)) {
-      for (var i = 0; i < r.coords.length - 1; i += 2) pts.push({ x: r.coords[i], y: r.coords[i + 1] });
-    }
-    pts = pts.filter(function(p){ return p && isFinite(p.x) && isFinite(p.y); });
+    var pts = pointsForRegion(r);
     if (!pts.length) return '';
-    return 'M' + pts.map(function(p){ return Number(p.x).toFixed(1) + ' ' + Number(p.y).toFixed(1); }).join(' L') + ' Z';
+    var main = 'M' + pts.map(function(p){ return Number(p.x).toFixed(1) + ' ' + Number(p.y).toFixed(1); }).join(' L') + ' Z';
+    var extra = (Array.isArray(r.extraPolygons) ? r.extraPolygons : []).map(function(poly){
+      if (!Array.isArray(poly)) return ''; var ring = poly.map(function(p){ return Array.isArray(p) ? {x:p[0],y:p[1]} : p; }).filter(function(p){ return p && isFinite(p.x) && isFinite(p.y); });
+      return ring.length >= 3 ? ' M' + ring.map(function(p){ return Number(p.x).toFixed(1) + ' ' + Number(p.y).toFixed(1); }).join(' L') + ' Z' : '';
+    }).join('');
+    return main + extra;
   }
 
   function centerForRegion(r){
     if (!r) return { x: 0, y: 0 };
     if (Array.isArray(r.center)) return { x: Number(r.center[0]) || 0, y: Number(r.center[1]) || 0 };
     if (r.centroid) return { x: Number(r.centroid.x) || 0, y: Number(r.centroid.y) || 0 };
-    var pts = [];
-    if (Array.isArray(r.points)) pts = r.points.map(function(p){ return Array.isArray(p) ? {x:p[0], y:p[1]} : p; });
-    else if (Array.isArray(r.polygon)) pts = r.polygon;
-    else if (Array.isArray(r.coords)) {
-      for (var i = 0; i < r.coords.length - 1; i += 2) pts.push({ x: r.coords[i], y: r.coords[i + 1] });
-    }
-    pts = pts.filter(function(p){ return p && isFinite(p.x) && isFinite(p.y); });
+    var pts = pointsForRegion(r);
     if (!pts.length) return { x: 0, y: 0 };
     return pts.reduce(function(acc, p){ acc.x += Number(p.x); acc.y += Number(p.y); return acc; }, { x: 0, y: 0, n: pts.length });
   }
@@ -379,10 +381,10 @@
   function pointsForRegion(r){
     var pts = [];
     if (!r) return pts;
-    if (Array.isArray(r.points)) pts = r.points.map(function(p){ return Array.isArray(p) ? {x:p[0], y:p[1]} : p; });
-    else if (Array.isArray(r.polygon)) pts = r.polygon;
-    else if (Array.isArray(r.coords)) {
-      for (var i = 0; i < r.coords.length - 1; i += 2) pts.push({ x: r.coords[i], y: r.coords[i + 1] });
+    var input = Array.isArray(r.points) ? r.points : Array.isArray(r.polygon) ? r.polygon : Array.isArray(r.coords) ? r.coords : null;
+    if (input) {
+      if (typeof input[0] === 'number' || typeof input[0] === 'string') { for (var i = 0; i < input.length - 1; i += 2) pts.push({ x: input[i], y: input[i + 1] }); }
+      else pts = input.map(function(p){ return Array.isArray(p) ? { x: p[0], y: p[1] } : p; });
     } else {
       var d = String(r.d || r.path || '');
       var nums = d.match(/-?\d+(?:\.\d+)?/g) || [];
@@ -418,35 +420,42 @@
   // ── 地图标签几何：委托纯几何/字号/配色引擎 tm-map-label-geo.js（跨朝代通用·零游戏依赖·独立单测）──
   //   本文件只留「region 适配层」：pointsForRegion 取环 + WeakMap 按几何签名缓存(几何静态·frozen 剧本对象亦安全)。
   //   引擎未加载时全部安全回落(面积→bbox·锚点→actualCenter·字号→min·亮色→null)·不崩。
-  var _TMGeo = (typeof window !== 'undefined' && window.TMMapLabelGeo) ||
-               (typeof TMMapLabelGeo !== 'undefined' ? TMMapLabelGeo : null);
-  function _tmGeoSig(pts){ return pts.length + (pts.length ? (':' + pts[0].x.toFixed(1) + ',' + pts[0].y.toFixed(1)) : ''); }
+  function getTMGeo(){ return (typeof window !== 'undefined' && window.TMMapLabelGeo) || null; }
+  function _tmGeoSig(pts){ return JSON.stringify(pts); }
   var _tmAreaCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
   var _tmAnchorCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+  function invalidateMapLabelGeometryCaches(){
+    _tmAreaCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+    _tmAnchorCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+  }
   // region 真面积(缓存·shoelace)·引擎缺失或无点→回落 bbox 面积。
   function regionTrueArea(r){
     if (!r) return 0;
+    if (window.TMMapRealmLayout) { var shape = window.TMMapRealmLayout.region(r); if (shape && shape.area > 0) return shape.area; }
     var pts = pointsForRegion(r), sig = _tmGeoSig(pts);
-    if (_tmAreaCache) { var hit = _tmAreaCache.get(r); if (hit && hit.sig === sig) return hit.area; }
-    var area = _TMGeo ? Math.abs(_TMGeo.polyAreaSigned(pts)) : 0;
+    var geo = getTMGeo();
+    if (geo && _tmAreaCache) { var hit = _tmAreaCache.get(r); if (hit && hit.sig === sig) return hit.area; }
+    var area = geo ? Math.abs(geo.polyAreaSigned(pts)) : 0;
     if (!(area > 0)) { var ext = regionExtent(r); area = ext.area || 0; }
-    if (_tmAreaCache) { try { _tmAreaCache.set(r, { sig: sig, area: area }); } catch (_) {} }
+    if (geo && _tmAreaCache) { try { _tmAreaCache.set(r, { sig: sig, area: area }); } catch (_) {} }
     return area;
   }
   // region 标签锚点(缓存·polylabel 内接圆心)·引擎缺失/无点→回落 actualCenter。
   function labelAnchor(r){
     if (!r) return { x: 0, y: 0 };
+    if (window.TMMapRealmLayout) { var anchor = window.TMMapRealmLayout.anchor(r); if (anchor) return anchor; }
     var pts = pointsForRegion(r), sig = _tmGeoSig(pts);
-    if (_tmAnchorCache) { var hit = _tmAnchorCache.get(r); if (hit && hit.sig === sig) return hit.anchor; }
-    var a = (_TMGeo && pts.length >= 3) ? _TMGeo.polylabel(pts) : null;
+    var geo = getTMGeo();
+    if (geo && _tmAnchorCache) { var hit = _tmAnchorCache.get(r); if (hit && hit.sig === sig) return hit.anchor; }
+    var a = (geo && pts.length >= 3) ? geo.polylabel(pts) : null;
     if (!a || !isFinite(a.x) || !isFinite(a.y)) a = actualCenter(r);
-    if (_tmAnchorCache) { try { _tmAnchorCache.set(r, { sig: sig, anchor: a }); } catch (_) {} }
+    if (geo && _tmAnchorCache) { try { _tmAnchorCache.set(r, { sig: sig, anchor: a }); } catch (_) {} }
     return a;
   }
   // 面积→字号 平滑幂律(委托引擎·缺失回落 min)。
-  function _tmAreaFont(area, ref, base, k, min, max){ return _TMGeo ? _TMGeo.areaFont(area, ref, base, k, min, max) : min; }
+  function _tmAreaFont(area, ref, base, k, min, max){ var geo = getTMGeo(); return geo ? geo.areaFont(area, ref, base, k, min, max) : min; }
   // 势力色亮化(委托引擎·缺失回落 null → CSS fallback 金)。
-  function _tmBrightenLabelColor(color){ return _TMGeo ? _TMGeo.brightenLabelColor(color) : null; }
+  function _tmBrightenLabelColor(color){ var geo = getTMGeo(); return geo ? geo.brightenLabelColor(color) : null; }
 
   // perf round6 (2026-06-10): 归一化结果 memo·载档/回合末地图刷新对同一批字符串
   // 反复 trim+regex+lower 数百万次·见 _admIdxCache 注释
@@ -468,8 +477,21 @@
   }
 
   function regionNameKeys(r){
-    var data = Object.assign({}, (r && r.admin) || {}, (r && r.data) || {});
+    var memo = typeof _mapRenderMemo !== 'undefined' && _mapRenderMemo && _mapRenderMemo.nameKeys;
+    if (memo && memo.has(r)) return memo.get(r);
+    // Only lookup fields are needed: copying large attached ledgers per name query is costly.
+    // Preserve Object.assign's own-enumerable and explicit-undefined override semantics.
+    var admin = (r && r.admin) || {}, source = (r && r.data) || {}, data = {};
+    ['id','name','title','officialName','province','provinceName','adminName','regionName'].forEach(function(key){
+      if (Object.prototype.propertyIsEnumerable.call(source, key)) data[key] = source[key];
+      else if (Object.prototype.propertyIsEnumerable.call(admin, key)) data[key] = admin[key];
+    });
     var out = [];
+    if (r && r.sourceProvinceId && r.id !== r.sourceProvinceId && Array.isArray(r.accountingLeafIds)) {
+      [r.id,r.adminBinding,r.name,data.id,data.name].forEach(function(v){pushUniqueValue(out,v);});
+      if (memo) memo.set(r, out);
+      return out; // A province aggregate is not a fallback for its smaller child account.
+    }
     [
       r && r.id,
       r && r.name,
@@ -487,6 +509,7 @@
       data.adminName,
       data.regionName
     ].forEach(function(v){ pushUniqueValue(out, v); });
+    if (memo) memo.set(r, out);
     return out;
   }
 
@@ -626,7 +649,7 @@
     var idKey = (r && r.id) ? regionKeyNorm(r.id) : '';
     if (!wanted.length && !idKey) return null;
     var gmRoot = (window.GM && GM.adminHierarchy) || null;
-    var pRoot = (window.P && P.adminHierarchy) || null;
+    var pRoot = null;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15），剧本库那份不再进索引
     if (!gmRoot && !pRoot) return null;
     var turn = (window.GM && GM.turn) || 0;
     if (_admIdxCache.map === null || _admIdxCache.gmRoot !== gmRoot || _admIdxCache.pRoot !== pRoot || _admIdxCache.turn !== turn) {
@@ -634,6 +657,10 @@
       _admIdxCache.pRoot = pRoot;
       _admIdxCache.turn = turn;
       _admIdxCache.map = _buildAdminIndex(gmRoot, pRoot);
+    }
+    if (r && r.adminBinding && Array.isArray(r.accountingLeafIds)) {
+      var bound = _admIdxCache.map.get(regionKeyNorm(r.adminBinding));
+      if (bound && bound.kind === 'id') return bound.node;
     }
     // id 精确匹配优先(region.id ↔ admin node.id)·命中即返回·防同名/别名走偏
     if (idKey) {
@@ -710,28 +737,6 @@
   // region 几何级父子索引(按 region.parentId)·阶段2分级渲染用:省 region→其府县 children regions·
   //   省级显示 merge 府县轮廓 / 点省聚焦下辖府县。按 map 引用失效。
   var _regionChildIdxCache = { ref: null, byParent: null, byId: null };
-  function regionChildIndex(map){
-    if (_regionChildIdxCache.ref === map && _regionChildIdxCache.byParent) return _regionChildIdxCache;
-    var byParent = {}, byId = {};
-    var regions = (map && map.regions) || [];
-    regions.forEach(function(r){
-      if (!r) return;
-      var rid = r.id || r.name;
-      if (rid) byId[rid] = r;
-      if (r.parentId){ (byParent[r.parentId] = byParent[r.parentId] || []).push(r); }
-    });
-    _regionChildIdxCache = { ref: map, byParent: byParent, byId: byId };
-    return _regionChildIdxCache;
-  }
-  function regionChildren(map, parentRegion){
-    if (!parentRegion) return [];
-    var pid = parentRegion.id || parentRegion.name;
-    return (pid && regionChildIndex(map).byParent[pid]) || [];
-  }
-  function regionParent(map, childRegion){
-    if (!childRegion || !childRegion.parentId) return null;
-    return regionChildIndex(map).byId[childRegion.parentId] || null;
-  }
 
   // perf round7: 原版每地块全扫 GM._provinceToFaction 的 Object.keys·逐省 = renderFormalMap 主峰之一(111ms)。
   // 同法:Phase2 一次建 normKey->{key,seq} 索引(首现胜)·取 seq 最小(=Object.keys 序首个 normKey∈wanted 的键)·
@@ -791,11 +796,12 @@
   }
 
   function liveRegionOwner(r, liveStats, liveDivision){
-    return firstValue(
-      liveOwnerFromProvinceMap(r),
-      ownerFromRecord(liveStats || findLiveProvinceStats(r)),
-      ownerFromRecord(liveDivision || findLiveAdminDivision(r))
-    );
+    // Precedence is unchanged; do not resolve/copy fallbacks after an authoritative hit.
+    var owner = liveOwnerFromProvinceMap(r);
+    if (hasValue(owner)) return owner;
+    owner = ownerFromRecord(liveStats || findLiveProvinceStats(r));
+    if (hasValue(owner)) return owner;
+    return firstValue(ownerFromRecord(liveDivision || findLiveAdminDivision(r)));
   }
 
   // ★地方主官绑定官职持有人:剧本里 division.governor 是死字段(初始设定·任命/赴任/死亡都不更新)。
@@ -822,10 +828,14 @@
 
   function ownerKey(r){
     if (!r) return '';
+    var memo = _mapRenderMemo && _mapRenderMemo.ownerKeys;
+    if (memo && memo.has(r)) return memo.get(r);
     var liveOwner = liveRegionOwner(r);
-    if (liveOwner) return String(liveOwner);
+    if (liveOwner) { var liveKey = String(liveOwner); if (memo) memo.set(r, liveKey); return liveKey; }
     var data = Object.assign({}, r.admin || {}, r.data || {});
-    return String(r.currentOwner || r.controller || r.owner || r.currentOwnerKey || r.controllerKey || r.ownerKey || r.factionId || data.factionId || data.groupKey || '');
+    var key = String(r.currentOwner || r.controller || r.owner || r.currentOwnerKey || r.controllerKey || r.ownerKey || r.factionId || data.factionId || data.groupKey || '');
+    if (memo) memo.set(r, key);
+    return key;
   }
 
   function ownerName(r){
@@ -889,7 +899,7 @@
 
   function bestLiveFaction(mapFaction, key, name){
     var want = factionTokens(mapFaction, key, name);
-    var live = liveFactionList();
+    var live = _mapRenderMemo ? (_mapRenderMemo.live || (_mapRenderMemo.live = liveFactionList())) : liveFactionList();
     var best = null;
     var bestScore = 0;
     live.forEach(function(f){
@@ -929,7 +939,11 @@
     return merged;
   }
 
+  var _mapRenderMemo = null;
   function findFaction(key, name){
+    if (!normKey(key) && !normKey(name)) return null;
+    var memoKey = String(key || '') + '\u0000' + String(name || '');
+    if (_mapRenderMemo && _mapRenderMemo.factions.has(memoKey)) return _mapRenderMemo.factions.get(memoKey);
     var fmap = factionsMap();
     var mapHit = null;
     var stableKey = key || '';
@@ -944,14 +958,18 @@
       if (mapHit) stableKey = mapHit.id || stableKey;
     }
     var liveHit = bestLiveFaction(mapHit, stableKey || key, name || (mapHit && (mapHit.label || mapHit.name)));
-    if (mapHit || liveHit) return mergeFactionData(mapHit, liveHit, stableKey || (mapHit && mapHit.id) || key || '');
-    return null;
+    var result = (mapHit || liveHit) ? mergeFactionData(mapHit, liveHit, stableKey || (mapHit && mapHit.id) || key || '') : null;
+    if (_mapRenderMemo) _mapRenderMemo.factions.set(memoKey, result);
+    return result;
   }
 
   // heatColor 三档插值已删（2026-06-11）——着色统一走 GRADE_BANDS 五档（gradeOf）。
 
   function classPressureForRegion(r){
     var gm = window.GM || {};
+    if (window.TM && TM.ClassMinxinBridge && typeof TM.ClassMinxinBridge.regionSnapshot === 'function') {
+      return TM.ClassMinxinBridge.regionSnapshot(gm, r);
+    }
     var wanted = regionNameKeys(r).map(regionKeyNorm).filter(Boolean);
     var rows = [];
     function regionHit(item){
@@ -1011,7 +1029,17 @@
     return (f && (f.color || f.line)) || r.factionColor || r.color || '#b7914f';
   }
 
-  function ownerGroups(map){
+  function regionRelief(r){
+    var terrain = String(r.terrain || (r.data && r.data.terrain) || '').toLowerCase();
+    if (/山|高原|mountain|plateau/.test(terrain)) return 'mountain';
+    if (/林|forest|wood/.test(terrain)) return 'forest';
+    if (/丘|hill/.test(terrain)) return 'hill';
+    if (/漠|沙|desert/.test(terrain)) return 'desert';
+    if (/草|grass|steppe/.test(terrain)) return 'grass';
+    return '';
+  }
+
+  function ownerGroups(map, deferLayout){
     var legacy = (typeof window !== 'undefined' && window.__TM_LABEL_LEGACY);
     var groups = {};
     (map && map.regions || []).forEach(function(r){
@@ -1022,7 +1050,7 @@
       if (!groups[key]) {
         var f = findFaction(key, r.factionName || r.ownerName);   // 势力本色(mode 无关·数据视图下也用势力色标名)
         var fc = (f && (f.color || f.line)) || r.factionColor || r.color || regionColor(r);
-        groups[key] = { key: key, name: ownerName(r), color: regionColor(r), factionColor: fc, x: 0, y: 0, n: 0, area: 0, minX: c.x, maxX: c.x, minY: c.y, maxY: c.y, _biggest: null, _bigArea: -1, _wx: 0, _wy: 0, _wsum: 0, _regs: [] };
+        groups[key] = { key: key, name: ownerName(r), short: f && (f.shortName || f.short) || '', color: regionColor(r), factionColor: fc, x: 0, y: 0, n: 0, area: 0, minX: c.x, maxX: c.x, minY: c.y, maxY: c.y, _biggest: null, _bigArea: -1, _wx: 0, _wy: 0, _wsum: 0, _regs: [] };
       }
       var g = groups[key];
       var ext = regionExtent(r);
@@ -1041,10 +1069,19 @@
     });
     return Object.keys(groups).map(function(k){
       var g = groups[k];
+      if (deferLayout) return g;
       var avgx = g.x / Math.max(1, g.n), avgy = g.y / Math.max(1, g.n);
       // 势力名锚点：全领土居中(面积加权质心·落域内则用之)·否则吸附最近本势力地块内接圆心(保证在领土内)
       if (legacy) { g.x = avgx; g.y = avgy; }
-      else { var a = _factionLabelAnchor(g, avgx, avgy); g.x = a.x; g.y = a.y; }
+      else if (window.TMMapRealmLayout) {
+        var name = realmFactionName(g), opts = { maxFont: Math.min(Number(map.width) || 1200, Number(map.height) || 720) * .115 };
+        g.fit = window.TMMapRealmLayout.fit(g._regs, name, opts);
+        if ((!g.fit || g.fit.size < 12) && g.short && g.short !== name) {
+          var shortFit = window.TMMapRealmLayout.fit(g._regs, g.short, opts);
+          if (shortFit && (!g.fit || shortFit.size > g.fit.size * 1.25)) g.fit = shortFit;
+        }
+        var placed = g.fit || _factionLabelAnchor(g, avgx, avgy); g.x = placed.x; g.y = placed.y;
+      } else { var a = _factionLabelAnchor(g, avgx, avgy); g.x = a.x; g.y = a.y; }
       g.span = Math.sqrt(Math.pow(Math.max(0, g.maxX - g.minX), 2) + Math.pow(Math.max(0, g.maxY - g.minY), 2));
       g._regs = null;
       return g;
@@ -1055,10 +1092,11 @@
   function _factionLabelAnchor(g, avgx, avgy){
     var cx = g._wsum > 0 ? g._wx / g._wsum : avgx, cy = g._wsum > 0 ? g._wy / g._wsum : avgy;
     var regs = g._regs || [];
-    if (_TMGeo && regs.length) {
+    var geo = getTMGeo();
+    if (geo && regs.length) {
       for (var i = 0; i < regs.length; i++) {                     // 质心是否落在本势力某地块内
         var pts = pointsForRegion(regs[i]);
-        if (pts.length >= 3 && _TMGeo.pointToPolyDist(cx, cy, pts) > 0) return { x: cx, y: cy };
+        if (pts.length >= 3 && geo.pointToPolyDist(cx, cy, pts) > 0) return { x: cx, y: cy };
       }
       var best = null, bestD = Infinity;                          // 落缝隙/飞地外→吸附最近本势力地块内接圆心
       for (var j = 0; j < regs.length; j++) {
@@ -1073,19 +1111,25 @@
     return { x: avgx, y: avgy };
   }
 
-  function factionLabelLayer(map){
+  function factionLabelLayer(map, band){
     var legacy = (typeof window !== 'undefined' && window.__TM_LABEL_LEGACY);
+    if (!legacy && window.TMMapRealmLayout && (band || state.mapScale) !== 'realm') return '';
     var groups = ownerGroups(map);
+    var stage = mapStage(), screenScale = stage ? mapViewportMetrics(stage, map).ratio * ((state.mapView && state.mapView.scale) || 1) : 1;
     var maxArea = Math.max.apply(null, groups.map(function(g){ return Number(g.area || 0); }).concat([1]));
     var maxN = Math.max.apply(null, groups.map(function(g){ return Number(g.n || 0); }).concat([1]));
     var maxSpan = Math.max.apply(null, groups.map(function(g){ return Number(g.span || 0); }).concat([1]));
+    var geo = getTMGeo();
     // 势力名字号按疆域「真面积」铺满区间：最小势力→MINF、最大→MAXF·中间 area^K 平滑铺开(owner: 大够大/小够小/均匀按面积)
     var facAreas = groups.map(function(g){ return Number(g.area || 0); }).filter(function(a){ return a > 0; });
     var minA = facAreas.length ? Math.min.apply(null, facAreas) : 1;
     var maxA = facAreas.length ? Math.max.apply(null, facAreas) : 1;
     return groups.map(function(g){
       var name = realmFactionName(g), nlen = String(name).length || 1;
-      var size = (legacy && _TMGeo) ? _TMGeo.legacyFactionSize(Number(g.area||0), maxArea, Number(g.n||0), maxN, Number(g.span||0), maxSpan, nlen) : realmLabelSize(Number(g.area||0), minA, maxA);
+      if (!legacy && window.TMMapRealmLayout) {
+        return fittedMapLabel(g.fit, name, { factionKey: g.key, tier: 'realm', priority: Math.sqrt(g.area) }, screenScale);
+      }
+      var size = (legacy && geo) ? geo.legacyFactionSize(Number(g.area||0), maxArea, Number(g.n||0), maxN, Number(g.span||0), maxSpan, nlen) : realmLabelSize(Number(g.area||0), minA, maxA);
       var rotate = realmLabelRotation(g.key || name);
       var lw = Math.max(size * 1.05, nlen * size * 1.12), lh = size * 1.25;   // 纯文字盒(无框·含 .34em 字距)·供防重叠
       var style = '--realm-label-size:' + size + 'px';
@@ -1093,6 +1137,37 @@
       return '<g class="tmf-faction-label" data-faction-key="' + attr(g.key) + '" data-fs="' + attr(size) + '" data-lw="' + attr(Math.round(lw)) + '" data-lh="' + attr(Math.round(lh)) + '" data-ax="' + attr(Math.round(g.x)) + '" data-ay="' + attr(Math.round(g.y)) + '" data-pr="' + attr(size) + '" style="' + style + '" transform="translate(' + attr(g.x) + ' ' + attr(g.y) + ') rotate(' + attr(rotate) + ')" onclick="TMPhase8FormalBridge.openFactionByKey(\'' + attr(g.key) + '\')">' +
         '<text class="main" x="0" y="0" text-anchor="middle">' + esc(name) + '</text>' +
       '</g>';
+    }).join('');
+  }
+
+  function fittedMapLabel(fit, name, meta, screenScale){
+    if (!fit) return '';
+    var fs = fit.size, text = fit.text, angle = fit.angle, hidden = fs * screenScale < 3;
+    var glyphs = fit.vertical ? Array.from(text).map(function(ch, i){
+      return '<text class="main" x="0" y="' + attr((i - (Array.from(text).length - 1) / 2) * fs * 1.12) + '">' + esc(ch) + '</text>';
+    }).join('') : '<text class="main" x="0" y="0" textLength="' + attr(fit.textWidth) + '" lengthAdjust="spacing">' + esc(text) + '</text>';
+    // 省道级的省名与势力名一样作按钮（通志一期 S3）：可点、可 Tab 聚焦、回车开通志
+    var circuitLabel = !meta.factionKey && meta.tier === 'region', button = ' role="button" tabindex="' + (hidden ? '-1' : '0') + '"';
+    var extra = meta.factionKey ? button + ' data-faction-key="' + attr(meta.factionKey) + '"' : (circuitLabel ? button : '') + ' data-region-id="' + attr(meta.regionId) + '" data-region-index="' + attr(meta.regionIndex) + '" data-label-group="' + attr(meta.group) + '"';
+    return '<g class="tmf-territory-fit ' + (meta.factionKey ? 'tmf-faction-label tmf-realm-fit' : 'tmf-region-label ming-label' + (circuitLabel ? ' tmf-circuit-fit' : '')) + (hidden ? ' tmf-collide-hidden' : '') + '"' + extra + ' aria-hidden="' + hidden + '" aria-label="' + attr(name) + '" data-label-tier="' + attr(meta.tier) + '" data-full-name="' + attr(name) + '" data-fs="' + attr(fs) + '" data-lw="' + attr(fit.lw) + '" data-lh="' + attr(fit.lh) + '" data-obb="' + attr([fit.width, fit.height, angle].join(',')) + '" data-ink-width="' + attr(fit.width - fs * .2) + '" data-ink-height="' + attr(fit.height - fs * .2) + '" data-ax="' + attr(fit.x) + '" data-ay="' + attr(fit.y) + '" data-pr="' + attr(meta.priority || fs) + '" style="--realm-label-size:' + attr(fs) + 'px" transform="translate(' + attr(fit.x) + ' ' + attr(fit.y) + ') rotate(' + attr(angle) + ')"><title>' + esc(name) + '</title><g class="tmf-realm-ink">' + glyphs + '</g></g>';
+  }
+
+  function administrativeLabelGroups(map, adminGroups, tier){
+    var grouped = new Map();
+    adminGroups.forEach(function(item){
+      var r = item.region, index = map.regions.indexOf(r), key = tier === 'region' ? item.group : 'region:' + index;
+      if (!grouped.has(key)) grouped.set(key, { key: key, name: tier === 'region' ? item.label : r.title || r.name || r.officialName || '', regions: [], representative: r, index: index, area: 0 });
+      var g = grouped.get(key); g.regions.push(r); g.area += regionTrueArea(r);
+    });
+    return Array.from(grouped.values());
+  }
+  function administrativeLabelLayer(map, visibleRegions, adminGroups, tier){
+    var G = window.TMMapRealmLayout; tier = tier || state.mapScale;
+    if (!G || tier === 'realm') return '';
+    var ratio = mapViewportMetrics(mapStage(), map).ratio * ((state.mapView && state.mapView.scale) || 1), maxFont = Math.min(Number(map.width) || 1200, Number(map.height) || 720) * (tier === 'region' ? .06 : .035);
+    return administrativeLabelGroups(map, adminGroups, tier).map(function(g){
+      var fit = G.fit(g.regions, g.name, { maxFont: maxFont, resolution: tier === 'region' ? 72 : 56 });
+      return fittedMapLabel(fit, g.name, { regionId: g.representative.id || g.representative.name, regionIndex: g.index, group: g.key, tier: tier, priority: Math.sqrt(g.area) }, ratio);
     }).join('');
   }
 
@@ -1142,6 +1217,19 @@
     state.mapRenderTimer = setTimeout(renderFormalMap, 0);
   }
 
+  var _labelFeatureRequested = false;
+  function requestMapLabelFeature(){
+    if (_labelFeatureRequested || !window.TM || !TM.Features || typeof TM.Features.ensure !== 'function') return;
+    _labelFeatureRequested = true;
+    var load = typeof TM.Features.ensureRecoverable === 'function'
+      ? TM.Features.ensureRecoverable('formalMapLabels', { retryLoadError: true, retryInitError: true })
+      : TM.Features.ensure('formalMapLabels');
+    load.catch(function(error){
+      state._lastFormalMapSig = null; renderFormalMapSoon(); // 地名模块加载失败：重画一次，改用旧式地图作为最后退路
+      if (window.console && typeof window.console.warn === 'function') window.console.warn('[phase8-formal-map] 标签 feature 加载失败', error);
+    });
+  }
+
   // ── 阶段3·zoom 联动(CK3)：缩放跨阈值自动切 mapScale 层级·按钮切层亦带动缩放·单一真相=mapView.scale ──
   function scaleToBand(sc){
     sc = Number(sc) || 1;
@@ -1157,15 +1245,27 @@
     if (band !== state.mapScale){
       state.mapScale = band;
       updateMapChrome();
-      renderFormalMapSoon();  // 异步重渲(画新层级·避免 applyMapTransform 内同步递归)
+      if (!activatePreparedMapLayer(band)) renderFormalMapSoon();
     }
   }
 
+  // One limit for buttons, wheel, pinch, focus and restored camera state.
+  function clampMapScale(value){
+    value = Number(value);
+    return Math.max(.72, Math.min(128, Number.isFinite(value) && value > 0 ? value : 1));
+  }
+  function zoomMapAt(factor, x, y){
+    if (window.TMShanheRuntime && TMShanheRuntime.zoomAt(factor, x, y, state)) return;
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    var v = state.mapView || { scale: 1, tx: 0, ty: 0 }, old = clampMapScale(v.scale || 1);
+    var next = clampMapScale(old * factor);
+    v.tx = x - (x - (Number(v.tx) || 0)) * (next / old);
+    v.ty = y - (y - (Number(v.ty) || 0)) * (next / old);
+    v.scale = next; state.mapView = v;
+  }
   function zoomMap(factor){
-    var v = state.mapView || { scale: 1, tx: 0, ty: 0 };
-    v.scale = Math.max(0.72, Math.min(4.2, Number(v.scale || 1) * (factor || 1)));
-    state.mapView = v;
-    applyMapTransform();
+    zoomMapAt(Number(factor), (Number(state._mapVBW) || 1200) / 2, (Number(state._mapVBH) || 720) / 2);
+    scheduleMapTransform();
   }
 
   function resetMapView(){
@@ -1173,27 +1273,75 @@
     applyMapTransform();
   }
 
+  // Idempotent writes: a no-change refresh must not invalidate layout or replace controls.
+  var _mapHTMLCache = new WeakMap();
+  function mapText(node, value){
+    value = String(value);
+    if (node && node.textContent !== value) node.textContent = value;
+  }
+  function mapAttribute(node, name, value){
+    value = String(value);
+    if (node && node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+  function mapHTML(node, html){
+    if (!node) return;
+    var cached = _mapHTMLCache.get(node), current = node.innerHTML;
+    if (cached && cached.input === html && cached.output === current) return;
+    if (current !== html) node.innerHTML = html;
+    // Browsers normalize markup; compare with the rendered form, not only the source string.
+    // Reading it also detects external edits so an unchanged input can repair the display.
+    _mapHTMLCache.set(node, { input: html, output: node.innerHTML });
+  }
+  function mapHintText(map){
+    var count = map && Array.isArray(map.regions) ? map.regions.length : 0;
+    return mapScaleNote() + ' · ' + mapModeNote() + ' · ' + count + ' 地块 · 点击地块查看档案，右键查看势力。';
+  }
+
+  // Query toolbar subtrees, not the retained SVG's tens of thousands of nodes.
+  function mapChromeQuery(selector){
+    var wrap = document.getElementById('mapwrap');
+    if (!wrap || !wrap.children) return document.querySelectorAll(selector);
+    var matches = [];
+    Array.prototype.forEach.call(wrap.children, function(child){
+      if (child.id === 'ming-map-layer' || child.id === 'tmf-map-stage') return;
+      if (child.matches && child.matches(selector)) matches.push(child);
+      if (child.querySelectorAll) Array.prototype.push.apply(matches, child.querySelectorAll(selector));
+    });
+    return matches;
+  }
+
   function updateMapChrome(){
     var wrap = document.getElementById('mapwrap');
     if (wrap) {
-      wrap.dataset.mapMode = state.mapMode || 'owner';
-      wrap.dataset.mapScale = state.mapScale || 'region';
+      mapAttribute(wrap, 'data-map-mode', state.mapMode || 'owner');
+      mapAttribute(wrap, 'data-map-scale', state.mapScale || 'region');
     }
-    document.querySelectorAll('.map-layer').forEach(function(btn){
+    mapChromeQuery('.map-layer[data-map-mode]').forEach(function(btn){
       var on = btn.dataset.mapMode === state.mapMode;
       btn.classList.toggle('on', on);
-      btn.setAttribute('aria-pressed', String(on));
+      mapAttribute(btn, 'aria-pressed', on);
     });
-    document.querySelectorAll('[data-map-scale]').forEach(function(btn){
+    mapChromeQuery('[data-map-scale]').forEach(function(btn){
       if (btn.id === 'mapwrap') return;
       var on = btn.dataset.mapScale === state.mapScale;
       btn.classList.toggle('on', on);
-      btn.setAttribute('aria-pressed', String(on));
+      mapAttribute(btn, 'aria-pressed', on);
+    });
+    var currentMap = getMapData();
+    if (state._tierLockMapId && (!currentMap || state._tierLockMapId !== currentMap.id)) { state._zoomLevelLinkOff = false; state._tierLockMapId = null; }
+    mapChromeQuery('[data-map-tier-lock],[data-map-fit-all]').forEach(function(btn){
+      // Core map controls are available to every scenario, including older/custom maps.
+      if (btn.style.display !== '') btn.style.display = '';
+      if (btn.disabled !== !currentMap) btn.disabled = !currentMap;
+      if (btn.hasAttribute('data-map-tier-lock')) {
+        mapText(btn, state._zoomLevelLinkOff ? '层级已锁' : '缩放联动');
+        mapAttribute(btn, 'aria-pressed', !!state._zoomLevelLinkOff);
+      }
     });
     var mode = document.getElementById('map-tools-mode');
-    if (mode) mode.textContent = mapModeTitle();
+    mapText(mode, mapModeTitle());
     var hint = document.getElementById('tmf-map-hint');
-    if (hint) hint.textContent = mapScaleNote() + ' · ' + mapModeNote();
+    mapText(hint, mapHintText(currentMap));
   }
 
   function mapScaleNote(){
@@ -1215,15 +1363,16 @@
   // perf round7: 地图 dirty 签名·捕捉所有影响 SVG 输出的运行时输入(mapId/模式/比例 + 逐区
   // 归属键 canonicalOwnerKey + 填色 regionColor)。几何/标签运行时不变故不入签名。供 renderFormalMap
   // 守卫与等价性脚本(__formalMapSignature)共用。
-  function formalMapSignature(map){
+  function formalMapSignature(map, band){
     map = map || getMapData();
     if (!map || !Array.isArray(map.regions)) return '';
     // 2026-06-11: 哨牌文本并入签名——同档异分(民心 46→48 同「忧」色不变)时哨牌数值也要跟上，
     // 否则地图色对、牌上数字 stale。owner 视图无哨牌、贡献空串、签名与旧版等价。
     var _sentinelMode = (state.mapMode && state.mapMode !== 'owner' && GRADE_BANDS[state.mapMode]) ? state.mapMode : '';
-    return mapIdentity(map) + '|' + (state.mapMode || '') + '|' + (state.mapScale || '') + '|' + map.regions.map(function(r){
-      return (r.id || r.name || '') + ':' + canonicalOwnerKey(r) + ':' + regionColor(r) + (_sentinelMode ? ':' + modeScore(r, _sentinelMode) : '');
-    }).join(',');
+    return mapIdentity(map) + '|' + map.width + 'x' + map.height + '|' + resolveBasemap(map) + '|' + (state.mapMode || '') + '|' + (band == null ? state.mapScale || '' : band) + '|' + map.regions.map(function(r){
+      var shape = window.TMMapRealmLayout && window.TMMapRealmLayout.region(r), f = findFaction(ownerKey(r), r.factionName || r.ownerName);
+      return (r.id || r.name || '') + ':' + canonicalOwnerKey(r) + ':' + regionColor(r) + ':' + regionRelief(r) + ':' + regionTier(r) + ':' + JSON.stringify([r.parentId,r.circuitId,r.circuitName,r.provinceId,r.provinceName,r.province]) + ':' + (r.title || r.name || r.officialName || '') + ':' + ownerName(r) + ':' + (f && (f.shortName || f.short) || '') + ':' + (shape ? shape.version : '') + (_sentinelMode ? ':' + modeScore(r, _sentinelMode) : '');
+    }).join(',') + '|' + JSON.stringify(map.circuitRegistry || []);
   }
 
   // ── 阶段2·分级显示：按 mapScale(天下/行省/府县)过滤 region 层级 ──
@@ -1253,10 +1402,68 @@
     }
     return filtered;
   }
+  // One prepared world, three retained surfaces. Only render-state lives here;
+  // nothing is written into the scenario or save. World/content changes discard it.
+  var _preparedMapLayers = null, _mapPreparationSerial = 0;
+  function prepareMapLayers(map, key){
+    var G = window.TMMapRealmLayout;
+    if (!G || !G.prepare || window.__TM_LABEL_LEGACY) return null;
+    if (_preparedMapLayers && _preparedMapLayers.map === map && _preparedMapLayers.key === key) return _preparedMapLayers;
+    if (_preparedMapLayers && _preparedMapLayers.map !== map && _preparedMapLayers.pending) G.clear();
+    var record = { map: map, key: key, ready: false, surfaces: {}, pending: null, serial: ++_mapPreparationSerial }, jobs = [], boundaries = [];
+    _preparedMapLayers = record;
+    var extent = Math.min(Number(map.width) || 1200, Number(map.height) || 720);
+    ownerGroups(map, true).forEach(function(g){
+      var name = realmFactionName(g), options = { maxFont: extent * .115 };
+      jobs.push({ regions: g._regs, text: name, options: options });
+      if (g.short && g.short !== name) jobs.push({ regions: g._regs, text: g.short, options: options });
+    });
+    ['realm', 'region', 'prefecture'].forEach(function(tier){
+      var visible = visibleRegionsForScale(map, tier), admin = G.administrativeGroups({ regions: visible, circuitRegistry: map.circuitRegistry }, visible.map(canonicalOwnerKey));
+      boundaries.push({ tier: tier, items: tier === 'prefecture' ? admin.map(function(g, i){ return { region: g.region, owner: g.owner, group: String(i) }; }) : admin });
+      if (tier !== 'realm') administrativeLabelGroups(map, admin, tier).forEach(function(g){ jobs.push({ regions: g.regions, text: g.name, options: { maxFont: extent * (tier === 'region' ? .06 : .035), resolution: tier === 'region' ? 72 : 56 } }); });
+    });
+    var layoutPending = G.prepare(jobs, boundaries, function(value){
+      if (_preparedMapLayers !== record) return;
+      var stage = mapStage(), message = stage && stage.querySelector('.tmf-map-loading');
+      if (message) message.textContent = '舆图准备中 · 缓存三层边界与地名 ' + Math.round(value * 100) + '%';
+    });
+    record.pending = layoutPending;
+    record.ready = !record.pending;
+    if (record.pending) record.pending.then(function(ok){
+      if (_preparedMapLayers !== record) return;
+      record.pending = null; record.ready = ok;
+      if (ok) renderFormalMapSoon(); else _preparedMapLayers = null;
+    });
+    return record;
+  }
+  function splitMapLabelSurface(camera){
+    var svg = camera.querySelector('.ming-map-svg'), overlay = svg.cloneNode(false);
+    var surface = document.createElement('div'); surface.className = 'tmf-prepared-map-surface';
+    overlay.id = 'tmf-map-labels'; overlay.classList.add('tmf-map-label-overlay');
+    overlay.removeAttribute('data-tmf-composited');
+    var world = document.createElementNS('http://www.w3.org/2000/svg', 'g'); world.id = 'tmf-label-world';
+    ['.tmf-region-texts', '.tmf-faction-label-layer', '.tmf-sentinel-layer'].forEach(function(selector){ var layer = svg.querySelector(selector); if (layer) world.appendChild(layer); });
+    overlay.appendChild(world); surface.appendChild(camera); surface.appendChild(overlay);
+    return surface;
+  }
+  function activatePreparedMapLayer(band){
+    var record = _preparedMapLayers, stage = mapStage();
+    if (!record || !record.ready || !record.surfaces[band] || !stage || record.map !== getMapData()) return false;
+    if (stage.firstElementChild !== record.surfaces[band] || (stage.children && stage.children.length !== 1)) stage.replaceChildren(record.surfaces[band]);
+    state._lastFormalMapSig = record.key + '|tier:' + band;
+    var sub = document.querySelector('#tmf-map-legend .map-legend-sub'); if (sub) sub.textContent = mapScaleNote();
+    bindRegionPathEvents(record.map); scheduleLabelLayout();
+    return true;
+  }
   function renderFormalMap(){
+    var previousMemo = _mapRenderMemo;
+    _mapRenderMemo = { factions: new Map(), live: null, nameKeys: new Map(), ownerKeys: new Map() };
+    try {
     var shell = document.getElementById('tm-phase8-main-shell');
     var stage = mapStage();
     if (!shell || !stage || !isGameVisible()) {
+      if (window.TMShanheRuntime) TMShanheRuntime.hide();
       // 2026-05-27 diag·一次性输出·让 player 看到为何不渲染
       if (!state._mapDiagShellMissing) {
         state._mapDiagShellMissing = true;
@@ -1264,6 +1471,7 @@
       }
       return;
     }
+    requestMapLabelFeature();
     var map = getMapData();
     if (!map || !Array.isArray(map.regions) || !map.regions.length) {
       stage.innerHTML = '<div class="tmf-map-loading">舆图数据尚未载入</div>';
@@ -1295,7 +1503,6 @@
     var oceans = Array.isArray(map.oceans) ? map.oceans : [];
     var mapId = mapIdentity(map);
     var basemap = resolveBasemap(map);
-    var basemapLayer = generatedBasemapLayer(map, basemap);
     // perf round7 (2026-06-10): dirty-guard·原版每次 stage.innerHTML 全量重建整张地图 SVG
     // (逐区 ×3 算 path·解析+布局+绘制)·实测每次 ~300ms。但运行时几何/标签不变·只
     // regionColor/canonicalOwnerKey/mapMode/mapScale 影响输出。addEB/问对开关/多数
@@ -1303,7 +1510,7 @@
     // owner 函数已 round7 索引故签名廉价·与上次相同则只刷廉价 chrome(图例/警示/检索/transform)·
     // 跳过昂贵 SVG 重建。归属/数值/模式一变签名即变→正常重建。编辑器走独立渲染路径不受影响·
     // 载新图/换剧本 mapId 变或首渲无签名→必重建。bridge.map.invalidateFormalMap() 为强制逃生阀。
-    var _fmSig = formalMapSignature(map);
+    var _contentSig = formalMapSignature(map, ''), _fmSig = _contentSig + '|tier:' + (state.mapScale || '');
     if (state._lastFormalMapSig === _fmSig && stage.querySelector('#tmf-formal-map')) {
       applyMapTransform();
       updateMapChrome();
@@ -1312,72 +1519,40 @@
       syncMapSearch(map);
       return;
     }
-    state._lastFormalMapSig = _fmSig;
-    var visibleRegions = visibleRegionsForScale(map, state.mapScale);  // 阶段2·按层级(天下/行省/府县)过滤
-    var regionWashes = visibleRegions.map(function(r){
-      var d = pathForRegion(r);
-      if (!d) return '';
-      return '<path class="tmf-region-wash ming-region-wash" data-id="' + attr(r.id || r.name || '') + '" data-region-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '" fill="' + attr(regionColor(r)) + '" fill-rule="evenodd"></path>';
-    }).join('');
-    var regionHalos = visibleRegions.map(function(r){
-      var d = pathForRegion(r);
-      if (!d) return '';
-      return '<path class="tmf-region-halo ming-region-halo" data-id="' + attr(r.id || r.name || '') + '" data-region-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '"></path>';
-    }).join('');
-    // ① 地名动态字号：面积参考取可见地块真面积的 ~55 百分位(≈「典型省」·base 对齐它)·预排一次
-    var _labelLegacy = (typeof window !== 'undefined' && window.__TM_LABEL_LEGACY);
-    var _regAreas = _labelLegacy ? [] : visibleRegions.map(regionTrueArea).filter(function(a){ return a > 0; }).sort(function(a, b){ return a - b; });
-    var _regRef = _regAreas.length ? _regAreas[Math.floor(_regAreas.length * 0.55)] : 0;
-    var regionPaths = visibleRegions.map(function(r){
-      var d = pathForRegion(r);
-      if (!d) return '';
-      var labelText = String(r.title || r.name || r.officialName || '');
-      var facePath = '<path class="tmf-region ming-region" data-id="' + attr(r.id || r.name || '') + '" data-region-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '" fill="' + attr(regionColor(r)) + '" fill-rule="evenodd"></path>';
-      if (_labelLegacy) {
-        var c0 = actualCenter(r);
-        var lw0 = Math.max(34, Math.min(96, labelText.length * 13 + 18));
-        return facePath + '<g class="tmf-region-label ming-label" transform="translate(' + attr(c0.x) + ' ' + attr(c0.y) + ')"><rect x="' + attr(-lw0 / 2) + '" y="-10" width="' + attr(lw0) + '" height="20"></rect><text x="0" y="0">' + esc(labelText) + '</text></g>';
+    var prepared = window.TMMapRealmLayout && window.TMMapRealmLayout.prepare ? prepareMapLayers(map, _contentSig) : null;
+    var labelFeature = window.TM && TM.Features && TM.Features.status ? TM.Features.status('formalMapLabels') : null;
+    // 不上兜底地图：地名模块还在加载、或三层还在准备时只显示「舆图准备中」，三层就绪后整张换上
+    var labelsPending = !prepared && _labelFeatureRequested && !window.__TM_LABEL_LEGACY && !!labelFeature && ['ready', 'failed', 'disposed', 'not-applicable'].indexOf(labelFeature.state) < 0;
+    if ((prepared && !prepared.ready) || labelsPending) {
+      if (stage.dataset.preparingMap !== mapId) {
+        stage.dataset.preparingMap = mapId;
+        stage.innerHTML = '<div class="tmf-map-loading" role="status">舆图准备中 · 正在缓存天下、省道、府州的边界与地名…</div>';
       }
-      // 地名 ∝ 地块面积(平滑幂律 k=0.32) + polylabel 内接圆心锚点(凹/沿海不落域外) + 牌匾随字号缩放
-      var raw = _tmAreaFont(regionTrueArea(r), _regRef, 15, 0.32, 4, 24);
-      if (!labelText || raw < 9) return facePath;             // <~9px 直接不画(极小地块让位·可读性下限)
-      var fs = Math.round(raw * 10) / 10;
-      var a = labelAnchor(r);
-      var chars = labelText.length || 1;
-      var rw = Math.max(fs + 12, Math.round(chars * fs * 0.62 + fs * 0.9));
-      var rh = Math.round(fs + 8);
-      return facePath +
-        '<g class="tmf-region-label ming-label" data-region-id="' + attr(r.id || r.name || '') + '" data-fs="' + fs + '" data-lw="' + rw + '" data-lh="' + rh + '" data-ax="' + attr(Math.round(a.x)) + '" data-ay="' + attr(Math.round(a.y)) + '" data-pr="' + fs + '" transform="translate(' + attr(a.x) + ' ' + attr(a.y) + ')">' +
-          '<text x="0" y="0" style="font-size:' + fs + 'px">' + esc(labelText) + '</text>' +
-        '</g>';
-    }).join('');
-    var oceanPaths = oceans.map(function(r){
-      var d = pathForRegion(r);
-      if (!d) return '';
-      var c = actualCenter(r);
-      return '<path class="tmf-ocean ming-ocean ming-ocean-region" data-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '" fill-rule="evenodd"></path>' +
-        '<text class="tmf-ocean-label ming-ocean-label" x="' + attr(c.x) + '" y="' + attr(c.y) + '">' + esc(r.title || r.name || '') + '</text>';
-    }).join('');
-    stage.innerHTML =
-      '<div class="ming-map-camera">' +
-      '<svg id="tmf-formal-map" class="ming-map-svg" viewBox="0 0 ' + width + ' ' + height + '" role="img">' +
-        '<defs>' +
-          '<filter id="tmfPaperNoise"><feTurbulence type="fractalNoise" baseFrequency=".92" numOctaves="2" result="n"/><feColorMatrix type="saturate" values="0"/><feComponentTransfer><feFuncA type="table" tableValues="0 .07"/></feComponentTransfer></filter>' +
-          '<radialGradient id="tmf-ming-paper" cx="52%" cy="46%" r="66%"><stop offset="0" stop-color="#e1be73" stop-opacity=".18"/><stop offset=".72" stop-color="#8b632f" stop-opacity=".06"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></radialGradient>' +
-          '<radialGradient id="tmf-east-sea" cx="62%" cy="52%" r="75%"><stop offset="0" stop-color="#617c6f" stop-opacity=".18"/><stop offset=".62" stop-color="#466a61" stop-opacity=".08"/><stop offset="1" stop-color="#1c2b2c" stop-opacity="0"/></radialGradient>' +
-        '</defs>' +
-        '<g id="tmf-map-world" class="tmf-map-world ming-map-world">' +
-          '<rect class="tmf-map-paper-fill" x="0" y="0" width="' + width + '" height="' + height + '"></rect>' +
-          basemapLayer +
-          oceanPaths +
-          '<g class="tmf-region-washes">' + regionWashes + '</g>' +
-          '<g class="tmf-region-halos">' + regionHalos + '</g>' +
-          '<g class="tmf-region-layer ming-admin-layer">' + regionPaths + '</g>' +
-          '<g class="tmf-faction-label-layer">' + factionLabelLayer(map) + '</g>' +
-          '<g class="tmf-sentinel-layer">' + sentinelLayer(map) + '</g>' +
-          '<rect class="tmf-map-grain" x="0" y="0" width="' + width + '" height="' + height + '"></rect>' +
-        '</g>' +
-      '</svg></div>';
+      return;
+    }
+    delete stage.dataset.preparingMap;
+    if (prepared) {
+      ['realm', 'region', 'prefecture'].forEach(function(band){
+        if (!prepared.surfaces[band]) {
+          var holder = document.createElement('div'); holder.innerHTML = buildMapSurface(map, width, height, basemap, band);
+          prepared.surfaces[band] = splitMapLabelSurface(holder.firstElementChild);
+        }
+      });
+      if (!prepared.measured) {
+        var surfaces = ['realm', 'region', 'prefecture'].map(function(band){ return prepared.surfaces[band]; });
+        surfaces.forEach(function(surface){ surface.style.visibility = 'hidden'; });
+        stage.replaceChildren.apply(stage, surfaces);
+        measureRealmText(stage);
+        stage.__phase8CameraSize = { width: stage.clientWidth, height: stage.clientHeight };
+        surfaces.forEach(function(surface){ surface.style.visibility = ''; });
+        prepared.measured = true;
+      }
+      activatePreparedMapLayer(state.mapScale || 'region');
+    } else {
+      // 最后退路：地名模块用不了（加载失败、开了旧式标签，或没有模块加载器）时才画旧式地图
+      stage.innerHTML = buildMapSurface(map, width, height, basemap, state.mapScale);
+    }
+    state._lastFormalMapSig = _fmSig;
     stage.dataset.width = String(width);
     stage.dataset.height = String(height);
     stage.dataset.mapId = mapId;
@@ -1387,7 +1562,104 @@
     renderMapAlerts(map);
     syncMapSearch(map);
     bindRegionPathEvents(map);
-    scheduleLabelLayout();      // P1·首渲后算标签防重叠+LOD
+    scheduleLabelLayout();
+    } finally { _mapRenderMemo = previousMemo; }
+  }
+  function buildMapSurface(map, width, height, basemap, band){
+    var oceans = Array.isArray(map.oceans) ? map.oceans : [];
+    var basemapLayer = generatedBasemapLayer(map, basemap);
+    var visibleRegions = visibleRegionsForScale(map, band);
+    var layout = window.TMMapRealmLayout;
+    var adminGroups = layout && layout.administrativeGroups({ regions: visibleRegions, circuitRegistry: map.circuitRegistry }, visibleRegions.map(canonicalOwnerKey));
+    var tierMesh = adminGroups && layout.boundaryMesh(band === 'prefecture' ? adminGroups.map(function(g, i){ return { region: g.region, owner: g.owner, group: String(i) }; }) : adminGroups, band);
+    // Only this render owns the cache: duplicate IDs cannot alias, and later
+    // renders re-read geometry even when points are mutated in place.
+    var renderPaths = new Map();
+    function renderedPath(r) {
+      if (!renderPaths.has(r)) renderPaths.set(r, pathForRegion(r));
+      return renderPaths.get(r);
+    }
+    var regionWashes = visibleRegions.map(function(r){
+      var d = renderedPath(r);
+      if (!d) return '';
+      return '<path class="tmf-region-wash ming-region-wash" data-relief="' + regionRelief(r) + '" data-id="' + attr(r.id || r.name || '') + '" data-region-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '" fill="' + attr(regionColor(r)) + '" fill-rule="evenodd"></path>';
+    }).join('');
+    var regionHalos = tierMesh ? '' : visibleRegions.map(function(r){
+      var d = renderedPath(r);
+      if (!d) return '';
+      return '<path class="tmf-region-halo ming-region-halo" data-id="' + attr(r.id || r.name || '') + '" data-region-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '"></path>';
+    }).join('');
+    // ① 地名动态字号：面积参考取可见地块真面积的 ~55 百分位(≈「典型省」·base 对齐它)·预排一次
+    var _labelLegacy = (typeof window !== 'undefined' && window.__TM_LABEL_LEGACY);
+    var _regAreas = _labelLegacy || layout ? [] : visibleRegions.map(regionTrueArea).filter(function(a){ return a > 0; }).sort(function(a, b){ return a - b; });
+    var _regRef = _regAreas.length ? _regAreas[Math.floor(_regAreas.length * 0.55)] : 0;
+    var regionTexts = [];
+    var regionPaths = visibleRegions.map(function(r){
+      var d = renderedPath(r);
+      if (!d) return '';
+      var labelText = String(r.title || r.name || r.officialName || '');
+      var facePath = '<path class="tmf-region ming-region" data-id="' + attr(r.id || r.name || '') + '" data-region-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '" fill="' + attr(regionColor(r)) + '" fill-rule="evenodd"></path>';
+      if (_labelLegacy) {
+        var c0 = actualCenter(r);
+        var lw0 = Math.max(34, Math.min(96, labelText.length * 13 + 18));
+        regionTexts.push('<g class="tmf-region-label ming-label" transform="translate(' + attr(c0.x) + ' ' + attr(c0.y) + ')"><rect x="' + attr(-lw0 / 2) + '" y="-10" width="' + attr(lw0) + '" height="20"></rect><text x="0" y="0">' + esc(labelText) + '</text></g>');
+        return facePath;
+      }
+      // 地名 ∝ 地块面积(平滑幂律 k=0.32) + polylabel 内接圆心锚点(凹/沿海不落域外) + 牌匾随字号缩放
+      if (layout) return facePath;
+      var raw = _tmAreaFont(regionTrueArea(r), _regRef, 15, 0.32, 4, 24);
+      if (!labelText || raw < 9) return facePath;             // <~9px 直接不画(极小地块让位·可读性下限)
+      var fs = Math.round(raw * 10) / 10;
+      var a = labelAnchor(r);
+      var chars = labelText.length || 1;
+      var rw = Math.max(fs + 12, Math.round((window.TMMapRealmLayout ? window.TMMapRealmLayout.textAspect(labelText) : chars * 1.12) * fs + fs * 0.3));
+      var rh = Math.round(fs + 8);
+      regionTexts.push(
+        '<g class="tmf-region-label ming-label" data-region-id="' + attr(r.id || r.name || '') + '" data-fs="' + fs + '" data-lw="' + rw + '" data-lh="' + rh + '" data-ax="' + attr(Math.round(a.x)) + '" data-ay="' + attr(Math.round(a.y)) + '" data-pr="' + fs + '" transform="translate(' + attr(a.x) + ' ' + attr(a.y) + ')">' +
+          '<text x="0" y="0" style="font-size:' + fs + 'px">' + esc(labelText) + '</text>' +
+        '</g>');
+      return facePath;
+    }).join('');
+    if (adminGroups && !_labelLegacy) regionTexts = [administrativeLabelLayer(map, visibleRegions, adminGroups, band)];
+    var oceanPaths = oceans.map(function(r){
+      var d = pathForRegion(r);
+      if (!d) return '';
+      var c = actualCenter(r);
+      return '<path class="tmf-ocean ming-ocean ming-ocean-region" data-id="' + attr(r.id || r.name || '') + '" d="' + attr(d) + '" fill-rule="evenodd"></path>' +
+        '<text class="tmf-ocean-label ming-ocean-label" x="' + attr(c.x) + '" y="' + attr(c.y) + '">' + esc(r.title || r.name || '') + '</text>';
+    }).join('');
+    return (
+      '<div class="ming-map-camera">' +
+      '<svg id="tmf-formal-map" class="ming-map-svg' + (tierMesh ? ' tmf-tier-mesh' : '') + '" viewBox="0 0 ' + width + ' ' + height + '" role="img">' +
+        '<defs>' +
+          // Small vector tiles stay sharp while panning; no full-map turbulence render target.
+          '<pattern id="tmf-paper-fibres" width="71" height="67" patternUnits="userSpaceOnUse"><path d="M3 6h1 M24 14h2 M56 4h1 M12 42h2 M46 36h1 M65 54h2 M31 60h1 M8 23h1 M39 9h1 M20 52h1" stroke="#402c16" stroke-opacity=".12" stroke-width=".7"/><path d="M7 11l8 1 M35 26l12-1 M5 58l11 1 M53 47l9-1" fill="none" stroke="#fff1d0" stroke-opacity=".2" stroke-width=".5"/></pattern>' +
+          '<pattern id="tmf-sea-lines" width="68" height="52" patternUnits="userSpaceOnUse"><path d="M4 12q8-3 16 0t16 0 M37 38q7-3 14 0t14 0" fill="none" stroke="#789a95" stroke-opacity=".16" stroke-width=".6"/></pattern>' +
+          // Cartographic terrain symbols reflect declared region terrain, not invented elevation data.
+          '<pattern id="tmf-relief-mountain" width="52" height="44" patternUnits="userSpaceOnUse"><path d="M4 20l9-12 11 12M28 41l8-10 10 10" fill="none" stroke="#443d28" stroke-width=".8"/><path d="M13 8l3 12h8zM36 31l2 10h8z" fill="#75613c" fill-opacity=".7"/></pattern>' +
+          '<pattern id="tmf-relief-forest" width="40" height="38" patternUnits="userSpaceOnUse"><path d="M7 17l4-7 4 7zM11 17v3M26 32l4-8 4 8zM30 32v3" fill="#45624a" fill-opacity=".5" stroke="#344937" stroke-width=".6"/></pattern>' +
+          '<pattern id="tmf-relief-hill" width="44" height="32" patternUnits="userSpaceOnUse"><path d="M3 12q7-10 15 0M24 27q7-9 15 0" fill="none" stroke="#685437" stroke-width=".8"/></pattern>' +
+          '<pattern id="tmf-relief-desert" width="43" height="37" patternUnits="userSpaceOnUse"><path d="M3 10q9-6 17 0M20 28q8-6 17 0M10 17h1M34 5h1" fill="none" stroke="#927348" stroke-width=".8"/></pattern>' +
+          '<pattern id="tmf-relief-grass" width="37" height="35" patternUnits="userSpaceOnUse"><path d="M6 12l-2-4m2 4v-6m0 6l3-4M25 29l-2-4m2 4v-6m0 6l3-4" fill="none" stroke="#586341" stroke-width=".7"/></pattern>' +
+          '<linearGradient id="tmf-sea-paper" x2=".3" y2="1"><stop stop-color="#c1c7a9"/><stop offset=".56" stop-color="#a4b9a6"/><stop offset="1" stop-color="#7e9c95"/></linearGradient>' +
+          '<radialGradient id="tmf-ming-paper" cx="52%" cy="46%" r="66%"><stop offset="0" stop-color="#e1be73" stop-opacity=".18"/><stop offset=".72" stop-color="#8b632f" stop-opacity=".06"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></radialGradient>' +
+          '<radialGradient id="tmf-east-sea" cx="62%" cy="52%" r="75%"><stop offset="0" stop-color="#617c6f" stop-opacity=".18"/><stop offset=".62" stop-color="#466a61" stop-opacity=".08"/><stop offset="1" stop-color="#1c2b2c" stop-opacity="0"/></radialGradient>' +
+        '</defs>' +
+        '<g id="tmf-map-world" class="tmf-map-world ming-map-world">' +
+          '<rect class="tmf-map-paper-fill" x="0" y="0" width="' + width + '" height="' + height + '"></rect>' +
+          '<rect class="tmf-sea-lines" x="0" y="0" width="' + width + '" height="' + height + '" fill="url(#tmf-sea-lines)" pointer-events="none"></rect>' +
+          basemapLayer +
+          oceanPaths +
+          '<g class="tmf-region-halos">' + regionHalos + '</g>' +
+          '<g class="tmf-region-layer ming-admin-layer">' + regionPaths + '</g>' +
+          '<g class="tmf-region-washes" pointer-events="none">' + regionWashes + '</g>' +
+          (tierMesh ? '<g class="tmf-tier-boundaries" data-tier="' + attr(band) + '" data-hidden-edges="' + tierMesh.hidden + '" data-major-edges="' + tierMesh.majorCount + '" data-minor-edges="' + tierMesh.minorCount + '" pointer-events="none"><path class="tmf-border-minor" d="' + tierMesh.minor + '"></path><path class="tmf-border-major" d="' + tierMesh.major + '"></path></g>' : '') +
+          '<g class="tmf-region-texts">' + regionTexts.join('') + '</g>' +
+          '<g class="tmf-faction-label-layer">' + factionLabelLayer(map, band) + '</g>' +
+          '<g class="tmf-sentinel-layer">' + sentinelLayer(map) + '</g>' +
+          '<rect class="tmf-map-grain" x="0" y="0" width="' + width + '" height="' + height + '"></rect>' +
+        '</g>' +
+      '</svg></div>');
   }
 
   function renderLegend(map){
@@ -1412,18 +1684,20 @@
             return '<span>' + esc(bd[3]) + '</span>';
           }).join('') + '</div></div>'
         : '<div class="map-legend-main"><div class="map-legend-bar"></div><div class="map-legend-scale"><span>低</span><span>中</span><span>高</span></div></div>';
-      host.innerHTML = '<div class="map-legend-title"><span class="map-legend-mode"><i class="map-legend-mark"></i><span class="map-legend-name">' + esc(mapModeTitle()) + '</span></span><span class="map-legend-sub">' + esc(mapScaleNote()) + '</span></div>' +
+      var bandsLegend = '<div class="map-legend-title"><span class="map-legend-mode"><i class="map-legend-mark"></i><span class="map-legend-name">' + esc(mapModeTitle()) + '</span></span><span class="map-legend-sub">' + esc(mapScaleNote()) + '</span></div>' +
         bandsHtml +
         '<div class="map-legend-detail"><p class="map-legend-note">' + esc(mapModeNote()) + '。地块圆牌为本视图读数，颜色随运行账目即时重绘。</p></div>';
+      mapHTML(host, bandsLegend);
       return;
     }
-    host.innerHTML = '<div class="map-legend-title"><span class="map-legend-mode"><i class="map-legend-mark"></i><span class="map-legend-name">势力版图</span></span><span class="map-legend-sub">' + esc(entries.length) + ' 方</span></div>' +
+    var ownerLegend = '<div class="map-legend-title"><span class="map-legend-mode"><i class="map-legend-mark"></i><span class="map-legend-name">势力版图</span></span><span class="map-legend-sub">' + esc(entries.length) + ' 方</span></div>' +
       '<div class="map-legend-main"><div class="map-owner-row">' + entries.slice(0, 3).map(function(e){
         return '<span class="map-owner-swatch"><i style="background:' + attr(e.color) + '"></i>' + esc(e.name) + '</span>';
       }).join('') + '</div></div>' +
       '<div class="map-legend-detail"><p class="map-legend-note">点击色块查看势力档案，右键任一地块打开所属势力。</p><div class="tmf-legend-list">' + entries.slice(0, 10).map(function(e){
         return '<button type="button" onclick="TMPhase8FormalBridge.openFactionByKey(\'' + attr(e.key) + '\')"><span style="background:' + attr(e.color) + '"></span>' + esc(e.name) + '</button>';
       }).join('') + '</div></div>';
+    mapHTML(host, ownerLegend);
   }
 
   function regionSearchText(r){
@@ -1433,7 +1707,8 @@
   function syncMapSearch(map){
     var list = document.getElementById('map-region-list');
     if (list && map && Array.isArray(map.regions)) {
-      list.innerHTML = map.regions.map(function(r){ return '<option value="' + attr(r.title || r.name || r.officialName || '') + '"></option>'; }).join('');
+      var optionsHtml = map.regions.map(function(r){ return '<option value="' + attr(r.title || r.name || r.officialName || '') + '"></option>'; }).join('');
+      mapHTML(list, optionsHtml);
     }
     var input = document.getElementById('map-search');
     if (input) renderMapSearchResults(input.value || '');
@@ -1449,9 +1724,10 @@
     var rows = !query ? [] : regions.filter(function(r){
       return regionSearchText(r).toLowerCase().indexOf(query) >= 0;
     }).slice(0, 6);
-    host.innerHTML = rows.length ? rows.map(function(r){
+    var resultsHtml = rows.length ? rows.map(function(r){
       return '<button type="button" data-region-id="' + attr(r.id || r.name || r.title || '') + '" onclick="TMPhase8FormalBridge.focusRegion(\'' + attr(r.id || r.name || r.title || '') + '\')"><b>' + esc(r.title || r.name || r.officialName || '未名地块') + '</b><span>' + esc(ownerName(r)) + '</span></button>';
     }).join('') : '<div class="tmf-map-search-empty" style="padding:8px 10px;color:#9c8b6b;font-size:12.5px">' + (query ? '无匹配地块' : '输入地名以检索') + '</div>';
+    mapHTML(host, resultsHtml);
   }
 
   function focusRegion(id, open){
@@ -1460,7 +1736,12 @@
     var map = getMapData();
     var c = actualCenter(r);
     if (map && c) {
-      state.mapView.scale = Math.max(state.mapView.scale || 1, 1.45);
+      var shape = window.TMMapRealmLayout && window.TMMapRealmLayout.region(r), box = shape && shape.bounds;
+      var stage = mapStage(), ratio = stage ? mapViewportMetrics(stage, map).ratio : 1;
+      var extent = box ? Math.max(box.maxX - box.minX, box.maxY - box.minY) : 0;
+      var target = extent > 0 && Number.isFinite(extent) ? 160 / (extent * ratio) : 1.45;
+      state.mapView = state.mapView || { scale: 1, tx: 0, ty: 0 };
+      state.mapView.scale = clampMapScale(Math.max(state.mapView.scale || 1, 1.45, target));
       state.mapView.tx = Number(map.width || 1200) * .52 - c.x * state.mapView.scale;
       state.mapView.ty = Number(map.height || 720) * .48 - c.y * state.mapView.scale;
       applyMapTransform();
@@ -1480,7 +1761,7 @@
   // 残留平移在低倍下把画面甩出纸面。单点收口在 applyMapTransform：所有路径(切档/滚轮/拖拽)同受益。
   function clampMapView(v){
     var W = Number(state._mapVBW) || 1200, H = Number(state._mapVBH) || 720;
-    var s = Number(v.scale) || 1;
+    var s = clampMapScale(v.scale); v.scale = s;
     if (s >= 1) {
       v.tx = Math.min(0, Math.max(W * (1 - s), Number(v.tx) || 0));
       v.ty = Math.min(0, Math.max(H * (1 - s), Number(v.ty) || 0));
@@ -1490,20 +1771,58 @@
     return v;
   }
   function applyMapTransform(){
+    _syncScaleLevelFromZoom();
     var world = document.getElementById('tmf-map-world');
     if (!world) return;
     var v = clampMapView(state.mapView || { scale: 1, tx: 0, ty: 0 });
-    world.setAttribute('transform', 'translate(' + v.tx.toFixed(2) + ' ' + v.ty.toFixed(2) + ') scale(' + v.scale.toFixed(4) + ')');
     var stage = mapStage();
-    if (stage) stage.classList.toggle('zoomed', v.scale > 1.35);
-    _syncScaleLevelFromZoom();  // 阶段3·缩放跨阈值自动切层级(CK3)
+    if (window.TMShanheRuntime && TMShanheRuntime.apply(stage, getMapData(), v, state)) return;
+    var svg = world.ownerSVGElement, camera = svg && svg.parentElement;
+    var directVector = v.scale > 4.2;
+    if (camera && camera.classList.contains('ming-map-camera') && !directVector) {
+      world.removeAttribute('transform');
+      // Move the retained HTML/SVG surface on the compositor instead of repainting
+      // every province path for each SVG-group translation. Account for meet letterboxing.
+      var W = Number(state._mapVBW) || 1200, H = Number(state._mapVBH) || 720;
+      var size = stage && stage.__phase8CameraSize;
+      var sw = size ? size.width : camera.clientWidth, sh = size ? size.height : camera.clientHeight, ratio = Math.min(sw / W, sh / H);
+      var ox = (sw - W * ratio) / 2, oy = (sh - H * ratio) / 2;
+      var transform = 'translate(' + (v.tx * ratio + ox * (1 - v.scale)).toFixed(3) + 'px,' + (v.ty * ratio + oy * (1 - v.scale)).toFixed(3) + 'px) scale(' + v.scale.toFixed(4) + ')';
+      if (camera.style.transform !== transform) camera.style.transform = transform;
+      if (svg.dataset.tmfComposited !== '1') svg.dataset.tmfComposited = '1';
+    } else {
+      // Deep zoom stays in the clipped SVG viewport; never enlarge a screen-sized bitmap 128x.
+      if (camera && camera.classList.contains('ming-map-camera') && camera.style.transform !== 'none') camera.style.transform = 'none';
+      if (svg && svg.dataset.tmfComposited !== '0') svg.dataset.tmfComposited = '0';
+      var worldTransform = 'translate(' + v.tx.toFixed(3) + ' ' + v.ty.toFixed(3) + ') scale(' + v.scale.toFixed(6) + ')';
+      if (world.getAttribute('transform') !== worldTransform) world.setAttribute('transform', worldTransform);
+    }
+    if (svg && svg.dataset.zoomRendering !== (directVector ? 'vector' : 'compositor')) svg.dataset.zoomRendering = directVector ? 'vector' : 'compositor';
+    var zoomReadout = document.querySelector('[data-map-zoom-value]');
+    if (zoomReadout) { var zoomText = (v.scale < 10 ? v.scale.toFixed(1) : v.scale.toFixed(0)) + '×'; if (zoomReadout.textContent !== zoomText) zoomReadout.textContent = zoomText; if (zoomReadout.title !== '当前缩放 / 上限 128×') zoomReadout.title = '当前缩放 / 上限 128×'; }
+    // Labels remain SVG vectors in the unscaled viewport, never enlarged compositor pixels.
+    var labelWorld = document.getElementById('tmf-label-world');
+    var labelTransform = 'translate(' + v.tx.toFixed(2) + ' ' + v.ty.toFixed(2) + ') scale(' + v.scale.toFixed(4) + ')';
+    if (labelWorld && labelWorld !== world && labelWorld.getAttribute('transform') !== labelTransform) labelWorld.setAttribute('transform', labelTransform);
+    if (stage && stage.classList.contains('zoomed') !== (v.scale > 1.35)) stage.classList.toggle('zoomed', v.scale > 1.35);
     scheduleLabelLayout();      // P1·缩放/平移结束后防抖重算标签防重叠+LOD
+  }
+
+  function mapViewportMetrics(stage, map){
+    var rect = stage.__phase8ViewportRect || (stage.__phase8ViewportRect = stage.getBoundingClientRect()), width = Number(map.width || 1200), height = Number(map.height || 720);
+    var ratio = Math.min(rect.width / width, rect.height / height) || 1;
+    return { ratio: ratio, left: rect.left + (rect.width - width * ratio) / 2, top: rect.top + (rect.height - height * ratio) / 2 };
   }
 
   // 拖拽性能（治拖拽卡顿）：把 applyMapTransform（含 DOM 写 + _syncScaleLevelFromZoom）rAF 节流·
   // 一帧多次 pointermove 合并为一次 transform 应用·避免每次指针事件都 setAttribute+跨阈值检查。
-  var _mapTransformRaf = 0;
+  var _mapTransformRaf = 0, _mapMotionTimer = 0;
   function scheduleMapTransform(){
+    var stage = mapStage();
+    if (stage) {
+      stage.classList.add('tmf-map-moving'); clearTimeout(_mapMotionTimer);
+      _mapMotionTimer = setTimeout(function settleMotion(){ if (state.drag) { _mapMotionTimer = setTimeout(settleMotion, 180); return; } stage.classList.remove('tmf-map-moving'); stage.__phase8ViewportRect = null; }, 180);
+    }
     if (_mapTransformRaf) return;
     _mapTransformRaf = (window.requestAnimationFrame || function(cb){ return setTimeout(cb, 16); })(function(){
       _mapTransformRaf = 0;
@@ -1515,20 +1834,66 @@
   //   只在缩放/平移结束 + 重渲后防抖重算(非每帧)。__TM_LABEL_LEGACY→整体跳过(还原改前全显)·
   //   __TM_LABEL_NOCOLLIDE→仅走 LOD 门跳碰撞(调试)。引擎未加载则安全跳过(标签全显·不崩)。
   var _labelLayoutTimer = 0;
+  var _mapFontEpoch = 0;
+  if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener('loadingdone', function(){ _mapFontEpoch++; scheduleLabelLayout(); });
+  function measureRealmText(stage){
+    if (!stage || !stage.querySelectorAll) return;
+    // Font fallbacks and small-font hinting can exceed the nominal em box.
+    // Measure real glyphs once per SVG/font epoch, then center and shrink within
+    // the already-verified territory rectangle. All reads precede DOM writes.
+    var pending = [];
+    stage.querySelectorAll('.tmf-territory-fit').forEach(function(g){
+      if (g.dataset.fontEpoch === String(_mapFontEpoch)) return;
+      var ink = g.querySelector('.tmf-realm-ink'); if (!ink) return;
+      var box = ink.getBBox(); if (!(box.width > 0 && box.height > 0)) return;
+      var s = Math.min(1, Number(g.dataset.inkWidth) / box.width, Number(g.dataset.inkHeight) / box.height);
+      pending.push({ g: g, ink: ink, scale: s, width: box.width * s, height: box.height * s, x: -(box.x + box.width / 2) * s, y: -(box.y + box.height / 2) * s });
+    });
+    pending.forEach(function(entry){
+      entry.ink.setAttribute('transform', 'translate(' + entry.x + ' ' + entry.y + ') scale(' + entry.scale + ')');
+      entry.g.dataset.inkScale = String(entry.scale);
+      var angle = Number(String(entry.g.dataset.obb || '0,0,0').split(',')[2]) || 0, c = Math.abs(Math.cos(angle * Math.PI / 180)), s = Math.abs(Math.sin(angle * Math.PI / 180));
+      entry.g.dataset.obb = [entry.width, entry.height, angle].join(',');
+      entry.g.dataset.lw = String(entry.width * c + entry.height * s);
+      entry.g.dataset.lh = String(entry.width * s + entry.height * c);
+      entry.g.dataset.fontEpoch = String(_mapFontEpoch);
+    });
+  }
   function scheduleLabelLayout(){
     clearTimeout(_labelLayoutTimer);
     _labelLayoutTimer = setTimeout(resolveLabelLayout, 90);
   }
   function resolveLabelLayout(){
+    if (window.TMShanheRuntime && TMShanheRuntime.layoutLabels(mapStage())) return;
     if (typeof window !== 'undefined' && window.__TM_LABEL_LEGACY) return;
+    // Apply screen-size LOD after measuring the actual glyphs.
+    measureRealmText(mapStage());
     var C = (typeof window !== 'undefined') && window.TMMapLabelCollide;
     if (!C || !C.resolve) return;
     C.resolve(mapStage(), (state.mapView && state.mapView.scale) || 1, state.mapScale || 'region',
-      { noCollide: (typeof window !== 'undefined' && window.__TM_LABEL_NOCOLLIDE) });
+      { minPx: 3, pad: .5, noCollide: (typeof window !== 'undefined' && window.__TM_LABEL_NOCOLLIDE) });
+  }
+
+
+
+  // Fixed-fit normalizes fixed popovers to absolute children. Position against the
+  // actual containing block so client pixels are not scaled a second time.
+  function positionMapTip(tip, e){
+    tip.style.position = 'absolute';
+    var parent = tip.offsetParent || tip.parentElement, rect = parent.getBoundingClientRect();
+    var sx = rect.width / parent.offsetWidth, sy = rect.height / parent.offsetHeight;
+    if (!(sx > 0 && sy > 0)) return;
+    var box = tip.getBoundingClientRect(), x = e.clientX + 14, y = e.clientY + 14;
+    if (x + box.width > window.innerWidth - 8) x = e.clientX - box.width - 14;
+    if (y + box.height > window.innerHeight - 8) y = e.clientY - box.height - 14;
+    x = Math.max(8, x); y = Math.max(8, y);
+    tip.style.left = ((x - rect.left) / sx - parent.clientLeft + parent.scrollLeft) + 'px';
+    tip.style.top = ((y - rect.top) / sy - parent.clientTop + parent.scrollTop) + 'px';
   }
 
   function regionPathFromPoint(e){
     if (!e) return null;
+    if (window.TMShanheRuntime && TMShanheRuntime.active()) return TMShanheRuntime.pick(e);
     var direct = e.target && e.target.closest ? e.target.closest('.tmf-region,.ming-region') : null;
     if (direct) return direct;
     var stack = document.elementsFromPoint ? document.elementsFromPoint(e.clientX, e.clientY) : [document.elementFromPoint(e.clientX, e.clientY)];
@@ -1546,148 +1911,39 @@
         if (state.dragSuppressClick) return;
         e.stopPropagation();
         var r = findRegion(el.dataset.regionId || el.dataset.id);
-        if (r) openRegionDossier(r);
+        if (r) openTierDossier(r);
       });
       el.addEventListener('contextmenu', function(e){
         e.preventDefault();
         e.stopPropagation();
         var r = findRegion(el.dataset.regionId || el.dataset.id);
-        if (r) openFactionDossier(ownerKey(r), r);
+        if (r) openMapContextMenu(r, e);
       });
     });
-    if (!regions.length) return;
-  }
-
-  // ── 签注内容（2026-06-11）：hover 小笺按视图给核心读数 + 判语 ──────────
-  function _tipRow(k, v, tone){
-    if (!hasDisplayValue(v)) return '';
-    return '<div class="tip-row"><span class="tip-k">' + esc(k) + '</span><span class="tip-v ' + (tone || '') + '">' + esc(ppValue(v)) + '</span></div>';
-  }
-  // 「机动兵力」兜底——地块无逐块驻军实体、但所属势力有军力时，显势力机动军力，免得游牧/无常驻势力图上显 0/空。
-  // 跨朝代通用：游牧（部落/游牧）显「机动兵力」，其余有军力无驻军的抽象/海外势力显「势力军力」。地块归地块、势力归势力，驻军栏本身不动。
-  function _mobileForceRow(r, b){
-    if (!r) return '';
-    var data = (b && b.data) || {};
-    var localGarrison = firstValue(data.garrison, b && b.army && b.army.troops, r && r.troops);
-    if (Number(localGarrison) > 0) return '';   // 本地有真驻军(>0)才让位；0/空=无常驻实体，游牧仍显机动兵力（察哈尔 troops 显式为 0）
-    var f = findFaction(ownerKey(r), r.factionName || r.ownerName);
-    var ms = f && Number(firstValue(f.militaryStrength, f.military));
-    if (!f || !isFinite(ms) || ms <= 0) return '';
-    var nomad = /部落|游牧|游猎/.test(String(f.type || '') + String((f.traits || []).join('')));
-    return _tipRow(nomad ? '机动兵力' : '势力军力', ms);
-  }
-  function mapTipVerdict(mode, r, b, score){
-    var data = b.data || {};
-    var n = Number(score);
-    if (mode === 'mood') {
-      var fug = hasDisplayValue(b.pop.fugitives) ? '，逃户 ' + ppValue(b.pop.fugitives) : '';
-      if (!isFinite(n)) return ['民情无册可稽。', ''];
-      if (n < 35) return ['民心 ' + n + '——已成干柴' + fug + '，一火即燃。', 'wei'];
-      if (n < 50) return ['民心 ' + n + '——民力已竭' + fug + '，有生变之虞。', 'wei'];
-      if (n < 65) return ['民心 ' + n + '——尚可支吾，不宜再加赋扰役。', ''];
-      return ['民心 ' + n + '——黎庶安业，可为根本之地。', 'an'];
-    }
-    if (mode === 'army') {
-      var note = firstValue(data.armyPressure, data.borderRisk, data.warRisk, data.threats);
-      var noteTxt = hasDisplayValue(note) ? '（' + ppValue(note) + '）' : '';
-      if (n >= 80) return ['边警之地' + noteTxt + '——宜厚饷固防，不可抽兵。', 'wei'];
-      if (n >= 60) return ['有警之地' + noteTxt + '——守备勿弛。', 'wei'];
-      if (n >= 40) return ['守备之地' + noteTxt + '。', ''];
-      return ['腹里安靖——可酌减冗兵以纾饷。', 'an'];
-    }
-    if (mode === 'office') {
-      var vac = Number(firstValue(data.officeVacancy, data.vacancy));
-      var vacTxt = isFinite(vac) && vac > 0 ? '，官缺 ' + vac + ' 员' : '';
-      if (n >= 80) return ['吏治已蠹' + vacTxt + '——非大狱不能清。', 'wei'];
-      if (n >= 60) return ['吏治浑浊' + vacTxt + '——赋税多漏，政令多阻。', 'wei'];
-      if (n >= 40) return ['吏治平平' + vacTxt + '——犹可整饬。', ''];
-      return ['吏治清明——可为他省式范。', 'an'];
-    }
-    if (mode === 'tax') {
-      if (score === '' || score === null || !isFinite(n)) return ['此地免科或未设税制——不入岁入之算。', ''];
-      var skim = ratio01(b.fiscal.skimmingRate);
-      var skimTxt = skim !== null && skim > 0 ? '，截留 ' + Math.round(skim * 100) + '%' : '';
-      if (n < 50) return ['实征不及应征之半' + skimTxt + '——欠征之地。', 'wei'];
-      if (n < 70) return ['足额率 ' + n + '%' + skimTxt + '——征解有漏。', ''];
-      if (n < 85) return ['足额率 ' + n + '%' + skimTxt + '——大体可观。', ''];
-      return ['足额率 ' + n + '%——足额上仓之地。', 'an'];
-    }
-    if (mode === 'classPressure') {
-      var cp = classPressureForRegion(r);
-      if (cp.count <= 0 && !(Number(cp.score) > 0)) return ['阶层账本于此地无近压。', 'an'];
-      return ['阶层压力 ' + ppValue(cp.score) + (cp.classNames.length ? '——牵动 ' + cp.classNames.join('、') : '') + '。', Number(cp.score) >= 50 ? 'wei' : ''];
-    }
-    if (mode === 'yizheng') {
-      if (!isFinite(n)) return ['役政无册可稽（未行人力之政）。', ''];
-      if (n >= 55) return ['役负 ' + n + '——苛役之地，丁多逃隐，田将抛荒。', 'wei'];
-      if (n >= 35) return ['役负 ' + n + '——徭役偏重，宜蠲减或募役折银。', 'wei'];
-      if (n >= 20) return ['役负 ' + n + '——尚在可支之间。', ''];
-      return ['役负 ' + n + '——轻徭薄赋，民得安耕。', 'an'];
-    }
-    return ['', ''];
-  }
-  function mapTipHtml(r){
-    var b = regionBundle(r);
-    var data = b.data || {};
-    var mode = (state.mapMode && state.mapMode !== 'owner' && GRADE_BANDS[state.mapMode]) ? state.mapMode : 'owner';
-    var rows = '';
-    if (mode === 'owner') {
-      rows = _tipRow('归属', ownerName(r)) +
-        _tipRow('主官', firstValue(data.governor, data.official)) +
-        _tipRow('驻军', firstValue(data.garrison, b.army.troops, r && r.troops)) +
-        _mobileForceRow(r, b) +
-        _tipRow('民心', mapReported('minxin', r, firstValue(data.minxinLocal, r && r.mood), 'good'));
-      return '<b>' + esc(regionTitle(r)) + '</b><span class="tip-owner">' + esc(ownerName(r) || '') + '</span>' +
-        '<div class="tip-body">' + rows + '</div>' +
-        '<div class="tip-foot"><em>左键 翻方志</em><em>右键 展势力</em></div>';
-    }
-    var score = modeScore(r, mode);
-    var grade = gradeOf(mode, score);
-    var verdict = mapTipVerdict(mode, r, b, score);
-    if (mode === 'mood') {
-      rows = _tipRow('民心', score, gradeIsWarn(mode, grade) ? 'zhu' : '') +
-        _tipRow('逃户', b.pop.fugitives, 'zhu') +
-        _tipRow('灾异', firstValue(data.recentDisasters, (data.economyBase || {}).disasterRecord)) +
-        _tipRow('不稳', data.unrest);
-    } else if (mode === 'army') {
-      rows = _tipRow('军压', grade ? grade.mark + ' · ' + ppValue(score) : score, gradeIsWarn(mode, grade) ? 'zhu' : '') +
-        _tipRow('驻军', firstValue(data.garrison, b.army.troops, r && r.troops)) +
-        _mobileForceRow(r, b) +
-        _tipRow('城防', firstValue(data.fortification, b.army.fortification)) +
-        _tipRow('边警', firstValue(data.borderRisk, data.warRisk, data.threats), 'zhu');
-    } else if (mode === 'office') {
-      rows = _tipRow('贪腐', firstValue(data.corruptionLocal, data.corruption), gradeIsWarn(mode, grade) ? 'zhu' : '') +
-        _tipRow('主官', firstValue(data.governor, data.official)) +
-        _tipRow('官缺', firstValue(data.officeVacancy, data.vacancy)) +
-        _tipRow('执行', firstValue(data.policyExecution, data.execution));
-    } else if (mode === 'tax') {
-      rows = _tipRow('应征', b.fiscal.claimedRevenue) +
-        _tipRow('实征', b.fiscal.actualRevenue) +
-        _tipRow('合规', hasDisplayValue(b.fiscal.compliance) ? pctValue(b.fiscal.compliance) : '') +
-        _tipRow('截留', hasDisplayValue(b.fiscal.skimmingRate) ? pctValue(b.fiscal.skimmingRate) : '', 'zhu');
-    } else if (mode === 'classPressure') {
-      var cp = classPressureForRegion(r);
-      rows = _tipRow('压力', cp.score, Number(cp.score) >= 50 ? 'zhu' : '') +
-        _tipRow('牵动', cp.classNames.join('、')) +
-        _tipRow('近因', cp.reason);
-    } else if (mode === 'yizheng') {
-      var GMv = (typeof GM !== 'undefined' && GM) ? GM : ((typeof window !== 'undefined' && window.GM) ? window.GM : null);
-      var rgv = (GMv && GMv.renli && GMv.renli.byRegion) ? (GMv.renli.byRegion[(r && (r.id || r.regionId || r.name)) || ''] || (r && r.name ? GMv.renli.byRegion[r.name] : null)) : null;
-      rows = _tipRow('役负', grade ? grade.mark + ' · ' + (isFinite(Number(score)) ? Number(score) + '%' : '—') : score, gradeIsWarn(mode, grade) ? 'zhu' : '') +
-        _tipRow('抛荒', rgv && hasDisplayValue(rgv.fallowLand) && Number(rgv.fallowLand) > 0 ? ppValue(rgv.fallowLand) + ' 亩' : '') +
-        _tipRow('逃户', b.pop.fugitives, 'zhu') +
-        _tipRow('地力', rgv && hasDisplayValue(rgv.soil) ? ppValue(rgv.soil) : '');
-    }
-    return '<b>' + esc(regionTitle(r)) + '</b><span class="tip-owner">' + esc(ownerName(r) || '') + '</span>' +
-      '<div class="tip-body">' + rows + '</div>' +
-      (verdict[0] ? '<div class="tip-verdict ' + verdict[1] + '">' + esc(verdict[0]) + '</div>' : '') +
-      '<div class="tip-foot"><em>左键 翻方志</em><em>右键 展势力</em></div>';
+    // 通志开着时，换层或重画之后把整道描金边补回当前这张图（regions 为空时也要清掉旧轮廓）
+    if (__p8MapParts.syncCircuitOutline) __p8MapParts.syncCircuitOutline();
   }
 
   function installMapInteraction(){
     var stage = mapStage();
     if (!stage || stage.__phase8MapBound) return;
     stage.__phase8MapBound = true;
+    var viewportFrame = 0, viewportObserver = null;
+    function onMapViewportResize(){
+      if (!stage.isConnected) { if (viewportObserver) viewportObserver.disconnect(); window.removeEventListener('resize', onMapViewportResize); return; }
+      if (viewportFrame) return;
+      viewportFrame = requestAnimationFrame(function(){
+        viewportFrame = 0;
+        var rect = stage.getBoundingClientRect(), key = rect.width.toFixed(2) + 'x' + rect.height.toFixed(2) + '@' + (window.devicePixelRatio || 1);
+        stage.__phase8ViewportRect = rect;
+        stage.__phase8CameraSize = { width: stage.clientWidth, height: stage.clientHeight };
+        if (!(rect.width > 0 && rect.height > 0) || stage.__phase8ViewportKey === key) return;
+        stage.__phase8ViewportKey = key; state._lastFormalMapSig = null;
+        applyMapTransform(); renderFormalMapSoon();
+      });
+    }
+    window.addEventListener('resize', onMapViewportResize);
+    if (window.ResizeObserver) { viewportObserver = new ResizeObserver(onMapViewportResize); viewportObserver.observe(stage); }
     function clearMapSelection(){
       try {
         var sel = window.getSelection && window.getSelection();
@@ -1700,30 +1956,44 @@
     }
     stage.addEventListener('selectstart', preventMapSelection, { passive: false });
     stage.addEventListener('dragstart', preventMapSelection, { passive: false });
+    // 可点的地名：天下级的势力名开谱牒，省道级的省名开通志（通志一期 S3）
+    var pressedRealm = null, CLICKABLE_LABELS = '.tmf-realm-fit[data-faction-key],.tmf-circuit-fit[data-region-id]';
+    function activateRealm(e){
+      // Pointer capture retargets the release/click to the stage; remember the
+      // original country hit, but never activate it after an actual drag.
+      var label = e.target && e.target.closest && e.target.closest(CLICKABLE_LABELS);
+      if (e.type === 'click') { label = label || pressedRealm; pressedRealm = null; }
+      if (!label || !label.isConnected || state.dragSuppressClick || (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ')) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (label.dataset.factionKey) bridge.openFactionByKey(label.dataset.factionKey);
+      else openTierDossier(findRegion(label.dataset.regionId), 'region');
+    }
+    stage.addEventListener('click', activateRealm);
+    stage.addEventListener('keydown', activateRealm);
     stage.addEventListener('wheel', function(e){
       e.preventDefault();
+      if (!e.deltaY || (_preparedMapLayers && !_preparedMapLayers.ready)) return;
       var map = getMapData();
       if (!map) return;
-      var rect = stage.getBoundingClientRect();
-      var width = Number(map.width || stage.dataset.width || 1200);
-      var height = Number(map.height || stage.dataset.height || 720);
-      var x = (e.clientX - rect.left) / rect.width * width;
-      var y = (e.clientY - rect.top) / rect.height * height;
-      var old = state.mapView.scale || 1;
-      var next = Math.max(.85, Math.min(3.4, old * (e.deltaY < 0 ? 1.14 : .88)));
-      state.mapView.tx = x - (x - (state.mapView.tx || 0)) * (next / old);
-      state.mapView.ty = y - (y - (state.mapView.ty || 0)) * (next / old);
-      state.mapView.scale = next;
-      applyMapTransform();
+      var viewport = mapViewportMetrics(stage, map);
+      var x = (e.clientX - viewport.left) / viewport.ratio;
+      var y = (e.clientY - viewport.top) / viewport.ratio;
+      // Trackpads emit many tiny deltas: scale by distance, not one notch per event.
+      var pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? (stage.__phase8CameraSize && stage.__phase8CameraSize.height || 720) : 1);
+      zoomMapAt(Math.exp(-Math.max(-100, Math.min(100, pixels)) * .002), x, y);
+      scheduleMapTransform();
     }, { passive: false });
     stage.addEventListener('pointerdown', function(e){
       if (e.button !== 0) return;
       if (e.pointerType === 'touch') return; // 触屏 pan/缩放交给 attachPinchPan(touch 事件)·避免 pointer+touch 双重平移
+      stage.__phase8ViewportRect = null;
+      pressedRealm = e.target && e.target.closest && e.target.closest(CLICKABLE_LABELS);
       if (e.cancelable) e.preventDefault();
       clearMapSelection();
       state.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, tx: state.mapView.tx || 0, ty: state.mapView.ty || 0, moved: false };
       stage.setPointerCapture(e.pointerId);
       stage.classList.add('dragging');
+      var tip = document.getElementById('tmf-map-tip'); if (tip) tip.classList.remove('show');
     });
     stage.addEventListener('pointermove', function(e){
       if (!state.drag || state.drag.id !== e.pointerId) return;
@@ -1731,9 +2001,10 @@
       if (!map) return;
       // 每次读 rect：stage 的 rect 不受 world 组 transform 影响(不会 layout thrash)·且拖拽中窗口/容器 resize 时坐标仍准。
       // 性能收益全在下方 applyMapTransform 的 rAF 节流·不靠缓存 rect。
-      var rect = stage.getBoundingClientRect();
-      var dx = (e.clientX - state.drag.x) / rect.width * Number(map.width || 1200);
-      var dy = (e.clientY - state.drag.y) / rect.height * Number(map.height || 720);
+      var viewport = mapViewportMetrics(stage, map);
+      var dx = (e.clientX - state.drag.x) / viewport.ratio;
+      var dy = (e.clientY - state.drag.y) / viewport.ratio;
+      if (window.TMShanheRuntime && TMShanheRuntime.active(stage)) { var shDelta = TMShanheRuntime.panDelta(dx, dy); dx = shDelta[0]; dy = shDelta[1]; }
       if (!state.drag.moved && Math.abs(dx) + Math.abs(dy) > 2) { // 只在首次越过阈值时清一次选中·非每帧
         state.drag.moved = true;
         clearMapSelection();
@@ -1752,6 +2023,7 @@
         setTimeout(function(){ state.dragSuppressClick = false; }, 0);
       }
     });
+    stage.addEventListener('pointercancel', function(){ pressedRealm = null; state.drag = null; stage.classList.remove('dragging'); });
     // 触屏：单指拖动平移 + 双指捏合缩放（复用 wheel 的内容单位换算与 zoom-at-anchor 公式）
     if (window.TM && typeof TM.attachPinchPan === 'function') {
       TM.attachPinchPan(stage, {
@@ -1760,21 +2032,18 @@
           var rect = stage.getBoundingClientRect();
           if (!rect.width || !rect.height) return;
           if (!state.mapView) state.mapView = { scale: 1, tx: 0, ty: 0 };
-          var width = Number(map.width || 1200), height = Number(map.height || 720);
+          var viewport = mapViewportMetrics(stage, map);
           if (g.panDX || g.panDY) {
-            state.mapView.tx = (state.mapView.tx || 0) + g.panDX / rect.width * width;
-            state.mapView.ty = (state.mapView.ty || 0) + g.panDY / rect.height * height;
+            var shPan = window.TMShanheRuntime ? TMShanheRuntime.panDelta(g.panDX / viewport.ratio, g.panDY / viewport.ratio) : [g.panDX / viewport.ratio, g.panDY / viewport.ratio];
+            state.mapView.tx = (state.mapView.tx || 0) + shPan[0];
+            state.mapView.ty = (state.mapView.ty || 0) + shPan[1];
           }
           if (g.zoom && g.zoom !== 1) {
-            var ax = (g.cx - rect.left) / rect.width * width;
-            var ay = (g.cy - rect.top) / rect.height * height;
-            var old = state.mapView.scale || 1;
-            var next = Math.max(.85, Math.min(3.4, old * g.zoom));
-            state.mapView.tx = ax - (ax - (state.mapView.tx || 0)) * (next / old);
-            state.mapView.ty = ay - (ay - (state.mapView.ty || 0)) * (next / old);
-            state.mapView.scale = next;
+            var ax = (g.cx - viewport.left) / viewport.ratio;
+            var ay = (g.cy - viewport.top) / viewport.ratio;
+            zoomMapAt(Number(g.zoom), ax, ay);
           }
-          applyMapTransform();
+          scheduleMapTransform();
         },
         onEnd: function(g){
           if (g && g.moved) { state.dragSuppressClick = true; setTimeout(function(){ state.dragSuppressClick = false; }, 60); }
@@ -1790,14 +2059,14 @@
       var path = regionPathFromPoint(e);
       if (!path) return;
       var r = findRegion(path.dataset.regionId || path.dataset.id);
-      if (r) openRegionDossier(r);
+      if (r) openTierDossier(r);
     });
     stage.addEventListener('contextmenu', function(e){
       var path = regionPathFromPoint(e);
       if (!path) return;
       e.preventDefault();
       var r = findRegion(path.dataset.regionId || path.dataset.id);
-      if (r) openFactionDossier(ownerKey(r), r);
+      if (r) openMapContextMenu(r, e);
     });
     // 性能·hover tooltip 改 rAF 节流 + 同省早退·避免每次 mousemove 都查找+重建 innerHTML+reflow
     // 2026-06-11: 内容升级为「签注」——按当前视图给 3-4 行核心读数 + 一句判语（数字翻成人话）。
@@ -1808,23 +2077,25 @@
       var e = _hoverEvt; if (!e) return;
       var tip = document.getElementById('tmf-map-tip');
       if (!tip) return;
+      if (state.drag || (e.buttons & 1)) { if (window.TMShanheRuntime) TMShanheRuntime.setHovered(null); tip.classList.remove('show'); return; }
+      if (document.getElementById('tmf-map-ctx')) { tip.classList.remove('show'); return; }   // 右键小菜单开着时签注让位
       var path = regionPathFromPoint(e);
+      if (window.TMShanheRuntime && TMShanheRuntime.active(stage)) TMShanheRuntime.setHovered(path && (path.dataset.regionId || path.dataset.id));
       if (!path) { tip.classList.remove('show'); _hoverLastKey = null; return; }
-      // 位置每帧跟随鼠标（廉价·无 innerHTML 重建）·右/下越界翻转
-      var tx = e.clientX + 14, ty = e.clientY + 14;
-      if (tx + 270 > window.innerWidth) tx = e.clientX - 278;
-      if (ty + 190 > window.innerHeight) ty = e.clientY - 180;
-      tip.style.left = tx + 'px';
-      tip.style.top = ty + 'px';
       var rid = path.dataset.regionId || path.dataset.id;
-      var key = rid + '|' + (state.mapMode || 'owner');
-      if (key === _hoverLastKey) { tip.classList.add('show'); return; } // 同省同视图·不重建 innerHTML
-      _hoverLastKey = key;
-      var r = findRegion(rid);
-      if (!r) { tip.classList.remove('show'); return; }
-      tip.innerHTML = mapTipHtml(r);
+      // 签注页脚随左键层级变：地图层级与设置里的「舆图点击」开关都算进去，切换后停在同一州也会重画
+      var tier = __p8MapParts.clickTier ? __p8MapParts.clickTier() : state.mapScale;
+      var key = rid + '|' + (state.mapMode || 'owner') + '|' + state.mapScale + '|' + tier;
+      if (key !== _hoverLastKey) {
+        var r = findRegion(rid);
+        if (!r) { tip.classList.remove('show'); return; }
+        tip.innerHTML = mapTipHtml(r);
+        _hoverLastKey = key;
+      }
       tip.classList.add('show');
+      positionMapTip(tip, e);
     }
+    stage.addEventListener('mouseleave', function(){ if (window.TMShanheRuntime) TMShanheRuntime.setHovered(null); });
     stage.addEventListener('mousemove', function(e){
       _hoverEvt = e;
       if (_hoverRaf) return;
@@ -1963,7 +2234,13 @@
       return '势力编号·' + raw.replace(/^fac[-_]/i, '');
     }
     if (/^among[A-Z]/.test(raw)) {
-      return '影响对象·' + readableUnknownField(raw.slice(5));
+      // 舆情按人群分（amongMerchants）：剧本里写过的人群都有中文名
+      var amongCn = { Followers: '部众', Peasantry: '农人', Scholars: '士人', Nobles: '贵族', Warriors: '武士', HanSubjects: '汉民', Captured: '俘户',
+        Gentry: '士绅', Tribes: '诸部', Portuguese: '葡人', TuSheng: '土生', Chinese: '华人', Jesuits: '耶稣会士', Dutch: '荷人',
+        AsianMercenaries: '南洋佣兵', Aboriginal: '土著', ChineseTraders: '华商', Spanish: '西班牙人', Mestizo: '混血', Sangley: '生理华商',
+        Natives: '土著', Luoluo: '罗罗', MiaoGelao: '苗仡佬', HanMilitary: '汉军', LocalOfficials: '地方官', Merchants: '商贾',
+        Refugees: '流民', Officers: '军官', Troops: '士卒', HeShuoCommoners: '河朔百姓', Loyalists: '旧臣', KhitanRemnants: '契丹遗民' };
+      return amongCn[raw.slice(5)] || ('影响对象·' + readableUnknownField(raw.slice(5)));
     }
     if (/^in[_-]/i.test(raw)) {
       return '所在范围·' + readableUnknownField(raw.replace(/^in[_-]/i, ''));
@@ -2035,6 +2312,8 @@
 
   function fieldLabel(k){
     var map = {
+      warning: '警戒线', hostile: '敌对线', enemy: '敌', since: '始于', year: '年', month: '月', startTurn: '起始回合',
+      crafts: '百工', cavalry: '骑射', logistics: '转输',
       id: '编号', sid: '剧本编号', key: '键名', name: '名称', label: '称谓', short: '简称', type: '类型',
       factionType: '势力类型', leader: '首领', leaderName: '首领', leaderTitle: '称号', ruler: '君主',
       capital: '首府', home: '核心据点', government: '政体', rank: '位阶', desc: '说明', description: '叙述',
@@ -2190,9 +2469,9 @@
     if (valueMap[lower]) return valueMap[lower];
     var label = fieldLabel(s);
     if (label && label !== s) return label;
-    var faction = null;
-    try { faction = findFaction(s); } catch (_) { faction = null; }
-    if (faction) return faction.label || faction.name || faction.shortName || faction.id || s;
+    var faction = null;   // 只把与势力 id、势力名完全相同的短串换成势力名；描述、威胁等长文提到势力名时不能整段被替换
+    try { faction = (s.length <= 32 && !/[，。；、,.;:：\s]/.test(s)) ? findFaction(s) : null; } catch (_) { faction = null; }
+    if (faction && [faction.name, faction.label, faction.shortName, faction.scenarioFactionId, faction.scenarioFactionName, faction.mapFactionId, faction.runtimeFactionId].some(function(x){ return normKey(x) === normKey(s); })) return faction.label || faction.name || faction.shortName || faction.id || s;
     if (/^[a-z][a-z0-9_-]*$/i.test(s)) return '已记录';
     return s;
   }
@@ -2305,13 +2584,13 @@
     var border = parseLevelWord(firstValue(data.borderRisk, data.warRisk), NaN);
     var score;
     if (!isFinite(pressure) && !isFinite(border)) {
-      score = hasDisplayValue(data.threats) ? 50 : 25;
+      score = hasDisplayValue(data.threats) ? 50 : NaN;
     } else {
       score = Math.max(isFinite(pressure) ? pressure : 0, isFinite(border) ? border : 0);
       if (hasDisplayValue(data.threats)) score = Math.min(100, score + 8);
     }
-    if (live._revoltActive) score = Math.max(score, 78);
-    if (live._warZone) score = Math.max(score, 86);
+    if (live._revoltActive) score = Math.max(isFinite(score) ? score : 0, 78);
+    if (live._warZone) score = Math.max(isFinite(score) ? score : 0, 86);
     // 活态军情（2026-06-13 死字段修）：驻军兵变险/欠饷/低气/缺粮——军务舆图须反映当下危局，
     // 而非只读开局静态威胁词（armyPressure/borderRisk）。取绑定活军(GM.armies)的最坏一项。
     var liveArmies = (b.army && b.army.liveArmies) || [];
@@ -2325,7 +2604,8 @@
       var _sup = Number(_a.supply); if (isFinite(_sup) && _sup < 35) _s = Math.max(_s, (35 - _sup) * 1.4);
       if (_s > garrisonStress) garrisonStress = _s;
     }
-    if (garrisonStress > 0) score = Math.max(score, Math.min(100, garrisonStress));
+    if (garrisonStress > 0) score = Math.max(isFinite(score) ? score : 0, Math.min(100, garrisonStress));
+    if (!isFinite(score)) return null;
     var troops = Number(firstValue(data.garrison, b.army.troops, r && r.troops, 0)) || 0;
     var mouths = Number(firstValue(b.pop.mouths, data.population, 0)) || 0;
     if (score >= 60 && mouths > 0 && troops / mouths < 0.004) score = Math.min(100, score + 6);
@@ -2376,8 +2656,8 @@
     var GMx = (typeof GM !== 'undefined' && GM) ? GM : ((typeof window !== 'undefined' && window.GM) ? window.GM : null);
     if (!GMx || !GMx.renli || !GMx.renli.byRegion) return null;
     var br = GMx.renli.byRegion;
-    var rg = br[(r && (r.id || r.regionId || r.name)) || ''] || (r && r.name ? br[r.name] : null);
-    if (!rg) return null;
+    var rg = window.TM && TM.Renli && typeof TM.Renli.forMapRegion === 'function' ? TM.Renli.forMapRegion(GMx,r) : br[(r && (r.id || r.regionId || r.name)) || ''];
+    if (!rg || rg.ready === false || rg.corveeRate === null) return null;
     var corvee = Number(rg.corveeRate);
     var fallowShare = 0, cult = Number(rg.cultivatedLand), fallow = Number(rg.fallowLand);
     if (isFinite(cult) && isFinite(fallow) && (cult + fallow) > 0) fallowShare = fallow / (cult + fallow);
@@ -2390,7 +2670,7 @@
     var GMx = (typeof GM !== 'undefined' && GM) ? GM : ((typeof window !== 'undefined' && window.GM) ? window.GM : null);
     if (!GMx || !GMx.renli || !GMx.renli.reported) return null;
     var rid = (r && (r.id || r.regionId || r.name)) || '';
-    return GMx.renli.reported[rid] || (r && r.name ? GMx.renli.reported[r.name] : null) || null;
+    return GMx.renli.reported[rid] || null;
   }
   // 五档色板（深色舆图底·对比≥3:1·档字供哨牌/图例·色不孤行）
   var GRADE_BANDS = {
@@ -2428,19 +2708,6 @@
     return 60;
   }
 
-  function riskClass(score, inverse){
-    var n = Number(score);
-    if (!isFinite(n)) return 'risk-mid';
-    if (inverse) {
-      if (n >= 66) return 'risk-low';
-      if (n >= 38) return 'risk-mid';
-      return 'risk-high';
-    }
-    if (n >= 66) return 'risk-high';
-    if (n >= 38) return 'risk-mid';
-    return 'risk-low';
-  }
-
   function ppTagNames(tags){
     if (!tags || typeof tags !== 'object') return [];
     var label = { hasPort: '港口', saltRegion: '盐课', mineralRegion: '矿课', horseRegion: '马政', fishingRegion: '渔课', imperialDomain: '皇庄' };
@@ -2454,6 +2721,7 @@
       openFactionDossier(pop.dataset.factionKey || '');
       return;
     }
+    if (pop.dataset.panelKind === 'circuit') { if (__p8MapParts.openCircuitDossier) __p8MapParts.openCircuitDossier(pop.dataset.circuitKey || ''); return; } // 通志随回合刷新
     var r = findRegion(pop.dataset.regionId || '');
     if (r) openRegionDossier(r);
   }
@@ -2487,11 +2755,10 @@
     });
     if (buttons.length < 2) buttons.push('<button type="button" class="map-alert" onclick="TMPhase8FormalBridge.openPanel(\'issue\')">朝议待核</button>');
     buttons.push('<button type="button" class="map-alert ok" onclick="TMPhase8FormalBridge.openPanel(\'finance\')">财赋入库</button>');
-    host.innerHTML = buttons.slice(0, 3).join('');
+    mapHTML(host, buttons.slice(0, 3).join(''));
     var hint = document.getElementById('tmf-map-hint');
     if (hint) {
-      var count = map && Array.isArray(map.regions) ? map.regions.length : 0;
-      hint.textContent = mapScaleNote() + ' · ' + mapModeNote() + ' · ' + count + ' 地块 · 点击地块查看档案，右键查看势力。';
+      mapText(hint, mapHintText(map));
     }
   }
 
@@ -2504,14 +2771,19 @@
   // origin 导出 kept 成员（sibling 捕获·45 项）
   __p8MapParts.firstValue = firstValue; __p8MapParts.esc = esc; __p8MapParts.ppValue = ppValue; __p8MapParts.hasDisplayValue = hasDisplayValue; __p8MapParts.hasValue = hasValue;
   __p8MapParts.plainObject = plainObject; __p8MapParts.attr = attr; __p8MapParts.ownerName = ownerName; __p8MapParts.assignKnown = assignKnown; __p8MapParts.ownerKey = ownerKey;
-  __p8MapParts.shortText = shortText; __p8MapParts.mapNum = mapNum; __p8MapParts.findLiveAdminDivision = findLiveAdminDivision; __p8MapParts.state = state; __p8MapParts.toast = toast;
+  __p8MapParts.shortText = shortText; __p8MapParts.mapNum = mapNum; __p8MapParts.findLiveAdminDivision = findLiveAdminDivision; __p8MapParts.state = state; __p8MapParts.toast = toast; __p8MapParts.canonicalOwnerKey = canonicalOwnerKey;
   __p8MapParts.findRegion = findRegion; __p8MapParts.fieldLabel = fieldLabel; __p8MapParts.regionTitle = regionTitle; __p8MapParts.gradeOf = gradeOf; __p8MapParts.getMapData = getMapData;
   __p8MapParts.pctValueIfPresent = pctValueIfPresent; __p8MapParts.compactText = compactText; __p8MapParts.factionTokens = factionTokens; __p8MapParts.fmtNum = fmtNum; __p8MapParts.firstPositive = firstPositive;
   __p8MapParts.recruitPoolValue = recruitPoolValue; __p8MapParts.rowHasDisplayValue = rowHasDisplayValue; __p8MapParts.ratio01 = ratio01; __p8MapParts.moodViewScore = moodViewScore; __p8MapParts.gradeIsWarn = gradeIsWarn;
   __p8MapParts.cssEscape = cssEscape; __p8MapParts.regionNameKeys = regionNameKeys; __p8MapParts.findLiveProvinceStats = findLiveProvinceStats; __p8MapParts.liveRegionVitals = liveRegionVitals; __p8MapParts.liveRegionOwner = liveRegionOwner;
   __p8MapParts.liveRegionGovernor = liveRegionGovernor; __p8MapParts.findFaction = findFaction; __p8MapParts.classPressureForRegion = classPressureForRegion; __p8MapParts.MAP_MODE_META = MAP_MODE_META; __p8MapParts.pctValue = pctValue;
   __p8MapParts.regionLevel = regionLevel; __p8MapParts.officeViewScore = officeViewScore; __p8MapParts._reportedPop = _reportedPop; __p8MapParts.modeScore = modeScore; __p8MapParts.ppTagNames = ppTagNames;
+  // 通志一期 S3：签注迁入 sibling 后要用的成员，以及右键小菜单、整道描金边要用的成员
+  __p8MapParts.GRADE_BANDS = GRADE_BANDS; __p8MapParts.mapReported = mapReported; __p8MapParts.positionMapTip = positionMapTip; __p8MapParts.mapStage = mapStage;
   // origin forward shim（sibling 回填后调用期解析·arguments 全透传）
+  function mapTipHtml(){ return __p8MapParts.mapTipHtml.apply(this, arguments); }
+  function openTierDossier(){ return __p8MapParts.openTierDossier.apply(this, arguments); }
+  function openMapContextMenu(){ return __p8MapParts.openMapContextMenu.apply(this, arguments); }
   function regionBundle(){ return __p8MapParts.regionBundle.apply(this, arguments); }
   function openRegionDossier(){ return __p8MapParts.openRegionDossier.apply(this, arguments); }
   function openFactionDossier(){ return __p8MapParts.openFactionDossier.apply(this, arguments); }
@@ -2522,6 +2794,7 @@
   bridge.map = bridge.map || {};
   bridge.map.renderFormalMap = renderFormalMap;
   bridge.map.renderFormalMapSoon = renderFormalMapSoon;
+  bridge.map.openCircuitDossier = function(keyOrRegion, clicked){ return __p8MapParts.openCircuitDossier ? __p8MapParts.openCircuitDossier(keyOrRegion, clicked) : false; };
   bridge.map.ensureMainShell = ensureMainShell;
   bridge.map.getMapData = getMapData;
   bridge.map.findRegion = findRegion;
@@ -2547,8 +2820,19 @@
   bridge.map.__liveOwnerFromProvinceMap = liveOwnerFromProvinceMap;
   bridge.map.__regionKeyNorm = regionKeyNorm;
   bridge.map.__regionMatchFields = regionMatchFields;
+  bridge.map.__regionTrueArea = regionTrueArea;
+  bridge.map.__labelAnchor = labelAnchor;
+  bridge.map.__requestMapLabelFeature = requestMapLabelFeature;
   // perf round7: 强制下次 renderFormalMap 重建 SVG(清 dirty 签名)·供几何变更等绕过守卫
-  bridge.map.invalidateFormalMap = function(){ try { state._lastFormalMapSig = null; } catch(_){} };
+  bridge.map.invalidateFormalMap = function(){ try { state._lastFormalMapSig = null; _preparedMapLayers = null; if (window.TMShanheRuntime) TMShanheRuntime.invalidate(); } catch(_){} };
+  bridge.map.preparationStatus = function(){ var p = _preparedMapLayers; return p ? { serial: p.serial, ready: p.ready, layers: Object.keys(p.surfaces).length, mapId: mapIdentity(p.map) } : null; };
+  bridge.map.invalidateMapLabelGeometryCaches = invalidateMapLabelGeometryCaches;
+  bridge.map.onMapLabelFeatureReady = function(){
+    invalidateMapLabelGeometryCaches();
+    state._lastFormalMapSig = null;
+    renderFormalMapSoon();
+    scheduleLabelLayout();
+  };
   bridge.map.__formalMapSignature = formalMapSignature;
 
   // ── re-attach bridge exposes that previously came from bridge.js ──

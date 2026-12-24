@@ -12,6 +12,65 @@
 
 var KEYI_STATE = null;  // { attendees, speakers, round, phase:'discuss'|'vote'|'decide', speeches, stances, support, abort }
 
+function _keyiReportOpenError(error, label) {
+  var manager = (typeof window !== 'undefined' && window.TM && window.TM.errors) || null;
+  if (manager && typeof manager.capture === 'function') {
+    try {
+      manager.capture(error, label);
+      return;
+    } catch (reportError) {
+      console.error('[科议] 错误记录器失败', reportError);
+    }
+  }
+  console.error('[科议] ' + label, error);
+}
+
+function _keyiCaptureOpenTransaction() {
+  if (typeof _captureEnergySnapshot !== 'function' || typeof _restoreEnergySnapshot !== 'function') {
+    throw new Error('科议精力账本不可用');
+  }
+  var hasKeju = Object.prototype.hasOwnProperty.call(GM, 'keju');
+  var keju = hasKeju ? GM.keju : undefined;
+  return {
+    hasKeju: hasKeju,
+    keju: keju,
+    energy: _captureEnergySnapshot(),
+    keyiState: KEYI_STATE,
+    modal: document.getElementById('keyi-modal')
+  };
+}
+
+function _keyiReplaceKeju(hasKeju, value) {
+  if (hasKeju) GM.keju = value; else delete GM.keju;
+}
+
+function _keyiRestoreOpenTransaction(txn) {
+  if (!txn) return;
+  _restoreEnergySnapshot(txn.energy);
+  _keyiReplaceKeju(txn.hasKeju, txn.keju);
+  KEYI_STATE = txn.keyiState;
+
+  var currentModal = document.getElementById('keyi-modal');
+  if (currentModal && currentModal !== txn.modal) currentModal.remove();
+}
+
+function _keyiHandleRunFailure(error, sessionToken) {
+  _keyiReportOpenError(error, '科议异步议论失败');
+  if (!KEYI_STATE || KEYI_STATE._sessionToken !== sessionToken) return;
+  KEYI_STATE._busy = false;
+  KEYI_STATE._busyText = '';
+  KEYI_STATE._runFailed = true;
+  KEYI_STATE._runError = String(error && error.message || error || '科议议论失败');
+  KEYI_STATE.speeches = (KEYI_STATE.speeches || []).filter(function(speech) {
+    return !speech || speech._streaming !== true;
+  });
+  try {
+    _keyiRender();
+  } catch (renderError) {
+    _keyiReportOpenError(renderError, '科议异步失败状态渲染失败');
+  }
+}
+
 function _keyiGetActiveProposal() {
   return (KEYI_STATE && KEYI_STATE._pendingProposal) || (GM.keju && GM.keju._pendingProposal) || null;
 }
@@ -41,7 +100,7 @@ function _keyiDecisionContent(method, topicType) {
     if (method === 'edict') return '\u4E0D\u987E\u8BAE\u51B3\u00B7\u4E0B\u8BCF\u5F3A\u63A8\u79D1\u4E3E\u6539\u9769';
     if (method === 'defy') return '\u9006\u4F17\u8BAE\u5F3A\u63A8\u00B7\u72EC\u65AD\u6539\u5236';
   }
-  if (method === 'council') return '\u4F9D\u8BAE\u5F00\u79D1\u4E3E\u00B7\u541B\u81E3\u5171\u8BDB';
+  if (method === 'council') return '依议开科举·君臣共议';
   if (method === 'edict') return '\u4E0D\u987E\u8BAE\u51B3\u00B7\u4E0B\u8BCF\u5F3A\u63A8\u79D1\u4E3E';
   if (method === 'defy') return '\u9006\u4F17\u8BAE\u5F3A\u63A8\u00B7\u72EC\u65AD\u5F00\u79D1';
   return '';
@@ -49,6 +108,10 @@ function _keyiDecisionContent(method, topicType) {
 
 /** 入口：打开科议（v2·自动邀请·无选人页） */
 function openKeyiSession(opts) {
+  if (KEYI_STATE || document.getElementById('keyi-modal')) {
+    toast('已有科议正在进行');
+    return false;
+  }
   // v7.1·B3·接参化·支持 9 议题路由·不传 opts 时 fallback 走 kaike (向后兼容)
   opts = opts || {};
   var topicType = opts.topicType || 'kaike';
@@ -57,7 +120,6 @@ function openKeyiSession(opts) {
     ? _kjResolveTopic(topicType, topicData)
     : { topicType: 'kaike', title: '筹办科举', shortLabel: '科议·筹办', threshold: 0.5, callback: null, callbackName: 'startKejuByMethod', sliceOwner: 'B3' };
 
-  if (!GM.keju) GM.keju = {};
   var pendingProposal = {
     proposalId: 'keyi_' + (GM.turn || 0) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000),
     topic: resolved.title,
@@ -89,7 +151,7 @@ function openKeyiSession(opts) {
       if (/\u540E|\u5983|\u5AD4|\u8D35\u4EBA|\u592A\u540E|\u592A\u5983|\u516C\u4E3B|\u90E1\u4E3B|\u592A\u76D1|\u5B66\u751F/.test(role)) return false;
       var t = (c.officialTitle || c.title || '');
       if (!t) return false;
-      if (/\u7687\u540E|\u8D35\u5983|\u8D24\u5983|\u6DD1\u5983|\u5BB8\u5983|\u5AAC\u5983|\u5BB9\u534E|\u5145\u4EAA|\u592A\u540E|\u592A\u5983|\u516C\u4E3B|\u90E1\u4E3B|\u592A\u76D1|\u76D1\u751F$|\u79C0\u624D$|\u4E3E\u4EBA$|\u751F\u5458$|\u7AE5\u751F|\u5EB6\u5409\u58EB$|\u5E73\u6C11|\u5E03\u8863|\u8349\u6C11|\u5EB6\u4EBA|\u767E\u59D3|\u4F7F\u8282|\u5916\u4F7F|\u5546\u9986|\u6B96\u6C11/.test(t)) return false;
+      if (/皇后|贵妃|贤妃|淑妃|宸妃|德妃|容华|充仪|太后|太妃|公主|郡主|太监|监生$|秀才$|举人$|生员$|童生|庶吉士$|平民|布衣|草民|庶人|百姓|使节|外使|商馆|殖民/.test(t)) return false;
       if (!_keyiOfficialWhitelist.test(t)) return false;
     }
     if (typeof _cc3_classifyAbsent === 'function') {
@@ -104,14 +166,23 @@ function openKeyiSession(opts) {
     }
     return true;
   });
-  if (attendees.length < 3) { toast('\u4EAC\u4E2D\u5B98\u5458\u4E0D\u8DB3\u4E09\u4EBA\u00B7\u65E0\u6CD5\u5F00\u79D1\u8BAE'); return; }
+  if (attendees.length < 3) { toast('\u4EAC\u4E2D\u5B98\u5458\u4E0D\u8DB3\u4E09\u4EBA\u00B7\u65E0\u6CD5\u5F00\u79D1\u8BAE'); return false; }
 
   // 弹确认窗·不再挑人
-  if (!confirm('\u5F00\u79D1\u8BAE\uFF1F\n\u5C06\u53EC\u96C6 ' + attendees.length + ' \u540D\u5728\u4EAC\u5B98\u5458\u8BAE\u300C' + _keyiTopicTitle(pendingProposal, '\u79D1\u8BAE\u8BAE\u9898') + '\u300D\u00B7\u8017\u7CBE\u529B 15\u3002')) return;
-  if (typeof _spendEnergy === 'function' && !_spendEnergy(15, '\u79D1\u8BAE')) { toast('\u7CBE\u529B\u4E0D\u8DB3'); return; }
-  GM.keju._pendingProposal = pendingProposal;
+  if (!confirm('\u5F00\u79D1\u8BAE\uFF1F\n\u5C06\u53EC\u96C6 ' + attendees.length + ' \u540D\u5728\u4EAC\u5B98\u5458\u8BAE\u300C' + _keyiTopicTitle(pendingProposal, '\u79D1\u8BAE\u8BAE\u9898') + '\u300D\u00B7\u8017\u7CBE\u529B 15\u3002')) return false;
+  var openTxn = null;
+  try {
+    openTxn = _keyiCaptureOpenTransaction();
+    if (typeof _spendEnergy === 'function' && !_spendEnergy(15, '\u79D1\u8BAE')) {
+      _keyiRestoreOpenTransaction(openTxn);
+      toast('\u7CBE\u529B\u4E0D\u8DB3');
+      return false;
+    }
+    var nextKeju = Object.assign({}, (GM.keju && typeof GM.keju === 'object') ? GM.keju : {});
+    nextKeju._pendingProposal = pendingProposal;
+    _keyiReplaceKeju(true, nextKeju);
 
-  KEYI_STATE = {
+    KEYI_STATE = {
     attendees: attendees.map(function(c){ return { name: c.name, title: c.officialTitle || c.title || '', party: c.party || '', loyalty: c.loyalty || 50, _ch: c }; }),
     speakers: [],
     round: 0,
@@ -128,6 +199,7 @@ function openKeyiSession(opts) {
     _topicTitle: resolved.title,
     _topicThreshold: resolved.threshold,
     _callbackName: resolved.callbackName,
+    _sessionToken: pendingProposal.proposalId,
     playerStance: null,
     playerSpeeches: []
   };
@@ -160,9 +232,19 @@ function openKeyiSession(opts) {
   KEYI_STATE.speakers = speakers.slice(0, 6);
   KEYI_STATE.round = 1;
 
-  _renderKeyiModal();
-  // v3·立刻自动跑两轮流式讨论
-  _keyiRunBothRounds();
+    _renderKeyiModal();
+    // v3·立刻自动跑两轮流式讨论。异步错误绑定当前 session；旧会话的
+    // 晚到拒绝只能记错，不得清理或关闭后来打开的新会话。
+    var sessionToken = KEYI_STATE._sessionToken;
+    Promise.resolve(_keyiRunBothRounds()).catch(function(error) {
+      _keyiHandleRunFailure(error, sessionToken);
+    });
+    return true;
+  } catch (error) {
+    if (openTxn) _keyiRestoreOpenTransaction(openTxn);
+    _keyiReportOpenError(error, '打开科议失败');
+    return false;
+  }
 }
 
 /** 创建 modal 容器 */
@@ -212,8 +294,8 @@ function _keyiRenderDiscuss(body, footer) {
   // v4·始终显示玩家发言框·可多轮辩论·玩家插言即影响后续立场
   var isBusy = !!KEYI_STATE._busy;
   var hint = isBusy
-    ? '\u9661\u4E0B\u5982\u6709\u5723\u8C15\u00B7\u8F93\u5165\u540E\u4F17\u81E3\u5373\u9000\u4E0B\u8FD4\u5E94\u2026'
-    : '\u9661\u4E0B\u53EF\u968F\u65F6\u63D2\u8A00\u00B7\u5723\u8C15\u4F1A\u5F71\u54CD\u5927\u81E3\u7ACB\u573A\u4E0E\u6700\u7EC8\u8868\u51B3';
+    ? '陛下如有圣谕·输入后众臣即逐一回应…'
+    : '陛下可随时插言·圣谕会影响大臣立场与最终表决';
   var footerHtml = ''
     + '<div style="display:flex;gap:0.4rem;align-items:stretch;">'
     +   '<textarea id="keyi-player-input" rows="2" placeholder="' + hint + '" style="flex:1;background:var(--bg-2);border:1px solid var(--bdr);border-radius:4px;padding:0.4rem 0.6rem;font-size:0.82rem;color:var(--color-foreground);resize:vertical;"></textarea>'
@@ -245,7 +327,7 @@ function _keyiInferPlayerStance(text) {
   if (!text) return null;
   var s = text.toLowerCase();
   // 反对类词
-  if (/\u4E0D\u53EF|\u4E0D\u8A56|\u4E0D\u7528|\u6682\u7F13|\u505C|\u7F72|\u5EA2|\u4E0D\u7406|\u7F13\u884C|\u4E0D\u8FEB|\u6263\u627F|\u672A\u5FC5|\u6682\u4E0D|\u6697\u6697|\u4E0D\u59A5|\u4E0D\u5B9C/.test(s)) return 'oppose';
+  if (/不可|不詖|不用|暂缓|停|罢|废|不理|缓行|不迫|扣承|未必|暂不|暗暗|不妥|不宜/.test(s)) return 'oppose';
   // 支持类词
   if (/\u7740|\u5373\u884C|\u901F|\u4EC7|\u7545|\u5F00|\u8BB8|\u51C6|\u4F9D\u8BAE|\u8D5E|\u540C|\u53EF|\u610F|\u884C|\u8881|\u5F00\u79D1|\u4E3E\u529E|\u601D|\u771F\u597D|\u5584/.test(s)) return 'support';
   return 'abstain'; // 不明显
@@ -269,7 +351,7 @@ async function _keyiPlayerSpeak() {
   KEYI_STATE.speeches = KEYI_STATE.speeches.filter(function(sp){ return !sp._streaming; });
   // 推入玩家气泡·立场按推断
   KEYI_STATE.speeches.push({
-    name: '\u9661\u4E0B',
+    name: '陛下',
     title: '\u5723\u8C15',
     stance: playerStance,
     line: text,
@@ -317,7 +399,7 @@ function _keyiBubbleHtml(sp) {
   var typeLbl = stance==='support' ? '\u8D5E\u6210' : stance==='oppose' ? '\u53CD\u5BF9' : '\u89C2\u671B';
   if (sp._isPlayer) {
     return '<div style="background:linear-gradient(135deg,rgba(184,154,83,0.18),rgba(184,154,83,0.05));border:1px solid var(--gold-d);border-radius:10px 3px 10px 10px;padding:0.5rem 0.8rem;margin:6px 0 6px 40px;box-shadow:0 1px 3px rgba(184,154,83,0.25);">'+
-      '<div style="font-size:0.72rem;color:var(--gold);"><strong>\u9661\u4E0B</strong> <span style="color:var(--txt-d);">\u00B7 \u5723\u8C15</span></div>'+
+      '<div style="font-size:0.72rem;color:var(--gold);"><strong>陛下</strong> <span style="color:var(--txt-d);">· 圣谕</span></div>'+
       '<div style="font-size:0.82rem;line-height:1.7;margin-top:3px;color:var(--color-foreground);">' + escHtml(sp.line || '') + '</div>'+
       '</div>';
   }
@@ -348,7 +430,7 @@ async function _keyiStreamRound() {
   var guoku = Math.round(((GM.guoku && GM.guoku.money) || 0) / 10000);
   var wars = (GM.activeWars||[]).length;
   var lastExam = P.keju.lastExamDate ? (P.keju.lastExamDate.year + '\u5E74') : '\u4ECE\u672A\u4E3E\u529E';
-  var ctxBase = '\u3010\u79D1\u8BAE\u80CC\u666F\u3011' + era + year + '\u5E74\u00B7\u5F00\u79D1\u4E3E\u8BAE\u00B7\u5E11\u5EAA ' + guoku + ' \u4E07\u00B7\u6218\u4E8B ' + wars + ' \u5904\u00B7\u4E0A\u79D1 ' + lastExam + '\u3002';
+  var ctxBase = '【科议背景】' + era + year + '年·开科举议·帑廪 ' + guoku + ' 万·战事 ' + wars + ' 处·上科 ' + lastExam + '。';
 
   for (var i=0; i<KEYI_STATE.speakers.length; i++) {
     if (KEYI_STATE.abort) break;
@@ -363,7 +445,7 @@ async function _keyiStreamRound() {
     _keyiRender();
 
     var prev = KEYI_STATE.speeches.slice(-8, -1).map(function(x){
-      var who = x._isPlayer ? '\u9661\u4E0B(\u5723\u8C15)' : x.name;
+      var who = x._isPlayer ? '陛下(圣谕)' : x.name;
       return who + '[' + (x.stance||'') + ']\uFF1A' + (x.line||'').slice(0,60);
     }).join('\n');
     var hasPlayerRecent = KEYI_STATE.speeches.slice(-6).some(function(x){ return x._isPlayer; });
@@ -399,7 +481,7 @@ async function _keyiStreamRound() {
       '\u5FE0\u8BDA ' + (s.loyalty||50) + '\u3001\u515A\u6D3E ' + (s.party||'\u65E0\u515A') + '\u3001\u8EAB\u4EFD ' + (ch && ch.class || '') + '\n' +
       _reformInjection + _privateAudienceHint + _ownCeduiHint + _ownObjectionHint +
       (prev ? '\u5DF2\u53D1\u8A00\uFF1A\n' + prev + '\n' : '') +
-      (hasPlayerRecent ? '\u2605 \u9661\u4E0B\u521A\u521A\u9F99\u97F3\u5F00\u53E3\u00B7\u4F60\u5FC5\u987B\u606D\u656C\u56DE\u5E94\u5723\u8C15\u00B7\u53EF\u5927\u7EB2\u987A\u5723\u610F\u4E5F\u53EF\u59D4\u5A49\u9648\u8BF4\u96BE\u5904\uFF08\u4F46\u9700\u4FDD\u6301\u81EA\u5DF1\u672C\u6765\u7684\u515A\u6D3E\u7ACB\u573A\uFF09\u3002\n' : '') +
+      (hasPlayerRecent ? '\u2605 陛下刚刚龙音开口·你必须恭敬回应圣谕·可大纲顺圣意也可委婉陈说难处（但需保持自己本来的党派立场）。\n' : '') +
       '\u8BF7\u5C31\u300C' + _topicLabel + '\u300D\u7ACB\u573A\u53D1\u8868 80-160 \u5B57\u534A\u6587\u8A00\u5EAD\u8BAE\u3002\n' +
       '\u683C\u5F0F\uFF1A\u7B2C\u4E00\u884C\u4EC5\u8F93\u51FA\u7ACB\u573A\u6807\u8BB0 support\u3001oppose \u6216 abstain \u4E09\u8BCD\u4E4B\u4E00\u3002\u4ECE\u7B2C\u4E8C\u884C\u8D77\u8F93\u51FA\u53D1\u8A00\u6B63\u6587\u3002';
 
@@ -561,7 +643,7 @@ async function _keyiGenAllStances() {
     _keyiRender();
     var ctx = '\u79D1\u8BAE\u5DF2\u5386 ' + KEYI_STATE.round + ' \u8F6E\u00B7\u4E3B\u8981\u53D1\u8A00\uFF1A\n' +
       KEYI_STATE.speeches.slice(-12).map(function(sp){
-        var who = sp._isPlayer ? '\u9661\u4E0B(\u5723\u8C15)' : sp.name;
+        var who = sp._isPlayer ? '陛下(圣谕)' : sp.name;
         return who + '[' + sp.stance + ']\uFF1A' + (sp.line||'').slice(0, 60);
       }).join('\n') + '\n\n';
     // 约束给 AI 知晓
@@ -589,7 +671,7 @@ async function _keyiGenAllStances() {
     var playerStanceHint = '';
     if (KEYI_STATE.playerStance) {
       var lbl = KEYI_STATE.playerStance === 'support' ? '\u503E\u5411\u652F\u6301' : KEYI_STATE.playerStance === 'oppose' ? '\u503E\u5411\u53CD\u5BF9' : '\u7ACB\u573A\u4E2D\u7ACB';
-      playerStanceHint = '\u2605 \u9661\u4E0B\u5723\u8C15\u5DF2\u4E0B\uFF1A' + lbl + '\u3002\u8868\u51B3\u65F6\u5FC5\u987B\u5145\u5206\u8003\u8651\u5723\u610F\u3002\n';
+      playerStanceHint = '\u2605 陛下圣谕已下：' + lbl + '。表决时必须充分考虑圣意。\n';
     }
     var prompt = ctx + playerStanceHint + cognitionCtx +
       '\u8BF7\u4E3A\u4EE5\u4E0B ' + KEYI_STATE.attendees.length + ' \u540D\u5927\u81E3\u5404\u81EA\u5224\u5B9A\u6700\u7EC8\u7ACB\u573A\u5E76\u7ED9\u51FA 10-30 \u5B57\u7406\u7531\uFF1A\n' +
@@ -604,7 +686,6 @@ async function _keyiGenAllStances() {
       if (typeof _buildTemporalConstraint === 'function') { try { var _tcMVote = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames((ctx || ''), [], 10) : []; prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMVote }); } catch (_tcE) {} }
       var raw = await callAISmart(prompt, _tokBudget, { maxRetries: 1, tier: _keyiVoteTier });
       var parsed = (typeof extractJSON === 'function') ? extractJSON(raw) : null;
-      if (!parsed) { var m = raw.match(/\[[\s\S]*\]/); if (m) try { parsed = JSON.parse(m[0]); } catch(_){} }
       if (Array.isArray(parsed)) {
         parsed.forEach(function(r){
           if (r && r.name && KEYI_STATE.stances[r.name]) {
@@ -673,7 +754,7 @@ function _keyiRenderVote(body, footer) {
       +   '<div style="text-align:center;font-size:0.82rem;color:var(--txt-d);margin-top:0.5rem;">' + Math.round(prog) + '% \u00B7 ' + (KEYI_STATE._busyText || '\u8868\u51B3\u8FDB\u884C\u4E2D') + '</div>'
       + '</div>';
     body.innerHTML = barHtml;
-    footer.innerHTML = '<div style="text-align:center;color:var(--txt-d);font-size:0.78rem;">\u8ACB\u5019\u00B7\u8868\u51B3\u5B8C\u6BD5\u81EA\u52A8\u51FA\u7ED3\u679C\u2026</div>';
+    footer.innerHTML = '<div style="text-align:center;color:var(--txt-d);font-size:0.78rem;">请候·表决完毕自动出结果…</div>';
     return;
   }
   // 完成·显示结果
@@ -735,10 +816,10 @@ function _keyiRenderDecide(body, footer) {
     ? '\u8BAE\u5DF2\u901A\u8FC7\u00B7\u53EF\u4F9D\u8BAE\u63A8\u884C\u6539\u9769\u3002'
     : '\u8BAE\u5DF2\u901A\u8FC7\u00B7\u53EF\u4F9D\u8BAE\u5F00\u79D1\u3002';
   var failText = topicType === 'reform'
-    ? '\u8BAE\u672A\u901A\u8FC7\u00B7\u82E5\u8981\u63A8\u884C\u6539\u9769\u00B7\u9700\u4E0B\u8BCF\u5F3A\u63A8\u3002\u9038\u60E9\u7F5A\uFF1A'
-    : '\u8BAE\u672A\u901A\u8FC7\u00B7\u82E5\u8981\u5F00\u79D1\u00B7\u9700\u4E0B\u8BCF\u5F3A\u63A8\u3002\u9038\u60E9\u7F5A\uFF1A';
+    ? '议未通过·若要推行改革·需下诏强推。惩罚：'
+    : '议未通过·若要开科·需下诏强推。惩罚：';
   var html = '<div style="background:linear-gradient(135deg,rgba(184,154,83,0.08),transparent);border:1px solid var(--gold-d);padding:0.8rem;border-radius:6px;margin-top:0.6rem;">'+
-    '<div style="font-weight:700;color:var(--gold);margin-bottom:0.5rem;">\u9661\u4E0B\u88C1\u51B3</div>'+
+    '<div style="font-weight:700;color:var(--gold);margin-bottom:0.5rem;">陛下裁决</div>'+
     '<div style="font-size:0.82rem;color:var(--txt-s);line-height:1.8;">'+
     (passed ? passText : failText) +
     (!passed ? '<br>\u00B7 \u4E0B\u8BCF\u5F3A\u63A8\uFF1A\u7687\u5A01-10\u00B7\u7687\u6743-5\u00B7\u53CD\u5BF9\u5927\u81E3\u597D\u611F-8' : '') +
@@ -801,6 +882,7 @@ function _keyiConfirmStart(method) {
           opposingMinisters: KEYI_STATE._opposingMinisters || [],
           opposingParties: KEYI_STATE._opposingParties || [],
           breakdown: KEYI_STATE._breakdown,
+          stances: KEYI_STATE.stances,   // 逐人表态（名 → {stance}）：改制史记赞成、反对之人用；breakdown 只是计数
           support: KEYI_STATE.support,
           passed: KEYI_STATE._passed
         });
@@ -832,15 +914,15 @@ function _keyiPersistToCourtRecords(method) {
   });
   // 皇帝最终裁决作为 "adopted"
   var adoptedArr = method === 'council' ? [{
-    author: (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B',
+    author: (P.playerInfo && P.playerInfo.characterName) || '陛下',
     content: _keyiDecisionContent(method, topicTypeForRec),
     stance: 'support'
   }] : method === 'edict' ? [{
-    author: (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B',
+    author: (P.playerInfo && P.playerInfo.characterName) || '陛下',
     content: _keyiDecisionContent(method, topicTypeForRec),
     stance: 'support'
   }] : method === 'defy' ? [{
-    author: (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B',
+    author: (P.playerInfo && P.playerInfo.characterName) || '陛下',
     content: _keyiDecisionContent(method, topicTypeForRec),
     stance: 'support'
   }] : [];
@@ -901,7 +983,7 @@ function _keyiPersistToCourtRecords(method) {
     var bd = KEYI_STATE._breakdown || {};
     if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({
       turn: GM.turn, date: dateStr,
-      content: '\u3010\u79D1\u8BAE\u3011' + topicSubject + '\u00B7\u652F\u6301 ' + (bd.support||0) + '/\u53CD\u5BF9 ' + (bd.oppose||0) + '/\u89C2\u671B ' + (bd.abstain||0) + '\u00B7\u9661\u4E0B' + methodLabel + '\u3002'
+      content: '【科议】' + topicSubject + '·支持 ' + (bd.support||0) + '/反对 ' + (bd.oppose||0) + '/观望 ' + (bd.abstain||0) + '·陛下' + methodLabel + '。'
     });
   }
 
@@ -935,7 +1017,7 @@ function _keyiMemoryEffects(method) {
   var methodLabel = (_keyiMethodLabels(topicType)[method]) || method;
   var topicSubject = _keyiTopicSubject(pending);
   var active = KEYI_STATE.attendees.filter(function(a){ return !a._excluded; });
-  var playerName = (P.playerInfo && P.playerInfo.characterName) || '\u9661\u4E0B';
+  var playerName = (P.playerInfo && P.playerInfo.characterName) || '陛下';
 
   active.forEach(function(a){
     var ch = a._ch || findCharByName(a.name);
@@ -996,8 +1078,57 @@ if (typeof window !== 'undefined') {
   window._keyiAbort = _keyiAbort;
 }
 
+function _kejuQueuePending(entry) {
+  if (!GM._kejuPendingAssignment) GM._kejuPendingAssignment = [];
+  if (!GM._kejuPendingAssignment.some(function(p) { return p.name === entry.name && p.examId === entry.examId; })) {
+    GM._kejuPendingAssignment.push(entry);
+  }
+}
+
+function _kejuRenderNationalRoster(container, exam) {
+  var results = exam.dianshiResults || [];
+  var html = '<h3 style="color:var(--gold);">' + escHtml(_kejuStageName(exam, 'huishi')) + '放榜</h3>';
+  html += '<p>本场取士' + results.length + '人。取得' + escHtml(_kejuGraduateTitle()) + '，候铨叙用。</p>';
+  html += '<p>' + escHtml(exam.huishiTopic || '') + '</p>';
+  results.forEach(function(c, index) {
+    html += '<div style="padding:0.8rem 0;border-bottom:1px solid var(--bdr);"><strong>' + (index + 1) + '、' + escHtml(c.name) + '</strong>　' + escHtml(c.origin || '') + '　' + escHtml(c.class || '');
+    if (c.evaluation) html += '<p>' + escHtml(c.evaluation) + '</p>';
+    html += '<button class="bt bs bsm" onclick="viewAnswer(' + index + ')">阅卷</button> ';
+    html += '<button class="bt bs bsm" onclick="recruitCandidate(' + index + ')">阅人</button></div>';
+  });
+  html += '<button class="bt bp" onclick="finishKeju()" style="margin-top:1rem;">收榜·候铨</button>';
+  container.innerHTML = html;
+}
+
+function _kejuFinalizeNational(exam) {
+  if (exam._nationalFinalized) return;
+  var results = exam.dianshiResults || [];
+  if (!exam._nationalResultsReady || !results.length) return;
+  var title = _kejuGraduateTitle();
+  exam.gradPool = results.map(function(c) {
+    if (!(GM.chars || []).some(function(ch) { return ch && ch.name === c.name; })) _kejuBasicRecruit(c, title);
+    var entry = {name:c.name, rank:c.rank, origin:c.origin || '', score:c.score || 0, enrollTurn:GM.turn,
+      examId:exam.id, graduateTitle:title, requiresReview:true, allocatedOffice:null};
+    _kejuQueuePending(entry);
+    return entry;
+  });
+  exam._nationalFinalized = true;
+}
+
+function _kejuFinishNational(exam) {
+  if (!exam._nationalResultsReady || !exam.dianshiResults || !exam.dianshiResults.length) return;
+  _kejuFinalizeNational(exam);
+  _kejuArchiveExam(exam, P.keju.currentEnke === exam ? 'currentEnke' : 'currentExam');
+  var summary = _kejuStageName(exam, 'huishi') + '放榜，' + exam.dianshiResults.length + '人候铨。';
+  if (typeof addEB === 'function') addEB('科举', summary);
+  closeKejuModal();
+  if (typeof renderGameState === 'function') renderGameState();
+  toast(summary);
+}
+
 function renderFinishedStage(container) {
   var exam = P.keju.currentExam;
+  if (exam && !_kejuHasImperialExam(exam)) return _kejuRenderNationalRoster(container, exam);
   var results = exam.dianshiResults || [];
 
   // v5·F5·若有答卷但无 finalRanking·先显示钦定 UI
@@ -1029,7 +1160,7 @@ function renderFinishedStage(container) {
     html += ' \u00B7 \u699C\u773C <span style="color:var(--gold);">' + escHtml(results[1].name) + '</span>';
     html += ' \u00B7 \u63A2\u82B1 <span style="color:var(--gold);">' + escHtml(results[2].name) + '</span></div>';
   }
-  html += '<div style="font-size:0.75rem;color:var(--txt-d);margin-top:0.5rem;">\u6BBE\u8BD5\u9898\u76EE\uFF1A' + escHtml((exam.playerQuestion||'').substring(0,40)) + '...</div>';
+  html += '<div style="font-size:0.75rem;color:var(--txt-d);margin-top:0.5rem;">殿试题目：' + escHtml((exam.playerQuestion||'').substring(0,40)) + '...</div>';
   html += '</div>';
 
   // 三甲——留中央任职
@@ -1092,8 +1223,8 @@ async function viewAnswer(index) {
   showLoading('生成答卷中...', 50);
 
   try {
-    var prompt = '你是考生' + candidate.name + '。请根据以下殿试题目作答。\n\n' +
-      '【题目】\n' + exam.playerQuestion + '\n\n' +
+    var prompt = '你是考生' + candidate.name + '。请根据以下' + _kejuStageName(exam, _kejuHasImperialExam(exam) ? 'dianshi' : 'huishi') + '题目作答。\n\n' +
+      '【题目】\n' + _kejuExamQuestion(exam) + '\n\n' +
       '【考生信息】\n' +
       '姓名：' + candidate.name + '\n' +
       '年龄：' + candidate.age + '\n' +
@@ -1108,7 +1239,7 @@ async function viewAnswer(index) {
       '直接输出答卷内容，不要JSON格式。';
 
     // 时空约束·扫描殿试题面+考生涉议人物·考生答卷(改clauseOnly·虚构考生未入GM·防塞全朝无关活人名成正向姓名诱导)（typeof守卫·防加载序）
-    if (typeof _buildTemporalConstraint === 'function') { try { var _tcMView = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(((exam && exam.playerQuestion) || ''), (candidate && candidate.name ? [candidate.name] : []), 10) : (candidate && candidate.name ? [candidate.name] : []); prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMView }); } catch (_tcE) {} }
+    if (typeof _buildTemporalConstraint === 'function') { try { var _tcMView = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_kejuExamQuestion(exam), (candidate && candidate.name ? [candidate.name] : []), 10) : (candidate && candidate.name ? [candidate.name] : []); prompt += _buildTemporalConstraint(null, { clauseOnly: true, mentionedNames: _tcMView }); } catch (_tcE) {} }
     var answer = await callAISmart(prompt, 1500, {minLength: 300, maxRetries: 2});
     candidate.fullAnswer = answer;
     hideLoading();
@@ -1136,7 +1267,7 @@ function showAnswerModal(candidate) {
     + '<div style="flex:1;overflow-y:auto;padding:1.5rem;">'
     // 考生信息
     +   '<div style="background:var(--bg-2);padding:1rem;border-radius:8px;margin-bottom:1rem;">'
-    +     '<p><strong>\u8003\u751F\uFF1A</strong>' + escHtml(candidate.name) + '\uFF08' + (candidate.age||'?') + '\u5C81\uFF0C' + escHtml(candidate.origin||'') + '\uFF09</p>'
+    +     '<p><strong>\u8003\u751F\uFF1A</strong>' + escHtml(candidate.name) + '\uFF08' + (candidate.age !== undefined && candidate.age !== null ? candidate.age : '?') + '\u5C81\uFF0C' + escHtml(candidate.origin||'') + '\uFF09</p>'
     +     '<p><strong>\u6392\u540D\uFF1A</strong>\u7B2C' + candidate.rank + '\u540D'
     +       (candidate.style ? '<span style="color:var(--txt-d);margin-left:10px;">\u98CE\u683C\uFF1A' + escHtml(candidate.style) + '</span>' : '')
     +       (candidate.personalityHint ? '<span style="color:var(--txt-d);margin-left:10px;">\u6027\u60C5\uFF1A' + escHtml(candidate.personalityHint) + '</span>' : '')
@@ -1148,7 +1279,7 @@ function showAnswerModal(candidate) {
     html += '<div style="background:linear-gradient(135deg,rgba(192,64,48,0.08),rgba(140,40,30,0.04));border:1px solid rgba(192,64,48,0.35);border-left:4px solid #C04030;padding:0.9rem 1.1rem;border-radius:6px;margin-bottom:1rem;position:relative;">'
       + '<div style="font-size:0.72rem;color:#C04030;letter-spacing:0.15em;font-weight:700;margin-bottom:6px;">\u3014 \u4E3B\u8003\u6279\u8BED \u3015</div>'
       + '<div style="font-size:0.9rem;line-height:1.9;color:#D9A99B;font-style:italic;">\u201C' + escHtml(candidate.chiefExaminerComment) + '\u201D</div>'
-      + '<div style="text-align:right;font-size:0.72rem;color:var(--txt-d);margin-top:6px;">\u2014\u2014 \u4E3B\u8003 ' + escHtml(chiefName) + ' \u5212\u5B9A</div>'
+      + '<div style="text-align:right;font-size:0.72rem;color:var(--txt-d);margin-top:6px;">—— 主考 ' + escHtml(chiefName) + ' 判定</div>'
       + '</div>';
   }
   // 考官综合评语（较低调）
@@ -1198,6 +1329,17 @@ function recruitCandidate(index) {
   var exam = P.keju.currentExam;
   var candidate = exam.dianshiResults[index];
   if (!candidate) return;
+  if (!_kejuHasImperialExam(exam)) {
+    _kejuBasicRecruit(candidate, _kejuGraduateTitle());
+    if (typeof renderGameState === 'function') renderGameState();
+    toast(candidate.name + '已列人物志，候铨叙用。');
+    return;
+  }
+  var candidateAge = typeof getValidAge === 'function' ? getValidAge(candidate, 25) : (Number.isFinite(Number(candidate.age)) && Number(candidate.age) >= 0 ? Math.floor(Number(candidate.age)) : 25);
+  if (candidateAge < 20 || candidateAge > 70) {
+    if (typeof toast === 'function') toast('\u8003\u751F\u5E74\u9F84\u4E0D\u7B26\u5408\u53D9\u7528\u5951\u7EA6', 'error');
+    return false;
+  }
 
   // 添加到人物志（完整角色数据）
   var rankTitles = {1:'\u72B6\u5143',2:'\u699C\u773C',3:'\u63A2\u82B1'};
@@ -1205,9 +1347,10 @@ function recruitCandidate(index) {
   // 根据名次推算属性——状元智力更高，但不全是书呆子
   var baseInt = Math.min(98, (candidate.score || 80) + (candidate.rank <= 3 ? 5 : 0));
   var newChar = {
-    id: typeof uid === 'function' ? uid() : 'keju_' + Date.now() + '_' + candidate.rank,
     name: candidate.name,
-    age: candidate.age || 25,
+    age: candidateAge,
+    birthYear: candidate.birthYear,
+    deathYear: candidate.deathYear,
     gender: candidate.gender || '\u7537',
     origin: candidate.origin || '',
     ethnicity: candidate.ethnicity || '',
@@ -1227,15 +1370,15 @@ function recruitCandidate(index) {
     diplomacy: 40 + randInt(0, 29),
     morale: 85,
     stress: 0,
-    personality: candidate.rank <= 3 ? '\u624D\u534E\u6A2A\u6EA2\uFF0C\u5FD7\u5728\u62A5\u56FD' : '\u52E4\u594B\u597D\u5B66\uFF0C\u604D\u5FCD\u4E0D\u62D4',
+    personality: candidate.rank <= 3 ? '才华横溢，志在报国' : '勤奋好学，坚忍不拔',
     appearance: '',
     bio: '\u7B2C' + candidate.rank + '\u540D\u8FDB\u58EB\uFF0C' + (candidate.origin || '') + '\u4EBA\u3002' + (candidate.evaluation || ''),
     description: candidate.answerSummary || '',
     faith: '',
     culture: '',
-    type: 'historical',
+    type: candidate.isHistorical ? 'historical' : 'fictional',
     role: '\u65B0\u79D1\u8FDB\u58EB',
-    isHistorical: false,
+    isHistorical: !!candidate.isHistorical,
     recruited: true,
     recruitTurn: GM.turn,
     source: '\u79D1\u4E3E',
@@ -1245,9 +1388,10 @@ function recruitCandidate(index) {
     children: []
   };
 
-  (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })(newChar);
+  createRuntimeCharacter(newChar);
   GM.allCharacters.push({
     name: newChar.name, title: newChar.title, age: newChar.age, gender: newChar.gender,
+    birthYear: newChar.birthYear, deathYear: newChar.deathYear, isHistorical: newChar.isHistorical,
     personality: newChar.personality, desc: newChar.description, loyalty: newChar.loyalty,
     faction: newChar.faction, recruited: true, recruitTurn: GM.turn, source: '\u79D1\u4E3E'
   });
@@ -1273,12 +1417,13 @@ function recruitCandidate(index) {
 
   // 2. 天子门生——殿试前三名对玩家(天子)有特殊感恩
   var isTop3 = candidate.rank <= 3;
-  if (isTop3 && P.playerInfo && P.playerInfo.characterName && typeof AffinityMap !== 'undefined') {
-    var _playerName = P.playerInfo.characterName;
+  var _runtimePlayerInfo = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getInfo === 'function') ? TM.Player.getInfo() : (GM.playerInfo || {});
+  if (isTop3 && _runtimePlayerInfo.characterName && typeof AffinityMap !== 'undefined') {
+    var _playerName = _runtimePlayerInfo.characterName;
     AffinityMap.add(candidate.name, _playerName, 12, '\u5929\u5B50\u95E8\u751F\u4E4B\u6069');
     if (typeof NpcMemorySystem !== 'undefined') {
       var _rankTitle = candidate.rank === 1 ? '\u72B6\u5143' : candidate.rank === 2 ? '\u699C\u773C' : '\u63A2\u82B1';
-      NpcMemorySystem.remember(candidate.name, '\u6BBE\u8BD5\u53CA\u7B2C\uFF0C\u8499\u5929\u5B50\u4EB2\u7B56\u70B9\u4E3A' + _rankTitle, '\u656C', 9, _playerName);
+      NpcMemorySystem.remember(candidate.name, '殿试及第，蒙天子亲策点为' + _rankTitle, '敬', 9, _playerName);
     }
   }
 
@@ -1395,6 +1540,7 @@ function _kejuAssignConfirm(candidateIdx, postIdx) {
 function finishKeju() {
   var exam = P.keju.currentExam;
   if (!exam) return;
+  if (!_kejuHasImperialExam(exam)) return _kejuFinishNational(exam);
 
   var results = exam.dianshiResults || [];
   var top3 = results.slice(0, 3).map(function(c) { return c.name; });
@@ -1463,11 +1609,10 @@ function finishKeju() {
   try { _kejuFinalize(exam); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, '科举·G] finalize 失败') : console.warn('[科举·G] finalize 失败', e); }
 
   // P7: 科举入仕生命周期——未手动授官的进士进入待铨队列
-  if (!GM._kejuPendingAssignment) GM._kejuPendingAssignment = [];
   results.forEach(function(c) {
     var ch = typeof findCharByName === 'function' ? findCharByName(c.name) : null;
     if (ch && !ch.officialTitle && !ch.title) {
-      GM._kejuPendingAssignment.push({
+      _kejuQueuePending({
         name: c.name,
         rank: c.rank,
         enrollTurn: GM.turn,
@@ -1551,6 +1696,7 @@ function _kejuMobilityFlow(exam, stats, results) {
 /** 科举结束时的总结算 */
 function _kejuFinalize(exam) {
   if (!exam) return;
+  if (!_kejuHasImperialExam(exam)) return _kejuFinalizeNational(exam);
   var results = exam.dianshiResults || [];
   var fr = exam.finalRanking || {};
 
@@ -1573,6 +1719,7 @@ function _kejuFinalize(exam) {
   var unPlaced = results.slice(3).map(function(c){
     return {
       name: c.name, age: c.age, origin: c.origin, class: c.class, party: c.party,
+      birthYear: c.birthYear, deathYear: c.deathYear,
       score: c.score, rank: c.rank,
       answerSummary: (c.fullAnswer || c.answerSummary || '').slice(0, 200),
       personalityHint: c.personalityHint,
@@ -1627,13 +1774,16 @@ function _kejuFinalize(exam) {
 function _kejuBasicRecruit(candidate, rankTitle) {
   if (!GM.chars) GM.chars = [];
   if (GM.chars.find(function(c){ return c && c.name === candidate.name; })) return;
+  var candidateAge = typeof getValidAge === 'function' ? getValidAge(candidate, 25) : (Number.isFinite(Number(candidate.age)) && Number(candidate.age) >= 0 ? Math.floor(Number(candidate.age)) : 25);
+  if (candidateAge < 20 || candidateAge > 70) return false;
   var bonus = P.keju.attributeBonus || {};
-  var key = rankTitle === '\u72B6\u5143' ? 'zhuangyuan' : rankTitle === '\u699C\u773C' ? 'bangyan' : 'tanhua';
+  var key = rankTitle === '\u72B6\u5143' ? 'zhuangyuan' : rankTitle === '\u699C\u773C' ? 'bangyan' : rankTitle === '\u63A2\u82B1' ? 'tanhua' : 'gongshi';
   var b = bonus[key] || {};
-  (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })({
-    id: 'keju_' + Date.now() + '_' + candidate.rank,
+  createRuntimeCharacter({
     name: candidate.name,
-    age: candidate.age || 25,
+    age: candidateAge,
+    birthYear: candidate.birthYear,
+    deathYear: candidate.deathYear,
     origin: candidate.origin,
     ethnicity: candidate.ethnicity || '\u6C49',
     class: candidate.class || '\u5BD2\u95E8',
@@ -1665,6 +1815,8 @@ function _kejuBasicRecruit(candidate, rankTitle) {
 
 /** v7.1·D5·AI 全字段生成 (eager·含生平/外貌/家谱/史料出处段 + examiner 4 属性 hint + 4 维度) */
 async function _aiGenerateFullCharacter(candidate, rankKey) {
+  var candidateAge = typeof getValidAge === 'function' ? getValidAge(candidate, 25) : (Number.isFinite(Number(candidate && candidate.age)) && Number(candidate.age) >= 0 ? Math.floor(Number(candidate.age)) : 25);
+  if (candidateAge < 20 || candidateAge > 70) return false;
   if (!P.ai || !P.ai.key) { _kejuBasicRecruit(candidate, rankKey === 'zhuangyuan' ? '\u72B6\u5143' : rankKey === 'bangyan' ? '\u699C\u773C' : rankKey === 'tanhua' ? '\u63A2\u82B1' : '\u8FDB\u58EB'); return; }
 
   var exam = P.keju.currentExam;
@@ -1693,6 +1845,7 @@ async function _aiGenerateFullCharacter(candidate, rankKey) {
     _examinerHint +
     '\u3010\u57FA\u672C\u3011' + JSON.stringify({
       name: candidate.name, age: candidate.age, origin: candidate.origin,
+      birthYear: candidate.birthYear, deathYear: candidate.deathYear,
       class: candidate.class, party: candidate.party,
       score: candidate.score, rank: candidate.rank,
       isHistorical: candidate.isHistorical,
@@ -1750,13 +1903,11 @@ async function _aiGenerateFullCharacter(candidate, rankKey) {
       var bonusKey = rankKey || 'erjia';
       var b = bonus[bonusKey] || { fame: 15, virtue: 8 };
 
-      // v7.1·D5·GM._runId 防撞 seed (重启游戏不重名)
-      if (!GM._runId) GM._runId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2,6);
-
       var newChar = {
-        id: 'keju_' + GM._runId + '_' + (exam ? exam.id : 'noexam') + '_' + candidate.rank + '_' + (candidate.name || 'anon'),
         name: candidate.name,
-        age: candidate.age || 25,
+        age: candidateAge,
+        birthYear: candidate.birthYear,
+        deathYear: candidate.deathYear,
         gender: '\u7537',
         ethnicity: candidate.ethnicity || '\u6C49',
         origin: candidate.origin,
@@ -1818,7 +1969,7 @@ async function _aiGenerateFullCharacter(candidate, rankKey) {
         isHistorical: !!candidate.isHistorical,
         _memorySeeds: [{
           turn: GM.turn,
-          event: '\u6BBE\u8BD5\u53CA\u7B2C\u00B7\u8499' + ((P.playerInfo && P.playerInfo.characterName) || '\u5929\u5B50') + '\u4EB2\u7B56\u4E3A' + (rankKey === 'zhuangyuan' ? '\u72B6\u5143' : rankKey === 'bangyan' ? '\u699C\u773C' : rankKey === 'tanhua' ? '\u63A2\u82B1' : '\u8FDB\u58EB'),
+          event: '殿试及第·蒙' + ((P.playerInfo && P.playerInfo.characterName) || '天子') + '亲策为' + (rankKey === 'zhuangyuan' ? '状元' : rankKey === 'bangyan' ? '榜眼' : rankKey === 'tanhua' ? '探花' : '进士'),
           emotion: '\u656C'
         }]
       };
@@ -1826,7 +1977,7 @@ async function _aiGenerateFullCharacter(candidate, rankKey) {
       if (!GM.chars) GM.chars = [];
       // 去重·避免已存在
       if (!GM.chars.find(function(c){ return c && c.name === newChar.name; })) {
-        (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })(newChar);
+        createRuntimeCharacter(newChar);
       }
       return newChar;
     } catch(e) {
@@ -1957,6 +2108,12 @@ function _kejuAutoAssign() {
   var assignmentWaitTurns = (typeof turnsForMonths === 'function') ? turnsForMonths(2) : 2;
   var assignmentExpireTurns = (typeof turnsForMonths === 'function') ? turnsForMonths(6) : 6;
   GM._kejuPendingAssignment = GM._kejuPendingAssignment.filter(function(p) {
+    // A terminal national examination grants eligibility; appointments require a separate review.
+    if (p.requiresReview) {
+      var reviewedChar = typeof findCharByName === 'function' ? findCharByName(p.name) : null;
+      if (reviewedChar && (reviewedChar.alive === false || reviewedChar.officialTitle)) return false;
+      return true;
+    }
     // 等待约2个月（模拟铨选时间）
     if (GM.turn - p.enrollTurn < assignmentWaitTurns) return true;
     var ch = typeof findCharByName === 'function' ? findCharByName(p.name) : null;

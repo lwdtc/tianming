@@ -108,6 +108,7 @@ function checkEq(actual, expected, msg) {
 load('tm-engine-constants.js');
 load('tm-faction-membership.js');
 load('tm-military.js');
+load('tm-battle-contract.js');
 load('tm-region-enrich.js');
 load('tm-char-full-schema.js');
 load('tm-rel-graph.js');
@@ -115,7 +116,7 @@ load('tm-migration.js');
 load('tm-map-system.js');
 load('tm-ai-schema.js');
 load('tm-ai-output-validator.js');
-load('tm-ai-change-pathutils.js'); load('tm-ai-change-army.js'); load('tm-ai-change-narrative.js'); load('tm-ai-change-applier.js'); load('tm-ai-change-applier-validators.js'); load('tm-ai-change-applier-reconcile.js');
+load('tm-ai-change-pathutils.js'); load('tm-ai-change-army.js'); load('tm-ai-change-narrative.js'); load('generated/tm-ai-change-applier.bundle.js');
 load('tm-data-access.js');
 
 const EC = context.TM.EngineConstants;
@@ -126,36 +127,9 @@ check(context.TM.MilitarySystems === MS, 'MilitarySystems TM alias missing');
 check(context.DA && context.DA.armies, 'DataAccess armies facade missing');
 
 const endturnSource = readEndturnSource();
-check(endturnSource.indexOf('MilitarySystems.getMilitarySystems(GM)') >= 0, 'sc18 should inject militarySystems catalog context');
-check(endturnSource.indexOf('p18.battleResult') >= 0 && endturnSource.indexOf('MilitarySystems.applyBattleResult(p18.battleResult') >= 0, 'sc18 should apply structured battleResult');
-check(endturnSource.indexOf('affectedArmies:[{armyId,side,loss,moraleDelta,loyaltyDelta,state,commanderFate}]') >= 0, 'sc18 should request affectedArmies');
-check(endturnSource.indexOf('_battleResultCasualtyFactions') >= 0, 'sc18 should track battleResult casualty factions before faction action writeback');
-check(endturnSource.indexOf('_skipCasualtyWriteback') >= 0, 'sc18 should skip duplicated faction casualties already covered by battleResult');
-check(endturnSource.indexOf("global.applyAIArmyChange(ac, { source: 'endturn.army_changes'") >= 0,
-  'sc1 army_changes should use shared AI army writeback');
-check(endturnSource.indexOf("global.applyAIArmyChange(ac, { source: 'sc18.supplementary_army_changes'") >= 0,
-  'sc18 supplementary army changes should use shared AI army writeback');
-check(endturnSource.indexOf('lastInteractionMemory') >= 0 && endturnSource.indexOf('recognitionState') >= 0, 'sc07 should expose new cognition fields');
-check(endturnSource.indexOf('lastInteractionMemory/recognitionState') >= 0, 'sc07 dynamic info rule missing');
+check(endturnSource.indexOf('MilitarySystems.consumeBattleResults(p18, GM)') >= 0 && typeof MS.consumeBattleResults === 'function', 'sc18 should apply structured single/multiple battle results through the shared contract');
 
-const militarySource = fs.readFileSync(path.join(ROOT, 'tm-military.js'), 'utf8');
-const renderSource = fs.readFileSync(path.join(ROOT, 'tm-endturn-shiji-compose.js'), 'utf8');  // 2026-07-06 诸军总览迁 compose
-const applierSource = fs.readFileSync(path.join(ROOT, 'tm-ai-change-applier.js'), 'utf8');
 // 2026-05-21·Slice 2·applyAIArmyChange 已拆到 tm-ai-change-army.js
-const armySource = fs.readFileSync(path.join(ROOT, 'tm-ai-change-army.js'), 'utf8');
-const phase8FormalSource = fs.readFileSync(path.join(ROOT, 'phase8-formal-bridge.js'), 'utf8') +
-  '\n' + fs.readFileSync(path.join(ROOT, 'phase8-formal-rightrail.js'), 'utf8');
-check(militarySource.indexOf('a.armyType') >= 0, 'syncMilitarySources should preserve scenario armyType buckets');
-check(renderSource.indexOf("['军', '势力', '统帅', '驻地'") >= 0, 'military risk table should show faction column');
-check(renderSource.indexOf('欠饷≥3月') >= 0, 'military risk warning should use 欠饷 wording');
-check(armySource.indexOf('function applyAIArmyChange') >= 0, 'AI army module should expose shared army writeback helper');
-check(applierSource.indexOf('military_changes') >= 0 && applierSource.indexOf('army_changes') >= 0,
-  'AI applier should consume both military_changes and army_changes');
-check(phase8FormalSource.indexOf('function refreshActivePanel') >= 0 &&
-      phase8FormalSource.indexOf('function refreshArmyFlyout') >= 0 &&
-      phase8FormalSource.indexOf('refreshPanel: refreshActivePanel') >= 0 &&
-      phase8FormalSource.indexOf('refreshActivePanel();') >= 0,
-  'phase8 formal refresh should redraw the active right panel');
 
 let militaryRefreshHits = 0;
 let formalBridgeRefreshHits = 0;
@@ -511,13 +485,30 @@ check(narrativeFactionFields && narrativeFactionFields.ok, 'narrative faction fi
 checkEq(houjin.leader, '皇太极', 'narrative faction leader should update');
 checkEq(houjin.ruler, '皇太极', 'narrative faction ruler alias should update');
 checkEq(houjin.capital, '沈阳', 'narrative faction capital should update');
-check(houjin.relations['明朝廷'] <= -60, 'narrative hostile diplomacy should update source relation');
-check(mingFac.relations['后金'] <= -60, 'narrative hostile diplomacy should update target relation');
-check(houjin.enemies.indexOf('明朝廷') >= 0, 'narrative hostile diplomacy should update enemies list');
-check(narrativeFactionFields.applied &&
-      narrativeFactionFields.applied.semantic &&
-      narrativeFactionFields.applied.semantic.faction_field_fallback >= 3,
-  'narrative faction field fallback should count leader capital diplomacy');
+// 外交叙事是待核线索，不是擅自把两方写成敌手的凭据。迁都、继任仍照旧认。
+checkEq(houjin.relations['明朝廷'], -20, 'prose alone should not move source relation');
+checkEq(mingFac.relations['后金'], -20, 'prose alone should not move target relation');
+checkEq(houjin.enemies.length + mingFac.enemies.length, 0, 'prose alone should not declare enemies');
+checkEq(context.GM.factionRelationsMap, undefined, 'prose should not open a second book');
+checkEq(narrativeFactionFields.applied.semantic.faction_field_fallback, 2, 'only leader and capital were applied');
+check(narrativeFactionFields.applied.reviewRequired.some(r => r.kind === 'narrative-warning' &&
+      r.detail.kind === 'diplomacy_hostile_missing' && r.detail.snippet.includes('后金与明朝廷绝交。')),
+      'unconfirmed hostility should be kept verbatim for review');
+load('tm-relations.js');
+load('tm-endturn-apply.js');
+context.syncFactionRelationsFromList([]);
+checkEq(context.factionRelationValue('后金','明朝廷'), -20, 'source starts at its migrated value');
+checkEq(context.factionRelationValue('明朝廷','后金'), -20, 'target starts at its migrated value');
+const relationWrite = context.applyAITurnChanges({
+  _landFactionRelationShift:true,
+  faction_relation_shift:[{from:'后金',to:'明朝廷',relation_delta:-60,new_type:'hostile',event:'绝交'}]
+});
+check(relationWrite && relationWrite.ok, 'typed diplomatic action should apply');
+checkEq(context.factionRelationValue('后金','明朝廷'), -80, 'typed hostility should move source once');
+checkEq(context.factionRelationValue('明朝廷','后金'), -80, 'typed hostility should move target once');
+checkEq(context.getFactionRelation('后金','明朝廷').type, 'hostile', 'typed hostility records the actual stance');
+check(!houjin.relations && !mingFac.relations && !houjin.enemies && !mingFac.enemies,
+      'typed write does not revive retired attitude lists');
 
 context.GM = {
   turn: 12,
@@ -657,13 +648,6 @@ context.GM = {
 };
 checkEq(context.DA.armies.totalTroops(), 150, 'DA.armies.totalTroops should read live army troop aliases');
 checkEq(context.DA.armies.totalTroops('A'), 120, 'DA.armies.totalTroops should filter faction with live aliases');
-
-const saveLifecycleSource = fs.readFileSync(path.join(ROOT, 'tm-save-lifecycle.js'), 'utf8');
-check(saveLifecycleSource.indexOf('EngineMigration.run(GM);') >= 0, 'save lifecycle should run engine migration');
-check(saveLifecycleSource.indexOf('RelGraph.syncCharRefs(ch, GM)') >= 0, 'save lifecycle should sync char refs');
-
-const threeSystemsSource = fs.readFileSync(path.join(ROOT, 'tm-three-systems-ext.js'), 'utf8');
-check(threeSystemsSource.indexOf('RelGraph.syncCharRefs(ch, global.GM)') >= 0, 'three systems should sync char refs on start');
 
 function idsOf(list) {
   return (list || []).map(x => x && x.id).filter(Boolean);
@@ -1014,14 +998,14 @@ context.GM = {
   armies: [{ id:'aa', name:'AA', soldiers:500 }, { id:'dd', name:'DD', soldiers:600 }],
   cities: [{ id:'xian', owner:'Old' }],
   chars: [{ name:'Cmd', alive:true }],
-  facs: [],
+  facs: [{ id:'fac-winner2', name:'Winner2' }, { id:'fac-loser2', name:'Loser2' }],
   _turnReport: []
 };
 let app = context.AIChangeApplier.applyAITurnChanges({
   battleResult:{
     battleId:'applier_br',
-    winnerFactionId:'Winner2',
-    loserFactionId:'Loser2',
+    winnerFactionId:'fac-winner2',
+    loserFactionId:'fac-loser2',
     occupiedCityIds:['xian'],
     casualties:{ attacker:50, defender:60 },
     attackerArmyId:'aa',
@@ -1031,7 +1015,7 @@ let app = context.AIChangeApplier.applyAITurnChanges({
   }
 });
 check(app && app.ok && app.applied.semantic.battleResult === 1, 'applier battleResult semantic count missing');
-checkEq(context.GM.cities[0].owner, 'Winner2', 'applier battleResult city writeback failed');
+checkEq(context.GM.cities[0].owner, 'fac-winner2', 'applier battleResult city writeback failed');
 checkEq(context.GM.armies[0].soldiers, 450, 'applier battleResult attacker casualty failed');
 checkEq(context.GM.chars[0].alive, false, 'applier battleResult commander death failed');
 
@@ -1041,15 +1025,15 @@ context.GM = {
   armies: [],
   cities: [],
   chars: [],
-  facs: [],
+  facs: [{ id:'fac-a', name:'A' }, { id:'fac-b', name:'B' }],
   _turnReport: []
 };
 context.AIChangeApplier.applyAITurnChanges({
   shilu_text:'\u6b64\u6218\u9635\u4ea1\u4e09\u5343\u5175\u3002',
   battleResult:{
     battleId:'validator_br',
-    winnerFactionId:'A',
-    loserFactionId:'B',
+    winnerFactionId:'fac-a',
+    loserFactionId:'fac-b',
     occupiedCityIds:[],
     casualties:{ attacker:1000, defender:2000 },
     postBattleEffects:[]

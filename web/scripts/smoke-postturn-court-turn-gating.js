@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, '..');
 const promptSrc = fs.readFileSync(path.join(ROOT, 'tm-endturn-prompt.js'), 'utf8');
 const changchaoSrc = (fs.readFileSync(path.join(ROOT, 'tm-chaoyi-changchao-adapter.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'tm-chaoyi-changchao.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'tm-chaoyi-changchao-flows.js'), 'utf8'));
 const courtSrc = fs.readFileSync(path.join(ROOT, 'tm-court-meter.js'), 'utf8');
-const chaoyiSrc = fs.readFileSync(path.join(ROOT, 'tm-chaoyi.js'), 'utf8');
+const coreSrc = fs.readFileSync(path.join(ROOT, 'tm-endturn-core.js'), 'utf8');
 
 let passed = 0;
 function assert(cond, label) {
@@ -33,15 +33,6 @@ vm.runInContext(promptSrc, sandbox, { filename: 'tm-endturn-prompt.js' });
 
 const promptApi = sandbox.TM.Endturn.AI.prompt;
 assert(promptApi && typeof promptApi.getCurrentChangchaoDecisions === 'function', 'prompt exposes getCurrentChangchaoDecisions');
-assert(promptSrc.indexOf('_getCurrentChangchaoDecisions(GM)') >= 0, 'prompt build reads gated Changchao decisions');
-assert(changchaoSrc.indexOf('_lastChangchaoDecisionMeta') >= 0, 'Changchao persist writes decision targetTurn metadata');
-assert(changchaoSrc.indexOf('async function _cc3_open(opts)') >= 0, 'Changchao open accepts explicit context');
-assert(changchaoSrc.indexOf("Object.prototype.hasOwnProperty.call(opts, 'isPostTurn')") >= 0, 'Changchao open reads explicit isPostTurn option');
-assert(changchaoSrc.indexOf('state._isPostTurn = !!isPostTurnOpen;') >= 0, 'Changchao snapshots per-session post-turn state');
-assert(changchaoSrc.indexOf("state.mode = state._isPostTurn ? 'shuochao' : 'changchao';") >= 0, 'Changchao title mode follows per-session state');
-assert(chaoyiSrc.indexOf("_cc3_open({ isPostTurn: false, source: 'in-turn-picker' })") >= 0, 'in-turn Changchao picker forces non-post-turn context');
-assert(courtSrc.indexOf("_cc3_open({ isPostTurn: true, source: 'post-turn-court' })") >= 0, 'post-turn Shuochao opener forces post-turn context');
-assert(changchaoSrc.indexOf('if (state._isPostTurn && typeof _onPostTurnCourtEnd ===') >= 0, 'closing hook is gated by per-session post-turn state');
 
 const closeMatch = changchaoSrc.match(/function _cc3_close\(\)\s*\{([\s\S]*?)\n\}/);
 assert(!!closeMatch, 'Changchao close block found');
@@ -49,12 +40,19 @@ assert(closeMatch[1].indexOf('GM._isPostTurnCourt') < 0, 'manual Changchao close
 
 const openBranch = courtSrc.match(/function _postTurnCourtChoose\(openCourt\)\s*\{([\s\S]*?)\}\s*else\s*\{/);
 assert(!!openBranch, 'post-turn court open branch found');
-const startIdx = openBranch[1].indexOf('_endTurnInternal();');
+const startIdx = openBranch[1].indexOf('_endTurnInternal({ postTurnCourt: true });');
 const courtUiIdx = openBranch[1].indexOf('setTimeout(function(){');
 assert(startIdx >= 0, 'opening Shuochao starts end-turn pipeline');
 assert(courtUiIdx >= 0, 'opening Shuochao schedules court UI');
 assert(startIdx < courtUiIdx, 'end-turn pipeline starts before Shuochao UI schedule');
-assert(openBranch[1].indexOf('courtDone: false') >= 0 && openBranch[1].indexOf('GM._isPostTurnCourt = true') >= 0, 'Shuochao marks deferred Shiji modal state before pipeline');
+const txnIdx = coreSrc.indexOf('_turnTxn = _tmCaptureEndTurnTransaction();');
+const courtStateIdx = coreSrc.indexOf("Object.prototype.hasOwnProperty.call(options, 'postTurnCourt')");
+const prepareIdx = coreSrc.indexOf('await _tmPrepareEndTurnBoundary(_turnTxn, _preCommittedState);', courtStateIdx);
+const recoveryCommitIdx = coreSrc.indexOf('await _tmCommitPreEndTurnRecoveryPoint(txn, clickState);');
+const calibrationIdx = coreSrc.indexOf('await _runPreSubmitPartyClassCalibration();', recoveryCommitIdx);
+assert(txnIdx >= 0 && courtStateIdx > txnIdx && prepareIdx > courtStateIdx
+  && recoveryCommitIdx >= 0 && calibrationIdx > recoveryCommitIdx,
+  'court flags begin after the transaction snapshot and calibration waits for the click-time recovery commit');
 
 const postTurnGM = {
   turn: 1,

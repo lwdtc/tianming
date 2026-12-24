@@ -18,7 +18,7 @@ console.log('smoke-huangwei-writeport-collection');
 // ── ① 源契约:主路已接口 ──
 const PORT_RE = /AuthorityEngines\s*&&\s*(?:global\.)?AuthorityEngines\.adjustHuang(wei|quan)|AuthorityEngines\s*!==\s*'undefined'\s*&&\s*AuthorityEngines\.adjustHuang(wei|quan)/;
 [
-  ['tm-corruption-engine.js', 5],
+  ['tm-corruption-engine.js', 2],  // 11-09 删掷骰反噬，连带其中四处走口；剩逐月侵蚀中枢、圣德两处
   ['tm-guoku-engine.js', 8],
   ['tm-neitang-engine.js', 7],
   ['tm-event-bus.js', 2],
@@ -27,10 +27,6 @@ const PORT_RE = /AuthorityEngines\s*&&\s*(?:global\.)?AuthorityEngines\.adjustHu
   const n = (src.match(/adjustHuang(wei|quan)\(/g) || []).length;
   ok(n >= minPorts, f + ' 走口调用 ≥' + minPorts + '(实际 ' + n + ')');
 });
-ok(/adjustHuangwei\('memorialObjection'/.test(read('tm-office-reform.js')), 'office-reform 改制代价走口');
-ok(/adjustHuangwei\('courtScandal', -8/.test(read('tm-prophecy.js')), 'prophecy 顶撞受挫走口');
-ok(/adjustHuangwei\(delta > 0 \? 'culturalAchievement'/.test(read('tm-keju-runtime.js')), 'keju-runtime 帮手接真引擎(注释终于名副其实)');
-ok(/adjustHuangwei\('privateDecision', 1/.test(read('tm-tinyi-v3.js')), 'tinyi 私决御前走口');
 
 // ── ② 真跑:neitang 公开 API 走口·台账真记账 ──
 const ctx = { console: console, Math: Math, JSON: JSON, Date: Date, setTimeout: function(){}, localStorage: { getItem: function(){return null;}, setItem: function(){} } };

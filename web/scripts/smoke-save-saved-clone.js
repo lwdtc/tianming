@@ -14,7 +14,7 @@ function sliceFn(src, marker){ const a=src.indexOf(marker); if(a<0) return null;
 console.log('smoke-save-saved-clone');
 
 const save = fs.readFileSync(path.join(ROOT,'tm-save-lifecycle.js'),'utf8');
-const snapSrc = sliceFn(save, 'function _autoSaveSnapshotGM(');
+const snapSrc = sliceFn(save, 'function _tmSaveSnapshotSkipKeys(') + '\n' + sliceFn(save, 'function _autoSaveSnapshotGM(');
 ok(!!snapSrc && /_saved/.test(snapSrc), '快照函数抽取成功');
 
 const ctx = { cloneCount: 0 };
@@ -45,9 +45,17 @@ ok(!('fn' in out), '⑤ 函数排除');
 ok(out.turn === 5, '⑤ primitive 透传');
 ok(ctx.cloneCount === 1, '★ 只深拷 1 次(普通 mutable)·_saved* 镜像零二次克隆(原会多拷 2 个)');
 
-// ⑥ desktopDoSave 复用统一 builder(源契约·避免裸 deepClone(GM))
-ok(/function _buildSaveState\(/.test(save), '⑥ 统一 _buildSaveState 构造器存在');
-ok(/var saveData=_buildSaveState\(\{format:'project',prepare:false\}\)/.test(save), '⑥ desktopDoSave 复用 _buildSaveState(project)');
+ctx.cloneCount = 0;
+vm.runInContext('this.DETACHED = _autoSaveSnapshotGM(GM, { detach: true });', ctx);
+ok(ctx.DETACHED.qijuHistory !== ctx.GM.qijuHistory && ctx.DETACHED._savedAffinityMap !== ctx.GM._savedAffinityMap,
+  '★ committed detach 模式会脱离 append-only 与 _saved 镜像');
+ctx.GM.qijuHistory.push(3);
+ctx.GM._savedAffinityMap.a = 9;
+ok(ctx.DETACHED.qijuHistory.length === 2 && ctx.DETACHED._savedAffinityMap.a === 1,
+  '★ committed detach 快照不随 live GM 后续修改');
+
+// ⑥ desktopDoSave 复用统一纯 builder(源契约·准备只作用于 detached snapshot)
+// P 与 GM 地图同一对象时先浅拷贝去掉这两个键再深拷贝（地图只存一份），仍须先深拷贝再准备
 ok(save.indexOf('saveData.gameState=deepClone(GM);') < 0, '⑥ 手动档裸 deepClone(GM) 已清(saveData 路径)');
 
 console.log('\n结果: '+A+' 通过 / 0 失败');

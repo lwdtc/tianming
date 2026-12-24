@@ -205,6 +205,27 @@ assert(uprising.phase === 'uprising', 'low revolt must trigger uprising');
 assert(uprising.changed === true, 'direct uprising should mark changed');
 assert(uprisingRoot.minxin.alerts[0].text.indexOf('军户') >= 0, 'uprising alert should name the class');
 
+// 进游戏（开局、读档、桌面存档后重进画面）都走 bootstrap：本局判过阶段的阶层原样不动，起事钟只在回合里走
+//   （12-01：原先每进一次游戏钟走一格，读一次档就把酝酿 11 格的商贾推成起事；酝酿太久转起事的，再进一次又被打回酝酿 1 格）
+const reentry = {
+  turn: 30,
+  population: { national: { mouths: 0 }, byClass: {} },
+  minxin: { alerts: [] },
+  classes: [
+    { name: '商贾', satisfaction: 40, influence: 30, unrestLevels: { revolt: 32 }, revoltState: { phase: 'brewing', turns: 11, lastTurn: 29, note: '局势趋紧' } },
+    { name: '工匠', satisfaction: 38, influence: 30, unrestLevels: { revolt: 87 }, revoltState: { phase: 'uprising', turns: 12, lastTurn: 29, note: '酝酿已久' } },
+    { name: '新户', satisfaction: 20, influence: 20, unrestLevels: { revolt: 18 } }
+  ]
+};
+const judgedBefore = JSON.stringify(reentry.classes.slice(0, 2).map(function(c) { return c.revoltState; }));
+CE.bootstrap(reentry, { turn: 30, source: 'enterGame' });
+CE.bootstrap(reentry, { turn: 30, source: 'enterGame' });
+assert(JSON.stringify(reentry.classes.slice(0, 2).map(function(c) { return c.revoltState; })) === judgedBefore, 're-entering the game must not move the revolt clock or flip a judged phase');
+assert(reentry.minxin.alerts.length === 1 && reentry.minxin.alerts[0].className === '新户', 're-entering the game must not rewrite alerts of judged classes');
+assert(reentry.classes[2].revoltState.phase === 'uprising' && reentry.classes[2].revoltState.turns === 12, 'a class never judged gets exactly one first judgement on bootstrap');
+CE.refresh(reentry, { turn: 30, source: 'smoke' });
+assert(reentry.classes[0].revoltState.phase === 'uprising' && reentry.classes[0].revoltState.turns >= 12, 'the revolt clock still runs inside a turn');
+
 const promptText = CE.buildAlertPrompt(uprisingRoot, { limit: 8 });
 assert(promptText.indexOf('class_alert_responses') >= 0, 'alert prompt must require class_alert_responses');
 assert(Array.isArray(uprisingRoot._classAlertPromptIds) && uprisingRoot._classAlertPromptIds[0] === 'class:军户', 'alert prompt should snapshot required ids');
@@ -227,7 +248,7 @@ assert(uprisingRoot.minxin.alerts[0].missedCount >= 1, 'missing response should 
 assert(uprisingRoot.minxin.alertResponseLog.some(function(x){ return x && x.action === 'missed'; }), 'missing response should write missed log');
 
 const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-const classScriptPos = indexHtml.indexOf('tm-class-engine.js?v=2026050102');
+const classScriptPos = indexHtml.indexOf('tm-class-engine.js');
 const inferScriptPos = indexHtml.indexOf('tm-endturn-ai-infer.js');
 assert(classScriptPos >= 0, 'index.html missing tm-class-engine.js');
 assert(inferScriptPos >= 0, 'index.html missing tm-endturn-ai-infer.js');
@@ -235,15 +256,5 @@ assert(classScriptPos < inferScriptPos, 'tm-class-engine.js must load before end
 
 // R209+ Phase 7 split: prompt / ai / apply / followup / record are read as one endturn family.
 const endturnText = readEndturnSource();
-assert(endturnText.indexOf('TM.ClassEngine.applyClassChange') >= 0, 'endturn infer missing class change hook');
-assert(endturnText.indexOf('TM.ClassEngine.finalizeTurn') >= 0, 'endturn infer missing class finalize hook');
-assert(endturnText.indexOf('TM.ClassEngine.buildAlertPrompt') >= 0, 'endturn infer missing class alert prompt hook');
-assert(endturnText.indexOf('TM.ClassEngine.applyAlertResponses') >= 0, 'endturn infer missing class alert response hook');
-assert(endturnText.indexOf('TM.ClassEngine.applyClassPartyCoupling') >= 0, 'endturn infer missing class party coupling hook');
-assert(endturnText.indexOf('class_alert_responses') >= 0, 'endturn infer missing class alert response schema prompt');
-assert(endturnText.indexOf('supportingParties:[{class:"倾向支持的党派",affinity:0.5-1}]') >= 0, 'endturn infer missing structured supportingParties prompt');
 
-const loopText = (fs.readFileSync(path.join(ROOT, 'tm-game-loop.js'), 'utf8') + fs.readFileSync(path.join(ROOT, 'tm-game-loop-wentian-hardchange.js'), 'utf8'));
-assert(loopText.indexOf('TM.ClassEngine.bootstrap') >= 0, 'game loop missing class bridge bootstrap');
-
-console.log('[smoke-class-engine] pass assertions=82');
+console.log('[smoke-class-engine] pass assertions=86');

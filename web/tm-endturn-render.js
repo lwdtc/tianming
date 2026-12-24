@@ -2,12 +2,12 @@
 /// <reference path="types.d.ts" />
 // ============================================================
 // EndTurn 渲染模块（从 tm-endturn.js 拆分）
-// 包含：_endTurn_render, Delta面板, 角色高亮, 信息源渲染
+// 包含：_endTurn_finalizeRecords（事务内状态落账）、_endTurn_render（commit 后纯 UI）、Delta面板等
 // Requires: tm-endturn.js (must load before this file)
 //
 // 2026-07-06 重做：弹窗 HTML 组装全部迁至 tm-endturn-shiji-compose.js（御览分卷）。
-// 本文件保留：渲染前清洗（_unescNarr/死亡过滤/年号）·全部副作用（digest/风闻转录/shijiHistory 落账/
-// 起居注/清输入/快照/自动存档/回合收尾）。组装函数纯读零写·弹窗结构见 compose 文件头。
+// 本文件把记录落账与 UI 明确分层：digest/风闻/史记/起居注/指标属于事务内 finalization；
+// DOM、动画和提示只在 canonical 存档 commit 后运行。组装函数纯读零写·弹窗结构见 compose 文件头。
 // Domain: 回合结果展示 (战况 / 兵备 / 财政 / 起居)
 // Refactor notes:
 //   Phase 3·**Codex own·Claude review at merge** (我刚 #5 加 affectedArmies/militarySystems)
@@ -19,6 +19,7 @@
 
 function _clearPreEndturnMarkerAfterSave(expectedId) {
   try {
+    var localStorage=globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage;
     if (expectedId == null) expectedId = (typeof window !== 'undefined') ? window._tmActivePreEndturnSnapshotId : '';
     var raw = localStorage.getItem('tm_pre_endturn_mark');
     var marker = raw ? JSON.parse(raw) : null;
@@ -28,6 +29,337 @@ function _clearPreEndturnMarkerAfterSave(expectedId) {
     if (typeof window !== 'undefined') window._tmActivePreEndturnSnapshotId = '';
     return true;
   } catch (_) { return false; }
+}
+
+function _endTurn_stripCommittedDraftsFromSnapshot(snapshot) {
+  var snapGM = snapshot && snapshot.GM;
+  if (!snapGM || typeof snapGM !== 'object') return snapshot;
+  try { delete snapGM._savedEdictDrafts; } catch (_) {}
+  try { delete snapGM._savedTyrantSelected; } catch (_) {}
+  try { delete snapGM._memorialDrafts; } catch (_) {}
+  if (snapGM._phase8FormalDrafts && typeof snapGM._phase8FormalDrafts === 'object') {
+    snapGM._phase8FormalDrafts.edictDraft = [];
+    snapGM._phase8FormalDrafts.edictDrafts = {};
+    snapGM._phase8FormalDrafts.playerAction = '';
+    snapGM._phase8FormalDrafts.memorialReplies = {};
+  }
+  return snapshot;
+}
+
+async function _endTurn_stateChecksum(snapshot, canonicalPayload) {
+  if (canonicalPayload && canonicalPayload.state === snapshot && canonicalPayload.checksum) {
+    return canonicalPayload.checksum;
+  }
+  var json = JSON.stringify(snapshot);
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
+      var digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json));
+      return Array.prototype.map.call(new Uint8Array(digest), function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+    }
+  } catch (_) {}
+  var hash = 2166136261;
+  for (var i = 0; i < json.length; i++) { hash ^= json.charCodeAt(i); hash = Math.imul(hash, 16777619); }
+  return 'fnv1a-' + (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+async function _endTurn_stageTurnData(ctx, snapshot, canonicalPayload) {
+  ctx = ctx || { meta: {} };
+  ctx.meta = ctx.meta || {};
+  var presentation = ctx.meta.turnPresentation;
+  if (!(window.tianming && window.tianming.isDesktop && GM.saveName && presentation && presentation.turnData)) return true;
+  if (typeof window.tianming.stageTurnData !== 'function') throw new Error('桌面回合分卷暂存接口缺失');
+  if (window.tianming.turnDataProtocolVersion !== 2) throw new Error('分卷时间线协议需要更新桌面安装包');
+  var reliability = window.TM && window.TM.Endturn && window.TM.Endturn.Reliability;
+  if (!reliability || typeof reliability.callTurnBridge !== 'function') throw new Error('桌面分卷等待管理未加载');
+  var stageBridge = window.tianming, stageGM = GM, stageP = P, stageTurn = GM.turn, stageName = GM.saveName, stageGen = window._tmLoadGen || 0;
+  var stageCampaign = String(GM._campaignId || ''), stageTimeline = String(GM._timelineId || '');
+  function stageLeaseCurrent() { return window.tianming === stageBridge && GM === stageGM && P === stageP && GM.turn === stageTurn && GM.saveName === stageName && (window._tmLoadGen || 0) === stageGen && String(GM._campaignId || '') === stageCampaign && String(GM._timelineId || '') === stageTimeline; }
+  var checksum = await _endTurn_stateChecksum(snapshot, canonicalPayload);
+  if (!stageLeaseCurrent()) throw new Error('分卷校验期间世界已改变，未发送旧数据');
+  var marker = {
+    protocolVersion: 2,
+    saveName: GM.saveName,
+    turn: GM.turn - 1,
+    campaignId: String(GM._campaignId || ''),
+    timelineId: String(GM._timelineId || ''),
+    transactionId: String(ctx.meta.transactionId || ''),
+    stateChecksum: checksum
+  };
+  var result = await reliability.callTurnBridge('stageTurnData', Object.assign({ data: presentation.turnData }, marker), { isCurrent: stageLeaseCurrent });
+  if (!(result && result.success === true)) throw new Error('回合分卷暂存失败' + (result && result.error ? '：' + result.error : ''));
+  ctx.meta.stagedTurnData = marker;
+  return true;
+}
+
+async function _endTurn_discardStagedTurnData(ctx) {
+  var marker = ctx && ctx.meta && ctx.meta.stagedTurnData;
+  if (!marker) return true;
+  var receipt = ctx.meta.canonicalSaveReceipt || (ctx.meta.transaction && ctx.meta.transaction.canonicalSaveReceipt);
+  if (receipt && receipt.state === 'committed') throw new Error('主存档已提交，禁止丢弃待发布分卷');
+  var reliability = window.TM && window.TM.Endturn && window.TM.Endturn.Reliability;
+  if (!reliability || typeof reliability.callTurnBridge !== 'function') throw new Error('桌面分卷等待管理未加载');
+  var gm = GM, p = P, generation = window._tmLoadGen || 0;
+  function current() { return GM === gm && P === p && (window._tmLoadGen || 0) === generation && ctx.meta.stagedTurnData === marker; }
+  var result = await reliability.callTurnBridge('discardTurnData', marker, { isCurrent: current });
+  if (!result || result.success !== true) throw new Error('分卷丢弃未确认，保留原有恢复信息');
+  if (typeof TM_SaveDB !== 'undefined' && TM_SaveDB && typeof TM_SaveDB.deleteTurnPublishReceipt === 'function') {
+    if (await TM_SaveDB.deleteTurnPublishReceipt(marker, { writeGuard: current }) !== true) throw new Error('分卷已丢弃但回执清理失败');
+  }
+  if (!current()) throw new Error('丢弃分卷期间世界已改变');
+  ctx.meta.stagedTurnData = null;
+  return true;
+}
+
+async function _endTurn_publishStagedTurnData(ctx) {
+  var marker = ctx && ctx.meta && ctx.meta.stagedTurnData;
+  if (!marker) return true;
+  if (!(window.tianming && typeof window.tianming.publishTurnData === 'function')) throw new Error('桌面回合分卷发布接口缺失');
+  var targetGM = GM;
+  var targetP = P;
+  var targetLoadGen = (typeof window !== 'undefined' && window._tmLoadGen) || 0;
+  function publishLeaseCurrent() {
+    return GM === targetGM && P === targetP &&
+      (((typeof window !== 'undefined' && window._tmLoadGen) || 0) === targetLoadGen) &&
+      String((GM && GM._campaignId) || '') === String(marker.campaignId || '') &&
+      String((GM && GM._timelineId) || '') === String(marker.timelineId || '');
+  }
+  var reliability = window.TM && window.TM.Endturn && window.TM.Endturn.Reliability;
+  if (!reliability || typeof reliability.callTurnBridge !== 'function') throw new Error('桌面分卷等待管理未加载');
+  var result = await reliability.callTurnBridge('publishTurnData', marker, { isCurrent: publishLeaseCurrent });
+  if (!(result && result.success === true)) throw new Error('回合分卷发布失败' + (result && result.error ? '：' + result.error : ''));
+  if (!publishLeaseCurrent()) throw new Error('回合分卷发布完成时世界身份已变化');
+  if (!(typeof TM_SaveDB !== 'undefined' && TM_SaveDB && typeof TM_SaveDB.deleteTurnPublishReceipt === 'function')) {
+    throw new Error('回合分卷 receipt 清理接口缺失');
+  }
+  var cleared = await TM_SaveDB.deleteTurnPublishReceipt(marker, { writeGuard: publishLeaseCurrent });
+  if (cleared !== true) {
+    throw new Error('回合分卷已发布，但 receipt 清理失败');
+  }
+  if (!publishLeaseCurrent()) throw new Error('回合分卷清理结束时世界身份已变化');
+  ctx.meta.stagedTurnData = null;
+  return true;
+}
+
+// Start the existing memory completion producer once, outside the canonical
+// snapshot closure. Its promise contains only a completion receipt, never a
+// detached GM/P snapshot or payload; final review consumes this same attempt.
+function _endTurn_startPostTurnMemorySave(ctx, stillCurrent, turn) {
+  if (ctx.meta.postTurnMemorySavePromise) return ctx.meta.postTurnMemorySavePromise;
+  ctx.meta.postTurnMemorySavePromise = Promise.resolve().then(function() {
+    if (!stillCurrent()) return { ok:false, stale:true, reason:'post-turn-memory-world-changed' };
+    if (typeof _awaitPostTurnJobsForSave !== 'function') throw new Error('后台记忆保存生产者不可用');
+    return _awaitPostTurnJobsForSave(typeof _postTurnSaveRequiredIds === 'function' ? _postTurnSaveRequiredIds() : ['sc25', 'sc25c']);
+  }).then(function(result) {
+    if (!stillCurrent() || result && result.stale) return { ok:false, stale:true, reason:'post-turn-memory-world-changed' };
+    if (typeof requestBackgroundAutosave !== 'function') throw new Error('后台记忆的正式保存入口不可用');
+    return requestBackgroundAutosave({reason:'post-turn-memory-complete', expectedTurn:turn});
+  }).then(function(result) {
+    if (!stillCurrent() || result && result.stale) return { ok:false, stale:true, reason:String(result && result.reason || 'post-turn-memory-world-changed') };
+    if (!result || result.ok !== true || result.scheduled !== true) throw result && result.error || new Error('后台记忆未进入正式保存队列：' + String(result && result.reason || '未取得排队回执'));
+    return { ok:true, scheduled:true, turn:turn };
+  }).catch(function(error) {
+    try {
+      if (window.TM && TM.Endturn && TM.Endturn.Validity) TM.Endturn.Validity.defer(ctx, '后台记忆', error);
+      else console.warn('[EndturnDeferred] 后台记忆待补正:', error.message);
+    } catch (reportError) { console.warn('[EndturnDeferred] 后台记忆错误报告失败:', reportError.message); }
+    return { ok:false, reason:String(error && error.message || error), code:String(error && error.code || 'POST_TURN_MEMORY_SAVE') };
+  });
+  return ctx.meta.postTurnMemorySavePromise;
+}
+
+// 回合存档唯一入口：必须由 core 在全部状态写入和记录最终化后触发。
+// autosave/slot_0 共用一个数据库事务；桌面分卷只在该事务提交后发布。
+function _endTurn_saveSnapshot(ctx) {
+  if (typeof TM_SaveDB === 'undefined' || typeof TM_SaveDB.saveManyAtomic !== 'function' || typeof _buildSaveState !== 'function') return Promise.resolve(false);
+  ctx = ctx || { meta: {} };
+  ctx.meta = ctx.meta || {};
+  var _endturnSaveGM = GM;
+  var _endturnSaveP = P;
+  var _endturnSaveLoadGen = (typeof window !== 'undefined' && window._tmLoadGen) || 0;
+  var _endturnSaveTurn = GM.turn;
+  var _endturnSaveSid = GM.sid;
+  var _saveCampaign = GM._campaignId, _saveTimeline = GM._timelineId;
+  var _endturnSavePreId = (typeof window !== 'undefined' && window._tmActivePreEndturnSnapshotId) || '';
+  var _endturnSaveStillCurrent = function() {
+    var _liveGen = (typeof window !== 'undefined' && window._tmLoadGen) || 0;
+    var _livePreId = (typeof window !== 'undefined' && window._tmActivePreEndturnSnapshotId) || '';
+    return GM === _endturnSaveGM && P === _endturnSaveP
+      && _liveGen === _endturnSaveLoadGen
+      && GM.turn === _endturnSaveTurn && GM.sid === _endturnSaveSid
+      && GM._campaignId === _saveCampaign && GM._timelineId === _saveTimeline
+      && (!_livePreId || _livePreId === _endturnSavePreId);
+  };
+  if (!ctx.meta.transaction?.refereeTrial) _endTurn_startPostTurnMemorySave(ctx, _endturnSaveStillCurrent, _endturnSaveTurn);
+  return (async function() {
+    var _canonicalCommitted = false;
+    var _snapshotTask = null;
+    function _saveWarning(stage, error) {
+      var warnings = ctx.meta.turnSaveWarnings || (ctx.meta.turnSaveWarnings = []);
+      if (!warnings.some(function(w) { return w.stage === stage; })) warnings.push({ stage: stage, code: String(error && (error.code || error.name) || 'auxiliary-failure').slice(0, 80) });
+      try { console.warn('[AutoSave] 主存档已提交，附加步骤失败：' + stage, error); } catch (_) {}
+    }
+    function _receiptMatches(receipt) {
+      return receipt && receipt.state === 'committed' && receipt.transactionId === String(ctx.meta.transactionId || '')
+        && Array.isArray(receipt.slots) && receipt.slots.length === 2
+        && ['autosave', 'slot_0'].every(function(id) { return receipt.slots.some(function(slot) {
+          return slot.id === id && slot.turn === _endturnSaveTurn && slot.campaignId === _canonicalIdentity.campaignId && slot.timelineId === _canonicalIdentity.timelineId;
+        }); });
+    }
+    function _acceptCommit(receipt) {
+      if (_canonicalCommitted || !_receiptMatches(receipt)) return;
+      _canonicalCommitted = true;
+      ctx.meta.canonicalSaveReceipt = receipt;
+      if (ctx.meta.transaction) ctx.meta.transaction.canonicalSaveReceipt = receipt;
+      ctx.meta.canonicalWorldSnapshot = _autoState;
+      ctx.meta.canonicalWorldSnapshotMeta = { turn: _endturnSaveTurn, transactionId: String(ctx.meta.transactionId || ''), takeOwnership: true };
+      if (!_endturnSaveStillCurrent()) return;
+      _snapshotTask = Promise.resolve().then(function() {
+        if (typeof StateSnapshot === 'undefined' || !StateSnapshot || typeof StateSnapshot.save !== 'function') return { ok: true, skipped: true };
+        return StateSnapshot.save({ canonicalState: _autoState, canonicalPayload: _canonicalPayload, campaignId: _canonicalIdentity.campaignId, timelineId: _canonicalIdentity.timelineId, turn: _endturnSaveTurn });
+      }).then(function(result) {
+        if (result && result.ok === true) return;
+        _saveWarning('time-snapshot', result && result.error);
+      }, function(error) { _saveWarning('time-snapshot', error); });
+    }
+
+    try {
+      if (!_endturnSaveStillCurrent()) return false;
+      try { if (typeof _wtRunFulfillAudit === 'function') _wtRunFulfillAudit(); } catch (_wtFaHkE) {}
+      var _autoT0 = Date.now();
+      var _canonicalSpan = (typeof TM !== 'undefined' && TM.perf && typeof TM.perf.beginSpan === 'function')
+        ? TM.perf.beginSpan('endturn.finalCanonicalBuild', { transactionId: ctx.meta.transactionId || '' }) : null;
+      var _autoState;
+      try {
+        _autoState = _buildSaveState({format:'idb',detach:true,gm:_endturnSaveGM,p:_endturnSaveP});
+      } catch (_canonicalBuildError) {
+        if (_canonicalSpan && TM.perf && typeof TM.perf.endSpan === 'function') TM.perf.endSpan(_canonicalSpan, { ok:false, error:_canonicalBuildError.message || String(_canonicalBuildError) });
+        throw _canonicalBuildError;
+      }
+      if (!ctx.meta.transaction?.refereeTrial) _endTurn_stripCommittedDraftsFromSnapshot(_autoState);
+      if (_canonicalSpan && TM.perf && typeof TM.perf.endSpan === 'function') TM.perf.endSpan(_canonicalSpan, { ok:true });
+      var _captureSession = ctx.meta.transaction && ctx.meta.transaction.captureSession;
+      if (_captureSession) _captureSession.finalCanonicalState = _autoState;
+      var _canonicalIdentity = {
+        campaignId: String(_endturnSaveGM._campaignId || ''),
+        timelineId: String(_endturnSaveGM._timelineId || ''),
+        turn: _endturnSaveTurn,
+        transactionId: String(ctx.meta.transactionId || ''),
+        schemaVersion: 1
+      };
+      var _canonicalPayload;
+      if (typeof TM_SaveDB.createCanonicalPayload === 'function') {
+        _canonicalPayload = await TM_SaveDB.createCanonicalPayload(_autoState, _canonicalIdentity);
+      } else {
+        // Compatibility for embedders/tests that provide the older SaveDB surface.
+        var _canonicalJson = JSON.stringify(_autoState);
+        _canonicalPayload = {
+          identity: _canonicalIdentity,
+          state: _autoState,
+          json: _canonicalJson,
+          jsonByteLength: _canonicalJson.length,
+          checksum: await _endTurn_stateChecksum(_autoState),
+          compressed: _canonicalJson,
+          compressedByteLength: _canonicalJson.length
+        };
+      }
+      if (_captureSession) _captureSession.finalPayload = _canonicalPayload;
+      ctx.meta.canonicalWorldPayload = _canonicalPayload;
+      try { await _endTurn_stageTurnData(ctx, _autoState, _canonicalPayload); }
+      catch(auxiliaryError){
+        if(!_endturnSaveStillCurrent())throw auxiliaryError;
+        ctx.meta.stagedTurnData=null;
+        var deferredData={transactionId:String(ctx.meta.transactionId||''),turn:_endturnSaveTurn-1,reason:String(auxiliaryError.message||auxiliaryError)};
+        try{deferredData.data=JSON.parse(JSON.stringify(ctx.meta.turnPresentation&&ctx.meta.turnPresentation.turnData||{}));}catch(_){deferredData.dataUnavailable=true;}
+        var pending=Array.isArray(_autoState.GM._deferredTurnData)?_autoState.GM._deferredTurnData.filter(function(row){return row.transactionId!==deferredData.transactionId;}):[];
+        pending.push(deferredData);_autoState.GM._deferredTurnData=pending; // arch-ok: canonical snapshot owner retains complete auxiliary output for later repair.
+        _endturnSaveGM._deferredTurnData=pending; // arch-ok: same-world save owner retains the same pending auxiliary output in live state.
+        if(typeof TM_SaveDB.createCanonicalPayload==='function')_canonicalPayload=await TM_SaveDB.createCanonicalPayload(_autoState,_canonicalIdentity);
+        else{var deferredJson=JSON.stringify(_autoState);_canonicalPayload={identity:_canonicalIdentity,state:_autoState,json:deferredJson,compressed:deferredJson,checksum:await _endTurn_stateChecksum(_autoState)};}
+        ctx.meta.canonicalWorldPayload=_canonicalPayload;if(_captureSession)_captureSession.finalPayload=_canonicalPayload;
+        var stageWarnings=ctx.meta.turnSaveWarnings||(ctx.meta.turnSaveWarnings=[]);stageWarnings.push({stage:'turn-data',code:String(auxiliaryError.code||'auxiliary-turn-data-failed')});
+        console.warn('[EndturnDeferred] 附加分卷未完成，原文随主存档保留:',auxiliaryError.message);
+      }
+      var _autoSnapMs = Date.now() - _autoT0;
+      if (_autoSnapMs > 800) console.warn('[AutoSave] 端回合 snapshot 耗 '+_autoSnapMs+'ms·考虑 A-2');
+      var _sc3 = typeof findScenarioById === 'function' ? findScenarioById(_endturnSaveSid) : null;
+      var _autoMeta = {
+        name: '自动封存·' + (typeof getTSText==='function'?getTSText(_endturnSaveTurn):'T'+_endturnSaveTurn),
+        type: 'auto', turn: _endturnSaveTurn,
+        scenarioName: _sc3 ? _sc3.name : '', eraName: _endturnSaveGM.eraName || ''
+      };
+      ctx.meta.acceptReconciledCommit = async function() {
+        if (!_endturnSaveStillCurrent()) throw new Error('核对后的保存不再属于当前世界');
+        _acceptCommit({ state: 'committed', transactionId: String(ctx.meta.transactionId || ''), slots: ['autosave','slot_0'].map(function(id) {
+          return { id: id, turn: _endturnSaveTurn, campaignId: _canonicalIdentity.campaignId, timelineId: _canonicalIdentity.timelineId };
+        }) });
+        if (!_canonicalCommitted) throw new Error('无法确认恢复后的主存档回执');
+        await _snapshotTask;
+        if (!_endturnSaveStillCurrent()) throw new Error('附加快照期间世界已变化');
+        try { _clearPreEndturnMarkerAfterSave(_endturnSavePreId); } catch (_) {}
+        try { if (typeof _updateSaveIndex === 'function') _updateSaveIndex(0, _autoMeta); } catch (_) {}
+        try {
+          var localStorage=globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage;
+          localStorage.setItem('tm_autosave_mark', JSON.stringify({ turn: _autoMeta.turn, timestamp: Date.now(), scenarioName: _autoMeta.scenarioName, eraName: _autoMeta.eraName }));
+        } catch (_) { /* The verified canonical slots remain authoritative if a UI marker cannot be persisted. */ }
+      };
+      var _autoWriteOptions = {
+        writeGuard: function() {
+          if (!_endturnSaveStillCurrent() || (ctx.signal || ctx.meta.signal || {}).aborted) return false;
+          if (ctx.meta.transaction?.refereeTrial) {
+            try {
+              TM.Referee.Turn.assertNoDrafts(_endturnSaveGM);
+              TM.Referee.Turn.assertCommit(ctx);
+            } catch (error) { ctx.meta.refereePreWriteError=error;return false; }
+          }
+          return true;
+        },
+        onCommitted: _acceptCommit,
+        turnPublishReceipt: ctx.meta.stagedTurnData || null
+      };
+      var _writeOk = await TM_SaveDB.saveManyAtomic([
+        { id: 'autosave', gameState: _autoState, canonicalPayload: _canonicalPayload, meta: _autoMeta },
+        { id: 'slot_0', gameState: _autoState, canonicalPayload: _canonicalPayload, meta: _autoMeta }
+      ], Object.assign({ transactionId: String(ctx.meta.transactionId || '') }, _autoWriteOptions));
+      if (_writeOk !== true && !_canonicalCommitted) throw ctx.meta.refereePreWriteError || new Error('canonical 回合存档未原子落库');
+      if (!_canonicalCommitted) _acceptCommit({ state: 'committed', transactionId: String(ctx.meta.transactionId || ''), slots: ['autosave', 'slot_0'].map(function(id) {
+        return { id: id, turn: _endturnSaveTurn, campaignId: _canonicalIdentity.campaignId, timelineId: _canonicalIdentity.timelineId };
+      }) });
+      if (!_endturnSaveStillCurrent()) { ctx.meta.stagedTurnData = null; return false; }
+      await _snapshotTask;
+      if (!_endturnSaveStillCurrent()) { ctx.meta.stagedTurnData = null; return false; }
+      // 两个 canonical 槽位都提交后，才清恢复点并发布“已安全保存”标志。
+      try { _clearPreEndturnMarkerAfterSave(_endturnSavePreId); } catch (_) {}
+      try { if (typeof _updateSaveIndex === 'function') _updateSaveIndex(0, _autoMeta); } catch (_) {}
+      try {
+        var localStorage=globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage;
+        localStorage.setItem('tm_autosave_mark', JSON.stringify({
+          turn: _autoMeta.turn, timestamp: Date.now(),
+          scenarioName: _autoMeta.scenarioName, eraName: _autoMeta.eraName
+        }));
+      } catch(e) {
+        try { window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-endturn-render'); } catch(_) {}
+      }
+      return true;
+    } catch(e) {
+      console.warn('[AutoSave] post-turn save failed:', e);
+      if (e && e.code === 'SAVE_WRITE_UNCONFIRMED' && !_canonicalCommitted) {
+        ctx.meta.saveWriteUnconfirmed = true;
+        if (ctx.meta.transaction) ctx.meta.transaction.saveWriteUnconfirmed = true;
+        throw e; // Do not discard staged data or infer rollback before the storage result is known.
+      }
+      if (!_canonicalCommitted) {
+        try { await _endTurn_discardStagedTurnData(ctx); } catch (_discardE) { console.warn('[AutoSave] discard staged turn-data failed:', _discardE); }
+        if (ctx.meta.refereePreWriteError && e===ctx.meta.refereePreWriteError) throw e;
+      } else {
+        _saveWarning('post-commit', e);
+        await _snapshotTask;
+        if (_endturnSaveStillCurrent()) return true;
+        // 世界已与 receipt 同事务落库；若此刻恰好跨档，只保留 staging 供该战役下次加载补发。
+        ctx.meta.stagedTurnData = null;
+      }
+      return false;
+    }
+  })();
 }
 
 // 世界态变更摘要——把本回合 turnChanges（已满）+ 当下势力虚实压成一小段纯文本，
@@ -104,16 +436,38 @@ function buildWorldChangeDigest() {
   return '【上一回合天下变动】（据此判断时局与战机）\n' + sections.join('\n');
 }
 
-function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts, xinglu, oldVars, changeReportHtml, queueResult, suggestions, tyrantResult, turnSummary, shiluText, szjTitle, szjSummary, personnelChanges, hourenXishuo, recordLineage) {
-  // 本地获取结束回合按钮（旧代码曾引用闭包外 btn，导致 ReferenceError）
-  var btn = (typeof _$ === 'function' ? (_$("btn-end") || _$("btn-end-turn")) : null);
-  if (!btn) btn = { textContent:'', style:{} };  // stub，防止 btn.textContent 抛错
+function _endTurn_finalizeRecords(shizhengji, zhengwen, playerStatus, playerInner, edicts, xinglu, oldVars, changeReportHtml, queueResult, suggestions, tyrantResult, turnSummary, shiluText, szjTitle, szjSummary, personnelChanges, hourenXishuo, recordLineage) {
+  var _refereePublic = recordLineage && recordLineage.source==='referee-receipts' && TM.Referee?.PublicHistory;
+  var _formalReferee = recordLineage && recordLineage.source === 'referee-formal-receipts';
+  var _formalProof = _formalReferee && TM.Referee?.Harness?.recordProof(recordLineage);
+  var _refereeRefs = _formalProof ? _formalProof.publicRefs : (_refereePublic ? [] : null);
+  if (_formalReferee) {
+    if (!_formalProof) throw Error('正式裁判史录缺同事务公开回执');
+    var _formal = _formalProof.result;
+    shizhengji = _formal.shizhengji;
+    zhengwen = _formal.zhengwen;
+    turnSummary = _formal.turnSummary;
+    shiluText = _formal.shiluText;
+    szjSummary = _formal.szjSummary;
+    szjTitle = _formal.szjTitle;
+    playerStatus = playerInner = hourenXishuo = xinglu = '';
+    personnelChanges = suggestions = []; edicts = {};
+  }
+  if(recordLineage && recordLineage.source==='referee-receipts'){
+    if(!_refereePublic)throw Error('裁判公开史写口未装载');
+    shizhengji=zhengwen=turnSummary=shiluText=szjSummary=_refereePublic.text;
+    szjTitle=_refereePublic.title;
+    playerStatus=playerInner=hourenXishuo=xinglu='';
+    personnelChanges=suggestions=[];edicts={};
+  }
   // 默认参数兼容（旧版调用者未传新参数时不崩）
   shiluText = shiluText || '';
   szjTitle = szjTitle || '';
   szjSummary = szjSummary || '';
   personnelChanges = personnelChanges || [];
-  hourenXishuo = hourenXishuo || zhengwen || '';
+  // 后人戏说：模型没写就空着。原先拿正文顶上，史记卷里正文、后人戏说两页一字不差，
+  //   推演提示里的前情、记忆回填也把正文读两遍（2026-11-24）
+  hourenXishuo = hourenXishuo || '';
   // ★2026-07-01·归一叙事里的字面转义(agent 模式常见坑):AI 把段落分隔写成字面 "\n\n"、或过度转义 \\n/\\"·
   //   JSON.parse 后仍是「字面反斜杠+n」→ 渲染直出 "\n\n"/误显英文 n·且下方时政记 split(/\n{2,}/) 按真换行
   //   分段失效→整段糊成一坨。此处统一转真换行/引号(所有来源:agent finalize/deepen、LLM 管线、史记回放共此入口)。
@@ -127,6 +481,8 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
   zhengwen = _unescNarr(zhengwen);
   shiluText = _unescNarr(shiluText);
   hourenXishuo = _unescNarr(hourenXishuo);
+  // 只写了后人戏说、没写正文时，上游已把它挪作正文（tm-endturn-apply.js），这里不再记第二份
+  if (hourenXishuo && hourenXishuo.trim() === zhengwen.trim()) hourenXishuo = '';
   playerStatus = _unescNarr(playerStatus);
   playerInner = _unescNarr(playerInner);
   turnSummary = _unescNarr(turnSummary);
@@ -171,7 +527,10 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
 
   // 世界态变更摘要：此刻 turnChanges 已满（reset→AI→apply 之后），压成纯文本存住，供下回合喂 AI
   try { GM._lastTurnDigest = buildWorldChangeDigest(); }
-  catch (_wcdE) { GM._lastTurnDigest = ''; if (window.TM && TM.errors) TM.errors.capture(_wcdE, 'endturn.worldChangeDigest'); }
+  catch (_wcdE) {
+    if (window.TM && TM.errors) TM.errors.capture(_wcdE, 'endturn.worldChangeDigest');
+    throw _wcdE;
+  }
 
   // 一句话总曰·供弹窗头部 tr-summary-bar 与 shijiHistory.turnSummary（弹窗内容已分卷·见 tm-endturn-shiji-compose.js）
   var _summaryText = turnSummary || '';
@@ -205,12 +564,18 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
         });
       }
     }
-  } catch(_fwE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_fwE, 'shiji→fengwen] NPC evts 转录失败') : console.warn('[shiji→fengwen] NPC evts 转录失败', _fwE); }
+  } catch(_fwE) {
+    (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_fwE, 'shiji→fengwen] NPC evts 转录失败') : console.warn('[shiji→fengwen] NPC evts 转录失败', _fwE);
+    throw _fwE;
+  }
 
   // 史记弹窗·御览分卷组装（tm-endturn-shiji-compose.js·2026-07-06 重做）——
   // 组装为纯函数（读 GM/P·零写入）·素材已经上方 _unescNarr 清洗+死亡过滤·副作用（digest/风闻/落账/存档）全留本函数
-  var shijiHtml = (typeof _composeShijiHtml === 'function')
-    ? _composeShijiHtml({
+  if (TM.EdictOutcomes) { TM.EdictOutcomes.receive(GM,{edict_feedback:[]},edicts||{},GM.turn-1,[]); TM.EdictOutcomes.finalizeTurn(GM,GM.turn-1); }
+  var reportError = null, shijiHtml;
+  var reportData = {
+        turn: GM.turn-1,
+        edictReports: !_refereeRefs && TM.EdictOutcomes ? TM.EdictOutcomes.forTurn(GM,GM.turn-1) : [],
         shizhengji: shizhengji,
         playerStatus: playerStatus,
         playerInner: playerInner,
@@ -221,8 +586,10 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
         szjSummary: szjSummary,
         personnelChanges: personnelChanges,
         hourenXishuo: hourenXishuo
-      })
-    : '<div style="padding:1rem;line-height:1.8;white-space:pre-wrap;">' + escHtml(shizhengji || turnSummary || '') + '</div>';
+      };
+  try { if (!_formalReferee && typeof _composeShijiHtml === 'function') shijiHtml = _composeShijiHtml(reportData); }
+  catch (error) { reportError = error; }
+  if (!shijiHtml) shijiHtml = '<div style="padding:1rem;line-height:1.8;white-space:pre-wrap;">' + escHtml(shizhengji || turnSummary || '') + '</div>';
 
   // shijiHistory存完整HTML + 所有结构化字段（供史记回顾和后续兼容）
   var _fullHtml = shijiHtml;
@@ -230,7 +597,8 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
   var _thisTurnEdicts = edicts || {};
   var _lineageBasisRefs = [];
   try {
-    if (recordLineage && Array.isArray(recordLineage.basis_refs)) _lineageBasisRefs = recordLineage.basis_refs;
+    if (_formalProof) _lineageBasisRefs = _formalProof.result.basis_refs;
+    else if (recordLineage && Array.isArray(recordLineage.basis_refs)) _lineageBasisRefs = recordLineage.basis_refs;
     else if (recordLineage && Array.isArray(recordLineage.basisRefs)) _lineageBasisRefs = recordLineage.basisRefs;
   } catch(_) { _lineageBasisRefs = []; }
   var _recordMeta = null;
@@ -253,6 +621,23 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
       _evidenceRefs = TM.MemoryEvidenceRegistry.buildBasisRefs(GM, { maxRefs: 16 });
     }
   } catch(_) { _evidenceRefs = []; }
+  var _isNonSovRec = !!(typeof window !== 'undefined' && window.TM && TM.PerspectiveInfer && typeof TM.PerspectiveInfer.isSovereignMode === 'function' && !TM.PerspectiveInfer.isSovereignMode(GM));
+  if (_isNonSovRec) {
+    // 换3（总纲 2.8）：非元首局写本人年谱而非国史/起居注/御前奏疏；若 post-ai-edict 已落账则 fallbackOnly 跳过不覆盖
+    try {
+      TM.PerspectiveInfer.applyPerspectiveOutcome(GM, {
+        turn_summary: _summaryText,
+        shizhengji: shizhengji,
+        szj_title: szjTitle
+      }, {
+        turn: GM.turn - 1,
+        fallbackOnly: true,
+        aiResult: { shizhengji: shizhengji, szjTitle: szjTitle, turnSummary: _summaryText }
+      });
+    } catch (_perspRecErr) {
+      if (window.TM && TM.errors && TM.errors.capture) TM.errors.capture(_perspRecErr, 'endturn.personalAnnalFallback');
+    }
+  } else {
   GM.shijiHistory.push({
     id: _recordMeta && _recordMeta.id,
     turn: GM.turn-1, time: getTSText(GM.turn-1),
@@ -262,6 +647,7 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
     // 新增字段
     shilu: shiluText, szjTitle: szjTitle, szjSummary: szjSummary,
     personnel: personnelChanges, houren: hourenXishuo,
+    suggestions: Array.isArray(suggestions) ? suggestions : [],
     sourceType: 'official_record',
     authorityLevel: 'official_record',
     confidence: 0.72,
@@ -270,18 +656,28 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
     evidenceRefs: _evidenceRefs,
     contentHash: _recordMeta && _recordMeta.contentHash,
     basisMaxAuthorityRank: _recordMeta && _recordMeta.basisMaxAuthorityRank,
-    generatedBy: 'endturn.sc1d',
+    generatedBy: _formalReferee ? 'endturn.referee-formal-receipts' : (_refereeRefs ? 'endturn.referee-receipts' : 'endturn.sc1d'),
+    ...(_formalReferee ? { refereeReceipts: _refereeRefs } : {}),
+    ...(_refereePublic ? {refereeHistory:_refereePublic.copyTag} : {}),
     factStatus: 'recorded_turn',
+    edictReports: !_refereeRefs && TM.EdictOutcomes ? TM.EdictOutcomes.forTurn(GM,GM.turn-1) : [],
+    edictAudit: !_refereeRefs && GM._edictEfficacyReport && GM._edictEfficacyReport.turn===GM.turn-1 ? deepClone(GM._edictEfficacyReport) : null,
     edicts: _thisTurnEdicts,  // 保留玩家诏令全文以便史记回顾+下回合 AI 上下文
     html: _fullHtml
   });
   if (GM.shijiHistory.length > 200) GM.shijiHistory.splice(0, GM.shijiHistory.length - 200); // arch-ok·史记封顶防长局存档膨胀·生成式 cap（同文件 _factionHistory/_metricHistory）
   // 6.5: 每回合一句话摘要存入年度素材
   if (!GM._yearlyDigest) GM._yearlyDigest = [];
-  GM._yearlyDigest.push({turn: GM.turn-1, summary: _summaryText || (shizhengji||'').split(/[\u3002\n]/)[0] || ''});
-  // 按年度清理（只保留当年）
+  var _digestTurn = GM.turn - 1;
+  var _digestDate = (typeof _chronicleDateForTurn === 'function') ? _chronicleDateForTurn(_digestTurn) : null;
+  GM._yearlyDigest.push({
+    turn: _digestTurn,
+    year: _digestDate && Number.isSafeInteger(_digestDate.year) ? _digestDate.year : undefined,
+    summary: _summaryText || (shizhengji||'').split(/[\u3002\n]/)[0] || ''
+  });
+  // 保留两年重试素材；年度 prompt 会再次按 canonical year 精确过滤。
   var _yTurns = (typeof turnsForDuration === 'function') ? turnsForDuration('year') : 12;
-  if (GM._yearlyDigest.length > _yTurns * 2) GM._yearlyDigest = GM._yearlyDigest.slice(-_yTurns);
+  if (GM._yearlyDigest.length > _yTurns * 2) GM._yearlyDigest = GM._yearlyDigest.slice(-_yTurns * 2);
   // 纪传体：记录月度摘要
   // 编年史草稿：优先使用实录(正式体)+时政记；后人戏说作为辅助材料
   // 实录本就是正史体，最适合喂给编年体系统；否则回落到shizhengji+zhengwen
@@ -320,20 +716,11 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
     evidenceRefs: _qijuMeta ? _qijuMeta.basisRefs : [],
     contentHash: _qijuMeta && _qijuMeta.contentHash,
     factStatus: 'recorded_narrative',
-    generatedBy: 'endturn.render'
+    generatedBy: _formalReferee ? 'endturn.referee-formal-receipts' : (_refereePublic ? _refereePublic.tag : 'endturn.finalize')
   });
-  renderQiju();
-
-  // 9. 清空输入
-  ["edict-pol","edict-mil","edict-dip","edict-eco","edict-oth","xinglu","xinglu-pub","xinglu-prv"].forEach(function(id){var el=_$(id);if(el)el.value="";});
-  try { if (window.TMPhase8FormalBridge && typeof window.TMPhase8FormalBridge.clearEdictDrafts === 'function') window.TMPhase8FormalBridge.clearEdictDrafts(); } catch(_) {}
-
-  // 10. 问对：保留聊天记录（跨回合持久），刷新角色列表，关闭弹窗
-  renderWenduiChars();
-  var _wdm=_$('wendui-modal');if(_wdm)_wdm.remove();
-
-  // 11. 新回合奏疏
+  // 9. 新回合奏疏；属于记录最终化，异常必须触发整回合回滚。
   generateMemorials();
+  }
 
   // 11.5/11.6 自然死亡和空缺检查已在 Step 6.90-6.91 中执行，此处不再重复
 
@@ -360,10 +747,10 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
   // 11b. 势力历史快照（每回合记录各势力状态，供AI分析趋势）
   if (GM.facs && GM.facs.length > 0) {
     if (!GM._factionHistory) GM._factionHistory = [];
-    var _fSnapshot = { turn: GM.turn, factions: {} };
+    var _fSnapshot = { turn: GM.turn - 1, factions: {} };
     GM.facs.forEach(function(f) {
       _fSnapshot.factions[f.name] = {
-        strength: f.strength || 50,
+        strength: f.strength ?? 50,
         military: f.militaryStrength || 0,
         attitude: f.attitude || '',
         leader: f.leader || ''
@@ -380,176 +767,135 @@ function _endTurn_render(shizhengji, zhengwen, playerStatus, playerInner, edicts
   if (GM.jishiRecords && GM.jishiRecords.length > 400) GM.jishiRecords = GM.jishiRecords.slice(-400);
   // 史料权威补全(纪事)·议政记录皆实录→信史·confidence 按 mode/泄密分级·供史册库权威钤印/置信
   if (Array.isArray(GM.jishiRecords)) GM.jishiRecords.forEach(function(_r){ if (_r && !_r.authorityLevel){ _r.authorityLevel = 'official_record'; _r.confidence = (_r.leaked || _r.secret) ? 0.55 : (_r.mode === 'private' ? 0.68 : 0.78); } });
-  // 12. 更新界面·renderBiannian/renderOfficeTree/renderShijiList 已由 renderGameState 内部重渲·去冗余整树重建（性能）
-  renderGameState();
-
-  // 13. 显示史记弹窗
-  hideLoading();
-  showTurnResult(shijiHtml, GM.shijiHistory.length - 1);
-
-  // 7.2: 预加载——玩家阅读回合结果时预构建固定层prompt缓存
-  setTimeout(function() {
-    if (typeof PromptLayerCache !== 'undefined' && PromptLayerCache.preload) {
-      PromptLayerCache.preload();
-    }
-  }, 500);
-
-  // 释放延迟toast（成就等在settlement期间积攒的提示）
-  if (GM._pendingToasts && GM._pendingToasts.length > 0) {
-    GM._pendingToasts.forEach(function(msg, i) { setTimeout(function(){ toast(msg); }, 500 + i * 800); });
-    GM._pendingToasts = [];
-  }
-
-  // 13a. 每回合自动存档到IndexedDB（静默，不弹toast）
-  if (typeof TM_SaveDB !== 'undefined' && typeof _prepareGMForSave === 'function') {
-    // detached save 任务必须绑定发起它的局/回合/pre_endturn 快照；读档或下一回合开始后，旧任务不得再落库/改 marker/index。
-    var _endturnSaveGM = GM;
-    var _endturnSaveP = P;
-    var _endturnSaveLoadGen = (typeof window !== 'undefined' && window._tmLoadGen) || 0;
-    var _endturnSaveTurn = GM.turn;
-    var _endturnSaveSid = GM.sid;
-    var _endturnSavePreId = (typeof window !== 'undefined' && window._tmActivePreEndturnSnapshotId) || '';
-    var _endturnSaveStillCurrent = function() {
-      var _liveGen = (typeof window !== 'undefined' && window._tmLoadGen) || 0;
-      var _livePreId = (typeof window !== 'undefined' && window._tmActivePreEndturnSnapshotId) || '';
-      return GM === _endturnSaveGM && P === _endturnSaveP
-        && _liveGen === _endturnSaveLoadGen
-        && GM.turn === _endturnSaveTurn && GM.sid === _endturnSaveSid
-        // autosave 成功清 marker 后 active id 为空仍属本任务；后起回合会换成另一个非空 id。
-        && (!_livePreId || _livePreId === _endturnSavePreId);
-    };
-    (async function() {
-      try {
-        if (typeof _awaitPostTurnJobsForSave === 'function') await _awaitPostTurnJobsForSave(typeof _postTurnSaveRequiredIds === 'function' ? _postTurnSaveRequiredIds() : ['sc25', 'sc25c']);
-        if (!_endturnSaveStillCurrent()) return;
-        // 问天·兑现对账（刀A·flag 默认 OFF·同回合幂等）——放推演各 pass 落定后、autosave 前·结果随档入库
-        try { if (typeof _wtRunFulfillAudit === 'function') _wtRunFulfillAudit(); } catch (_wtFaHkE) {}
-        _prepareGMForSave();
-        if (!_endturnSaveStillCurrent()) return;
-    // A-1·端回合自动封存·统一 snapshot builder·保持 IDB {GM,P} 格式
-    var _autoT0 = Date.now();
-    var _autoState = _buildSaveState({format:'idb',prepare:false,gm:_endturnSaveGM,p:_endturnSaveP});
-    var _autoSnapMs = Date.now() - _autoT0;
-    if (_autoSnapMs > 800) console.warn('[AutoSave] 端回合 snapshot 耗 '+_autoSnapMs+'ms·考虑 A-2');
-    var _sc3 = typeof findScenarioById === 'function' ? findScenarioById(_endturnSaveSid) : null;
-    var _autoMeta = {
-      name: '自动封存·' + (typeof getTSText==='function'?getTSText(_endturnSaveTurn):'T'+_endturnSaveTurn),
-      type: 'auto',
-      turn: _endturnSaveTurn,
-      scenarioName: _sc3 ? _sc3.name : '',
-      eraName: _endturnSaveGM.eraName || ''
-    };
-    var _autoWriteOptions = { writeGuard: _endturnSaveStillCurrent };
-    // 写入 autosave（页面刷新恢复用）+ slot_0（案卷目录显示用）
-    TM_SaveDB.save('autosave', _autoState, _autoMeta, _autoWriteOptions).then(function(ok) {
-      // ★ 推演成功且本回合 autosave 已落库·才清 pre_endturn 崩溃标记——旧写法在 async IIFE 外同步删·
-      // 等后台 job+落库的数十秒窗口内闪退=mark 已删而新档未写·重启不弹恢复·静默回滚上一回合
-      // (安卓 OOM 闪退史正踩此窗·2026-07-04 审查定罪)。写失败则 mark 留着·下次启动照常弹恢复=保守正确。
-      // SaveDB 以 resolve(false) 表示 IDB/localStorage/quota/事务失败，并不会 reject；必须显式判真。
-      if (ok !== true) throw new Error('autosave 未落库·保留 pre_endturn 恢复标记');
-      if (!_endturnSaveStillCurrent()) return;
-      if (!_clearPreEndturnMarkerAfterSave(_endturnSavePreId)) return;
-      // 轻量刷新标记必须描述已经落库的 autosave，且使用本次快照元数据，不能读取晚到回调时的 live GM。
-      try {
-        localStorage.setItem('tm_autosave_mark', JSON.stringify({
-          turn: _autoMeta.turn, timestamp: Date.now(),
-          scenarioName: _autoMeta.scenarioName,
-          eraName: _autoMeta.eraName
-        }));
-      } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-endturn-render');}catch(_){}}
-    }).catch(function(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'AutoSave] autosave写入失败:') : console.warn('[AutoSave] autosave写入失败:', e); });
-    TM_SaveDB.save('slot_0', _autoState, _autoMeta, _autoWriteOptions).then(function(ok) {
-      if (ok !== true) throw new Error('slot_0 未落库·不更新案卷索引');
-      if (!_endturnSaveStillCurrent()) return;
-      if (typeof _updateSaveIndex === 'function') _updateSaveIndex(0, _autoMeta);
-    }).catch(function(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'AutoSave] slot_0写入失败:') : console.warn('[AutoSave] slot_0写入失败:', e); });
-    // ★ 推演成功完成·清除 pre_endturn 标记(标记存在=崩溃信号·见 tm-endturn-core.js)
-    // IDB 中的 pre_endturn 不删·下次回合开始时自动覆盖·留作"上回合操作快照"应急
-      } catch(e) { console.warn('[AutoSave] post-turn save failed:', e); }
-    })();
-  } else {
-    // 无 IDB 环境保留旧语义：mark 在此环境本也不会被 core 设置·同步清掉防误弹
-    _clearPreEndturnMarkerAfterSave();
-  }
-
-  // 13b. 写入每回合完整数据（多文件结构）
-  if(window.tianming&&window.tianming.isDesktop&&GM.saveName){
-    try{
-      // 主上下文
-      var turnCtx={turn:GM.turn-1,time:getTSText(GM.turn-1),shizhengji:shizhengji,zhengwen:zhengwen,playerStatus:playerStatus,playerInner:playerInner,vars:deepClone(GM.vars),rels:deepClone(GM.rels),chars:deepClone(GM.chars),officeTree:deepClone(GM.officeTree||[]),families:GM.families?deepClone(GM.families):null,harem:GM.harem?deepClone(GM.harem):null};
-      // 玩家操作
-      var playerInput={edicts:edicts,xinglu:xinglu,memorialResponses:(GM.memorials||[]).map(function(m){return{from:m.from,type:m.type,status:m.status,reply:m.reply};}),tyrantActivities:GM._turnTyrantActivities||[]};
-      // AI推演全部结果（从GM临时存储中提取）
-      try {
-        if (window.TM && TM.MemoryTrace && typeof TM.MemoryTrace.finalizeTurnTrace === 'function') {
-          var _mtTrace = TM.MemoryTrace.finalizeTurnTrace(GM);
-          if (_mtTrace && _mtTrace.summary && typeof recordMemoryDiagnostic === 'function') {
-            recordMemoryDiagnostic('trace', { status: 'finalized', summary: _mtTrace.summary });
-          }
-        }
-      } catch(_mtE) {}
-      var aiResults=GM._turnAiResults||{};
-      // 变量变化
-      var varChanges={_timeScale: P.time ? P.time.perTurn : '1m', _customDays: P.time ? P.time.customDays : null};
-      Object.entries(GM.vars).forEach(function(e){
-        var d=e[1].value-(oldVars[e[0]]||0);
-        if(Math.abs(d)>=0.1) {
-          var entry = {old:oldVars[e[0]]||0, now:e[1].value, delta:d};
-          // 保留编辑者定义的单位信息
-          var unit = e[1].unit || e[1].unitName || e[1].suffix || '';
-          if (unit) entry.unit = unit;
-          varChanges[e[0]] = entry;
-        }
-      });
-      // 剧本快照（首回合）
-      var scenarioData=null;
-      var refTextData=null;
-      if(GM.turn<=2){
-        var _sc4=findScenarioById&&findScenarioById(GM.sid);
-        if(_sc4) scenarioData=deepClone(_sc4);
-        if(_sc4&&_sc4.refText) refTextData=_sc4.refText;
+  // 这些旧 UI 入口过去会在渲染时顺手规范化状态。现在先在事务内完成，
+  // commit 后的 renderer 只读已经准备好的财政、问对和地图展示数据。
+  if (typeof _syncFiscalScalars === 'function') _syncFiscalScalars(GM);
+  if (typeof _wdPrepareAudienceRenderState === 'function') _wdPrepareAudienceRenderState();
+  if (P.map && P.map.enabled && typeof updateMapColors === 'function') updateMapColors({ refresh: false });
+  var _pendingToasts = Array.isArray(GM._pendingToasts) ? GM._pendingToasts.slice() : [];
+  GM._pendingToasts = [];
+  var turnData = null;
+  if (window.tianming && window.tianming.isDesktop && GM.saveName) {
+    if (!_refereeRefs && window.TM && TM.MemoryTrace && typeof TM.MemoryTrace.finalizeTurnTrace === 'function') {
+      var _mtTrace = TM.MemoryTrace.finalizeTurnTrace(GM);
+      if (_mtTrace && _mtTrace.summary && typeof recordMemoryDiagnostic === 'function') {
+        recordMemoryDiagnostic('trace', { status: 'finalized', summary: _mtTrace.summary });
       }
-      var turnData={context:turnCtx,playerInput:playerInput,aiResults:aiResults,varChanges:varChanges};
-      if(scenarioData) turnData.scenario=scenarioData;
-      if(refTextData) turnData.refText=refTextData;
-      window.tianming.writeTurnData(GM.saveName,GM.turn-1,turnData).then(function(result){
-        if (!(result && result.success === true)) throw new Error('回合分卷写入失败' + (result && result.error ? '：' + result.error : ''));
-      }).catch(function(e){ (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'catch] async:') : console.warn('[catch] async:', e); });
-    }catch(e){ console.warn("[catch] \u9759\u9ED8\u5F02\u5E38:", e.message || e); }
-    // Electron 崩溃恢复档只由 tm-save-lifecycle 的 60s 单写口维护；端回合不再并发写同一 __autosave__.json.tmp。
+    }
+    var turnCtx={turn:GM.turn-1,time:getTSText(GM.turn-1),shizhengji:shizhengji,zhengwen:zhengwen,playerStatus:playerStatus,playerInner:playerInner,vars:deepClone(GM.vars),rels:deepClone(GM.rels),chars:deepClone(GM.chars),officeTree:deepClone(GM.officeTree||[]),families:GM.families?deepClone(GM.families):null,harem:GM.harem?deepClone(GM.harem):null};
+    var playerInput={edicts:edicts,xinglu:xinglu,memorialResponses:(GM.memorials||[]).map(function(m){return{from:m.from,type:m.type,status:m.status,reply:m.reply};}),tyrantActivities:GM._turnTyrantActivities||[]};
+    if (_refereeRefs) {
+      var aiResults={refereeReceipts:_formalReferee ? _refereeRefs : _refereeRefs.map(function(r){return {receipt:r.receipt,actionId:r.actionId};})};
+    } else {
+      var aiResults=GM._turnAiResults||{};
+    }
+    var varChanges={_timeScale: P.time ? P.time.perTurn : '1m', _customDays: P.time ? P.time.customDays : null};
+    Object.entries(GM.vars || {}).forEach(function(e){
+      var oldValue = oldVars && oldVars[e[0]] != null ? oldVars[e[0]] : 0;
+      var d=e[1].value-oldValue;
+      if(Math.abs(d)>=0.1) {
+        var entry = {old:oldValue, now:e[1].value, delta:d};
+        var unit = e[1].unit || e[1].unitName || e[1].suffix || '';
+        if (unit) entry.unit = unit;
+        varChanges[e[0]] = entry;
+      }
+    });
+    var scenarioData=null;
+    var refTextData=null;
+    if(GM.turn<=2){
+      var _sc4=typeof findScenarioById === 'function' && findScenarioById(GM.sid);
+      if(_sc4) scenarioData=deepClone(_sc4);
+      if(_sc4&&_sc4.refText) refTextData=_sc4.refText;
+    }
+    turnData={context:turnCtx,playerInput:playerInput,aiResults:aiResults,varChanges:varChanges};
+    if(scenarioData) turnData.scenario=scenarioData;
+    if(refTextData) turnData.refText=refTextData;
   }
 
-  btn.textContent="\u23F3 \u9759\u5F85\u65F6\u53D8";btn.style.opacity="1";
-
-  // 更新新UI的时间显示和变量显示
-  if (typeof updateTimeDisplay === 'function') {
-    updateTimeDisplay();
+  var _aiDiagnosticSummary = '';
+  var _aiDiag = _refereeRefs ? null : GM._lastAIDiagnostics;
+  if (_aiDiag && !_aiDiag._announced) {
+    var _fw = Array.isArray(_aiDiag.failedWrites) ? _aiDiag.failedWrites.length : 0;
+    var _warn = Array.isArray(_aiDiag.warnings) ? _aiDiag.warnings.length : 0;
+    var _rep = Array.isArray(_aiDiag.repairedJson) ? _aiDiag.repairedJson.length : 0;
+    if (_fw || _warn || _rep) {
+      _aiDiagnosticSummary = 'write_gate=' + _fw + ', warnings=' + _warn + ', json_repair=' + _rep;
+      _aiDiag._announced = true;
+    }
   }
-  if (typeof updateTopVariables === 'function') {
-    updateTopVariables();
+
+  return {
+    shijiHtml: shijiHtml,
+    reportError: reportError,
+    shijiIndex: _refereeRefs && _isNonSovRec ? -1 : GM.shijiHistory.length - 1,
+    pendingToasts: _pendingToasts,
+    turnData: turnData,
+    aiDiagnosticSummary: _aiDiagnosticSummary
+  };
+}
+
+// 玩家输入必须在世界与 canonical 存档都提交以后才清空；失败回滚无需重建 DOM 草稿。
+function _endTurn_clearCommittedInputs() {
+  var errors = [];
+  ["edict-pol","edict-mil","edict-dip","edict-eco","edict-oth","xinglu","xinglu-pub","xinglu-prv"].forEach(function(id){
+    try { var el=typeof _$ === 'function' ? _$(id) : null;if(el)el.value=""; }
+    catch (error) { errors.push(error); }
+  });
+  try {
+    if (window.TMPhase8FormalBridge && typeof window.TMPhase8FormalBridge.clearEdictDrafts === 'function') {
+      var result = window.TMPhase8FormalBridge.clearEdictDrafts();
+      if (result && result.ok === false) errors = errors.concat(result.errors || [new Error('正式诏令草稿持久层清理失败')]);
+    }
+  } catch (error) { errors.push(error); }
+  try {
+    if (window._tmNewUiEdictBridge && typeof window._tmNewUiEdictBridge.clearCommitted === 'function') {
+      window._tmNewUiEdictBridge.clearCommitted();
+    }
+  } catch (error) { errors.push(error); }
+  try {
+    if (window._tmNewUiMemorialBridge && typeof window._tmNewUiMemorialBridge.clearCommitted === 'function') {
+      window._tmNewUiMemorialBridge.clearCommitted();
+    }
+  } catch (error) { errors.push(error); }
+  if (errors.length) {
+    try { if (window.TM && TM.errors && TM.errors.capture) TM.errors.capture(errors[0], 'endTurn] clear committed drafts'); } catch (_) {}
+    try { if (typeof toast === 'function') toast('本回合诏令已经生效；界面草稿清理不完整，已阻止其再次提交。'); } catch (_) {}
+    return false;
   }
+  return true;
+}
 
-  // 存档写口已在 13a 统一完成；不再调用 SaveManager.autoSave 重复覆盖 slot_0。
-
-  // 输出回合结算日志
+// 纯展示阶段：只在事务 commit 后调用。这里的异常可降级，不能反向回滚已提交世界。
+function _endTurn_render(presentation, refereeReportOnly) {
+  presentation = presentation || {};
+  var btn = (typeof _$ === 'function' ? (_$("btn-end") || _$("btn-end-turn")) : null);
+  if (typeof renderQiju === 'function') renderQiju();
+  if (typeof renderWenduiChars === 'function') renderWenduiChars(false, { skipStatePreparation: true });
+  var _wdm=typeof _$ === 'function' ? _$('wendui-modal') : null;if(_wdm)_wdm.remove();
+  if (typeof renderGameState === 'function') renderGameState({ skipStateSync: true });
+  if (typeof hideLoading === 'function') hideLoading();
+  if (!refereeReportOnly && typeof showTurnResult === 'function') showTurnResult(presentation.shijiHtml || '', presentation.shijiIndex);
+  setTimeout(function() {
+    if (typeof PromptLayerCache !== 'undefined' && PromptLayerCache.preload) PromptLayerCache.preload();
+  }, 500);
+  if (!refereeReportOnly) (presentation.pendingToasts || []).forEach(function(msg, i) { setTimeout(function(){ toast(msg); }, 500 + i * 800); });
+  if (btn) { btn.textContent="\u23F3 \u9759\u5F85\u65F6\u53D8";btn.style.opacity="1"; }
+  if (typeof updateTimeDisplay === 'function') updateTimeDisplay();
+  if (typeof updateTopVariables === 'function') updateTopVariables();
   _dbg('========== 回合结算完成 (T' + GM.turn + ') ==========');
   _dbg('[endTurn] 财务报表:', (typeof AccountingSystem !== 'undefined' && AccountingSystem.getLedger) ? AccountingSystem.getLedger() : null);
   _dbg('[endTurn] 变动队列已清空，准备进入下一回合');
-  try {
-    var _aiDiag = GM._lastAIDiagnostics;
-    if (_aiDiag && !_aiDiag._announced) {
-      var _fw = Array.isArray(_aiDiag.failedWrites) ? _aiDiag.failedWrites.length : 0;
-      var _warn = Array.isArray(_aiDiag.warnings) ? _aiDiag.warnings.length : 0;
-      var _rep = Array.isArray(_aiDiag.repairedJson) ? _aiDiag.repairedJson.length : 0;
-      if (_fw || _warn || _rep) {
-        _dbg('[AIDiagnostics] hidden summary: write_gate=' + _fw + ', warnings=' + _warn + ', json_repair=' + _rep);
-        _aiDiag._announced = true;
-      }
-    }
-  } catch(_aiDiagE) { console.warn('[AIDiagnostics] render summary failed:', _aiDiagE); }
+  if (presentation.aiDiagnosticSummary) _dbg('[AIDiagnostics] hidden summary: ' + presentation.aiDiagnosticSummary);
+  if (P.map && P.map.enabled && typeof refreshMapDisplay === 'function') refreshMapDisplay();
+}
 
-  // 更新地图颜色（根据占领者实时更新）
-  if (P.map && P.map.enabled) {
-    updateMapColors();
+function _endTurn_showRenderFallback(error, refereeReportOnly) {
+  try { if (typeof hideLoading === 'function') hideLoading(); } catch (_) {}
+  if (refereeReportOnly) return;
+  var message = String(error && (error.message || error) || 'unknown render error');
+  var safe = message.replace(/[&<>"']/g, function(ch) { return ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch]; });
+  if (typeof showTurnResult === 'function') {
+    showTurnResult('<div style="padding:1rem;line-height:1.8;color:var(--txt);"><h3 style="color:var(--gold);margin:0 0 0.8rem;">史记弹窗渲染失败</h3><p>本回合已安全保存，但结果界面渲染失败。可继续操作，请把控制台诊断发给开发者。</p><pre style="white-space:pre-wrap;color:var(--red,#c44);">' + safe + '</pre></div>');
   }
+  try { if (typeof toast === 'function') toast('回合已安全保存，但史记弹窗渲染失败，请查看控制台诊断。'); } catch (_) {}
 }

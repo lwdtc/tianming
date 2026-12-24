@@ -270,7 +270,7 @@ async function aiDeepReadScenario(options) {
         finish(reject, _staleSessionError());
       }, 100);
       try {
-        Promise.resolve(fetch(url, {
+        Promise.resolve((typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(url, {
           method:'POST',
           headers:{'Content-Type':'application/json','Authorization':'Bearer '+_deepReadConfig.key},
           body:JSON.stringify({model:model, messages:[{role:'system',content:sysMsg},{role:'user',content:userMsg}], temperature:0.5, max_tokens:_actualTok}),
@@ -282,8 +282,10 @@ async function aiDeepReadScenario(options) {
         }).then(function(j){
           if (!_tmPlanningSessionCurrent(_session)) throw _staleSessionError();
           var raw = (j.choices&&j.choices[0]&&j.choices[0].message) ? j.choices[0].message.content : '';
-          try { finish(resolve, JSON.parse(raw.match(/\{[\s\S]*\}/)[0])); }
-          catch(e) { finish(resolve, {_raw: raw}); }
+          try {
+            var parsed = (typeof robustParseJSON === 'function') ? robustParseJSON(raw) : JSON.parse(raw);
+            finish(resolve, parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {_raw: raw});
+          } catch(e) { finish(resolve, {_raw: raw}); }
         }, function(error){
           if (!_tmPlanningSessionCurrent(_session)) finish(reject, _staleSessionError());
           else finish(reject, error);
@@ -365,8 +367,10 @@ async function aiDeepReadScenario(options) {
   // 压缩模式下，按重要性排序：玩家>后妃>高品级>高记忆>其他
   if (_compressChars) {
     _aliveChars.sort(function(a, b) {
-      var sa = (a.isPlayer ? 100 : 0) + ((typeof _tmIsPlayerConsort === 'function' ? _tmIsPlayerConsort(a) : a.spouse === true) ? 30 : 0) + ((10 - (a.rankLevel||9)) * 5) + ((a._memory||[]).length * 2) + ((a._scars||[]).length * 5);
-      var sb = (b.isPlayer ? 100 : 0) + ((typeof _tmIsPlayerConsort === 'function' ? _tmIsPlayerConsort(b) : b.spouse === true) ? 30 : 0) + ((10 - (b.rankLevel||9)) * 5) + ((b._memory||[]).length * 2) + ((b._scars||[]).length * 5);
+      var aRankWeight = typeof getRankSeniorityScore === 'function' ? getRankSeniorityScore(a.rankLevel) : Math.max(0, 10 - (a.rankLevel || 9));
+      var bRankWeight = typeof getRankSeniorityScore === 'function' ? getRankSeniorityScore(b.rankLevel) : Math.max(0, 10 - (b.rankLevel || 9));
+      var sa = (a.isPlayer ? 100 : 0) + ((typeof _tmIsPlayerConsort === 'function' ? _tmIsPlayerConsort(a) : a.spouse === true) ? 30 : 0) + (aRankWeight * 5) + ((a._memory||[]).length * 2) + ((a._scars||[]).length * 5);
+      var sb = (b.isPlayer ? 100 : 0) + ((typeof _tmIsPlayerConsort === 'function' ? _tmIsPlayerConsort(b) : b.spouse === true) ? 30 : 0) + (bRankWeight * 5) + ((b._memory||[]).length * 2) + ((b._scars||[]).length * 5);
       return sb - sa;
     });
     blockB += '（角色较多，前30位高重要角色详述，其余精简。精简角色可参与群体事件但不宜作为独立行动主角）\n';
@@ -430,11 +434,13 @@ async function aiDeepReadScenario(options) {
     // 面子
     if (typeof FaceSystem !== 'undefined' && c._face !== undefined) line += ' ' + FaceSystem.getFaceText(c);
     // 特质名（比8D维度更可读）
-    if (c.traitIds && c.traitIds.length > 0 && P.traitDefinitions) {
+    // 人2-8：「人物统一底子」开着时，特质、性情、所求并成名单一行写在「人格:」里（与问对、常朝同一份人格），下面的特质、目标、性格不再各写
+    var _pOnB = typeof TM !== 'undefined' && TM.Person && TM.Person.on();
+    if (!_pOnB && c.traitIds && c.traitIds.length > 0 && P.traitDefinitions) {
       var _tNames = c.traitIds.map(function(tid){var d=P.traitDefinitions.find(function(t){return t.id===tid;});return d?d.name:'';}).filter(Boolean);
       if (_tNames.length) line += ' 特质:' + _tNames.join('·');
     }
-    if (c.stance) line += ' 立场:' + c.stance;
+    if (c.stance && !(_pOnB && c.stance === c.personalGoal)) line += ' 立场:' + c.stance;  // 开着时立场与所求相同只写所求（人格核同此）
     if (c.role && c.role !== c.title) line += ' 身份:' + c.role;
     if (c.faith) line += ' 信仰:' + c.faith;
     if (c.culture) line += ' 文化:' + c.culture;
@@ -444,13 +450,14 @@ async function aiDeepReadScenario(options) {
     if (c.partyRank) line += '(' + c.partyRank + ')';
     if (c.location && !_isSameLocation(c.location, GM._capital||'京城')) line += ' 在:' + c.location;
     if (c.bio) line += ' 简介:' + c.bio;
-    if (c.personalGoal) line += ' 目标:' + c.personalGoal;
+    if (_pOnB) { var _plB = TM.Person.line(c, { noName: true, goalMax: 200 }); if (_plB) line += ' 人格:' + _plB; }
+    else if (c.personalGoal) line += ' 目标:' + c.personalGoal;
     if (c._goalSatisfaction !== undefined) line += '(满足' + Math.round(c._goalSatisfaction) + '%)';
     // 永久伤疤/勋章（一生中最深刻的经历）
     if (c._scars && c._scars.length > 0) {
       line += ' \u523B\u9AA8:' + c._scars.slice(-3).map(function(s) { return s.event + '[' + s.emotion + ']'; }).join(';');
     }
-    if (c.personality) line += ' \u6027\u683C:' + String(c.personality);
+    if (!_pOnB && c.personality) line += ' \u6027\u683C:' + String(c.personality);
     if (c.appearance) line += ' \u5916\u8C8C:' + String(c.appearance);
     if (typeof _tmIsPlayerConsort === 'function' ? _tmIsPlayerConsort(c) : c.spouse === true) line += ' [\u914D\u5076]';
     if (c.family) line += ' \u5BB6\u65CF:' + c.family;
@@ -497,11 +504,15 @@ async function aiDeepReadScenario(options) {
       if (hasMemory || (c._mood && c._mood !== '平')) { _tier3.push(c); return; }
     });
 
+    // 人2-8：「人物统一底子」开着时只取此人自己那段（personalOnly）：记忆开头是约 500 字的「我是谁」身份块与天下大势，
+    //   原来截 300、180 字全落在那里，此人的往事、铭记、恩怨进不来
+    var _pOnM = typeof TM !== 'undefined' && TM.Person && TM.Person.on();
+    var _memOpts = _pOnM ? { personalOnly: true } : undefined;
     // Tier 1: 完整记忆上下文
     if (_tier1.length > 0) {
       _memLines.push('\n〔核心人物·完整记忆〕');
       _tier1.forEach(function(c) {
-        var ctx = NpcMemorySystem.getMemoryContext(c.name);
+        var ctx = NpcMemorySystem.getMemoryContext(c.name, _memOpts);
         if (ctx) _memLines.push('★ ' + c.name + '：' + ctx.slice(0, _t1Limit));
       });
     }
@@ -515,7 +526,7 @@ async function aiDeepReadScenario(options) {
         return bM - aM;
       });
       _tier2.forEach(function(c) {
-        var ctx = NpcMemorySystem.getMemoryContext(c.name);
+        var ctx = NpcMemorySystem.getMemoryContext(c.name, _memOpts);
         if (ctx) _memLines.push('- ' + c.name + '：' + ctx.slice(0, _t2Limit));
       });
     }
@@ -538,7 +549,7 @@ async function aiDeepReadScenario(options) {
     _memLines.push('共' + (_tier1.length + _tier2.length + _tier3.length) + '人有记忆（核心' + _tier1.length + '+重要' + _tier2.length + '+一般' + _tier3.length + '，模型倍率×' + _memScale.toFixed(1) + '）');
     _memLines.push('【记忆→行为规则】所有有记忆的NPC，其行为必须与记忆一致。');
     _memLines.push('核心人物(★)的记忆逐条考虑；重要人物(-)的关键事件影响行为；一般人物的情绪体现在叙事中。');
-    _memLines.push('特质(traitIds)叠加在记忆之上：狡诈者隐忍不发但暗中报复；坦诚者有仇当面说；勇猛者冲动行事；怯懦者逃避问题。');
+    _memLines.push((_pOnM ? '特质' : '特质(traitIds)') + '叠加在记忆之上：狡诈者隐忍不发但暗中报复；坦诚者有仇当面说；勇猛者冲动行事；怯懦者逃避问题。');
     blockB += '\n' + _memLines.join('\n') + '\n';
   }
 
@@ -605,7 +616,8 @@ async function aiDeepReadScenario(options) {
     if (f.leaderTitle) line += '(' + f.leaderTitle + ')';
     if (f.militaryStrength) line += ' \u5175\u529B:' + f.militaryStrength;
     if (f.economy) line += ' \u7ECF\u6D4E:' + f.economy;
-    if (f.playerRelation !== undefined && f.playerRelation !== 0) line += ' \u5BF9\u7389\u5173\u7CFB:' + f.playerRelation;
+    var relation = TM.Factions.relationTo(f,GM);
+    if (relation != null) line += ' 对己方关系:' + relation;
     if (f.resources) line += ' \u8D44\u6E90:' + f.resources;
     // Phase B4·派生指标 (健康/凝聚/财政压)·让 AI 看 derivation chain·而非只读硬填 strength
     if (f.derivedHealth && f.derivedHealth.labels) {
@@ -683,8 +695,8 @@ async function aiDeepReadScenario(options) {
   (GM.facs || []).forEach(function(f) {
     if (f.vassals && f.vassals.length > 0) {
       f.vassals.forEach(function(vn) {
-        var vf = GM.facs.find(function(ff) { return ff.name === vn; });
-        _vassalLines.push('  ' + vn + '\u2192\u5B97\u4E3B:' + f.name + (vf && vf.tributeRate ? ' \u8D21' + Math.round(vf.tributeRate * 100) + '%' : ''));
+        var vf=TM.Vassals.side(GM,vn);
+        if (vf) _vassalLines.push('  '+vn+'→宗主:'+f.name+' '+TM.Vassals.label(GM,vf));
       });
     }
   });
@@ -869,7 +881,7 @@ async function aiDeepReadScenario(options) {
     var _activeThreads = GM._plotThreads.filter(function(t) { return t.status !== 'resolved'; });
     if (_activeThreads.length > 0) {
       var _stallThresh = (typeof turnsForDuration === 'function') ? turnsForDuration('3months') : 3;
-      blockC += '\n\u3010\u6D3B\u8DC3\u5267\u60C5\u7EBF\u2014\u2014\u5FC5\u987B\u63A8\u8FDB\u6BCF\u4E00\u6761\u6216\u89E3\u91CA\u641E\u7F6E\u539F\u56E0\u3011\n';
+      blockC += '\n【活跃剧情线——必须推进每一条或解释搁置原因】\n';
       _activeThreads.forEach(function(t) {
         var age = GM.turn - (t.lastUpdateTurn || t.startTurn);
         var stalled = age >= _stallThresh;
@@ -944,13 +956,21 @@ async function aiDeepReadScenario(options) {
       if (n.subs) _gd(n.subs, d+1);
     }); })(GM.officeTree, 1);
   }
-  if (P.adminHierarchy) {
-    Object.keys(P.adminHierarchy).forEach(function(k) {
-      var ah = P.adminHierarchy[k];
+  // 人口按户口账取口数：游戏那份府级 population 是数、省级是对象，细账在 populationDetail（2026-11-15）
+  var _tmPlanMouths = function(dv) {
+    var pd = dv && dv.populationDetail;
+    if (pd && isFinite(Number(pd.mouths)) && Number(pd.mouths) > 0) return Math.round(Number(pd.mouths));
+    if (dv && typeof dv.population === 'number') return dv.population;
+    var po = dv && dv.population;
+    return (po && typeof po === 'object') ? (Number(po.mouths) || Number(po.total) || 0) : 0;
+  };
+  if (GM.adminHierarchy) {   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+    Object.keys(GM.adminHierarchy).forEach(function(k) {
+      var ah = GM.adminHierarchy[k];
       if (!ah || !ah.divisions || ah.divisions.length === 0) return;
       blockE += '【行政区划——完整树】\n';
       (function _ad(divs, d) { divs.forEach(function(dv) {
-        blockE += '  '.repeat(d) + dv.name + (dv.level?'('+dv.level+')':'') + (dv.governor?' 官:'+dv.governor:'') + (dv.population?' 人口'+dv.population:'') + (dv.prosperity?' 繁荣'+dv.prosperity:'') + (dv.terrain?' '+dv.terrain:'') + (dv.specialResources?' 产:'+dv.specialResources:'') + '\n';
+        blockE += '  '.repeat(d) + dv.name + (dv.level?'('+dv.level+')':'') + (dv.governor?' 官:'+dv.governor:'') + (_tmPlanMouths(dv)?' 人口'+_tmPlanMouths(dv):'') + (dv.prosperity?' 繁荣'+dv.prosperity:'') + (dv.terrain?' '+dv.terrain:'') + (dv.specialResources?' 产:'+dv.specialResources:'') + '\n';
         if (dv.children) _ad(dv.children, d+1);
       }); })(ah.divisions, 1);
     });
@@ -1021,7 +1041,8 @@ async function aiDeepReadScenario(options) {
   // 剧本隔离根治：只读当前局 GM.rigidHistoryEvents(单剧本干净副本)·不喂跨剧本累积的 P 库·旧档按 sid 过滤兜底。
   var _rigidSrc = (GM && Array.isArray(GM.rigidHistoryEvents)) ? GM.rigidHistoryEvents
     : (typeof _tmActiveScenarioRows==='function' ? _tmActiveScenarioRows(P.rigidHistoryEvents) : (P.rigidHistoryEvents||[]));
-  if (_rigidSrc && _rigidSrc.length > 0) {
+  // historical-agency-v21
+  if (_rigidSrc && _rigidSrc.length > 0 && !(typeof TM !== 'undefined' && TM.HistoricalAgency && TM.HistoricalAgency.isPlayerDriven(sc))) {
     var _untriggered = _rigidSrc.filter(function(e) { return !GM.triggeredHistoryEvents || !GM.triggeredHistoryEvents[e.id]; });
     if (_untriggered.length > 0) {
       blockG += '\u3010\u5386\u53F2\u8FDB\u7A0B\u63D0\u793A\u3011\u5269\u4F59' + _untriggered.length + '\u4E2A\u9884\u8BBE\u4E8B\u4EF6\u5F85\u89E6\u53D1\uFF08AI\u5E94\u5728\u53D9\u4E8B\u4E2D\u4E3A\u5176\u94FA\u57AB\uFF09\n';
@@ -1078,8 +1099,8 @@ async function aiDeepReadScenario(options) {
     blockH += '  ※ 推演原则：建筑效果(收入/征兵/防御/文化/繁荣等)由AI根据上述描述+所在地形/经济/民心自行综合判定，不存在固定数值表\n';
     // 注入已建成的建筑状态（territory.buildings）
     var _builtBuildings = [];
-    (P.adminHierarchy && Object.keys(P.adminHierarchy)).forEach && Object.keys(P.adminHierarchy||{}).forEach(function(fk) {
-      var fh = P.adminHierarchy[fk]; if (!fh || !fh.divisions) return;
+    Object.keys(GM.adminHierarchy||{}).forEach(function(fk) {
+      var fh = GM.adminHierarchy[fk]; if (!fh || !fh.divisions) return;
       (function _walk(ds) {
         ds.forEach(function(d) {
           if (d.buildings && d.buildings.length) {
@@ -1270,8 +1291,10 @@ async function aiDeepReadScenario(options) {
     var charDeepBlock = '请逐个分析以下关键角色的内心世界和行为预测：\n';
     topChars.forEach(function(c) {
       charDeepBlock += '\n' + c.name + (c.title?'('+c.title+')':'') + ' 忠' + (c.loyalty||50) + ' 野' + (c.ambition||50) + ' 智' + (c.intelligence||50);
-      if (c.personality) charDeepBlock += ' 性格:' + c.personality;
-      if (c.personalGoal) charDeepBlock += ' 目标:' + c.personalGoal;
+      var _pOnD = typeof TM !== 'undefined' && TM.Person && TM.Person.on();  // 人2-8：开着时性情、特质、所求读名单一行（与问对、常朝同一份人格）
+      if (_pOnD) { var _plD = TM.Person.line(c, { noName: true, goalMax: 200 }); if (_plD) charDeepBlock += ' 人格:' + _plD; }
+      if (!_pOnD && c.personality) charDeepBlock += ' 性格:' + c.personality;
+      if (!_pOnD && c.personalGoal) charDeepBlock += ' 目标:' + c.personalGoal;
       if (c.bio) charDeepBlock += ' 经历:' + c.bio;
       if (c.faction) charDeepBlock += ' 势力:' + c.faction;
       if (c.party) charDeepBlock += ' 党派:' + c.party;

@@ -35,15 +35,26 @@
     }
   }
   function _toast(m) { if (typeof toast === 'function') toast(m); }
-  function _pushEdict(content, category) {
+  function _pushEdict(content, category, receiptStatus) {
     if (!global.GM) return false;
     if (!GM._edictTracker) GM._edictTracker = [];
     var id = 'ts_' + Date.now() + '_' + Math.random().toString(36).slice(2,6);
-    GM._edictTracker.push({
+    var entry = {
       id: id, content: content, category: category || '三系统',
       turn: GM.turn || 0, status: 'pending',
       assignee: '', feedback: '', progressPercent: 0
-    });
+    };
+    if (receiptStatus) {
+      // 交割已在库账完成。短发只留余欠，回执本身不是新的拨饷指令。
+      entry._armySettlementReceipt = true;
+      entry.efficacy = {state:'one_off'};
+      entry.status = receiptStatus;
+      if (receiptStatus === 'completed') {
+        entry.progressPercent = 100;
+        entry.completedTurn = entry.turn;
+      }
+    }
+    GM._edictTracker.push(entry);
     // 编年
     if (!GM._chronicle) GM._chronicle = [];
     if (typeof TM !== 'undefined' && TM.Chronicle) TM.Chronicle.record({
@@ -172,7 +183,7 @@
         html += '<div style="white-space:nowrap;font-weight:700;font-size:0.9rem;color:var(--gold,#c9a85f);">'+((a.soldiers||a.size||0).toLocaleString())+'<span style="font-size:0.64rem;color:var(--txt-d);font-weight:400;"> \u5175</span></div>';
         html += '</div>';
         // 指标网格:粮/气/训/欠饷/兵变(状态色+大值+迷你条·一眼见军情)
-        var _cells=[['\u7cae',_sup,_milClr(_sup,60,30,false),_sup],['\u6c14',_mor,_milClr(_mor,60,40,false),_mor],['\u8bad',_trn,_milClr(_trn,60,40,false),_trn],['\u6b20\u997a',_arr+'\u6708',_arr>=3?'#d9694a':(_arr>0?'#e0a040':'#7bbd8f'),Math.min(100,_arr*25)],['\u5175\u53d8',_mut,_milClr(_mut,60,30,true),_mut]];
+        var _cells=[['粮',_sup,_milClr(_sup,60,30,false),_sup],['气',_mor,_milClr(_mor,60,40,false),_mor],['训',_trn,_milClr(_trn,60,40,false),_trn],['欠饷',_arr+'月',_arr>=3?'#d9694a':(_arr>0?'#e0a040':'#7bbd8f'),Math.min(100,_arr*25)],['兵变',_mut,_milClr(_mut,60,30,true),_mut]];
         html += '<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:0.35rem;margin-bottom:0.5rem;">';
         _cells.forEach(function(c){ html += '<div style="text-align:center;"><div style="font-size:0.6rem;color:var(--txt-d);letter-spacing:0.04em;margin-bottom:1px;">'+c[0]+'</div><div style="font-size:0.98rem;font-weight:700;line-height:1;color:'+c[2]+';font-variant-numeric:tabular-nums;">'+c[1]+'</div><div style="height:3px;background:rgba(255,255,255,0.07);border-radius:2px;margin-top:3px;overflow:hidden;"><div style="height:100%;width:'+Math.max(0,Math.min(100,c[3]))+'%;background:'+c[2]+';"></div></div></div>'; });
         html += '</div>';
@@ -188,6 +199,9 @@
         var _loc=a.garrison||a.location||'',_dest=a.destination||'';
         if(_loc||_dest){ html += '<span class="tm-army-full tm-fulltext-source"'+fullTextAttr((_loc?'\u9a7b '+_loc:'')+(_dest?' \u8d74 '+_dest:''))+' style="margin-left:auto;color:var(--txt-s);white-space:nowrap;">'+(_loc?'\u9a7b '+esc(_loc):'')+(_dest?' \u2192 '+esc(_dest):'')+'</span>'; }
         html += '</div>';
+        if (global.TM && TM.CommandAuthority && TM.CommandAuthority.enabled(a)) {
+          html += '<div class="tm-command-context" style="font-size:0.76rem;line-height:1.8;white-space:pre-wrap;padding:0.5rem 0;color:var(--txt-s);">' + esc(TM.CommandAuthority.describe(a)) + '</div>';
+        }
         // 编制·兵种构成 chips
         if (Array.isArray(a.composition) && a.composition.length) {
           var _ct=a.composition.reduce(function(s,c){return s+((c&&c.count)||0);},0)||1;
@@ -202,8 +216,8 @@
           html += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:0.4rem;margin-top:0.55rem;">';
           var _abtn='display:flex;align-items:center;justify-content:center;font-size:0.76rem;min-height:44px;padding:0.4rem 0.2rem;touch-action:manipulation;';
           html += '<button class="bt bs" onclick="_tsTransferArmy(\''+jsEsc(a.name)+'\')" style="'+_abtn+'">\u8c03\u5175</button>';
-          html += '<button class="bt bs" onclick="_tsBoostMorale(\''+jsEsc(a.name)+'\')" style="'+_abtn+'">\u72a9\u519b</button>';
-          html += '<button class="bt bs" onclick="_tsSettleArrears(\''+jsEsc(a.name)+'\')" style="'+_abtn+'">\u53d1\u997a</button>';
+          html += '<button class="bt bs" onclick="_tsBoostMorale(\''+jsEsc(a.name)+'\')" style="'+_abtn+'">犒军</button>';
+          html += '<button class="bt bs" onclick="_tsSettleArrears(\''+jsEsc(a.name)+'\')" style="'+_abtn+'">发饷</button>';
           html += '<button class="bt bs" onclick="_tsAppointGeneral(\''+jsEsc(a.name)+'\')" style="'+_abtn+'">\u6613\u5c06</button>';
           html += '</div>';
         }
@@ -297,7 +311,19 @@
     var dest = prompt('调 '+aname+' 赴何处?', '');
     if (!dest) return;
     var a = (global.GM && GM.armies || []).find(function(x){return x.name === aname;});
-    if (a) {
+    var authority = global.TM && TM.CommandAuthority;
+    if (a && a.commandChain && a.commandChain.mode === 'receipt' && !authority) { _toast('军令交接尚待核验'); return; }
+    if (a && authority && authority.enabled(a)) {
+      authority.request(a, {destination:dest}, {text:'调' + aname + '赴' + dest});
+      _pushEdict('谕：调 ' + aname + ' 赴 ' + dest + '，令军中覆报点集与开拔日期。', '调兵');
+      _toast('军令已发，候军中回报'); return;
+    }
+    var march = global.TM && TM.ArmyMarch;
+    if (a && march && march.usable(global.GM)) {
+      // 有地块的剧本逐块行军（11-23 同志定乙）：按路程走，不再掷 15~35 日
+      var r = march.start(a, dest, { source: 'three-systems-ui' });
+      if (!r.ok) { _toast(r.reason); return; }
+    } else if (a) {
       a.destination = dest;
       a.state = 'marching';
       var dist = 15 + Math.round(Math.random() * 20);
@@ -318,15 +344,24 @@
     var _MS = global.MilitarySystems || (global.TM && global.TM.MilitarySystems);
     if (a && _MS && typeof _MS.settleArmyArrears === 'function') {
       var r = _MS.settleArmyArrears(a, {});
-      var c = (r && r.cost) || { money:0, grain:0, cloth:0 };
-      _pushEdict('谕：户部拨银 '+(c.money||0)+' 两'+(c.grain?'·粮 '+c.grain+' 石':'')+'·发 '+aname+' 积欠 '+_arrears+' 月军饷·安定军心。', '发饷');
-      _toast(r && r.monthsCleared > 0
-        ? ('已发饷·清欠 '+r.monthsCleared+' 月·耗银 '+(c.money||0)+(r.shortfall>0 ? '（国库不足·欠 '+Math.round(r.shortfall)+'）' : ''))
-        : '无欠饷可补');
+      if (r && r.ok && r.skipped && r.note) { _toast(r.note); return; }
+      if (!r || !r.ok) { _toast('补饷未能交割：'+(r&&r.reason||'账簿未齐')); return; }
+      if (r.duplicate) { _toast('此笔补饷已交割，不重复支取'); return; }
+      var paid=r.paid||{},ded=r.deducted||{},left=r.remainingAmounts||{};
+      ['money','grain','cloth'].forEach(function(k){if(paid[k]==null)paid[k]=ded[k]&&ded[k].deducted||0;});
+      var unit=(global.GM&&GM.guoku&&GM.guoku.unit&&GM.guoku.unit.money)||'钱';
+      var paidText='钱 '+paid.money+' '+unit+'·粮 '+paid.grain+' 石·帛 '+paid.cloth+' 匹';
+      var short = r.remaining > 0 || r.shortfall > 0 || ['money','grain','cloth'].some(function(k) {
+        return left[k] > 0 || (ded[k] && ded[k].deficit > 0);
+      });
+      var balance = '尚欠钱 '+(left.money||0)+'、粮 '+(left.grain||0)+'、帛 '+(left.cloth||0);
+      if(paid.money||paid.grain||paid.cloth) {
+        _pushEdict('补饷交割：'+aname+'已实付'+paidText+'。'+(short ? balance+'，原承付库续记待筹。' : '旧饷已清。'), '发饷', short ? 'partial' : 'completed');
+      }
+      _toast((paid.money||paid.grain||paid.cloth?'已付'+paidText:'本次未能支给')+(short?'；'+(r.remaining>0?'尚有 '+r.remaining+' 月未清，':'')+balance:'；旧饷已清'));
     } else {
       _pushEdict('谕：户部速拨银两·发 '+aname+' 积欠军饷·安定军心。', '发饷');
-      if (a) { a.payArrearsMonths = 0; a.mutinyRisk = Math.max(0, (a.mutinyRisk||0) - 30); }
-      _toast('饷已清·兵变险大减');
+      _toast('补饷诏已记，待库司完成实际交割');
     }
   }
   // 活人将才候选(同势力优先·按武略降序·剔现任·只列在世)→易将下拉
@@ -401,6 +436,14 @@
     if (!ch || ch.alive === false || ch.dead === true) { _toast('此人已殁或查无此人·不可拜将'); return; }   // ★死人/幽灵守卫
     var a = (global.GM && GM.armies || []).find(function(x){return x.name === aname;});
     if (!a) { _toast('未找到部队'); return; }
+    var authority = global.TM && TM.CommandAuthority;
+    if (a.commandChain && a.commandChain.mode === 'receipt' && !authority) { _toast('军令交接尚待核验'); return; }
+    if (authority && authority.enabled(a)) {
+      authority.request(a, {commander:name}, {text:'拟以' + name + '领' + aname});
+      _pushEdict('谕：以 ' + name + ' 领 ' + aname + '，军中具报交接情形。', '易将');
+      try { if (typeof closeGenericModal === 'function') closeGenericModal(); } catch (_) {}
+      _toast('任命已发，候交接回报'); return;
+    }
     // 直写主字段 + 4 读取别名(与引擎 _armyCurrentCommander 读取集一致)·清死亡卸职标记
     a.commander = name; a.commanderName = name; a.general = name; a.leader = name;
     a.commanderAlive = true; a._commanderLost = false;
@@ -681,7 +724,7 @@
     html += '</div>';
 
     html += '<div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0.5rem;margin-bottom:0.8rem;font-size:0.74rem;">';
-    html += '<div style="background:var(--bg-2);padding:0.45rem;border-radius:4px;"><b>精细化开关</b><br>' + esc(settings.enabled != null ? settings.enabled : (settings.npcAiPrecision != null ? settings.npcAiPrecision : 'unknown')) + '</div>';
+    html += '<div style="background:var(--bg-2);padding:0.45rem;border-radius:4px;"><b>势力决策</b><br>' + esc(settings.enabled != null ? settings.enabled : (settings.npcAiPrecision != null ? settings.npcAiPrecision : 'unknown')) + '</div>';
     html += '<div style="background:var(--bg-2);padding:0.45rem;border-radius:4px;"><b>并发/上限</b><br>' + esc(settings.concurrency || settings.npcAiPrecisionConcurrency || '?') + ' / ' + esc(settings.maxPerTurn || settings.npcAiPrecisionMaxPerTurn || '?') + '</div>';
     html += '<div style="background:var(--bg-2);padding:0.45rem;border-radius:4px;"><b>本轮 run</b><br>' + esc(run ? (run.status || run.state || 'running') : '未记录') + '</div>';
     html += '<div style="background:var(--bg-2);padding:0.45rem;border-radius:4px;"><b>调度/动作</b><br>' + esc(dispatch && dispatch.jobs ? dispatch.jobs.length : 0) + ' job / ' + esc(ledger.length) + ' 条</div>';
@@ -977,21 +1020,10 @@
     return (global.GM && GM._facIndex && GM._facIndex[name]) || null;
   }
   function _playerFacName() {
-    if (global.P && P.playerInfo && P.playerInfo.factionName) return P.playerInfo.factionName;
-    var pc = global.GM && Array.isArray(GM.chars) ? GM.chars.find(function(c){ return c && c.isPlayer; }) : null;
-    return (pc && pc.faction) || '';
+    return _tmPlayerFactionName(global.GM,global.P);
   }
   function _relationBetween(a, b) {
-    if (!a || !b || a === b) return null;
-    var map = global.GM && GM.factionRelationsMap;
-    if (map && map[a] && map[a][b]) return map[a][b];
-    var list = (global.GM && Array.isArray(GM.factionRelations)) ? GM.factionRelations : [];
-    for (var i = list.length - 1; i >= 0; i--) {
-      var r = list[i];
-      if (!r) continue;
-      if ((r.from === a && r.to === b) || (r.from === b && r.to === a)) return r;
-    }
-    return null;
+    return global.GM ? getFactionRelation(a,b,global.GM) : null;
   }
   function _relationTone(rel) {
     if (!rel) return 'none';
@@ -1184,7 +1216,7 @@
     html += '<div class="frp-section frp-columns"><div><h3>财政与隐患</h3><div class="frp-risk-list"><span>年入 ' + _fmtNum(de.annualTaxIncome || 0) + '</span><span>年军费 ' + _fmtNum(de.annualMilitaryCost || 0) + '</span><span class="' + _scoreTone(100 - (de.fiscalStress || 0)) + '">财政压力 ' + (de.fiscalStress || 0) + '</span><span class="' + (met.arrears ? 'bad' : '') + '">欠饷军 ' + met.arrears + '</span><span class="' + (met.privatizedRatio >= 0.4 ? 'warn' : '') + '">私兵化 ' + Math.round(met.privatizedRatio * 100) + '%</span></div></div>';
     html += '<div><h3>外交位置</h3><div class="frp-risk-list">';
     if (rel) html += '<span>' + esc(playerFac) + ' 对 ' + esc(fac.name) + '：' + esc(_relationLabel(rel)) + '</span><span>关系值 ' + (rel.value !== undefined ? rel.value : '未量化') + '</span>';
-    if (fac.suzerainFaction) html += '<span>宗主 ' + esc(fac.suzerainFaction) + '</span>';
+    if (fac.liege) html += '<span>宗主 ' + esc(fac.liege) + '</span>';
     if (Array.isArray(fac.vassals) && fac.vassals.length) html += '<span>附庸 ' + esc(fac.vassals.join('、')) + '</span>';
     html += '<span>' + esc(fac.diplomacyStance || fac.attitude || '无公开立场') + '</span></div></div></div>';
     html += '<div class="frp-section"><h3>近期动作</h3><div class="frp-timeline">';

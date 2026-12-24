@@ -16,8 +16,10 @@
     // 朝代名（匹配 scriptData.dynasty 或 sc.dynasty 子串）
     '秦':    { money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     }, // 无银本位
     '汉':    { money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     },
+    '先秦':  { money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     },
     '魏':    { money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     },
     '晋':    { money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     },
+    '魏晋':  { money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     },
     '南北朝':{ money:'钱',  grain:'石', cloth:'匹', silverToCoin: 0     },
     '隋':    { money:'贯',  grain:'石', cloth:'匹', silverToCoin: 1000  },
     '唐':    { money:'贯',  grain:'石', cloth:'匹', silverToCoin: 800   },
@@ -28,40 +30,93 @@
     '元':    { money:'贯',  grain:'石', cloth:'匹', silverToCoin: 1000  },
     '明':    { money:'两',  grain:'石', cloth:'匹', silverToCoin: 700   }, // 明中后期
     '清':    { money:'两',  grain:'石', cloth:'匹', silverToCoin: 1000  },
+    '民国':  { money:'两',  grain:'石', cloth:'匹', silverToCoin: 1000  },
     'default':{ money:'两', grain:'石', cloth:'匹', silverToCoin: 1000  }
   };
 
-  function _inferDynastyKey() {
+  function _currentScenario() {
+    if (global.TMWorldEra && typeof global.TMWorldEra.currentScenario === 'function') {
+      return global.TMWorldEra.currentScenario(global.GM);
+    }
+    if (!global.GM || !global.GM.sid || typeof global.findScenarioById !== 'function') return null;
+    try {
+      return global.findScenarioById(global.GM.sid) || null;
+    } catch (error) {
+      if (global.TM && global.TM.errors && typeof global.TM.errors.capture === 'function') {
+        global.TM.errors.capture(error, 'CurrencyUnit.resolveScenario');
+      } else if (global.console && typeof global.console.warn === 'function') {
+        global.console.warn('[CurrencyUnit] resolveScenario failed', error);
+      }
+      return null;
+    }
+  }
+
+  function _resolvedDynasty() {
+    if (global.TMWorldEra && typeof global.TMWorldEra.resolve === 'function') {
+      return global.TMWorldEra.resolve(global.GM, global.P, global.scriptData);
+    }
+    var G = global.GM || {};
+    var player = global.P || {};
     var sd = global.scriptData || {};
-    var sc = (typeof global.findScenarioById === 'function' && global.GM && global.GM.sid)
-      ? global.findScenarioById(global.GM.sid) : null;
-    var dyn = (sc && (sc.dynasty || sc.era)) || sd.dynasty || (sd.settings && sd.settings.dynasty) || '';
-    dyn = String(dyn);
-    // 含"明"但不含"明清更迭"、"南明"等优先判断
-    var keys = Object.keys(DYNASTY_DEFAULT_UNITS).filter(function(k){return k!=='default';});
+    var sc = _currentScenario();
+    return (sc && (sc.dynasty || sc.era))
+      || (G.eraState && (G.eraState.dynasty || G.eraState.era))
+      || G.dynasty || G.era || player.dynasty || player.era
+      || sd.dynasty || (sd.settings && sd.settings.dynasty) || '';
+  }
+
+  function _inferDynastyKey() {
+    var dyn = _resolvedDynasty();
+    if (global.TMWorldEra && typeof global.TMWorldEra.canonicalCurrencyDynasty === 'function') {
+      return global.TMWorldEra.canonicalCurrencyDynasty(dyn) || 'default';
+    }
+    var keys = Object.keys(DYNASTY_DEFAULT_UNITS).filter(function(k){ return k !== 'default'; })
+      .sort(function(a, b){ return b.length - a.length; });
+    dyn = String(dyn || '');
     for (var i = 0; i < keys.length; i++) {
       if (dyn.indexOf(keys[i]) >= 0) return keys[i];
     }
     return 'default';
   }
 
+  function _configuredUnitSources() {
+    var player = global.P || {};
+    var scenario = _currentScenario();
+    var sd = global.scriptData || {};
+    return [
+      player.fiscalConfig && player.fiscalConfig.unit,
+      scenario && scenario.fiscalConfig && scenario.fiscalConfig.unit,
+      sd.fiscalConfig && sd.fiscalConfig.unit
+    ].filter(function(source){ return source && typeof source === 'object'; });
+  }
+
+  function _pickConfiguredField(sources, field) {
+    for (var i = 0; i < sources.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(sources[i], field)) continue;
+      var value = sources[i][field];
+      if (value !== undefined && value !== null && value !== '') return value;
+    }
+    return null;
+  }
+
   function _getEffectiveUnit() {
     var G = global.GM;
-    // 优先：scriptData.fiscalConfig.unit（用户在编辑器选的）
-    var sd = global.scriptData || {};
-    var fc = (sd.fiscalConfig && sd.fiscalConfig.unit) || (global.P && global.P.fiscalConfig && global.P.fiscalConfig.unit) || null;
-    // 其次：G.fiscal.unit
+    // 优先：当前世界/剧本显式 fiscalConfig.unit；其次：GM.fiscal.unit 运行时覆盖。
+    var explicitSources = _configuredUnitSources();
     var gfu = G && G.fiscal && G.fiscal.unit;
-    // 再次：朝代默认
     var dynKey = _inferDynastyKey();
     var dynUnit = DYNASTY_DEFAULT_UNITS[dynKey] || DYNASTY_DEFAULT_UNITS.default;
+    var money = _pickConfiguredField(explicitSources, 'money');
+    var grain = _pickConfiguredField(explicitSources, 'grain');
+    var cloth = _pickConfiguredField(explicitSources, 'cloth');
+    var silverToCoin = _pickConfiguredField(explicitSources, 'silverToCoin');
 
     return {
-      money: (fc && fc.money) || (gfu && gfu.money) || dynUnit.money,
-      grain: (fc && fc.grain) || (gfu && gfu.grain) || dynUnit.grain,
-      cloth: (fc && fc.cloth) || (gfu && gfu.cloth) || dynUnit.cloth,
-      silverToCoin: (fc && fc.silverToCoin != null ? fc.silverToCoin : null) != null
-                    ? fc.silverToCoin
+      money: money !== null ? money : ((gfu && gfu.money) || dynUnit.money),
+      grain: grain !== null ? grain : ((gfu && gfu.grain) || dynUnit.grain),
+      cloth: cloth !== null ? cloth : ((gfu && gfu.cloth) || dynUnit.cloth),
+      silverToCoin: silverToCoin !== null
+                    ? silverToCoin
                     : ((gfu && gfu.silverToCoin != null) ? gfu.silverToCoin : dynUnit.silverToCoin),
       dynastyKey: dynKey
     };
@@ -122,6 +177,16 @@
 // ───────────────────────────────────────────
 (function(global) {
   'use strict';
+
+  // Precision contract: coin output, seigniorage and month ratios legitimately produce
+  // fractional base units. Runtime ledgers therefore retain finite IEEE-754 values;
+  // rounding is presentation-only. Do not round the whole treasury at a subsystem edge.
+  var CURRENCY_PRECISION_CONTRACT = Object.freeze({
+    ledgerAllowsFractional: true,
+    minimumStoredIncrement: 0,
+    displayRounding: 'nearest-integer-or-compact',
+    settlementQuantization: 'none'
+  });
 
   // ═══════════════════════════════════════════════════════════════════
   //  数据模型 — 默认值工厂
@@ -236,17 +301,26 @@
     '元': { silver:true, copper:true, gold:false, iron:false, shell:false, paper:true },
     '明': { silver:true, copper:true, gold:false, iron:false, shell:false, paper:true },
     '清': { silver:true, copper:true, gold:false, iron:false, shell:false, paper:true },
-    '民国': { silver:true, copper:true, paper:true, gold:false, iron:false, shell:false }
+    '民国': { silver:true, copper:true, paper:true, gold:false, iron:false, shell:false },
+    'default': { copper:true, gold:false, silver:false, iron:false, shell:false, paper:false }
   };
 
   function inferDynastyFromScenario(sc) {
-    if (!sc) return '唐';
-    var name = (sc.name || sc.dynasty || '').toString();
-    var keys = Object.keys(DYNASTY_COIN_DEFAULTS);
-    for (var i = 0; i < keys.length; i++) {
-      if (name.indexOf(keys[i]) >= 0) return keys[i];
+    var raw = '';
+    if (global.TMWorldEra && typeof global.TMWorldEra.resolve === 'function') {
+      raw = global.TMWorldEra.resolve(global.GM, global.P, global.scriptData);
     }
-    return '唐';
+    if (!raw && sc) raw = sc.dynasty || sc.era || sc.name || '';
+    if (global.TMWorldEra && typeof global.TMWorldEra.canonicalCurrencyDynasty === 'function') {
+      return global.TMWorldEra.canonicalCurrencyDynasty(raw) || 'default';
+    }
+    var keys = Object.keys(DYNASTY_COIN_DEFAULTS).filter(function(key){ return key !== 'default'; })
+      .sort(function(a, b){ return b.length - a.length; });
+    raw = String(raw || '');
+    for (var i = 0; i < keys.length; i++) {
+      if (raw.indexOf(keys[i]) >= 0) return keys[i];
+    }
+    return 'default';
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -291,10 +365,34 @@
   //  初始化
   // ═══════════════════════════════════════════════════════════════════
 
+  // 私铸的开局份额按剧本给（11-10 同志定）：币种上写了 privateMintShare 的照写；铜钱另认 currencyRules.privateCoinage.prevalence
+  // （天启作者写「民间私铸盛行，沙板、铁镴劣钱充市」0.55，原先没人读）；都没写的算零。
+  function _declaredPrivateMintShare(rules, k) {
+    var dc = rules && rules.initialCoins && rules.initialCoins[k];
+    var v = dc && dc.privateMintShare != null ? Number(dc.privateMintShare)
+      : (k === 'copper' && rules && rules.privateCoinage ? Number(rules.privateCoinage.prevalence) : NaN);
+    return isFinite(v) ? Math.max(0, Math.min(0.9, v)) : 0;
+  }
+
+  // 记下私铸的底：开局（或旧档头一回）各币的私铸份额、官府控铸、民贫，之后只按与底的差涨落（见 _updatePrivateMinting）。
+  // 旧档原先每月从头按定式算出的份额（各朝都在两成上下）不当底，改按剧本；控铸、民贫取当下，不追溯。
+  function _seedPrivateMintBase(C, rules, atStart) {
+    var gmv = (global.GM && global.GM.vars) || {};
+    Object.keys(C.coins || {}).forEach(function(k) {
+      var l = C.coins[k];
+      if (!l || isFinite(Number(l.privateMintBase))) return;
+      l.privateMintBase = _declaredPrivateMintShare(rules, k);
+      if (atStart) l.privateMintShare = l.privateMintBase;
+    });
+    if (!isFinite(Number(C.mintingControlBase))) C.mintingControlBase = isFinite(Number(C.mintingControl)) ? Number(C.mintingControl) : 0.6; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+    if (!isFinite(Number(C.povertyBase))) C.povertyBase = isFinite(Number(gmv.poverty)) ? Number(gmv.poverty) : 0.3; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+  }
+
   function init(sc) {
     var G = global.GM || {};
     // 已初始化则补全缺失字段（兼容老存档）
     if (G.currency && G.currency._inited) {
+      _seedPrivateMintBase(G.currency, (sc && sc.fiscalConfig && sc.fiscalConfig.currencyRules) || {});
       if (!G.currency.market) G.currency.market = makeMarketState();
       if (!G.currency.foreignFlow) G.currency.foreignFlow = makeForeignFlow();
       if (!G.currency.paper) G.currency.paper = { issuances: [], activeIssuances: [] };
@@ -309,7 +407,7 @@
     }
     var rules = (sc && sc.fiscalConfig && sc.fiscalConfig.currencyRules) || {};
     var dynasty = inferDynastyFromScenario(sc);
-    var enabled = rules.enabledCoins || DYNASTY_COIN_DEFAULTS[dynasty] || DYNASTY_COIN_DEFAULTS['唐'];
+    var enabled = rules.enabledCoins || DYNASTY_COIN_DEFAULTS[dynasty] || DYNASTY_COIN_DEFAULTS.default;
 
     G.currency = {
       _inited: true,
@@ -332,17 +430,26 @@
       events: []
     };
 
+    if (rules.accounting && rules.accounting.schema === 'tm-market-ledger/2') {
+      G.currency.accounting = JSON.parse(JSON.stringify(rules.accounting)); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+      G.currency.accounting.referenceMouths = Math.max(1,Number(rules.accounting.referenceMouths)||1); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+    }
     // 启用币种 + 默认初始化
     ['gold','silver','copper','iron','shell'].forEach(function(k) {
       if (enabled[k]) {
         G.currency.coins[k].enabled = true;
-        G.currency.coins[k].stock = _defaultStock(k, dynasty);
+        var declaredCoin = rules.initialCoins && rules.initialCoins[k];
+        G.currency.coins[k].stock = declaredCoin && Number.isFinite(Number(declaredCoin.stock)) ? Math.max(0,Number(declaredCoin.stock)) : _defaultStock(k, dynasty); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
         G.currency.coins[k].rawReserve = G.currency.coins[k].stock * 0.1;
         // 典型成色
         if (k === 'silver') G.currency.coins[k].purity = 0.93;
         if (k === 'copper') G.currency.coins[k].purity = 1.0;
+        if (declaredCoin) ['rawReserve','purity','hoardingPressure','privateMintShare'].forEach(function(field){
+          if(declaredCoin[field]!=null && isFinite(Number(declaredCoin[field])))G.currency.coins[k][field]=Math.max(0,Number(declaredCoin[field])); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+        });
       }
     });
+    _seedPrivateMintBase(G.currency, rules, true);
 
     // 纸币启用——按朝代预设
     if (enabled.paper && rules.defaultPresets && rules.defaultPresets.paper) {
@@ -362,6 +469,7 @@
       G.currency.mintAgencies.push(makeMintAgency({ id:'mint_central_silver', name:'宝源局', type:'central', coinType:'silver', capacity:50000, purityStandard:0.93 }));
     }
 
+    if (Array.isArray(rules.mintAgencies)) G.currency.mintAgencies = rules.mintAgencies.map(makeMintAgency); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
     // 海外银流——仅明清启用
     if (dynasty === '明' || dynasty === '清' || rules.foreignFlowEnabled) {
       G.currency.foreignFlow.enabled = true;
@@ -370,6 +478,11 @@
     // 市场初始化粮价（结合年景）
     G.currency.market.yearFortune = 1.0 + (Math.random() - 0.5) * 0.4;
     G.currency.market.grainPrice = 100 * (1 / G.currency.market.yearFortune);
+    if (G.currency.accounting) {
+      Object.keys(rules.initialMarket||{}).forEach(function(key){var val=rules.initialMarket[key];if(typeof val==='number'&&isFinite(val))G.currency.market[key]=val;}); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+      G.currency.market.baseGrainPrice=Number(G.currency.market.baseGrainPrice)||G.currency.market.grainPrice; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+      G.currency.accounting.referenceCopperStock=G.currency.coins.copper.stock; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+    }
   }
 
   function _inferStandard(dynasty) {
@@ -397,6 +510,10 @@
   function _mintCycle(ctx, mr) {
     var C = global.GM.currency;
     if (!C || !C.mintAgencies) return;
+    var declared = CURRENCY_LEDGER_V2(global.GM), mintTurn = Number(ctx.turn!=null?ctx.turn:global.GM.turn)||0;
+    if(declared && !(Number(mr)>0))return;
+    if(declared && C._lastDeclaredMintTurn===mintTurn)return;
+    var beforeMint=declared?JSON.stringify(C):null;
     var totalSeigniorage = 0;
     C.mintAgencies.forEach(function(agency) {
       if (!agency.enabled) return;
@@ -418,6 +535,16 @@
       totalSeigniorage += actualOutput * agency.seignioragePerUnit;
       agency.staffing = Math.max(0, agency.staffing - 1 * mr);
     });
+    if(declared){
+      var amount=totalSeigniorage/Math.max(1,Number(C.accounting.coinPerMoney)||1000);
+      if(amount>0){
+        var writer=global.FiscalEngine && global.FiscalEngine.tryAddToGuoku;
+        var credited=writer?writer({gameRef:global.GM,amounts:{money:amount,grain:0,cloth:0},sourceTag:'铸钱净息'}):null;
+        if(!credited||!credited.ok){global.GM.currency=JSON.parse(beforeMint);throw new Error('mint-credit-failed');} // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+      }
+      C._lastDeclaredMintTurn=mintTurn; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+      return;
+    }
     // 铸币利润入国库
     if (totalSeigniorage > 0 && global.GM.guoku) {
       var gk = global.GM.guoku;
@@ -426,6 +553,11 @@
       if (gk.ledgers && gk.ledgers.money && typeof gk.ledgers.money === 'object') {
         var _ml = gk.ledgers.money;
         _ml.stock = (Number(_ml.stock) || 0) + totalSeigniorage;
+        // 本期收入、名目、度支册细目一并记（原先只加库存，帑廪册收减支对不上库存之变，绍宋每月差 36000 两）
+        _ml.thisTurnIn = (Number(_ml.thisTurnIn) || 0) + totalSeigniorage;
+        if (!_ml.sources) _ml.sources = {};
+        _ml.sources['铸钱净息'] = (Number(_ml.sources['铸钱净息']) || 0) + totalSeigniorage;
+        if (global.FiscalStatement && global.FiscalStatement.recordFlow) global.FiscalStatement.recordFlow(_ml, 'central', 'in', '铸钱净息', 'mint:seigniorage', '铸钱净息', totalSeigniorage);
         gk.balance = _ml.stock;
         gk.money = _ml.stock;
       } else if (typeof gk.money === 'number') {
@@ -435,30 +567,59 @@
     }
   }
 
+  // 私铸只随真变化涨落（11-10 同志定）：开局份额按剧本（_seedPrivateMintBase），之后看官钱降成色、囤钱、
+  // 官府控铸比开局松紧（禁私铸、改革收紧了就往下）、民贫比开局深浅。原先份额每月从头按一条定式算——各朝开局
+  // 都在两成上下——官府「控铸」还每月自减 0.02、从不回升，两年半后私铸近四成；晚唐、绍宋的钱税开局就折 8%，
+  // 两年半后折一成五，而会昌前后与两宋常见的是钱荒（钱重物轻）。
   function _updatePrivateMinting(mr) {
     var C = global.GM.currency;
     if (!C) return;
     var gmv = global.GM.vars || {};
+    var controlBase = isFinite(Number(C.mintingControlBase)) ? Number(C.mintingControlBase) : 0.6;
+    var control = isFinite(Number(C.mintingControl)) ? Number(C.mintingControl) : controlBase;
+    var povertyNow = isFinite(Number(gmv.poverty)) ? Number(gmv.poverty) : 0.3;
+    var povertyBase = isFinite(Number(C.povertyBase)) ? Number(C.povertyBase) : povertyNow;
     Object.keys(C.coins).forEach(function(k) {
       var l = C.coins[k];
       if (!l.enabled || k === 'paper') return;
-      var poverty = (gmv.poverty || 0.3);
-      var share = 0.05
-        + l.debasementLevel * 0.3
-        + (l.hoardingPressure > 0.5 ? 0.2 : 0)
-        + (1 - C.mintingControl) * 0.3
-        + poverty * 0.1;
-      l.privateMintShare = Math.max(0, Math.min(0.9, share));
-      // 私铸影响有效 purity
-      if (l.privateMintShare > 0.1) {
-        var effPurity = l.purity * (1 - l.privateMintShare * 0.4);
-        l.purchasingPowerFactor = effPurity / (l.purity || 1);
-      } else {
-        l.purchasingPowerFactor = 1 - l.debasementLevel * 0.3;
+      // 白银按分量成色流通（银两），不是官铸的钱，没有私铸可言（11-09）。原先照铜钱算私铸份额，
+      // 天启开局银的购买力就折去 8%，之后官府「控铸」每月自减 0.02，银价逐月再贬。
+      if (k === 'silver') {
+        l.privateMintShare = 0;
+        l.purchasingPowerFactor = 1 - (Number(l.debasementLevel) || 0) * 0.3;
+        return;
       }
+      var debase = Number(l.debasementLevel) || 0;
+      var share = (isFinite(Number(l.privateMintBase)) ? Number(l.privateMintBase) : 0)
+        + debase * 0.3
+        + (l.hoardingPressure > 0.5 ? 0.2 : 0)
+        + (controlBase - control) * 0.3
+        + (povertyNow - povertyBase) * 0.1;
+      l.privateMintShare = Math.max(0, Math.min(0.9, share));
+      // 私铸一成以内市面消化得了，不折；过一成的部分按劣钱四成折，与官钱降成色相乘。原先一过一成就整段按份额折，
+      // 份额从一成涨到一成零一，购买力陡降 4%。
+      l.purchasingPowerFactor = (1 - debase * 0.3) * (1 - Math.max(0, l.privateMintShare - 0.1) * 0.4);
     });
-    // mintingControl 自然衰减
-    C.mintingControl = Math.max(0, C.mintingControl - 0.02 * mr);
+  }
+
+  /** 钱税实收看的购买力：只认货币自身的事——降成色、私铸恶钱、纸币滥发；不含粮价随季节、年景、战事的起落（11-09）。
+   *  银本位（明清）按分量成色收银两，恒为 1；铜钱本位看铜钱的 purchasingPowerFactor；兼行纸币的本位再按纸币滥发折。
+   *  征税（tm-fiscal-engine computeTaxAmount）用它；含粮价的 EconomyGapFill.getPurchasingPower 留给折实值的地方。 */
+  function getMonetaryPurchasingPower() {
+    var C = global.GM && global.GM.currency;
+    if (!C) return 1.0;
+    var std = String(C.currentStandard || '');
+    if (std.indexOf('silver') >= 0) return 1.0;
+    var copper = C.coins && C.coins.copper;
+    var factor = copper && isFinite(Number(copper.purchasingPowerFactor)) && Number(copper.purchasingPowerFactor) > 0 ? Number(copper.purchasingPowerFactor) : 1.0;
+    if (std.indexOf('paper') >= 0 && C.paper && Array.isArray(C.paper.issuances)) {
+      var paperInflation = 0;
+      C.paper.issuances.forEach(function(iss) {
+        if (iss && /^(circulate|overissue|depreciate|collapse)$/.test(iss.state)) paperInflation += (Number(iss.inflationCarried) || 0) * 0.1;
+      });
+      factor = factor / (1 + Math.max(0, paperInflation));
+    }
+    return Math.max(0.1, Math.min(2.0, factor));
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -531,7 +692,26 @@
   //  Ⅴ 市场博弈
   // ═══════════════════════════════════════════════════════════════════
 
+  function CURRENCY_LEDGER_V2(G){return !!(G&&G.currency&&G.currency.accounting&&G.currency.accounting.schema==='tm-market-ledger/2');}
+  function declaredFoodBalance(G){
+    var supply=0,demand=0,mouths=0,ready=0,tree=G.adminHierarchy&&G.adminHierarchy.player;
+    (function walk(nodes){(nodes||[]).forEach(function(n){if(n.children&&n.children.length)return walk(n.children);var pd=n.populationDetail||n.population||{},rg=G.renli&&G.renli.byRegion&&G.renli.byRegion[n.id];mouths+=Math.max(0,Number(pd.mouths)||0);if(rg&&rg.ready){ready++;supply+=Math.max(0,Number(rg.grainOutput)||0);demand+=Math.max(0,(Number(rg.foodNeed)||0)-(Number(rg.otherFoodEquivalent)||0));}});})(tree&&tree.divisions);
+    return {supply:supply,demand:demand,mouths:mouths,ready:ready};
+  }
+  function updateDeclaredMarket(G,mr){
+    var C=G.currency,m=C.market,turn=Number(G.turn)||0;if(!(Number(mr)>0)||m._declaredPriceTurn===turn)return;
+    var balance=declaredFoodBalance(G);if(!balance.ready)return;
+    var month=Number(G.month || (G.time&&G.time.month))||1;
+    var seasonal=(month>=3&&month<=5)?1.12:(month>=9&&month<=11)?.92:1;
+    var ratio=balance.demand/Math.max(1,balance.supply),base=Number(m.baseGrainPrice)||350;
+    var target=base*Math.pow(Math.max(.2,Math.min(5,ratio)),.45)*seasonal;
+    var weight=Math.max(0,Math.min(1,Number(mr)*.15));
+    m.grainPrice=Math.max(1,m.grainPrice*(1-weight)+target*weight); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+    m.inflation=m.grainPrice/base-1;m.seasonalFactor=seasonal;m.annualGrainSupply=balance.supply;m.annualGrainNeed=balance.demand; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+    m._declaredPriceTurn=turn; // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+  }
   function _updateMarket(ctx, mr) {
+    if(CURRENCY_LEDGER_V2(global.GM)){updateDeclaredMarket(global.GM,mr);return;}
     var C = global.GM.currency;
     if (!C) return;
     var m = C.market;
@@ -589,6 +769,11 @@
     if (!C) return;
     var G = global.GM;
     var pop = (G.vars && G.vars.pop) || 1000000;
+    if(CURRENCY_LEDGER_V2(G)){
+      var balance=declaredFoodBalance(G), ref=C.accounting;
+      C.market.moneySupplyRatio=(C.coins.copper.stock/Math.max(1,ref.referenceCopperStock)) / Math.max(.1,(balance.mouths||ref.referenceMouths)/ref.referenceMouths); // arch-ok: CurrencyEngine owns declared currency initialization and settlement state.
+      return;
+    }
     var economicActivity = pop * 2; // 人均年 2 贯活动量
     var copperStock = C.coins.copper.stock * (1 - (C.coins.copper.hoardingPressure || 0));
     var silverStock = C.coins.silver.enabled ? C.coins.silver.stock * (C.market.silverToCopperRate || 1000) : 0;
@@ -815,12 +1000,28 @@
     return 'var(--celadon-400)';
   }
 
+  // 这段只进人物记忆（getMemoryContext 的「角色所知天下大势」）：本位制、海外银流、纸币状态的英文代号写成中文，
+  // 认不出的英文代号不写（2026-11-09；原来天启真档写「本位制：silver_copper_paper」「海外银流：restrictive」）。
+  var STANDARD_CN = { silver_copper_paper: '白银、铜钱、纸钞并行', copper_paper: '铜钱、纸钞并行', copper: '铜钱', silver: '白银' };
+  var TRADE_MODE_CN = { liberal: '开海通商', controlled: '有限通商', restrictive: '限制通商', banned: '海禁', tribute: '朝贡贸易' };
+  var PAPER_STATE_CN = { proposal: '拟议', trial: '试行', issue: '初发', active: '通行', circulate: '流通', overissue: '滥发',
+    depreciate: '贬值', collapse: '崩坏', private: '民间私票', abolish: '已废' };
+  function _cnLabel(map, code) {
+    if (code == null || code === '') return '';
+    if (map && Object.prototype.hasOwnProperty.call(map, code)) return map[code];
+    return /[\u4e00-\u9fff]/.test(String(code)) ? String(code) : '';
+  }
+
   function getAIContext() {
     var C = global.GM && global.GM.currency;
     if (!C) return '';
     var lines = [];
     lines.push('【货币·市场】');
-    lines.push('本位制：' + C.currentStandard + '；朝代：' + C.dynasty);
+    var unitName = global.CurrencyUnit && typeof global.CurrencyUnit.unitOf === 'function'
+      ? global.CurrencyUnit.unitOf('money') : '';
+    var stdName = _cnLabel(STANDARD_CN, C.currentStandard), dyName = _cnLabel(null, C.dynasty);
+    var head = [stdName ? '本位制：' + stdName : '', dyName ? '朝代：' + dyName : '', unitName ? '计价单位：' + unitName : ''].filter(Boolean).join('；');
+    if (head) lines.push(head);
     if (C.market) {
       lines.push('粮价 ' + Math.round(C.market.grainPrice) + ' 文/石；通胀 ' + ((C.market.inflation||0)*100).toFixed(1) + '%；年景因子 ' + (C.market.yearFortune||1).toFixed(2));
       if (C.market.moneySupplyRatio) lines.push('货币/经济活动比：' + C.market.moneySupplyRatio.toFixed(2) + (C.market.moneySupplyRatio < 0.7 ? '（钱荒）' : C.market.moneySupplyRatio > 1.5 ? '（钱贱）' : ''));
@@ -841,13 +1042,15 @@
     var actives = (C.paper.issuances || []).filter(function(p) { return p.state !== 'abolish'; });
     if (actives.length > 0) {
       var paperLines = actives.slice(0, 3).map(function(p) {
-        return p.name + '（' + p.state + '，准备金 ' + (p.reserveRatio*100).toFixed(0) + '%，信用 ' + Math.round(p.creditLevel) + '）';
+        var st = _cnLabel(PAPER_STATE_CN, p.state);
+        return p.name + '（' + (st ? st + '，' : '') + '准备金 ' + (p.reserveRatio*100).toFixed(0) + '%，信用 ' + Math.round(p.creditLevel) + '）';
       });
       lines.push('纸币：' + paperLines.join('；'));
     }
     // 海外银
     if (C.foreignFlow && C.foreignFlow.enabled) {
-      lines.push('海外银流：' + (C.foreignFlow.tradeMode || '') + '，累计净流 ' + _fmtNum(C.foreignFlow.cumulativeNet) + ' 两');
+      var tradeName = _cnLabel(TRADE_MODE_CN, C.foreignFlow.tradeMode);
+      lines.push('海外银流：' + (tradeName ? tradeName + '，' : '') + '累计净流 ' + _fmtNum(C.foreignFlow.cumulativeNet) + ' 两');
     }
     return lines.join('\n');
   }
@@ -953,6 +1156,7 @@
 
   function _updateGrainPriceAtomic(G, mr) {
     if (!G || !G.currency || !G.currency.market) return;
+    if(CURRENCY_LEDGER_V2(G)){updateDeclaredMarket(G,mr);return;}
     var m = G.currency.market;
     var supply = 0;
     if (G.regions) {
@@ -987,6 +1191,7 @@
     applyReform: applyReform,
     debaseCoin: debaseCoin,
     banPrivateMint: banPrivateMint,
+    getMonetaryPurchasingPower: getMonetaryPurchasingPower,
     getInflationText: getInflationText,
     getInflationColor: getInflationColor,
     getAIContext: getAIContext,
@@ -995,6 +1200,7 @@
     PAPER_PRESETS: PAPER_PRESETS,
     DYNASTY_COIN_DEFAULTS: DYNASTY_COIN_DEFAULTS,
     PAPER_DATA_25: PAPER_DATA_25,
+    PRECISION_CONTRACT: CURRENCY_PRECISION_CONTRACT,
     _updatePaperStateAtomic: _updatePaperStateAtomic,
     _checkPaperCollapseAtomic: _checkPaperCollapseAtomic,
     _updateGrainPriceAtomic: _updateGrainPriceAtomic,

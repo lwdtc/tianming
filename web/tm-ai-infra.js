@@ -224,6 +224,7 @@ var _aiQueue = (function() {
   var inflightByPriority = { critical: 0, high: 0, normal: 0, low: 0, background: 0 };
   var lastDispatch = 0;
   var seqCounter = 0;
+  var pumpTimer = null;
   var _aiQueueHealth = {
     recent: [],
     cooldownUntil: 0,
@@ -232,6 +233,7 @@ var _aiQueue = (function() {
     failures: 0
   };
   function recordResult(ok, err) {
+    if (!ok && err && (err.code === 'AI_ABORTED' || err.code === 'AI_STALE_WORLD')) return;
     var now = Date.now();
     _aiQueueHealth.recent.push({ ok: !!ok, at: now, status: err && (err.status || err.statusCode || 0) });
     if (_aiQueueHealth.recent.length > 20) _aiQueueHealth.recent.shift();
@@ -283,7 +285,7 @@ var _aiQueue = (function() {
   }
   function _hasForegroundWaiting() {
     return queue.some(function(item) {
-      return !_isBackgroundPriority(_priorityOf(item));
+      return !_isBackgroundPriority(_priorityOf(item)) && !_aiRateGate.delay(item.tier);
     });
   }
   function _canStartQueuedItem(item, conf) {
@@ -302,23 +304,30 @@ var _aiQueue = (function() {
       return a.seq - b.seq;
     });
     for (var i = 0; i < queue.length; i++) {
-      if (_canStartQueuedItem(queue[i], conf)) {
+      if (!_aiRateGate.delay(queue[i].tier) && _canStartQueuedItem(queue[i], conf)) {
         return queue.splice(i, 1)[0];
       }
     }
     return null;
   }
   function pump() {
+    if (pumpTimer) { clearTimeout(pumpTimer); pumpTimer = null; }
     var conf = getConf();
     while (queue.length > 0 && inflight < conf.maxConcurrent) {
       var now = Date.now();
       var wait = lastDispatch + conf.minInterval - now;
       if (wait > 0) {
-        setTimeout(pump, wait + 10);
+        if (!pumpTimer) pumpTimer = setTimeout(function() { pumpTimer = null; pump(); }, wait + 10);
         return;
       }
       var item = _aiQueuePickNext(conf);
-      if (!item) return;
+      if (!item) {
+        var resumeIn = _aiRateGate.next(queue);
+        if (resumeIn) pumpTimer = setTimeout(pump, resumeIn);
+        return;
+      }
+      if (item.cancelled) continue;
+      item.started = true; if (item.cleanupQueue) item.cleanupQueue();
       var itemPriority = _priorityOf(item);
       inflight++;
       inflightByPriority[itemPriority] = (inflightByPriority[itemPriority] || 0) + 1;
@@ -341,12 +350,28 @@ var _aiQueue = (function() {
     }
   }
   return {
-    enqueue: function(task, priority) {
+    enqueue: function(task, priority, options) {
+      options = options || {};
       return new Promise(function(resolve, reject) {
-        queue.push({ task: task, priority: priority || 'normal', resolve: resolve, reject: reject, seq: seqCounter++ });
+        var signal = options.signal, timer, item;
+        function cleanup() { clearTimeout(timer); if (signal) signal.removeEventListener('abort', cancel); }
+        function remove(error) {
+          if (!item || item.started || item.cancelled) return;
+          item.cancelled = true; var index = queue.indexOf(item); if (index >= 0) queue.splice(index, 1);
+          cleanup(); reject(error);
+          if (!queue.length && pumpTimer) { clearTimeout(pumpTimer); pumpTimer = null; }
+        }
+        function cancel() { remove(_aiCancelledError(signal)); }
+        item = { task: task, tier: options.tier, priority: priority || 'normal', resolve: resolve, reject: reject, seq: seqCounter++, cleanupQueue: cleanup, started: false, cancelled: false };
+        if (signal && signal.aborted) { reject(_aiCancelledError(signal)); return; }
+        queue.push(item);
+        if (signal) signal.addEventListener('abort', cancel, { once: true });
+        var wait = Number(options.timeoutMs);
+        if (Number.isFinite(wait) && wait > 0) timer = setTimeout(function() { var e = new Error('AI 请求排队超时，尚未发送'); e.code = 'AI_QUEUE_TIMEOUT'; e.phase = 'queue'; remove(e); }, wait);
         pump();
       });
     },
+    noteThrottle: function(status) { var c = Number(status) || 0; if (c === 429 || c === 503 || c === 529) _aiQueueHealth.cooldownUntil = Math.max(_aiQueueHealth.cooldownUntil || 0, Date.now() + 45000); },
     stats: function() { return { inflight: inflight, byPriority: Object.assign({}, inflightByPriority), queued: queue.length, conf: getConf(), health: Object.assign({}, _aiQueueHealth, { recent: _aiQueueHealth.recent.slice() }) }; }
   };
 })();
@@ -355,9 +380,10 @@ var _aiQueue = (function() {
 //  1.7.46 Provider 检测 + 通用 API 缓存适配（S4）
 //  支持 8+ 家 API 的 prompt caching：Anthropic/OpenAI/DeepSeek/Qwen/Moonshot/GLM/Gemini/OpenRouter
 // ============================================================
-function _detectAIProvider() {
-  var url = ((typeof P !== 'undefined' && P.ai && P.ai.url) || '').toLowerCase();
-  var model = ((typeof P !== 'undefined' && P.ai && P.ai.model) || '').toLowerCase();
+function _detectAIProvider(cfg) {
+  var src = cfg || (typeof P !== 'undefined' && P.ai) || {};
+  var url = String(src.url || '').toLowerCase();
+  var model = String(src.model || '').toLowerCase();
   if (url.indexOf('anthropic') >= 0 || /claude/.test(model)) return 'anthropic';
   if (url.indexOf('deepseek') >= 0) return 'deepseek';
   if (url.indexOf('dashscope') >= 0 || url.indexOf('aliyuncs') >= 0 || /^qwen/.test(model)) return 'qwen';
@@ -370,13 +396,15 @@ function _detectAIProvider() {
 }
 
 // 缓存命中统计
-var _aiCacheStats = { hits: 0, misses: 0, savedTokens: 0, writeTokens: 0 };
+var _aiCacheStats = { hits: 0, misses: 0, savedTokens: 0, writeTokens: 0, totalInputTokens: 0 };
 function _recordCacheStats(usage) {
   if (!usage) return;
-  var cached = usage.cache_read_input_tokens || (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || usage.prompt_cache_hit_tokens || 0;
+  var cached = usage.cache_read_input_tokens || (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || (usage.input_tokens_details && usage.input_tokens_details.cached_tokens) || usage.prompt_cache_hit_tokens || usage.cached_tokens || usage.cachedContentTokenCount || 0;
   var written = usage.cache_creation_input_tokens || 0;
-  if (cached > 0) { _aiCacheStats.hits++; _aiCacheStats.savedTokens += cached; }
-  else _aiCacheStats.misses++;
+  var rawIn = usage.prompt_tokens != null ? usage.prompt_tokens : (usage.input_tokens != null ? usage.input_tokens : (usage.promptTokenCount || 0));
+  var totalIn = usage.prompt_tokens != null ? rawIn : (rawIn + cached + written);
+  if (totalIn > 0) _aiCacheStats.totalInputTokens += totalIn;
+  if (cached > 0) { _aiCacheStats.hits++; _aiCacheStats.savedTokens += cached; } else _aiCacheStats.misses++;
   _aiCacheStats.writeTokens += written;
 }
 
@@ -384,19 +412,6 @@ function _recordCacheStats(usage) {
 //   个别代理不认 cache_control 字段会回 400。撞到就由 _aiFetchWithRetryInner 脱字段重试一次，
 //   并把本会话停用闸置位（_maybeCacheSys / buildCachedMessages 读它），之后整局不再打标记，自愈不复发。
 var _aiCacheCtrlDisabled = false;
-// 把 body.messages 里「带 cache_control 的数组型 content」拍回纯字符串·返回是否真剥离了（仅动含 cache_control 的，真·多模态数组不碰）
-function _stripCacheControlFromBody(body) {
-  if (!body || !Array.isArray(body.messages)) return false;
-  var stripped = false;
-  for (var i = 0; i < body.messages.length; i++) {
-    var m = body.messages[i];
-    if (m && Array.isArray(m.content) && m.content.some(function(b){ return b && b.cache_control; })) {
-      m.content = m.content.map(function(b){ return (b && typeof b.text === 'string') ? b.text : ''; }).join('');
-      stripped = true;
-    }
-  }
-  return stripped;
-}
 
 /**
  * 构建缓存友好的 messages：字节级前缀稳定·变动内容在尾部
@@ -405,12 +420,12 @@ function _stripCacheControlFromBody(body) {
  * @param {string|Array} userContent - 用户消息
  * @returns {Array} messages 数组
  */
-function buildCachedMessages(sysStable, sysVariable, userContent) {
-  var provider = _detectAIProvider();
+function buildCachedMessages(sysStable, sysVariable, userContent, cfg) {
+  var provider = _detectAIProvider(cfg);
   sysStable = sysStable || '';
   sysVariable = sysVariable || '';
-  // Anthropic：显式 cache_control
-  if (provider === 'anthropic') {
+  // Anthropic：显式 cache_control（尊重会话级 _aiCacheCtrlDisabled 自愈停用闸）
+  if (provider === 'anthropic' && !_aiCacheCtrlDisabled) {
     var sysBlocks = [];
     if (sysStable) sysBlocks.push({ type: 'text', text: sysStable, cache_control: { type: 'ephemeral' } });
     if (sysVariable) sysBlocks.push({ type: 'text', text: sysVariable });
@@ -477,8 +492,8 @@ function estimateTokens(text) {
  * 返回 { contextK, budget, warn80, warn95 }
  */
 function getPromptBudget() {
-  var cp = (typeof getCompressionParams === 'function') ? getCompressionParams() : { contextK: 32 };
-  var contextK = cp.contextK || 32;
+  var cp = (typeof getCompressionParams === 'function') ? getCompressionParams() : { contextK: 256 };
+  var contextK = cp.contextK || 256;
   // 留 1/4 给响应+缓冲
   var budget = Math.floor(contextK * 1024 * 0.75);
   return { contextK: contextK, budget: budget, warn80: Math.floor(budget * 0.8), warn95: Math.floor(budget * 0.95) };
@@ -534,40 +549,15 @@ function checkPromptTokenBudget(promptText, onWarn) {
   };
 })(typeof window !== 'undefined' ? window : this);
 
-// ============================================================
-//  1.7.5 AI 调用基础设施（重试 + 超时 + 429 处理 + raw 保留）
-// ============================================================
-var _aiLastRaw = { url: '', body: null, response: null, error: null, ts: 0 };
-/**
- * 统一的 AI fetch 包装：3 次指数退避重试、180s 超时、429 读取 Retry-After、原始响应保留供 debug。
- * 返回已解析的 JSON。抛出时 error.lastRaw 含现场信息。
- */
-async function _aiFetchWithRetry(url, body, signal, opts) {
-  opts = opts || {};
-  var priority = opts.priority || 'normal';
-  // 所有 AI 调用走队列，受全局 maxConcurrent + minInterval 约束
-  return _aiQueue.enqueue(function() {
-    return _aiFetchWithRetryInner(url, body, signal, opts);
-  }, priority);
-}
-
-// 第三刀·超时按输出体量分级：只放宽不收紧（小请求维持 180s 零回归，大输出 sc1 等放宽到 600s 上限）。
-// 依据：生成 N 个 output token 约需 N×(20~40ms)，2 万 token 的 sc1 在慢模型/高负载第三方代理下 180s 根本不够，
-// 一超时就被原样重发，正是 retry 风暴的根源。调用方显式传 opts.timeoutMs 时一律尊重。
-function _aiComputeTimeout(maxTok, optsTimeoutMs) {
-  if (optsTimeoutMs != null) return optsTimeoutMs;
-  var t = Number(maxTok) || 2000;
-  return Math.min(200000, Math.max(30000, Math.round(t * 15)));
-}
-
 async function _aiFetchWithRetryInner(url, body, signal, opts) {
-  opts = opts || {};
+  opts = _aiConfiguredCallOptions(opts);
   var maxRetries = (opts.maxRetries != null) ? opts.maxRetries : 3;
-  var timeoutMs = _aiComputeTimeout(body && body.max_tokens, opts.timeoutMs);
+  var timeoutMs = _aiFirstResponseTimeout(body && (body.max_completion_tokens || body.max_tokens), opts);
   // M3·优先用 opts.apiKey（次 API 调用传入）·否则回退 primary
   var key = opts.apiKey || P.ai.key;
   var lastError = null;
-  var _ccStripped = false;   // cache_control 撞 400 脱字段重试·每请求只脱一次
+  var _ccStripped = false, _rfStripped = false;   // cache_control/response_format 撞 400 脱字段各仅重试一次
+  var _contextReduced = false; // context-length 400 只允许一次调用方提供的更严预算重编排
   // 粗估 token 预算（仅警告，不截断：截断是调用方的职责）
   try {
     if (body && body.messages && typeof checkPromptTokenBudget === 'function') {
@@ -575,81 +565,156 @@ async function _aiFetchWithRetryInner(url, body, signal, opts) {
       checkPromptTokenBudget(_combined);
     }
   } catch(_tkE) {}
-  for (var attempt = 0; attempt <= maxRetries; attempt++) {
+  var protocolReplay = false;
+  for (var attempt = 0; attempt <= maxRetries || protocolReplay; attempt++) {
+    protocolReplay = false;
+    if (_aiRateGate.delay(opts.tier)) await _aiRateGate.resume(opts, signal);
+    if (opts._requestGuard) opts._requestGuard();
+    if (signal && signal.aborted) throw _aiCancelledError(signal);
+    if (typeof _aiClaimRetryAttempt === "function") _aiClaimRetryAttempt(opts.retryBudget);
+    if (globalThis.TM && TM.RecoveryAdapters) TM.RecoveryAdapters.claimNormal(opts);
+    var budgetLimited = !!opts.retryBudget && opts.retryBudget.deadlineAt - Date.now() <= timeoutMs;
+    if (opts.retryBudget) timeoutMs = Math.min(timeoutMs, Math.max(1, opts.retryBudget.deadlineAt - Date.now()));
+    var reliability = typeof window !== "undefined" && window.TM && window.TM.Endturn && window.TM.Endturn.Reliability;
+    if (reliability) reliability.requestPhase(opts._requestTicket, "request");
     var ctrl = new AbortController();
     var timedOut = false;
-    var aborter = function() { timedOut = true; ctrl.abort(); };
-    var timer = setTimeout(aborter, timeoutMs);
+    var requestPhase = 'headers', timeoutError, rejectDeadline;
+    var deadline = new Promise(function(_resolve, reject) { rejectDeadline = reject; });
+    var timeoutAborter = function(error) {
+      timedOut = error.name === 'TimeoutError'; timeoutError = error;
+      rejectDeadline(error); ctrl.abort(error);
+    };
+    var externalAborter = function() { var error = _aiCancelledError(signal); rejectDeadline(error); ctrl.abort(error); };
+    deadline.catch(function() {});
+    var responseWait = _aiStartResponseWait(opts, timeoutMs, timeoutAborter);
+    var timer = responseWait.headerTimer;
     if (signal) {
-      if (signal.aborted) { clearTimeout(timer); throw new Error('Aborted'); }
-      signal.addEventListener('abort', aborter);
+      if (signal.aborted) { clearTimeout(timer); responseWait.dispose(); throw _aiCancelledError(signal); }
+      signal.addEventListener('abort', externalAborter);
     }
     try {
-      var resp = await fetch(url, {
+      var resp = await Promise.race([(typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify(body),
-        signal: ctrl.signal
-      });
-      clearTimeout(timer);
-      // 429 速率限制：读 Retry-After 延迟
-      if (resp.status === 429 && attempt < maxRetries) {
-        var retryAfter = parseInt(resp.headers.get('Retry-After') || '0', 10);
-        var delay429 = (retryAfter > 0) ? retryAfter * 1000 : Math.min(30000, 1000 * Math.pow(2, attempt));
-        console.warn('[AI] 429 速率限制，等待 ' + delay429 + 'ms 后重试 (' + (attempt+1) + '/' + maxRetries + ')');
-        await new Promise(function(r) { setTimeout(r, delay429); });
-        continue;
-      }
+        signal: ctrl.signal, timeoutMs: timeoutMs, waitForCompleteResponse: true, totalResponseTimeoutMs: _aiTotalResponseTimeout(opts)
+      }), deadline]);
+      responseWait.headers(resp.ok, resp.status);
+      requestPhase = 'body';
+      if (reliability) reliability.requestPhase(opts._requestTicket, 'body');
       if (!resp.ok) {
         var errText = '';
-        try { errText = await resp.text(); } catch(_e) {}
-        lastError = new Error('HTTP ' + resp.status + (errText ? ': ' + errText.substring(0, 300) : ''));
-        lastError.status = resp.status;
-        _aiLastRaw = { url: url, body: body, response: errText, error: lastError.message, ts: Date.now() };
+        try { errText = typeof resp.text === 'function' ? await Promise.race([resp.text(), deadline]) : ''; } catch(_e) {}
+        if (timedOut) throw timeoutError;
+        if (signal && signal.aborted) throw _aiCancelledError(signal);
+        clearTimeout(timer);
+        var _isQuota = typeof _isQuotaExhaustedResponse === 'function' && _isQuotaExhaustedResponse(resp.status, errText);
+        var delay429 = (resp.status === 429 && _isQuota) ? null : _aiRateGate.observe(resp, opts.tier, attempt, url);
+        if (resp.status === 429 && !_isQuota && attempt < maxRetries) {
+          console.warn('[AI] 429 速率限制，等待 ' + delay429 + 'ms 后重试 (' + (attempt+1) + '/' + maxRetries + ')');
+          await _aiBudgetedRetryWait(delay429, ctrl.signal, opts.retryBudget);
+          continue;
+        }
+        lastError = new Error((_isQuota || resp.status === 403) ? ('HTTP ' + resp.status) : ('HTTP ' + resp.status + (errText ? ': ' + errText.substring(0, 300) : '')));
+        lastError.status = resp.status; if (_isQuota) lastError.quotaExhausted = true;
+        _aiLastRaw = { url: url, body: body, response: (_isQuota || resp.status === 403) ? '' : errText, error: lastError.message, ts: Date.now() };
+        var _isContextLength = _isContextLengthResponse(resp.status, errText);
+        if (_isContextLength) {
+          lastError.code = 'context_length_exceeded';
+          lastError.contextOverflow = true;
+          if (!_contextReduced && typeof opts.contextOverflowReducer === 'function') {
+            try {
+              var _beforeBody = JSON.stringify(body);
+              var _reducedBody = opts.contextOverflowReducer(body, {
+                status: resp.status,
+                responseText: errText,
+                attempt: attempt,
+                emergencyRetry: 1
+              });
+              var _afterBody = _reducedBody ? JSON.stringify(_reducedBody) : '';
+              if (_reducedBody && _afterBody.length < _beforeBody.length) {
+                body = _reducedBody;
+                _contextReduced = true;
+                protocolReplay = true;
+                console.warn('[AI] context-length 400·按更严预算压缩后仅重试一次');
+                continue;
+              }
+              lastError.contextReducerError = 'contextOverflowReducer did not produce a smaller request body';
+            } catch (reducerError) {
+              lastError.contextReducerError = String(reducerError && reducerError.message || reducerError);
+            }
+          }
+          lastError.emergencyRetryAttempted = _contextReduced;
+        }
         // 400 且本请求带了 cache_control → 大概率中转代理不认该字段：脱掉 cache_control 就地重试一次，
         //   并本会话停用缓存标记（防每回合都先撞一次 400）。仅脱一次，避免无限重试。
-        if (resp.status === 400 && !_ccStripped && _stripCacheControlFromBody(body)) {
+        if (resp.status === 400 && !_isContextLength && !_ccStripped && _stripCacheControlFromBody(body)) {
           _ccStripped = true;
+          protocolReplay = true;
           _aiCacheCtrlDisabled = true;
           console.warn('[AI] 400 且请求含 cache_control·疑代理不认·已脱字段重试并本会话停用 prompt 缓存标记');
           continue;
         }
-        // 5xx 可重试；4xx（除 429）不重试
-        if (resp.status >= 500 && attempt < maxRetries) {
-          await new Promise(function(r) { setTimeout(r, 1000 * Math.pow(2, attempt)); });
-          continue;
-        }
+        var _rfBody = (!_isContextLength && !_rfStripped && typeof _aiStripUnsupportedResponseFormat === 'function') ? _aiStripUnsupportedResponseFormat(body, resp.status, errText) : null;
+        if (_rfBody) { _rfStripped = true; protocolReplay = true; body = _rfBody; console.warn('[AI] ' + resp.status + ' 拒绝 response_format·已脱字段重试一次'); continue; }
+        if ((resp.status >= 500 || resp.status === 408) && attempt < maxRetries) { await _aiBudgetedRetryWait(_aiRetryDelay(resp, attempt), ctrl.signal, opts.retryBudget); continue; }
         throw lastError;
       }
-      var data = await resp.json();
+      var data; try { data = await Promise.race([resp.json(), deadline]); } catch (parseErr) { throw (typeof _aiTagParseError === 'function' ? _aiTagParseError(parseErr, timedOut, signal) : parseErr); }
+      if (timedOut) throw timeoutError;
+      if (signal && signal.aborted) throw _aiCancelledError(signal);
+      clearTimeout(timer);
+      if (opts._requestGuard) opts._requestGuard();
+      if (opts._responseRecoveryReceipt) opts._responseRecoveryReceipt.request = JSON.stringify(body);
       _aiLastRaw = { url: url, body: body, response: data, error: null, ts: Date.now() };
       // 记录缓存命中统计
       if (data && data.usage && typeof _recordCacheStats === 'function') _recordCacheStats(data.usage);
       return data;
     } catch(e) {
       clearTimeout(timer);
+      if (timedOut) e = timeoutError;
+      else if (signal && signal.aborted) e = _aiCancelledError(signal);
       lastError = e;
+      if (e && (e.code === "AI_ABORTED" || e.code === "AI_STALE_WORLD" || e.code === "AI_RETRY_BUDGET")) throw e;
+      // Native bridge cannot cancel an already-sent POST; do not replay after its local failure.
+      if (e && (e._tmNativeTransport || (timedOut && typeof _tmAINativePlatform === 'function' && _tmAINativePlatform()))) throw e;
       // 外部 signal 主动中断——不重试
       if (signal && signal.aborted) throw e;
+      // 明确的 4xx（429/408 已在响应分支处理）是请求错误；不得被通用网络重试再次原样发送。
+      if (e && ((e.status >= 400 && e.status < 500 && e.status !== 429 && e.status !== 408) || e.quotaExhausted)) {
+        if (!e.lastRaw) e.lastRaw = _aiLastRaw;
+        throw e;
+      }
       // 第三刀·防重试风暴：本地超时（timer 触发）原样重发大概率再次超时，白等一整个超时周期 + 翻倍 token 费用。
       //   大请求（maxTok>8000，如 sc1）超时 → 立即放弃，不在 fetch 层重发；小请求最多再试一次。
-      if (timedOut) {
-        var _bigReq = !!(body && body.max_tokens && body.max_tokens > 8000);
+      if (timedOut && !opts._configuredRetries) {
+        var _bigReq = !!(body && (body.max_completion_tokens || body.max_tokens) > 8000);
         if (_bigReq || attempt >= 1) {
           if (!e.lastRaw) e.lastRaw = _aiLastRaw;
           throw e;
         }
       }
+      if (opts._configuredRetries && globalThis.TM && TM.CallRetryPolicy && !TM.CallRetryPolicy.retryable(e)) throw e;
+      // The wrapper rebuilds the primary request, spending this same remaining retry allowance.
+      if (opts._secondaryFallbackOwner && attempt < maxRetries && _isAINetworkError(e)) {
+        if (opts._requestGuard) opts._requestGuard();
+        e._aiSecondaryRetriesRemaining = maxRetries - attempt; e._aiSecondaryRetryGuard = opts._requestGuard; throw e;
+      }
       // 网络错误 / 小请求首次超时——指数退避重试
       if (attempt < maxRetries) {
-        var delayRetry = 1000 * Math.pow(2, attempt);
+        var delayRetry = _aiRetryDelay(null, attempt);
         console.warn('[AI] 第 ' + (attempt+1) + ' 次尝试失败: ' + (e.message || e) + '，' + delayRetry + 'ms 后重试');
-        await new Promise(function(r) { setTimeout(r, delayRetry); });
+        await _aiBudgetedRetryWait(delayRetry, timedOut ? signal : ctrl.signal, opts.retryBudget);
       } else {
         // 挂载最后的原始响应
         if (!e.lastRaw) e.lastRaw = _aiLastRaw;
         throw e;
       }
+    } finally {
+      responseWait.dispose();
+      clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', externalAborter);
     }
   }
   throw lastError || new Error('_aiFetchWithRetry: 重试耗尽');
@@ -665,15 +730,19 @@ function _tmAiErrHuman(err) {
     var msg = String((err && err.message) || err || '');
     var m = msg.match(/HTTP (\d{3})/);
     var status = (err && err.status) || (m ? +m[1] : 0);
+    if ((err && (err.code === 'mandatory_context_overflow' || err.code === 'context_length_exceeded')) || /context(?:_|\s|-)*(?:length|window)|上下文.{0,8}(?:过长|超限)/i.test(msg)) return '本回合必须保留的规则与上下文超过配置上限' + (err && err.contextTokens ? '（当前 ' + Math.round(err.contextTokens / 1024) + 'K）' : '') + '，不能靠删减内容继续推演。请核对「设置 → AI · 模型」的上下文容量，或使用支持足够上下文的接口。';
+    if (err && err.code === 'AI_ABORTED') return '本次 AI 请求已取消，没有继续重试。';
+    if (err && err.code === 'AI_TIMEOUT') return 'AI 请求在' + (err.phase === 'body' ? '读取完整正文' : '等待响应头') + '时超过 ' + Math.round(err.timeoutMs / 1000) + ' 秒期限，未收到完整结果；这不能单凭日志判断为模型故障，可检查诊断后重试。';
     if (/API未配置|API地址未配置|未配置可用 API|未配置 API key/.test(msg)) return '尚未配置 AI 密钥或接口地址——请到「设置 → AI · 模型」填写 API 地址、模型名与密钥。';
     if (status === 401 || /invalid[ _]?api[ _]?key|incorrect api key|unauthorized|authentication/i.test(msg)) return 'AI 密钥无效或已过期（401）——请到「设置 → AI · 模型」核对密钥是否填对、是否仍有效。';
-    if (status === 402 || /insufficient_quota|insufficient balance|exceeded your current quota|欠费|余额不足|quota/i.test(msg)) return 'AI 账户额度不足或欠费——请前往所用 API 平台查看余额充值，或更换密钥。';
+    if (!(err && err.quotaExhausted) && status === 429 && /tpm|rate.?limit|too many requests/i.test(msg)) return 'AI 接口速率或每分钟额度受限（429），请稍后再试。';
+    if ((err && err.quotaExhausted) || status === 402 || /insufficient[_ ]?(?:user[_ ]?)?quota|insufficient[_ ]?balance|exceeded your current quota|credit balance is too low|预扣费额度失败|欠费|余额不足|额度不足|quota/i.test(msg)) return 'AI 账户额度不足或欠费——请前往所用 API 平台查看余额充值，或更换密钥。';
     if (status === 403) return 'AI 接口拒绝访问（403）——密钥无权调用该模型，或所在网络/中转不被允许；请核对模型权限或更换中转。';
     if (status === 404 || /model.{0,20}(not.{0,8}found|does not exist)|无此模型/i.test(msg)) return '接口路径或模型名不存在（404）——请到「设置 → AI · 模型」核对 API 地址与模型名拼写。';
     if (status === 429 || /rate.?limit|too many requests/i.test(msg)) return 'AI 接口限速（429）且重试后仍被拒——稍候片刻再试；频繁出现可换中转或升级所用平台套餐。';
     if (status >= 500) return 'AI 服务端故障（' + status + '）——对方服务器暂时不稳，稍候重试；反复出现可更换中转或改用官方接口。';
     if ((err && err.name === 'AbortError') || /\babort/i.test(msg) || /timeout|超时/i.test(msg)) return 'AI 响应超时——网络不稳或模型推理过慢；可稍候重试，或到「设置」换更快的模型/中转。';
-    if (!status && /failed to fetch|networkerror|network error|load failed/i.test(msg)) return '网络不可达——连不上 AI 接口；请检查网络连接与「设置」中的 API 地址（部分接口需中转可达）。';
+    if (!status && /failed to fetch|networkerror|network error|load failed/i.test(msg)) return (typeof _tmAiWebCorsMessage === 'function' && _tmAiWebCorsMessage((err && err.lastRaw && err.lastRaw.url) || (typeof P !== 'undefined' && P && P.ai && P.ai.url) || '', err)) || '网络不可达——连不上 AI 接口；请检查网络连接与「设置」中的 API 地址（部分接口需中转可达）。';
     if (/unexpected token|unexpected end of json|json 解析|截断/i.test(msg)) return 'AI 返回内容解析失败——多为模型太弱或输出被截断；建议换更强模型（本作主推演需单次输出 ≥8K）。';
     return null;
   } catch (_e) { return null; }
@@ -693,7 +762,7 @@ function _isAINetworkError(e) {
   if (e.status) return false;                  // 有 HTTP 状态码 = 服务器已应答，不回退
   var msg = String((e && e.message) || e || '');
   return e.name === 'TypeError' ||             // fetch 网络层失败典型为 TypeError: Failed to fetch
-    /Failed to fetch|NetworkError|ERR_CONNECTION|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(msg);
+    /Failed to fetch|Load failed|NetworkError|ERR_CONNECTION|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(msg);
 }
 // 本次 tier 参数是否「实际解析为 secondary」(secondary 已配置且启用)·只有此时回退才有意义
 function _aiEffectiveTierIsSecondary(tier) {
@@ -701,7 +770,6 @@ function _aiEffectiveTierIsSecondary(tier) {
   try { if (typeof _getAITier === 'function') return _getAITier('secondary').tier === 'secondary'; } catch(_) {}
   return false;
 }
-
 /**
  * 基础 AI 调用
  * @param {string} prompt - 提示词
@@ -710,17 +778,19 @@ function _aiEffectiveTierIsSecondary(tier) {
  * @returns {Promise<string>} AI 响应文本
  */
 async function callAI(prompt,maxTok,signal,tier,opts){
+  if (globalThis.TM?.RefereeRehearsalStorage?.name) throw Object.assign(new Error('Offline rehearsal does not use the configured AI transport'),{code:'REFEREE_OFFLINE_ONLY'});
   if (tier && typeof tier === 'object') {
     opts = tier;
     tier = opts.tier;
   }
-  opts = opts || {};
+  opts = _aiConfiguredCallOptions(Object.assign({}, opts || {}, { tier: tier }));
   // M3.1·次 API 走 secondary 且网络不可达 → 自动回退主 API 重试一次（_noSecFallback 防递归）
   if (_aiEffectiveTierIsSecondary(tier) && !opts._noSecFallback) {
-    var _o = Object.assign({}, opts, { _noSecFallback: true });
+    opts.retryBudget = opts.retryBudget || _aiCreateRetryBudget({ maxAttempts: (opts.maxRetries == null ? 3 : Number(opts.maxRetries)) + 3, configuredRetries: opts._configuredRetries === true, totalTimeoutMs: _aiTotalResponseTimeout(opts) });
+    var _o = Object.assign({}, opts, { _noSecFallback: true, _secondaryFallbackOwner: true });
     try { return await callAI(prompt, maxTok, signal, 'secondary', _o); }
     catch (e) {
-      if (_isAINetworkError(e)) { console.warn('[AI] 次 API 不可达·回退主 API: ' + ((e && e.message) || e)); return await callAI(prompt, maxTok, signal, 'primary', _o); }
+      if (_isAINetworkError(e) && e._aiSecondaryRetriesRemaining > 0 && !(signal && signal.aborted) && !e._tmNativeTransport) { if (e._aiSecondaryRetryGuard) e._aiSecondaryRetryGuard(); console.warn('[AI] 次 API 不可达·使用剩余重试回退主 API'); return await callAI(prompt, maxTok, signal, 'primary', Object.assign({}, _o, { maxRetries: e._aiSecondaryRetriesRemaining - 1, _secondaryFallbackOwner: false })); }
       throw e;
     }
   }
@@ -732,16 +802,17 @@ async function callAI(prompt,maxTok,signal,tier,opts){
   var url = (typeof _buildAIUrlForTier === 'function') ? _buildAIUrlForTier(tier) : _buildAIUrl();
   if(!url)throw new Error("API\u5730\u5740\u672A\u914D\u7F6E");
   var _scaledTok = Math.round((maxTok||2000) * ((typeof getCompressionParams==='function') ? Math.max(1.0, getCompressionParams().scale) : 1.0));
+  if (Number.isFinite(opts.maxOutputTokens) && opts.maxOutputTokens > 0) _scaledTok = Math.min(_scaledTok, Math.floor(opts.maxOutputTokens));
   var body = { model: _aiCfg.model || (P.ai&&P.ai.model) || "gpt-4o", messages:[{role:"user",content:prompt}], temperature: P.ai.temp||0.8, max_tokens: _scaledTok };
-  var fetchOpts = { apiKey: key, priority: opts.priority || 'normal' };
+  var fetchOpts = Object.assign({}, opts, { apiKey: key, tier: tier });
   if (opts.timeoutMs != null) fetchOpts.timeoutMs = opts.timeoutMs;
   if (opts.maxRetries != null) fetchOpts.maxRetries = opts.maxRetries;
+  if (typeof opts.contextOverflowReducer === 'function') fetchOpts.contextOverflowReducer = opts.contextOverflowReducer;
+  if (window.TM && TM.AIOptions) body = TM.AIOptions.apply(body, _aiCfg, 'openai');
   var data = await _aiFetchWithRetry(url, body, signal, fetchOpts);
   // Phase 7·补 id 参数·byId 拆分
   if(data.usage && typeof TokenUsageTracker !== 'undefined') TokenUsageTracker.record(data.usage, opts.id || 'callAI:generic');
-  if(data.choices&&data.choices[0]&&data.choices[0].message)return data.choices[0].message.content;
-  if(data.content&&Array.isArray(data.content))return data.content.map(function(b){return b.text||"";}).join("");
-  return "";
+  return _tmAITextResult(data, opts.requireText === true, _scaledTok);
 }
 
 /**
@@ -758,15 +829,41 @@ async function callAI(prompt,maxTok,signal,tier,opts){
  * @param {string} prompt - 提示词
  * @param {Array<{name:string, description:string, parameters:object}>} tools - 工具定义（JSON Schema parameters）
  * @param {{maxTok?:number, signal?:AbortSignal, tier?:string, forceTool?:string, allowText?:boolean}} [opts]
- * @returns {Promise<{text:string, toolCalls:Array<{name:string,input:object}>, fallback?:boolean}>}
+ * @returns {Promise<{text:string, toolCalls:Array<{name:string,input:object}>, fallback?:boolean, error?:object}>}
  *   - text: AI 文本输出（如有）
  *   - toolCalls: 解析后的工具调用列表·每项 {name, input(parsed object)}
  *   - fallback: true 表示走了文本→JSON 解析路径
  */
 async function callAIWithTools(prompt, tools, opts) {
+  var recovery = globalThis.TM && globalThis.TM.Endturn && globalThis.TM.Endturn.ResponseRecovery, recorder = globalThis.TM && globalThis.TM.TurnRecorder; // recorder：回合录制，录下这一回合拿到的回答（见 tm-turn-recorder.js）
+  var execute = function(next) { return globalThis.TM && TM.RecoveryRuntime ? TM.RecoveryRuntime.tools(prompt, tools, next, _callAIWithToolsUncached) : _callAIWithToolsUncached(prompt, tools, next); };
+  try { var run = function() { return recovery ? recovery.toolRequest(prompt, tools, opts, execute) : execute(opts); }; return await (recorder ? recorder.call('tools', [prompt, tools], opts, run) : run()); }
+  catch (e) { return { text: '', toolCalls: [], error: { code: e && e.code === 'AI_ABORTED' ? 'aborted' : e && e.code === 'AI_STALE_WORLD' ? 'tool-stale' : 'tool-call-failed', status: Number(e && e.status) || 0 } }; }
+}
+async function _callAIWithToolsUncached(prompt, tools, opts) {
+  try { return await _aiWithStreamScope(Object.assign({ id: 'tool-call' }, opts || {}), async function(scoped) {
+    scoped.retryBudget = scoped.retryBudget || _aiCreateRetryBudget({ maxAttempts: 3 + (Number(scoped.maxRetries) || 0), configuredRetries:scoped._configuredRetries === true, totalTimeoutMs: _aiTotalResponseTimeout(scoped) });
+    var retryPolicy = globalThis.TM && globalThis.TM.CallRetryPolicy;
+    var result, retryIndex = 0;
+    if (scoped._configuredRetries) scoped._toolRetryState = { remaining:scoped.maxRetries };
+    while (true) {
+      try { result = await _callAIWithToolsScoped(prompt, tools, scoped); break; }
+      catch (failure) {
+        if ((failure && failure._aiRetryExhausted) || !scoped._toolRetryState || !retryPolicy || !retryPolicy.retryable(failure) || scoped._toolRetryState.remaining <= 0) throw failure;
+        scoped._toolRetryState.remaining--;
+        await _aiBudgetedRetryWait(_aiRetryDelay(null, retryIndex++), scoped.signal, scoped.retryBudget);
+        if (scoped._streamGuard) scoped._streamGuard();
+      }
+    }
+    if (result && result.error && !(result.toolCalls && result.toolCalls.length)) { var e = new Error('AI tool result unavailable'); e.code = result.error.code; e.status = result.error.status; e._toolResult = result; throw e; }
+    return result;
+  }); }
+  catch (e) { return e && e._toolResult || { text: '', toolCalls: [], error: { code: e && e.code === 'AI_ABORTED' ? 'aborted' : /TIMEOUT|DEADLINE/.test(e && e.code || '') ? 'tool-timeout' : e && e.code === 'AI_STALE_WORLD' ? 'tool-stale' : 'tool-call-failed', status: Number(e && e.status) || 0 } }; }
+}
+async function _callAIWithToolsScoped(prompt, tools, opts) {
   opts = opts || {};
   if (!Array.isArray(tools) || tools.length === 0) {
-    var _t0 = await callAI(prompt, opts.maxTok || 2000, opts.signal, opts.tier, { priority: opts.priority || 'normal', timeoutMs: opts.timeoutMs, maxRetries: opts.maxRetries });
+    var _t0 = await callAI(prompt, opts.maxTok || 2000, opts.signal, opts.tier, Object.assign({}, opts, { maxRetries: opts._toolRetryState ? opts._toolRetryState.remaining : opts.maxRetries }));
     return { text: _t0 || '', toolCalls: [] };
   }
   // 取 tier 配置
@@ -795,40 +892,28 @@ async function callAIWithTools(prompt, tools, opts) {
   var maxTok = opts.maxTok || 2000;
   var _scaledTok = Math.round(maxTok * ((typeof getCompressionParams === 'function') ? Math.max(1.0, getCompressionParams().scale) : 1.0));
 
-  // ─── fallback：把 schema 注入 prompt → 普通 callAI → 解析 JSON 映射回 toolCalls ───
-  function _fallbackPromptWithSchema() {
-    var schemaDesc = '【工具定义】API 不支持 tool_use·请按以下 JSON Schema 直接返回纯 JSON·必须包含 tool_call 字段:\n';
-    schemaDesc += '可用工具:\n';
-    tools.forEach(function(t) {
-      schemaDesc += '- ' + t.name + ': ' + (t.description || '') + '\n';
-      schemaDesc += '  参数: ' + JSON.stringify(t.parameters || {}) + '\n';
-    });
-    schemaDesc += '\n返回格式（必须是纯 JSON·不要 markdown 包裹）:\n';
-    schemaDesc += '{"tool_calls":[{"name":"<工具名>","input":{<符合 schema 的参数>}}]}\n';
-    if (opts.forceTool) schemaDesc += '\n本次必须使用工具: ' + opts.forceTool + '\n';
-    return prompt + '\n\n' + schemaDesc;
+  // Additive failure metadata: never return an Error/lastRaw (which may contain
+  // request contents or credentials) to a UI consumer. Existing callers can
+  // still inspect text/toolCalls; structured-only agents can stop failed rounds.
+  function _toolErrorInfo(error) {
+    var status = Number(error && error.status) || 0;
+    var code = (opts.signal && opts.signal.aborted) ? 'aborted' :
+      (error && error.code === 'tool-timeout') ? 'tool-timeout' :
+      (error && error.code === 'tool-choice-unsupported') ? 'tool-choice-unsupported' :
+      status ? 'tool-http-error' : 'tool-call-failed';
+    var toolErrInfo = { code: code, status: status, message: status ? ('HTTP ' + status) : code }; if (error && error.quotaExhausted) toolErrInfo.quotaExhausted = true; return toolErrInfo;
   }
-  async function _runFallback() {
+  // ─── fallback：把 schema 注入 prompt → 普通 callAI → 解析 JSON 映射回 toolCalls ───
+  async function _runFallback(cause) {
     try {
-      var raw = await callAI(_fallbackPromptWithSchema(), maxTok, opts.signal, opts.tier, { priority: opts.priority || 'normal', timeoutMs: opts.timeoutMs, maxRetries: opts.maxRetries });
-      var parsed = null;
-      try {
-        if (typeof robustParseJSON === 'function') parsed = robustParseJSON(raw);
-        else { var m = String(raw||'').match(/\{[\s\S]*\}/); if (m) parsed = JSON.parse(m[0]); }
-      } catch(_pe) { console.warn('[callAIWithTools/fallback] JSON 解析失败:', _pe); }
-      var calls = [];
-      if (parsed && Array.isArray(parsed.tool_calls)) {
-        parsed.tool_calls.forEach(function(c) {
-          if (c && c.name) calls.push({ name: c.name, input: c.input || c.arguments || {} });
-        });
-      } else if (parsed && parsed.name && parsed.input) {
-        // 兼容单调用形式
-        calls.push({ name: parsed.name, input: parsed.input });
-      }
-      return { text: String(raw||''), toolCalls: calls, fallback: true };
+      var raw = await callAI(_tmAIToolJSON.prompt(prompt, tools, opts.forceTool), maxTok, opts.signal, opts.tier, Object.assign({}, opts, { maxRetries: opts._toolRetryState ? opts._toolRetryState.remaining : opts.maxRetries }));
+      var calls = _tmAIToolJSON.filter(_tmAIToolJSON.parse(raw), tools, opts.forceTool);
+      return { text: String(raw||''), toolCalls: calls, fallback: true,
+        error: calls.length ? undefined : (cause ? _toolErrorInfo(cause) : { code: 'tool-response-invalid', status: 0 }) };
     } catch(_fe) {
-      console.warn('[callAIWithTools] fallback 也失败:', _fe);
-      return { text: '', toolCalls: [], fallback: true };
+      var info = _toolErrorInfo(_fe);
+      console.warn('[callAIWithTools] fallback 也失败:', info.code, info.status);
+      return { text: '', toolCalls: [], fallback: true, error: info };
     }
   }
 
@@ -888,44 +973,100 @@ async function callAIWithTools(prompt, tools, opts) {
     headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key };
     parseMode = 'openai';
   }
+  if (window.TM && TM.AIOptions) body = TM.AIOptions.apply(body, _aiCfg, parseMode);
+  // Use the effective request URL, not the primary config when tier=secondary.
+  // DeepSeek's thinking endpoint rejects even explicit auto on some versions.
+  if (parseMode === 'openai' && /^https?:\/\/api\.deepseek\.com(?::\d+)?(?:\/|$)/i.test(url)) _tmAIToolJSON.omitChoice(body, opts.forceTool);
   // ─── 调用（自带 abort+timeout·不走 _aiFetchWithRetry 因为 header 不一定 Bearer） ───
   var data;
   async function _toolFetchQueued() {
     var ctrl = new AbortController();
-    var timer = setTimeout(function() { ctrl.abort(); }, (opts.timeoutMs != null ? opts.timeoutMs : 180000));
+    var timedOut = false;
+    var toolReject; var toolDeadline = new Promise(function(_resolve, reject) { toolReject = reject; }); toolDeadline.catch(function() {});
+    var timer = null, responseWait = null;
     if (opts.signal && opts.signal.aborted) { clearTimeout(timer); throw new Error('Aborted'); } // 已置位的 signal 监听器永不触发·排队期被取消的请求曾照常发出白烧token(2026-07-04 审查定罪)
-    if (opts.signal) opts.signal.addEventListener('abort', function() { ctrl.abort(); });
+    var onExternalAbort = function() { var e = _aiCancelledError(opts.signal); toolReject(e); ctrl.abort(e); };
+    if (opts.signal) opts.signal.addEventListener('abort', onExternalAbort);
     try {
-      var resp = await fetch(url, { method: 'POST', headers: headers, body: JSON.stringify(body), signal: ctrl.signal });
-      if (!resp.ok) {
-        var errT = '';
-        try { errT = await resp.text(); } catch(_){ }
-        console.warn('[callAIWithTools] HTTP ' + resp.status + ' (parseMode=' + parseMode + '): ' + errT.substring(0, 200));
-        var err = new Error('HTTP ' + resp.status);
-        err.status = resp.status;
-        err.toolFallback = true;
-        throw err;
+      var choiceRetried = false, transportRetries = 0;
+      var toolRetryLimit = opts.maxRetries == null ? 1 : Math.max(0, Math.min(opts._configuredRetries ? 20 : 3, Number(opts.maxRetries) || 0));
+      while (true) {
+        if (_aiRateGate.delay(opts.tier)) await _aiRateGate.resume(opts, ctrl.signal);
+        if (ctrl.signal.aborted) throw _aiCancelledError(opts.signal);
+        if (opts._streamGuard) opts._streamGuard();
+        _aiClaimRetryAttempt(opts.retryBudget);
+        if (globalThis.TM && TM.RecoveryAdapters) TM.RecoveryAdapters.claimNormal(opts);
+        if (responseWait) responseWait.dispose();
+        responseWait = _aiStartResponseWait(opts, _aiFirstResponseTimeout(maxTok, opts), function(e) { timedOut = e.name === 'TimeoutError'; toolReject(e); ctrl.abort(e); });
+        timer = responseWait.headerTimer;
+        var diag = window.TM && window.TM.Endturn && window.TM.Endturn.Reliability; if (diag) diag.requestPhase(opts._requestTicket, "request");
+        var resp = await Promise.race([(typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(url, { method: 'POST', headers: headers, body: JSON.stringify(body), signal: ctrl.signal, timeoutMs: _aiFirstResponseTimeout(maxTok, opts), waitForCompleteResponse: true, totalResponseTimeoutMs: _aiTotalResponseTimeout(opts) }), toolDeadline]);
+        if (opts._streamGuard) opts._streamGuard();
+        responseWait.headers(resp.ok, resp.status);
+        if (diag) diag.requestPhase(opts._requestTicket, 'body');
+        if (!resp.ok) {
+          var errT = '';
+          try { errT = typeof resp.text === 'function' ? await Promise.race([resp.text(), toolDeadline]) : ''; } catch(_){ if (ctrl.signal.aborted) throw _aiCancelledError(opts.signal); }
+          var toolQuota = typeof _isQuotaExhaustedResponse === 'function' && _isQuotaExhaustedResponse(resp.status, errT);
+          var toolBackoff = (resp.status === 429 && toolQuota) ? null : _aiRateGate.observe(resp, opts.tier, transportRetries, url);
+          if ((resp.status === 408 || (resp.status === 429 && !toolQuota) || resp.status >= 500) && (opts._toolRetryState ? opts._toolRetryState.remaining > 0 : transportRetries < toolRetryLimit)) {
+            if (opts._toolRetryState) opts._toolRetryState.remaining--;
+            responseWait.dispose();
+            await _aiBudgetedRetryWait(toolBackoff != null ? toolBackoff : _aiRetryDelay(resp, transportRetries), ctrl.signal, opts.retryBudget);
+            transportRetries++;
+            continue;
+          }
+          var choiceUnsupported = resp.status === 400 && /thinking mode does not support (?:this )?tool_choice/i.test(errT);
+          // Unknown compatible proxies can expose the same policy. One repair,
+          // same timer/abort/queue slot; unrelated errors use the existing fallback.
+          if (choiceUnsupported && parseMode === 'openai' && !choiceRetried && body.tool_choice !== undefined) {
+            choiceRetried = true;
+            _tmAIToolJSON.omitChoice(body, opts.forceTool);
+            console.warn('[callAIWithTools] 思考模式不支持 tool_choice·省略该参数后重试一次');
+            continue;
+          }
+          console.warn('[callAIWithTools] HTTP ' + resp.status + ' (parseMode=' + parseMode + ')');
+          var err = new Error('HTTP ' + resp.status);
+          err.status = resp.status; if (toolQuota) err.quotaExhausted = true;
+          if (_isContextLengthResponse(resp.status, errT)) err.code = 'context_length_exceeded';
+          if (choiceUnsupported) err.code = 'tool-choice-unsupported';
+          throw err;
+        }
+        var parsedToolResponse = await Promise.race([resp.json(), toolDeadline]);
+        if (opts._streamGuard) opts._streamGuard();
+        return parsedToolResponse;
       }
-      return await resp.json();
+    } catch (error) {
+      if (error && error.code === "AI_REQUEST_DEADLINE") throw error;
+      if (timedOut && !(opts.signal && opts.signal.aborted)) {
+        var timeoutError = new Error('AI tool request timed out'); timeoutError.code = 'tool-timeout'; throw timeoutError;
+      }
+      throw error;
     } finally {
+      if (responseWait) responseWait.dispose();
       clearTimeout(timer);
+      if (opts.signal && typeof opts.signal.removeEventListener === 'function') opts.signal.removeEventListener('abort', onExternalAbort);
     }
   }
   try {
     if (typeof _aiQueue !== 'undefined' && _aiQueue && typeof _aiQueue.enqueue === 'function') {
-      data = await _aiQueue.enqueue(_toolFetchQueued, opts.priority || 'normal');
+      data = await _aiQueue.enqueue(_toolFetchQueued, opts.priority || 'normal', { signal: opts.signal, tier: opts.tier, timeoutMs: _aiQueueWaitTimeout(opts) });
     } else {
       data = await _toolFetchQueued();
     }
   } catch(e) {
-    try { if (typeof timer !== 'undefined') clearTimeout(timer); } catch(_) {}
-    console.warn('[callAIWithTools] fetch 异常·走 fallback:', e && e.message || e);
-    return await _runFallback();
+    // Only pre-result transport failures return to the same configured request owner. HTTP failures have already spent its shared budget.
+    if (opts._configuredRetries && !Number(e && e.status) && globalThis.TM && TM.CallRetryPolicy && TM.CallRetryPolicy.retryable(e)) throw e;
+    var failure = _toolErrorInfo(e);
+    if (failure.code === 'aborted' || failure.code === 'tool-timeout' || (failure.status !== 400 && _aiErrorIsTerminal(e)) || (e && e.code === 'context_length_exceeded') || (e && e._tmNativeTransport) || failure.status === 429 || failure.status >= 500) return { text: '', toolCalls: [], error: failure };
+    console.warn('[callAIWithTools] fetch 异常·走 fallback:', failure.code, failure.status);
+    return await _runFallback(e);
   }
   if (data && data.usage && typeof TokenUsageTracker !== 'undefined') TokenUsageTracker.record(data.usage, (opts && opts.id) || 'callAIWithTools');
+  if (data && (data.usage || data.usageMetadata) && typeof _recordCacheStats === 'function') _recordCacheStats(data.usage || data.usageMetadata);
   // ─── 解析响应·三路径分支 ───
   var text = '';
-  var toolCalls = [];
+  var toolCalls = [], rawToolArguments = null;
   try {
     if (parseMode === 'anthropic') {
       if (Array.isArray(data.content)) {
@@ -946,21 +1087,19 @@ async function callAIWithTools(prompt, tools, opts) {
       // OpenAI 兼容
       if (data.choices && data.choices[0] && data.choices[0].message) {
         var msg = data.choices[0].message;
+        if (Array.isArray(msg.tool_calls)) rawToolArguments = msg.tool_calls.map(function(tc) { var f=tc.function||{}; return {name:f.name,arguments:f.arguments}; });
+        else if (msg.function_call) rawToolArguments = [{name:msg.function_call.name,arguments:msg.function_call.arguments}];
         if (msg.content) text = msg.content;
         if (Array.isArray(msg.tool_calls)) {
           msg.tool_calls.forEach(function(tc) {
             var fn = tc.function || {};
-            var input = {};
-            try { input = JSON.parse(fn.arguments || '{}'); }
-            catch(_pe) { console.warn('[callAIWithTools] tool_call arguments JSON 解析失败:', fn.arguments); }
-            if (fn.name) toolCalls.push({ name: fn.name, input: input });
+            var input = _tmAIToolJSON.decode(fn.arguments);
+            if (fn.name && input !== null) toolCalls.push({ name: fn.name, input: input });
           });
         }
         // 兼容某些代理把 function_call (单数·OpenAI 旧字段) 当作 tool_use 返回
         if (toolCalls.length === 0 && msg.function_call && msg.function_call.name) {
-          var _inp = {};
-          try { _inp = JSON.parse(msg.function_call.arguments || '{}'); } catch(_pe2) {}
-          toolCalls.push({ name: msg.function_call.name, input: _inp });
+          toolCalls.push({ name: msg.function_call.name, input: _tmAIToolJSON.decode(msg.function_call.arguments) });
         }
       }
       // 兼容某些代理直接返回 anthropic 风格 content[]·尝试解析
@@ -973,19 +1112,10 @@ async function callAIWithTools(prompt, tools, opts) {
     }
   } catch(_parseE) {
     console.warn('[callAIWithTools] 响应解析异常·走 fallback:', _parseE);
-    return await _runFallback();
+    return await _runFallback(_parseE);
   }
   // 如果完全没有 toolCalls 且有 text·尝试从 text 抽取 JSON 作为兜底
-  if (toolCalls.length === 0 && text) {
-    try {
-      var maybeJson = null;
-      if (typeof robustParseJSON === 'function') maybeJson = robustParseJSON(text);
-      else { var mm = String(text).match(/\{[\s\S]*\}/); if (mm) maybeJson = JSON.parse(mm[0]); }
-      if (maybeJson && Array.isArray(maybeJson.tool_calls)) {
-        maybeJson.tool_calls.forEach(function(c) { if (c && c.name) toolCalls.push({ name: c.name, input: c.input || {} }); });
-      }
-    } catch(_textParseE) {}
-  }
+  if (toolCalls.length === 0 && text) toolCalls = _tmAIToolJSON.parse(text);
   // 刀H2(2026-07-02·CC max_tokens 动态调整对照) · 纯增量字段:输出是否被 maxTok 截断(finish_reason)。
   //   调用方(如回合推演 agent)可据此提升输出上限重试;不读该字段的调用方一切如旧。
   var _truncH2 = false;
@@ -994,6 +1124,13 @@ async function callAIWithTools(prompt, tools, opts) {
       || data.stop_reason === 'max_tokens'
       || (data.candidates && data.candidates[0] && data.candidates[0].finishReason === 'MAX_TOKENS'));
   } catch (_tH2E) {}
+  if (!_truncH2 && rawToolArguments && rawToolArguments.length && globalThis.TM && TM.RecoveryAdapters && !opts._emergency) {
+    var invalidArguments = rawToolArguments.some(function(row) {
+      try { var def=tools.find(function(t){return t.name===row.name;}); return !def || !TM.RecoveryAdapters.schemaOK(TM.RecoveryAdapters.strict(row.arguments),def.parameters||{}); } catch (_) { return true; }
+    });
+    if (invalidArguments) return {text:text,toolCalls:[],truncated:false,error:{code:'tool-json-invalid'},_recoveryRawTools:rawToolArguments};
+  }
+  toolCalls = _tmAIToolJSON.filter(toolCalls, tools, opts.forceTool);
   return { text: text, toolCalls: toolCalls, truncated: _truncH2 };
 }
 
@@ -1027,7 +1164,8 @@ async function callAISmart(prompt, maxTok, options) {
       var result = await callAI(currentPrompt, maxTok, signal, options.tier, {
         priority: options.priority || 'normal',
         timeoutMs: options.timeoutMs,
-        maxRetries: (options.fetchMaxRetries != null) ? options.fetchMaxRetries : 1
+        maxRetries: (options.fetchMaxRetries != null) ? options.fetchMaxRetries : 1,
+        contextOverflowReducer: options.contextOverflowReducer
       });
 
       // Append to existing content
@@ -1056,9 +1194,10 @@ async function callAISmart(prompt, maxTok, options) {
 
       return allContent;
     } catch(e) {
+      if ((signal && signal.aborted) || _aiErrorIsTerminal(e)) throw e;
       if (attemptCount < maxRetries) {
         console.warn('[AI Smart] 调用失败，重试中... (' + attemptCount + '/' + maxRetries + ')');
-        await new Promise(function(resolve) { setTimeout(resolve, 1000); }); // Wait 1s before retry
+        await _aiWaitForRetry(1000, signal);
         return await attemptCall();
       } else {
         throw e;
@@ -1080,13 +1219,14 @@ async function callAIMessages(messages,maxTok,signal,tier,opts){
     opts = tier;
     tier = opts.tier;
   }
-  opts = opts || {};
+  opts = _aiConfiguredCallOptions(Object.assign({}, opts || {}, { tier: tier }));
   // M3.1·次 API 走 secondary 且网络不可达 → 自动回退主 API 重试一次（_noSecFallback 防递归）
   if (_aiEffectiveTierIsSecondary(tier) && !opts._noSecFallback) {
-    var _oM = Object.assign({}, opts, { _noSecFallback: true });
+    opts.retryBudget = opts.retryBudget || _aiCreateRetryBudget({ maxAttempts: (opts.maxRetries == null ? 3 : Number(opts.maxRetries)) + 3, configuredRetries: opts._configuredRetries === true, totalTimeoutMs: _aiTotalResponseTimeout(opts) });
+    var _oM = Object.assign({}, opts, { _noSecFallback: true, _secondaryFallbackOwner: true });
     try { return await callAIMessages(messages, maxTok, signal, 'secondary', _oM); }
     catch (e) {
-      if (_isAINetworkError(e)) { console.warn('[AI] 次 API 不可达·回退主 API: ' + ((e && e.message) || e)); return await callAIMessages(messages, maxTok, signal, 'primary', _oM); }
+      if (_isAINetworkError(e) && e._aiSecondaryRetriesRemaining > 0 && !(signal && signal.aborted) && !e._tmNativeTransport) { if (e._aiSecondaryRetryGuard) e._aiSecondaryRetryGuard(); console.warn('[AI] 次 API 不可达·使用剩余重试回退主 API'); return await callAIMessages(messages, maxTok, signal, 'primary', Object.assign({}, _oM, { maxRetries: e._aiSecondaryRetriesRemaining - 1, _secondaryFallbackOwner: false })); }
       throw e;
     }
   }
@@ -1098,31 +1238,20 @@ async function callAIMessages(messages,maxTok,signal,tier,opts){
   var url = (typeof _buildAIUrlForTier === 'function') ? _buildAIUrlForTier(tier) : _buildAIUrl();
   if(!url)throw new Error("API\u5730\u5740\u672A\u914D\u7F6E");
   var _scaledTok2 = Math.round((maxTok||500) * ((typeof getCompressionParams==='function') ? Math.max(1.0, getCompressionParams().scale) : 1.0));
-  // S4：Anthropic 自动 cache_control——仅对"原生 Anthropic API"应用数组 content
-  //   第三方 Claude 代理（openrouter 等走 /chat/completions）多数要求 content 为字符串·数组格式会 400
-  //   故只在 URL 明确为 api.anthropic.com 时才包装数组
-  var _provider = (typeof _detectAIProvider === 'function') ? _detectAIProvider() : 'openai_compat';
-  var _isNativeAnthropic = (P.ai && P.ai.url && /api\.anthropic\.com/i.test(P.ai.url));
-  var _msgs = messages;
-  if (_provider === 'anthropic' && _isNativeAnthropic && messages && messages.length > 0) {
-    var firstSys = messages[0];
-    if (firstSys && firstSys.role === 'system' && typeof firstSys.content === 'string' && firstSys.content.length > 1500) {
-      _msgs = messages.slice();
-      _msgs[0] = {
-        role: 'system',
-        content: [{ type: 'text', text: firstSys.content, cache_control: { type: 'ephemeral' } }]
-      };
-    }
-  }
+  // S4：Anthropic 自动 cache_control——原生与走中转的 Claude 统一启用多轮断点（撞 400 由 _aiFetchWithRetryInner 自动脱字段重试并置 _aiCacheCtrlDisabled 自愈）
+  var _provider = (typeof _detectAIProvider === 'function') ? _detectAIProvider(_aiCfgM) : 'openai_compat';
+  var _msgs = (typeof _applyAnthropicCacheBreakpoints === 'function')
+    ? _applyAnthropicCacheBreakpoints(messages, _provider)
+    : messages;
   var body = { model: _aiCfgM.model || (P.ai&&P.ai.model) || "gpt-4o", messages: _msgs, temperature: 0.8, max_tokens: _scaledTok2 };
-  var fetchOpts2 = { apiKey: key, priority: opts.priority || 'normal' };
+  var fetchOpts2 = Object.assign({}, opts, { apiKey: key, tier: tier });
   if (opts.timeoutMs != null) fetchOpts2.timeoutMs = opts.timeoutMs;
   if (opts.maxRetries != null) fetchOpts2.maxRetries = opts.maxRetries;
+  if (typeof opts.contextOverflowReducer === 'function') fetchOpts2.contextOverflowReducer = opts.contextOverflowReducer;
+  if (window.TM && TM.AIOptions) body = TM.AIOptions.apply(body, _aiCfgM, 'openai');
   var data = await _aiFetchWithRetry(url, body, signal, fetchOpts2);
   if(data.usage && typeof TokenUsageTracker !== 'undefined') TokenUsageTracker.record(data.usage, opts.id || 'callAIMessages');
-  if(data.choices&&data.choices[0]&&data.choices[0].message)return data.choices[0].message.content;
-  if(data.content&&Array.isArray(data.content))return data.content.map(function(b){return b.text||"";}).join("");
-  return "";
+  return _tmAITextResult(data, opts.requireText === true, _scaledTok2);
 }
 
 /**
@@ -1132,102 +1261,18 @@ async function callAIMessages(messages,maxTok,signal,tier,opts){
  * @param {{signal?:AbortSignal, onChunk?:function(string):void, onDone?:function(string):void}} [opts]
  * @returns {Promise<string>} 完整回复
  */
-async function _callAIMessagesStreamDirect(messages, maxTok, opts) {
-  opts = opts || {};
-  // M3.1·次 API 走 secondary 且网络不可达 → 自动回退主 API 重试一次（_noSecFallback 防递归）
-  if (_aiEffectiveTierIsSecondary(opts.tier) && !opts._noSecFallback) {
-    var _oS = Object.assign({}, opts, { _noSecFallback: true });
-    try { return await _callAIMessagesStreamDirect(messages, maxTok, _oS); }
-    catch (e) {
-      if (_isAINetworkError(e)) { console.warn('[AI] 次 API 不可达·回退主 API: ' + ((e && e.message) || e)); return await _callAIMessagesStreamDirect(messages, maxTok, Object.assign({}, _oS, { tier: 'primary' })); }
-      throw e;
-    }
-  }
-  // M3·按 tier 取 API 配置·默认 primary·secondary 未配自动回退（带 try 兜底以防万一）
-  var _aiCfg = null;
-  try { if (typeof _getAITier === 'function') _aiCfg = _getAITier(opts.tier); } catch(_){}
-  if (!_aiCfg) _aiCfg = { key: (P.ai&&P.ai.key)||'', url: (P.ai&&P.ai.url)||'', model: (P.ai&&P.ai.model)||'gpt-4o', tier: 'primary' };
-  var key = _aiCfg.key || (P.ai && P.ai.key) || ''; if (!key) throw new Error('API未配置');
-  var url = (typeof _buildAIUrlForTier === 'function') ? _buildAIUrlForTier(opts.tier) : _buildAIUrl();
-  if (!url) throw new Error('API地址未配置');
-  var ctrl = new AbortController();
-  var timer = setTimeout(function() { ctrl.abort(); }, (opts.timeoutMs != null ? opts.timeoutMs : 180000));
-  if (opts.signal && opts.signal.aborted) { clearTimeout(timer); throw new Error('Aborted'); } // 同 _toolFetchQueued·已置位预检(2026-07-04 审查定罪)
-  if (opts.signal) opts.signal.addEventListener('abort', function() { ctrl.abort(); });
-  var _scaledTok = Math.round((maxTok || 500) * ((typeof getCompressionParams === 'function') ? Math.max(1.0, getCompressionParams().scale) : 1.0));
-  try {
-    // M4·Anthropic cache_control：原生 Anthropic API + sys 足够长 → 加 cache_control 享 90% 折扣
-    var _msgsStream = messages;
-    try {
-      var _providerS = (typeof _detectAIProvider === 'function') ? _detectAIProvider() : '';
-      var _isNativeS = (P.ai && P.ai.url && /api\.anthropic\.com/i.test(P.ai.url));
-      if (_providerS === 'anthropic' && _isNativeS && messages && messages.length > 0) {
-        var _firstS = messages[0];
-        if (_firstS && _firstS.role === 'system' && typeof _firstS.content === 'string' && _firstS.content.length > 1500) {
-          _msgsStream = messages.slice();
-          _msgsStream[0] = { role: 'system', content: [{ type: 'text', text: _firstS.content, cache_control: { type: 'ephemeral' } }] };
-        }
-      }
-    } catch(_cE) {}
-    var _bodyCore = {
-      model: (_aiCfg && _aiCfg.model) || (P.ai && P.ai.model) || 'gpt-4o', messages: _msgsStream,
-      temperature: (opts.temperature !== undefined) ? opts.temperature : (P.ai.temp || 0.8),
-      max_tokens: _scaledTok, stream: true
-    };
-    if (opts.extraBody) Object.assign(_bodyCore, opts.extraBody);
-    var resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-      body: JSON.stringify(_bodyCore),
-      signal: ctrl.signal
-    });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    // 非流式回退（部分代理不支持stream）
-    var ct = resp.headers.get('content-type') || '';
-    if (ct.indexOf('application/json') >= 0) {
-      var data = await resp.json();
-      var txt = '';
-      if (data.choices && data.choices[0] && data.choices[0].message) txt = data.choices[0].message.content;
-      if (opts.onChunk) opts.onChunk(txt);
-      if (opts.onDone) opts.onDone(txt);
-      return txt;
-    }
-    // SSE 流式读取
-    var reader = resp.body.getReader();
-    var decoder = new TextDecoder();
-    var buffer = '';
-    var full = '';
-    while (true) {
-      var _r = await reader.read();
-      if (_r.done) break;
-      buffer += decoder.decode(_r.value, { stream: true });
-      var lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (var i = 0; i < lines.length; i++) {
-        var line = lines[i].trim();
-        if (!line || !line.startsWith('data:')) continue;
-        var payload = line.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        try {
-          var chunk = JSON.parse(payload);
-          var delta = '';
-          // OpenAI / compatible format
-          if (chunk.choices && chunk.choices[0] && chunk.choices[0].delta) {
-            delta = chunk.choices[0].delta.content || '';
-          }
-          if (delta) {
-            full += delta;
-            if (opts.onChunk) opts.onChunk(full);
-          }
-        } catch (_e) { /* ignore malformed chunks */ }
-      }
-    }
-    if (opts.onDone) opts.onDone(full);
-    return full;
-  } finally { clearTimeout(timer); }
-}
-
+// Stream transport implementation is owned by the preceding tm-ai-infra-retry.js.
 async function callAIMessagesStream(messages, maxTok, opts) {
+  var execute = function(next) { return _aiWithStreamScope(next, function(scoped) { return _callAIMessagesStreamQueued(messages, maxTok, scoped); }); };
+  var recovery = globalThis.TM && globalThis.TM.Endturn && globalThis.TM.Endturn.ResponseRecovery, recorder = globalThis.TM && globalThis.TM.TurnRecorder; // recorder：回合录制，录下这一回合拿到的回答（见 tm-turn-recorder.js）
+  var run = function() { return recovery ? recovery.streamRequest('messages', messages, maxTok, opts, execute) : execute(opts); }; return recorder ? recorder.call('stream', [messages, maxTok], opts, run) : run();
+}
+async function callAIBodyStream(finalizedBody, opts) {
+  var execute = function(next) { return _aiWithStreamScope(next, function(scoped) { return _callAIBodyStreamQueued(finalizedBody, scoped); }); };
+  var recovery = globalThis.TM && globalThis.TM.Endturn && globalThis.TM.Endturn.ResponseRecovery, recorder = globalThis.TM && globalThis.TM.TurnRecorder; // recorder：回合录制，录下这一回合拿到的回答（见 tm-turn-recorder.js）
+  var run = function() { return recovery ? recovery.streamRequest('body', finalizedBody, null, opts, execute) : execute(opts); }; return recorder ? recorder.call('stream', [finalizedBody], opts, run) : run();
+}
+async function _callAIMessagesStreamQueued(messages, maxTok, opts) {
   opts = opts || {};
   if (opts.skipQueue || typeof _aiQueue === 'undefined' || !_aiQueue || typeof _aiQueue.enqueue !== 'function') {
     return _callAIMessagesStreamDirect(messages, maxTok, opts);
@@ -1235,7 +1280,33 @@ async function callAIMessagesStream(messages, maxTok, opts) {
   var queuedOpts = Object.assign({}, opts, { skipQueue: true });
   return _aiQueue.enqueue(function() {
     return _callAIMessagesStreamDirect(messages, maxTok, queuedOpts);
-  }, opts.priority || 'normal');
+  }, opts.priority || 'normal', { signal: opts.signal, tier: opts.tier, timeoutMs: _aiQueueWaitTimeout(opts) });
+}
+
+// 已经通过最终物理预算审核的请求必须原样发送。除 stream:true 外，模型、消息、
+// completion 上限、strict schema/tools 等都不得在 transport 层重新解释或放大。
+async function _callAIBodyStreamQueued(finalizedBody, opts) {
+  opts = opts || {};
+  if (!finalizedBody || typeof finalizedBody !== 'object' || Array.isArray(finalizedBody)) {
+    throw new Error('SC1 finalized stream body 非法');
+  }
+  if (typeof TM !== 'undefined' && TM && TM.perf && typeof TM.perf.count === 'function') {
+    TM.perf.count('sc1.transportBodyCloneCount', 1);
+  }
+  var exactBody = JSON.parse(JSON.stringify(finalizedBody));
+  var streamOpts = Object.assign({}, opts, {
+    finalizedBody: exactBody,
+    finalizedBodyDetached: true,
+    exactMaxTokens: true,
+    skipQueue: true
+  });
+  var run = function() {
+    return _callAIMessagesStreamDirect(exactBody.messages, exactBody.max_completion_tokens != null ? exactBody.max_completion_tokens : exactBody.max_tokens, streamOpts);
+  };
+  if (opts.skipQueue || typeof _aiQueue === 'undefined' || !_aiQueue || typeof _aiQueue.enqueue !== 'function') {
+    return run();
+  }
+  return _aiQueue.enqueue(run, opts.priority || 'normal', { signal: opts.signal, tier: opts.tier, timeoutMs: _aiQueueWaitTimeout(opts) });
 }
 
 // ============================================================
@@ -1631,150 +1702,7 @@ function getBalanceVal(path, defaultVal) {
 //  1A.4 错误恢复增强——robustParseJSON
 //  4层修复链替代 extractJSON（extractJSON 保留为别名）
 // ============================================================
-function robustParseJSON(raw) {
-  if (!raw) return null;
-
-  // 2026-06-07·超大响应 OOM 护栏。
-  // 下面的多层修复每步都对整段 raw 做正则 .replace()(全量复制字符串·一次解析约 10~15× raw 的瞬时分配)。
-  // 模型复读/代理失控可吐出数 MB 的 raw·回合「深度推演」阶段 20+ 个 AI 子调用并发各跑一遍·
-  // 瞬时分配叠加可把 Electron 渲染进程内存撑爆 → 深推时突然黑屏、必须重启 App。
-  // 合法子调用响应 ≤8000 tokens(数十 KB)·故超过上限者一律视为失控:只做一次零/低拷贝直解·失败即放弃(交上层截断重修)·绝不进多拷贝修复风暴。
-  // 2026-06-11·安卓 WebView 小堆·解析上限同步收紧(多层正则修复每步全量复制 raw·安卓上更易爆)。合法子调用仅几十 KB。
-  var _rpjIsCap = (function(){ try { if (typeof window !== 'undefined' && window.TM && window.TM.platform && window.TM.platform.kind) return window.TM.platform.kind === 'capacitor'; return !!(typeof window !== 'undefined' && window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); } catch(_) { return false; } })();
-  var MAX_PARSE_LEN = _rpjIsCap ? 262144 : 500000; // 安卓~256KB·桌面~500KB·均远超任何合法子调用·远低于致 OOM 量级
-  if (raw.length > MAX_PARSE_LEN) {
-    try { if (typeof _dbg === 'function') _dbg('[robustParseJSON] 响应过大 ' + raw.length + ' 字符·跳过多层修复防 OOM'); } catch (_) {}
-    try { return JSON.parse(raw); } catch (_e0) {}
-    try {
-      var _s = raw.indexOf('{'), _e = raw.lastIndexOf('}');
-      if (_s >= 0 && _e > _s) return JSON.parse(raw.slice(_s, _e + 1));
-    } catch (_e1) {}
-    return null;
-  }
-
-  // Layer 1: 去掉 markdown 代码块后直接解析
-  var cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-  try { return JSON.parse(cleaned); } catch(e) {}
-
-  // Layer 2: 提取最外层 { } 或 [ ] 块
-  var objStart = cleaned.indexOf('{');
-  var arrStart = cleaned.indexOf('[');
-  var start = -1, openChar = '', closeChar = '';
-  if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) { start = objStart; openChar = '{'; closeChar = '}'; }
-  else if (arrStart >= 0) { start = arrStart; openChar = '['; closeChar = ']'; }
-  if (start >= 0) {
-    var depth = 0, end = -1, inStr = false, esc = false;
-    for (var i = start; i < cleaned.length; i++) {
-      var c = cleaned[i];
-      if (esc) { esc = false; continue; }
-      if (c === '\\') { esc = true; continue; }
-      if (c === '"') { inStr = !inStr; continue; }
-      if (inStr) continue;
-      if (c === openChar) depth++;
-      if (c === closeChar) depth--;
-      if (depth === 0) { end = i; break; }
-    }
-    if (end > start) {
-      var substr = cleaned.substring(start, end + 1);
-      // Layer 2a: 直接尝试
-      try { return JSON.parse(substr); } catch(e2) {}
-      // Layer 2b: 修复尾逗号
-      var fixed = substr.replace(/,\s*([}\]])/g, '$1');
-      try { return JSON.parse(fixed); } catch(e3) {}
-      // Layer 2c: 修复中文引号
-      fixed = fixed.replace(/\u201c|\u201d/g, '"').replace(/\u2018|\u2019/g, "'").replace(/'/g, '"');
-      try { return JSON.parse(fixed); } catch(e4) {}
-      // Layer 2d: 修复未转义换行符
-      fixed = fixed.replace(/(?<!\\)\n/g, '\\n').replace(/(?<!\\)\r/g, '\\r').replace(/(?<!\\)\t/g, '\\t');
-      try { return JSON.parse(fixed); } catch(e5) {}
-      // Phase 1 C-1·Layer 2.5·jsonrepair-style 强化 (项目零依赖·内嵌实现)
-      // 应对·max_tokens 截断的尾部不完整 / 字符串内部含未转义引号 / 缺逗号 / 多余逗号
-      try {
-        var rep = fixed;
-        // 1·删 ASCII 控制字符 (除 \t \n \r 已 escape)
-        rep = rep.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
-        // 2·`}{` / `]{` / `}[` / `][` 之间缺逗号·插入
-        rep = rep.replace(/\}(\s*)\{/g, '},$1{').replace(/\](\s*)\[/g, '],$1[').replace(/\}(\s*)\[/g, '},$1[').replace(/\](\s*)\{/g, '],$1{');
-        // 3·删重复逗号 `,,` 与 `,]` `,}`·已在 Layer 2b 部分处理·再扫一遍
-        rep = rep.replace(/,\s*,+/g, ',').replace(/,\s*([}\]])/g, '$1');
-        try { return JSON.parse(rep); } catch(e6) {}
-        // 4·闭合不匹配的 } / ]·扫从前到后括号深度·结尾补 missing closers
-        var stack25 = [], inStr25 = false, esc25 = false;
-        for (var j = 0; j < rep.length; j++) {
-          var ch = rep[j];
-          if (esc25) { esc25 = false; continue; }
-          if (ch === '\\') { esc25 = true; continue; }
-          if (ch === '"') { inStr25 = !inStr25; continue; }
-          if (inStr25) continue;
-          if (ch === '{' || ch === '[') stack25.push(ch);
-          else if (ch === '}' || ch === ']') stack25.pop();
-        }
-        var tail25 = rep;
-        if (inStr25) tail25 += '"';  // 截断在字符串中间·闭合
-        while (stack25.length) {
-          var open25 = stack25.pop();
-          tail25 += (open25 === '{') ? '}' : ']';
-        }
-        // 修补 trailing comma 后再 parse
-        tail25 = tail25.replace(/,\s*([}\]])/g, '$1');
-        try { return JSON.parse(tail25); } catch(e7) {}
-      } catch(e25) {}
-    }
-  }
-
-  // Layer 2.6·Layer 2 完全失败 (end<0·没闭合 brace)·从 start 截到末尾·按栈补全
-  // 应对·AI 完全没写收尾·`{"events":[{"type":"war"` 这种最严重的 max_tokens 截断
-  if (start >= 0) {
-    try {
-      var trunc = cleaned.substring(start);
-      var stack26 = [], inStr26 = false, esc26 = false;
-      for (var k = 0; k < trunc.length; k++) {
-        var c26 = trunc[k];
-        if (esc26) { esc26 = false; continue; }
-        if (c26 === '\\') { esc26 = true; continue; }
-        if (c26 === '"') { inStr26 = !inStr26; continue; }
-        if (inStr26) continue;
-        if (c26 === '{' || c26 === '[') stack26.push(c26);
-        else if (c26 === '}' || c26 === ']') stack26.pop();
-      }
-      var tail26 = trunc;
-      if (inStr26) tail26 += '"';
-      // 若最后是 `,` 或 `:` 后无值·补 null
-      tail26 = tail26.replace(/,\s*$/, '').replace(/:\s*$/, ':null');
-      while (stack26.length) {
-        var open26 = stack26.pop();
-        tail26 += (open26 === '{') ? '}' : ']';
-      }
-      tail26 = tail26.replace(/,\s*([}\]])/g, '$1');
-      try { return JSON.parse(tail26); } catch(e26b) {}
-    } catch(e26a) {}
-  }
-
-  // Layer 3: 按关键字段分段提取（适用于 AI 返回的半结构化文本）
-  try {
-    var result = {};
-    var fieldPatterns = [
-      { key: 'shizhengji', pattern: /["']?shizhengji["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ },
-      { key: 'zhengwen', pattern: /["']?zhengwen["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ },
-      { key: 'player_status', pattern: /["']?player_status["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ },
-      { key: 'player_inner', pattern: /["']?player_inner["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ }
-    ];
-    var found = false;
-    fieldPatterns.forEach(function(fp) {
-      var m = cleaned.match(fp.pattern);
-      if (m && m[1]) { result[fp.key] = m[1].trim(); found = true; }
-    });
-    if (found) return result;
-  } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-utils');}catch(_){}}
-
-  // Layer 4: 纯文本回退
-  if (cleaned.length > 20) {
-    console.warn('[robustParseJSON] 所有修复层级失败，使用纯文本回退');
-    return { zhengwen: cleaned.substring(0, 2000), shizhengji: '', player_status: '' };
-  }
-
-  return null;
-}
+// robustParseJSON is defined by the immediately preceding tm-ai-infra-json.js split.
 /** 数值约束：确保AI返回的delta在合理范围内 */
 function sanitizeNumericDelta(val, min, max) {
   var n = parseFloat(val);
@@ -2049,6 +1977,16 @@ function lunarMonthName(m){ return _LUNAR_MONTHS[(m-1)%12]||('第'+m+'月'); }
 /** 农历日名 */
 function lunarDayName(d){ return _LUNAR_DAYS[(d-1)%30]||('第'+d+'日'); }
 
+/** 农历一至三月为春；物候随月份展示，不冒充当天节气。 */
+function _tmSeasonFromDate(di){
+  var m=di&&Number(di.lunarMonth);
+  if(!(m>=1&&m<=12))m=1;
+  var q=Math.floor((m-1)/3),i=(m-1)%3;
+  var season=['春','夏','秋','冬'][q];
+  var desc=[['东风解冻','雷乃发声','萍始生'],['蝼蝈鸣','蜩始鸣','腐草为萤'],['凉风至','鸿雁来','草木黄落'],['水始冰','蚯蚓结','鸡始乳']];
+  return {season:season,name:['孟','仲','季'][i]+season,description:desc[q][i]};
+}
+
 function getEraDisplay(y,mo,dy){
   var eraList=(GM.eraNames||[]);var best=null;
   eraList.forEach(function(e){
@@ -2067,20 +2005,17 @@ function getEraDisplay(y,mo,dy){
  * 从回合号计算完整日期信息
  *
  * 关键设计：同时追踪公历（阳历）和农历日期
- * - 公历日期用于干支日计算（天文学精确）
+ * - 公历起点可用于干支日计算；农历起点未作公历换算时不推定干支日
  * - 农历日期用于游戏显示（历史感）
- * - P.time.startMonth/startDay = 公历起始日期（用于推算）
+ * - P.time.calendar=lunar 时 startMonth/startDay 也是农历起点
  * - P.time.startLunarMonth/startLunarDay = 对应的农历日期（用于显示）
- *   若未设置，默认按公历月-1近似
+ *   未指定农历且不是 lunar 配置时，保留旧的公历月-1近似
  *
  * @returns {{adYear,solarMonth,solarDay,lunarMonth,lunarDay,season,eraInfo,gzYearStr,gzDayStr,reignYear}}
  */
-/** 取当前游戏自开局累计天数·跨剧本统一时间标尺
- *  · 用于鸿雁/驿递/续问/自愈等"按真实时间"判定的逻辑
- *  · 与 calcDateFromTurn 内部的 (turn-1)*dpv 计算一致
- *  · 开局 turn=1 → day=0
- */
+/** 取当前游戏自开局累计天数·由 TM.SimTime 读取。 */
 function getCurrentGameDay(){
+  if (typeof TM !== 'undefined' && TM.SimTime) return TM.SimTime.now(GM);
   var dpv = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
   return ((GM.turn || 1) - 1) * dpv;
 }
@@ -2088,16 +2023,21 @@ function getCurrentGameDay(){
 function calcDateFromTurn(turn){
   if(!P.time) return {adYear:0,solarMonth:1,solarDay:1,lunarMonth:1,lunarDay:1,season:'春',gzYearStr:'',gzDayStr:''};
   var t=P.time;
-  // 公历起始日期（用于干支计算）
-  var solarM=t.startMonth||1, solarD=t.startDay||1;
-  // 农历起始日期（用于显示；未设置则从公历近似推算）
-  var lunarM=t.startLunarMonth||(solarM>1?solarM-1:12);
-  var lunarD=t.startLunarDay||solarD;
-  var baseYear=t.year||1;
+  var isLunar=t.calendar==='lunar';
+  // 旧阳历配置保留公历推进；农历配置的月日以农历字段为准。
+  var solarM=(Number(t.startMonth)>=1&&Number(t.startMonth)<=12)?Math.floor(Number(t.startMonth)):1;
+  var solarD=(Number(t.startDay)>=1&&Number(t.startDay)<=31)?Math.floor(Number(t.startDay)):1;
+  // 显式农历配置不可再把正月近似减成腊月。
+  var lunarM=(Number(t.startLunarMonth)>=1&&Number(t.startLunarMonth)<=12)?Math.floor(Number(t.startLunarMonth)):(isLunar?solarM:(solarM>1?solarM-1:12));
+  var lunarD=(Number(t.startLunarDay)>=1&&Number(t.startLunarDay)<=30)?Math.floor(Number(t.startLunarDay)):Math.min(solarD,30);
+  var baseYear=(t.year!=null&&isFinite(Number(t.year)))?Number(t.year):((t.startYear!=null&&isFinite(Number(t.startYear)))?Number(t.startYear):1);
 
   // 每回合推进天数（统一用 _getDaysPerTurn）
   var daysPer = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
-  var totalDays=(turn-1)*daysPer;
+  var totalDays = (typeof TM !== 'undefined' && TM.SimTime && typeof GM !== 'undefined' && GM)
+    ? TM.SimTime.dayAtTurn(GM, turn) : (turn - 1) * daysPer;
+  // 时刻保留在SimTime；历日及旧GM日期镜像只显示所在的整日。
+  totalDays = Math.floor(totalDays);
 
   // === 公历日期推进（用于干支计算）===
   // 使用精确的公历月天数
@@ -2114,45 +2054,49 @@ function calcDateFromTurn(turn){
   }
 
   // === 农历日期推进（用于显示）===
-  // 农历简化：每月29或30日交替（平均29.53日）
+  // 沿用每月三十日的游戏历推进；这里不作真实朔闰换算。
   var ly=baseYear, lm=lunarM, ld=lunarD+totalDays;
   while(ld>30){ld-=30;lm++;}
-  // 农历年份跟公历年份对齐（简化处理）
   while(lm>12){lm-=12;ly++;}
-  // 注意：农历年份用公历年份（因为年号/干支年都基于公历）
-  ly=sy;
+  // 农历年在正月进位；未声明农历的旧配置保留原公历年契约。
+  var displayYear=isLunar?ly:sy;
 
   // 季节由农历月份决定
   var season=_SEASON_FROM_MONTH[lm]||'春';
 
-  // 干支年：用公历年
-  var gzY=gzYear(sy);
-  // 干支日：用精确的公历日期（这是正确的！）
-  var gzD=gzDay(sy,sm,sd);
+  var gzY=gzYear(displayYear);
+  // 没有公历对照的农历起点不能推定干支日。
+  var gzD=(!isLunar&&t.enableGanzhiDay!==false)?gzDay(sy,sm,sd):'';
 
-  // 年号：用公历年+农历月日判断
+  // 年号：随当前历法的年份与农历月日判断
   var eraInfo=null;
   if(t.enableEraName&&GM.eraNames&&GM.eraNames.length){
-    eraInfo=getEraDisplay(sy,lm,ld);
+    eraInfo=getEraDisplay(displayYear,lm,ld);
   }
 
   // 年号年数
-  var reignYear=(t.reignY||1)+Math.floor(totalDays/360);
+  var _beforeAnniversary = (sm < solarM) || (sm === solarM && sd < solarD);
+  var reignYear=(t.reignY!=null?Number(t.reignY):1)+Math.max(0,isLunar?ly-baseYear:sy-baseYear-(_beforeAnniversary?1:0));
 
   return {
-    adYear:sy, solarMonth:sm, solarDay:sd,
-    lunarMonth:lm, lunarDay:ld, season:season,
+    adYear:displayYear, solarYear:sy, solarMonth:sm, solarDay:sd,
+    lunarYear:ly, lunarMonth:lm, lunarDay:ld, season:season, calendar:isLunar?'lunar':'solar',
     eraInfo:eraInfo, gzYearStr:gzY, gzDayStr:gzD,
     reignYear:reignYear
   };
 }
 
-/**
- * 获取回合时间显示（主显示函数）
- * @returns {string} HTML字符串，包含tooltip
- */
-function getTS(turn){
-  if(!P.time) return '第'+turn+'回合';
+/** turn + 累计时间段是权威日期；GM.year/month/day 仅为旧读者兼容镜像。 */ function _tmSyncGMCalendar(targetGM, turn){
+  var G = targetGM || ((typeof GM !== 'undefined' && GM) ? GM : null), timeConfig = null; try { timeConfig = (typeof P !== 'undefined' && P) ? P.time : null; } catch (_) {}
+  if (!G || typeof calcDateFromTurn !== 'function' || !timeConfig) return null; // 缺 P.time 时保留旧档镜像，不写 adYear=0 占位
+  if (typeof TM !== 'undefined' && TM.SimTime) TM.SimTime.ensure(G);
+  var di = calcDateFromTurn(turn == null ? (G.turn || 1) : turn); if (!di || !isFinite(Number(di.adYear))) return null;
+  var month=timeConfig.calendar==='lunar'?di.lunarMonth:di.solarMonth,day=timeConfig.calendar==='lunar'?di.lunarDay:di.solarDay;
+  G.year = Number(di.adYear); G.month = isFinite(Number(month)) ? Number(month) : 1; G.day = isFinite(Number(day)) ? Number(day) : 1; return { year: G.year, month: G.month, day: G.day };
+}
+
+function _tmTimeDisplayParts(turn){
+  if(!P.time) return { main:'第'+turn+'回合', tip:'' };
   var di=calcDateFromTurn(turn);
   var t=P.time;
 
@@ -2174,20 +2118,42 @@ function getTS(turn){
   } else {
     main+=di.season+_mn; // 春正月、夏六月、秋八月等
   }
-  // 干支日（始终显示）
-  main+=di.gzDayStr+'日';
+  // 显式关闭干支日或没有公历对照时，直接显示农历日。
+  main+=(t.enableGanzhiDay!==false&&di.gzDayStr)?di.gzDayStr+'日':lunarDayName(di.lunarDay);
 
   // === 副格式（tooltip）===
   var tipParts=[];
-  // 公元日期（精确公历）
-  var adStr=(di.adYear<0?'公元前'+Math.abs(di.adYear):('公元'+di.adYear))+'年'+di.solarMonth+'月'+di.solarDay+'日';
+  // 农历配置未提供公历对照，不能将同一组月日伪装成公历日期。
+  var adStr=(di.adYear<0?'公元前'+Math.abs(di.adYear):('公元'+di.adYear))+'年';
+  if(t.calendar!=='lunar')adStr+=di.solarMonth+'月'+di.solarDay+'日';
   tipParts.push(adStr);
   // 农历日期（中文）
-  tipParts.push(lunarMonthName(di.lunarMonth)+lunarDayName(di.lunarDay));
+  tipParts.push('农历'+lunarMonthName(di.lunarMonth)+lunarDayName(di.lunarDay));
   // 干支年
-  tipParts.push(di.gzYearStr+'年');
+  if(t.enableGanzhiYear!==false)tipParts.push(di.gzYearStr+'年');
 
-  return '<span title="'+tipParts.join(' | ')+'" style="cursor:help;border-bottom:1px dotted var(--gold-d);">'+main+'</span>';
+  return { main:main, tip:tipParts.join(' | ') };
+}
+
+function _tmEscapeTimeHtml(value, attribute){
+  var text=String(value==null?'':value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return attribute?text.replace(/"/g,'&quot;').replace(/'/g,'&#39;'):text;
+}
+
+/** 兼容旧渲染器的安全 HTML；新代码优先使用 createTSElement/getTSText。 */
+function getTS(turn){
+  var parts=_tmTimeDisplayParts(turn);
+  return '<span title="'+_tmEscapeTimeHtml(parts.tip,true)+'" style="cursor:help;border-bottom:1px dotted var(--gold-d);">'+_tmEscapeTimeHtml(parts.main,false)+'</span>';
+}
+
+function createTSElement(turn){
+  var parts=_tmTimeDisplayParts(turn);
+  var span=document.createElement('span');
+  span.textContent=parts.main;
+  span.title=parts.tip;
+  span.style.cursor='help';
+  span.style.borderBottom='1px dotted var(--gold-d)';
+  return span;
 }
 
 /**
@@ -2195,17 +2161,7 @@ function getTS(turn){
  * @returns {string}
  */
 function getTSText(turn){
-  if(!P.time) return '第'+turn+'回合';
-  var di=calcDateFromTurn(turn);
-  var t=P.time;
-  var main='';
-  if(di.eraInfo) main+=di.eraInfo.era+di.eraInfo.ryStr;
-  else { var ay=Math.abs(di.adYear); main+=(di.adYear<0?(t.prefix||'')+ay:ay)+(t.suffix||''); }
-  var _mn2=lunarMonthName(di.lunarMonth);
-  if(di.lunarMonth===11||di.lunarMonth===12) main+=_mn2;
-  else main+=di.season+_mn2;
-  main+=di.gzDayStr+'日';
-  return main;
+  return _tmTimeDisplayParts(turn).main;
 }
 function getSE(turn){var si=(P.time.startS+(turn-1))%(P.time.seasons||[]).length;return(P.time.sEffects||[])[si]||"";}
 
@@ -2223,6 +2179,10 @@ function _buildTemporalConstraint(ch, opts) {
   _tcPreamble(lines, opts.clauseOnly ? 'clause' : 'full');
   lines.push('\n【★ 时空约束·AI 严格遵守 ★】');
   lines.push('当前游戏时间：' + t + '（公元 ' + y + ' 年）·第 ' + (GM.turn || 1) + ' 回合');
+
+  if (!opts.clauseOnly && typeof TM !== 'undefined' && TM.LiveContext) {
+    lines.push(TM.LiveContext.build(GM, ch, opts.topic || opts.query || ''));
+  }
 
   // clauseOnly：只给总纲条款·省 token·防大名单干扰结构化 JSON 输出（文案自洽·不引用「下列名单」）
   if (opts.clauseOnly) {
@@ -2258,7 +2218,9 @@ function _buildTemporalConstraint(ch, opts) {
     // 读侧兜底（刀B·治老玩家已污染存档）：与本局 GM 生死态冲突的记忆条目不注入（检测器/过滤器安家 tm-mechanics-memory.js·typeof 守卫）
     var _memSrc = (typeof _tmFilterMemories === 'function') ? _tmFilterMemories(ch._memory, GM) : ch._memory;
     var memLines = _memSrc.slice(-5).map(function(m) {
-      return '  · T' + (m.turn || 0) + '·' + (m.event || '') + (m.emotion ? '(' + m.emotion + ')' : '');
+      // 时空约束清编号（11-13）：开局前的事写「开局前」，不写负回合（天启真档魏忠贤有 T-1800；0 回合的原来写成 T0）
+      var when = typeof m.turn === 'number' ? (m.turn > 0 ? 'T' + m.turn : '开局前') : '';
+      return '  · ' + (when ? when + '·' : '') + (m.event || '') + (m.emotion ? '(' + m.emotion + ')' : '');
     }).join('\n');
     if (memLines) lines.push('本 NPC 关键记忆（时序）：\n' + memLines);
   }
@@ -2442,7 +2404,22 @@ function _buildLongTermActionsDigest() {
   }
   return lines.length > 0 ? lines.join('\n') : '';
 }
-function renderEraNamesList(){var t=P.time;var el=_$("t-era-list");if(!el)return;var eraList=(t.eraNames||[]);if(!eraList.length){el.innerHTML="<div style=\"color:var(--txt-d);font-size:12px;\">\u6682\u65E0</div>";return;}el.innerHTML=eraList.map(function(e,i){return "<div style=\"display:flex;gap:6px;align-items:center;margin-bottom:3px;\">"+"<input id=\"t-era-n-"+i+"\" value=\""+((e&&e.name)||"")+"\" placeholder=\"\u5E74\u53F7\u540D\" style=\"width:80px\">"+"<input type=\"number\" id=\"t-era-y-"+i+"\" value=\""+((e&&e.startYear)||0)+"\" placeholder=\"\u5E74\" style=\"width:60px\">"+"<input type=\"number\" id=\"t-era-m-"+i+"\" value=\""+((e&&e.startMonth)||1)+"\" placeholder=\"\u6708\" style=\"width:44px\">"+"<input type=\"number\" id=\"t-era-d-"+i+"\" value=\""+((e&&e.startDay)||1)+"\" placeholder=\"\u65e5\" style=\"width:44px\">"+"<button class=\"bd bsm\" onclick=\"_eraUpd("+i+")\">\u4FDD</button>"+"<button class=\"bd bsm\" onclick=\"_eraDel("+i+")\">\u5220</button>"+"</div>";}).join("");}window._eraAdd=function(){if(!P.time.eraNames)P.time.eraNames=[];P.time.eraNames.push({name:"",startYear:P.time.year,startMonth:1,startDay:1});renderEraNamesList();};window._eraDel=function(i){if(!P.time.eraNames)return;P.time.eraNames.splice(i,1);renderEraNamesList();};window._eraUpd=function(i){var e=P.time.eraNames[i];if(!e)return;var n=document.getElementById("t-era-n-"+i);if(n)e.name=n.value;var y=document.getElementById("t-era-y-"+i);if(y)e.startYear=+y.value||P.time.year;var m=document.getElementById("t-era-m-"+i);if(m)e.startMonth=+m.value||1;var d=document.getElementById("t-era-d-"+i);if(d)e.startDay=+d.value||1;saveT();};function saveT(){var t=P.time;var ids=["t-year","t-prefix","t-suffix","t-per-turn","t-seasons","t-start-s","t-reign","t-reign-y","t-display","t-template","t-start-month","t-start-day"];ids.forEach(function(id){var el=_$(id);if(!el)return;var v=el.value;if(id==="t-year")t.year=+v;else if(id==="t-prefix")t.prefix=v;else if(id==="t-suffix")t.suffix=v;else if(id==="t-per-turn")t.perTurn=v;else if(id==="t-seasons")t.seasons=v.split(",").map(function(s){return s.trim();});else if(id==="t-start-s")t.startS=+v;else if(id==="t-reign")t.reign=v;else if(id==="t-reign-y")t.reignY=+v;else if(id==="t-display")t.display=v;else if(id==="t-template")t.template=v;else if(id==="t-start-month")t.startMonth=+v||1;else if(id==="t-start-day")t.startDay=+v||1;});var egz=_$("t-enable-ganzhi");if(egz)t.enableGanzhi=egz.checked;var egzd=_$("t-enable-ganzhi-day");if(egzd)t.enableGanzhiDay=egzd.checked;var een=_$("t-enable-era-name");if(een)t.enableEraName=een.checked;toast("\u5DF2\u4FDD\u5B58");}
+function renderEraNamesList(){
+  var t=P.time;var el=_$("t-era-list");if(!el)return;var eraList=Array.isArray(t.eraNames)?t.eraNames:[];
+  if(!eraList.length){var empty=document.createElement('div');empty.style.cssText='color:var(--txt-d);font-size:12px';empty.textContent='暂无';if(el.replaceChildren)el.replaceChildren(empty);else{el.textContent='';el.appendChild(empty);}return;}
+  var rows=eraList.map(function(e,i){
+    e=e||{};var row=document.createElement('div');row.style.cssText='display:flex;gap:6px;align-items:center;margin-bottom:3px';
+    function input(id,type,value,placeholder,width){var node=document.createElement('input');node.id=id;node.type=type;node.value=String(value);node.placeholder=placeholder;node.style.width=width;row.appendChild(node);}
+    input('t-era-n-'+i,'text',e.name==null?'':e.name,'年号名','80px');
+    input('t-era-y-'+i,'number',Number.isFinite(Number(e.startYear))?Number(e.startYear):0,'年','60px');
+    input('t-era-m-'+i,'number',Number.isFinite(Number(e.startMonth))?Number(e.startMonth):1,'月','44px');
+    input('t-era-d-'+i,'number',Number.isFinite(Number(e.startDay))?Number(e.startDay):1,'日','44px');
+    var save=document.createElement('button');save.type='button';save.className='bd bsm';save.textContent='保';save.addEventListener('click',function(){window._eraUpd(i);});row.appendChild(save);
+    var del=document.createElement('button');del.type='button';del.className='bd bsm';del.textContent='删';del.addEventListener('click',function(){window._eraDel(i);});row.appendChild(del);return row;
+  });
+  if(el.replaceChildren)el.replaceChildren.apply(el,rows);else{el.textContent='';rows.forEach(function(row){el.appendChild(row);});}
+}
+window._eraAdd=function(){if(!P.time.eraNames)P.time.eraNames=[];P.time.eraNames.push({name:"",startYear:P.time.year,startMonth:1,startDay:1});renderEraNamesList();};window._eraDel=function(i){if(!P.time.eraNames)return;P.time.eraNames.splice(i,1);renderEraNamesList();};window._eraUpd=function(i){var e=P.time.eraNames[i];if(!e)return;var n=document.getElementById("t-era-n-"+i);if(n)e.name=n.value;var y=document.getElementById("t-era-y-"+i);if(y)e.startYear=+y.value||P.time.year;var m=document.getElementById("t-era-m-"+i);if(m)e.startMonth=+m.value||1;var d=document.getElementById("t-era-d-"+i);if(d)e.startDay=+d.value||1;saveT();};function saveT(){var t=P.time;var ids=["t-year","t-prefix","t-suffix","t-per-turn","t-seasons","t-start-s","t-reign","t-reign-y","t-display","t-template","t-start-month","t-start-day"];ids.forEach(function(id){var el=_$(id);if(!el)return;var v=el.value;if(id==="t-year")t.year=+v;else if(id==="t-prefix")t.prefix=v;else if(id==="t-suffix")t.suffix=v;else if(id==="t-per-turn")t.perTurn=v;else if(id==="t-seasons")t.seasons=v.split(",").map(function(s){return s.trim();});else if(id==="t-start-s")t.startS=+v;else if(id==="t-reign")t.reign=v;else if(id==="t-reign-y")t.reignY=+v;else if(id==="t-display")t.display=v;else if(id==="t-template")t.template=v;else if(id==="t-start-month")t.startMonth=+v||1;else if(id==="t-start-day")t.startDay=+v||1;});var egz=_$("t-enable-ganzhi");if(egz)t.enableGanzhi=egz.checked;var egzd=_$("t-enable-ganzhi-day");if(egzd)t.enableGanzhiDay=egzd.checked;var een=_$("t-enable-era-name");if(een)t.enableEraName=een.checked;toast("已保存");}
 function loadT(){var t=P.time;var map={"t-year":t.year,"t-prefix":t.prefix||"","t-suffix":t.suffix||"","t-per-turn":t.perTurn||"1s","t-seasons":(t.seasons||[]).join(","),"t-start-s":t.startS||0,"t-reign":t.reign||"","t-reign-y":t.reignY||1,"t-display":t.display||"year_season","t-template":t.template||"","t-start-month":t.startMonth||1,"t-start-day":t.startDay||1};Object.keys(map).forEach(function(id){var el=_$(id);if(el)el.value=map[id];});var egz=_$("t-enable-ganzhi");if(egz)egz.checked=!!t.enableGanzhi;var egzd=_$("t-enable-ganzhi-day");if(egzd)egzd.checked=!!t.enableGanzhiDay;var een=_$("t-enable-era-name");if(een)een.checked=!!t.enableEraName;renderEraNamesList();}
 
 // ============================================================
@@ -2469,9 +2446,9 @@ var ImageAPI = {
   /** 获取生图API配置 */
   getConfig: function() {
     var imgCfg = {};
-    try { imgCfg = JSON.parse(localStorage.getItem('tm_api_image') || '{}'); } catch(e) {}
+    try { imgCfg = JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_api_image') || '{}'); } catch(e) {}
     var mainCfg = {};
-    try { mainCfg = JSON.parse(localStorage.getItem('tm_api') || '{}'); } catch(e) {}
+    try { mainCfg = JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_api') || '{}'); } catch(e) {}
     if (typeof P !== 'undefined' && P.ai) mainCfg = P.ai;
     // 填了生图 URL 就以它为准；Key 留空复用主 API 的 Key（设置页 2026-07-10 指引承诺·此前 Key 留空时 URL 被整个无视→落主API推断→404）
     if (imgCfg.url) {
@@ -2494,7 +2471,7 @@ var ImageAPI = {
     var cfg = this.getConfig();
     if (!cfg.supported) return Promise.reject(new Error('\u672A\u914D\u7F6E\u751F\u56FEAPI'));
     options = options || {};
-    return fetch(cfg.url, {
+    return (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(cfg.url, {
       method: 'POST',
       headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.key},
       body: JSON.stringify({
@@ -2622,123 +2599,153 @@ function ensureAIDiagnostics(turn) {
 
 // Phase 7·完整 4 区成本面板·读 GM._costHistory + TokenUsageTracker.getSnapshot + GM._turnAiResults
 // 调用方·设置面板"AI 成本面板"按钮·或 TM.ai.showCostPanel()
-function _escForCostPanel(s) {
-  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function _formatCostMoney(n) { return typeof n !== 'number' || !isFinite(n) ? '$0' : '$' + (n < 0.01 ? n.toFixed(4) : n.toFixed(3)); }
+function _formatCostTime(ms) { return typeof ms !== 'number' || !isFinite(ms) || ms < 0 ? '0ms' : (ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(1) + 's'); }
+function _costPanelFinite(value, fallback) { var n = Number(value); return Number.isFinite(n) ? n : fallback; }
+function _costPanelCount(value, fallback) { return Math.max(0, Math.floor(_costPanelFinite(value, fallback == null ? 0 : fallback))); }
+function _costPanelNode(tag, text, cssText) {
+  var el = document.createElement(tag);
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  if (cssText) el.style.cssText = cssText; return el;
 }
-function _formatCostMoney(n) {
-  if (typeof n !== 'number' || !isFinite(n)) return '$0';
-  return '$' + (n < 0.01 ? n.toFixed(4) : n.toFixed(3));
+function _costPanelStrong(text) { return _costPanelNode('strong', text); }
+function _costPanelLine(parent, parts) {
+  (Array.isArray(parts) ? parts : [parts]).forEach(function(part) {
+    if (part && typeof part === 'object' && part.nodeType) parent.appendChild(part);
+    else parent.appendChild(document.createTextNode(String(part == null ? '' : part)));
+  });
+  parent.appendChild(document.createElement('br'));
 }
-function _formatCostTime(ms) {
-  if (typeof ms !== 'number' || !isFinite(ms) || ms < 0) return '0ms';
-  if (ms < 1000) return Math.round(ms) + 'ms';
-  return (ms / 1000).toFixed(1) + 's';
+function _costPanelDetails(parent, title, color, borderColor, open, bodyStyle) {
+  var details = _costPanelNode('details', null, 'margin-bottom:0.6rem;border-left:3px solid ' + borderColor + ';padding-left:0.6rem;');
+  details.open = open === true;
+  details.appendChild(_costPanelNode('summary', title, 'cursor:pointer;font-weight:600;color:' + color + ';'));
+  var body = _costPanelNode('div', null, bodyStyle || 'padding:0.4rem 0;line-height:1.6;');
+  details.appendChild(body); parent.appendChild(details); return body;
 }
-function _buildAICostPanelHTML() {
+function _buildAICostPanelElement() {
+  if (typeof document === 'undefined') return null;
   var G = (typeof GM !== 'undefined') ? GM : null;
   var costHistory = (G && Array.isArray(G._costHistory)) ? G._costHistory : [];
   var stats = (typeof TokenUsageTracker !== 'undefined' && TokenUsageTracker.getSnapshot) ? TokenUsageTracker.getSnapshot() : null;
   var d = (typeof ensureAIDiagnostics === 'function') ? ensureAIDiagnostics() : null;
-  var currentTurn = G ? (G.turn || 0) : 0;
+  var currentTurn = _costPanelCount(G && G.turn, 0);
   var P_ = (typeof P !== 'undefined') ? P : null;
   var aiCfg = (P_ && P_.ai) || {};
   var conf = (P_ && P_.conf) || {};
-  var depth = conf.aiCallDepth || 'full';
+  var depth = String(conf.aiCallDepth || 'full');
   var depthCalls = depth === 'lite' ? 8 : (depth === 'standard' ? 11 : 17);
   var depthEst = depth === 'lite' ? 0.10 : (depth === 'standard' ? 0.15 : 0.21);
-  var html = '';
-  html += '<div id="ai-cost-panel-backdrop" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.55);z-index:9998;display:flex;align-items:center;justify-content:center;" onclick="if(event.target===this){var el=document.getElementById(\'ai-cost-panel-backdrop\');if(el)el.remove();}">';
-  html += '<div style="background:var(--ink-900,#1a1812);color:var(--ink-50,#e8e0d0);border:1px solid var(--ink-700,#4a4030);border-radius:6px;padding:1rem 1.2rem;max-width:680px;width:96vw;max-height:88vh;overflow:auto;font-family:inherit;font-size:0.85rem;" onclick="event.stopPropagation();">';
-  html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.6rem;border-bottom:1px solid var(--ink-700,#4a4030);padding-bottom:0.4rem;"><strong style="font-size:1rem;">AI 成本面板·诊断</strong><button onclick="document.getElementById(\'ai-cost-panel-backdrop\').remove()" style="background:transparent;color:var(--ink-300,#aaa);border:none;cursor:pointer;font-size:1.2rem;">×</button></div>';
-  // ─── 区1·智能档位 ───
-  html += '<details open style="margin-bottom:0.6rem;border-left:3px solid #8b6914;padding-left:0.6rem;"><summary style="cursor:pointer;font-weight:600;color:#d4a843;">区1·智能档位</summary>';
-  html += '<div style="padding:0.4rem 0;line-height:1.6;">';
-  html += '当前深度·<strong>' + _escForCostPanel(depth) + '</strong>·预估 <strong>' + depthCalls + '</strong> 调用·~<strong>' + _formatCostMoney(depthEst) + '</strong>/回合<br/>';
-  html += '模型档位·<strong>' + _escForCostPanel(conf.modelTier || 'auto') + '</strong><br/>';
-  html += '<span style="color:var(--ink-300,#aaa);font-size:0.78rem;">改档位请用设置面板·此面板为只读总览</span>';
-  html += '</div></details>';
-  // ─── 区2·推演深度细调 (折叠) ───
-  html += '<details style="margin-bottom:0.6rem;border-left:3px solid #5a6e3a;padding-left:0.6rem;"><summary style="cursor:pointer;font-weight:600;color:#8fae5a;">区2·推演深度细调 (高级)</summary>';
-  html += '<div style="padding:0.4rem 0;line-height:1.6;font-size:0.78rem;">';
-  html += '· sc1q 对话回看·<strong>' + (conf.dialogueRecallTurns || 3) + '</strong> 回合<br/>';
-  html += '· strictSchema·<strong>' + (conf.strictSchemaEnabled ? '启用' : '关') + '</strong> (P.conf.strictSchemaEnabled)<br/>';
-  html += '· stream_sc1·<strong>' + (aiCfg.stream_sc1 === true ? '开' : '关') + '</strong>·sc1OwnedBySc1b·<strong>' + (aiCfg.sc1OwnedBySc1b !== false ? '开' : '关') + '</strong>·sc1OwnedBySc1c·<strong>' + (aiCfg.sc1OwnedBySc1c !== false ? '开' : '关') + '</strong><br/>';
-  html += '· sc17Skip·<strong>' + (aiCfg.sc17Skip !== false ? '开' : '关') + '</strong>·sc25cEnabled·<strong>' + (aiCfg.sc25cEnabled !== false ? '开' : '关') + '</strong>·sc15nEnabled·<strong>' + (aiCfg.sc15nEnabled === true ? '开' : '关') + '</strong><br/>';
-  html += '· sc16Lite·<strong>' + (aiCfg.sc16Lite === true ? '开' : '关') + '</strong>·sc18Lite·<strong>' + (aiCfg.sc18Lite === true ? '开' : '关') + '</strong>·sc2Pipeline·<strong>' + _escForCostPanel(aiCfg.sc2Pipeline || 'legacy') + '</strong>·openaiStrict·<strong>' + (aiCfg.openaiStrict === true ? '开' : '关') + '</strong>';
-  html += '</div></details>';
-  // ─── 区3·性能成本控制 ───
-  html += '<details open style="margin-bottom:0.6rem;border-left:3px solid #8b3a4a;padding-left:0.6rem;"><summary style="cursor:pointer;font-weight:600;color:#d4768a;">区3·性能成本控制</summary>';
-  html += '<div style="padding:0.4rem 0;line-height:1.7;">';
+  var backdrop = _costPanelNode('div', null, 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.55);z-index:9998;display:flex;align-items:center;justify-content:center;');
+  backdrop.id = 'ai-cost-panel-backdrop';
+  var panel = _costPanelNode('div', null, 'background:var(--ink-900,#1a1812);color:var(--ink-50,#e8e0d0);border:1px solid var(--ink-700,#4a4030);border-radius:6px;padding:1rem 1.2rem;max-width:680px;width:96vw;max-height:88vh;overflow:auto;font-family:inherit;font-size:0.85rem;');
+  backdrop.appendChild(panel);
+  backdrop.addEventListener('click', function(event) { if (event && event.target === backdrop) backdrop.remove(); });
+  panel.addEventListener('click', function(event) { if (event && typeof event.stopPropagation === 'function') event.stopPropagation(); });
+  var header = _costPanelNode('div', null, 'display:flex;justify-content:space-between;align-items:center;margin-bottom:0.6rem;border-bottom:1px solid var(--ink-700,#4a4030);padding-bottom:0.4rem;');
+  header.appendChild(_costPanelNode('strong', 'AI 成本面板·诊断', 'font-size:1rem;'));
+  var closeButton = _costPanelNode('button', '×', 'background:transparent;color:var(--ink-300,#aaa);border:none;cursor:pointer;font-size:1.2rem;');
+  closeButton.type = 'button';
+  closeButton.addEventListener('click', function() { backdrop.remove(); });
+  header.appendChild(closeButton);
+  panel.appendChild(header);
+  var zone1 = _costPanelDetails(panel, '区1·智能档位', '#d4a843', '#8b6914', true);
+  _costPanelLine(zone1, ['当前深度·', _costPanelStrong(depth), '·预估 ', _costPanelStrong(depthCalls), ' 调用·~', _costPanelStrong(_formatCostMoney(depthEst)), '/回合']);
+  _costPanelLine(zone1, ['模型档位·', _costPanelStrong(String(conf.modelTier || 'auto'))]);
+  zone1.appendChild(_costPanelNode('span', '改档位请用设置面板·此面板为只读总览', 'color:var(--ink-300,#aaa);font-size:0.78rem;'));
+  var zone2 = _costPanelDetails(panel, '区2·推演深度细调 (高级)', '#8fae5a', '#5a6e3a', false, 'padding:0.4rem 0;line-height:1.6;font-size:0.78rem;');
+  _costPanelLine(zone2, ['· sc1q 对话回看·', _costPanelStrong(_costPanelCount(conf.dialogueRecallTurns, 3)), ' 回合']);
+  _costPanelLine(zone2, ['· strictSchema·', _costPanelStrong(conf.strictSchemaEnabled ? '启用' : '关'), ' (P.conf.strictSchemaEnabled)']);
+  _costPanelLine(zone2, ['· stream_sc1·', _costPanelStrong(aiCfg.stream_sc1 === true ? '开' : '关'), '·sc1OwnedBySc1b·', _costPanelStrong(aiCfg.sc1OwnedBySc1b !== false ? '开' : '关'), '·sc1OwnedBySc1c·', _costPanelStrong(aiCfg.sc1OwnedBySc1c !== false ? '开' : '关')]);
+  _costPanelLine(zone2, ['· sc17Skip·', _costPanelStrong(aiCfg.sc17Skip !== false ? '开' : '关'), '·sc25cEnabled·', _costPanelStrong(aiCfg.sc25cEnabled !== false ? '开' : '关'), '·sc15nEnabled·', _costPanelStrong(aiCfg.sc15nEnabled === true ? '开' : '关')]);
+  _costPanelLine(zone2, ['· sc16Lite·', _costPanelStrong(aiCfg.sc16Lite === true ? '开' : '关'), '·sc18Lite·', _costPanelStrong(aiCfg.sc18Lite === true ? '开' : '关'), '·sc2Pipeline·', _costPanelStrong(String(aiCfg.sc2Pipeline || 'legacy')), '·openaiStrict·', _costPanelStrong(aiCfg.openaiStrict === true ? '开' : '关')]);
+  var zone3 = _costPanelDetails(panel, '区3·性能成本控制', '#d4768a', '#8b3a4a', true, 'padding:0.4rem 0;line-height:1.7;');
   if (stats) {
-    var alertTh = conf.costAlertThreshold || 0.5;
-    var curUsage = TokenUsageTracker.getTurnUsage ? TokenUsageTracker.getTurnUsage() : 0;
+    var alertTh = Math.max(0, _costPanelFinite(conf.costAlertThreshold, 0.5));
+    var curUsage = _costPanelCount(TokenUsageTracker.getTurnUsage ? TokenUsageTracker.getTurnUsage() : 0, 0);
     var curCost = (curUsage * 5 / 1000000);  // 粗估·avg $5/M
-    var costFlag = curCost > alertTh ? ' <span style="color:#ff7766;">⚠ 超阈值</span>' : '';
-    html += '本回合·<strong>' + curUsage + '</strong> tokens·~<strong>' + _formatCostMoney(curCost) + '</strong>' + costFlag + '<br/>';
-    html += '累计·<strong>' + stats.totalTokens + '</strong> tokens·<strong>' + stats.totalCalls + '</strong> 调用·~<strong>' + _formatCostMoney(stats.estimatedCostUSD) + '</strong><br/>';
-    html += '<span style="color:var(--ink-300,#aaa);font-size:0.78rem;">阈值·' + _formatCostMoney(alertTh) + '/回合</span>';
+    var usageLine = ['本回合·', _costPanelStrong(curUsage), ' tokens·~', _costPanelStrong(_formatCostMoney(curCost))];
+    if (curCost > alertTh) usageLine.push(_costPanelNode('span', ' ⚠ 超阈值', 'color:#ff7766;'));
+    _costPanelLine(zone3, usageLine);
+    _costPanelLine(zone3, ['累计·', _costPanelStrong(_costPanelCount(stats.totalTokens, 0)), ' tokens·', _costPanelStrong(_costPanelCount(stats.totalCalls, 0)), ' 调用·~', _costPanelStrong(_formatCostMoney(_costPanelFinite(stats.estimatedCostUSD, 0)))]);
+    zone3.appendChild(_costPanelNode('span', '阈值·' + _formatCostMoney(alertTh) + '/回合', 'color:var(--ink-300,#aaa);font-size:0.78rem;'));
   } else {
-    html += '<span style="color:var(--ink-300,#aaa);">TokenUsageTracker 未加载</span>';
+    zone3.appendChild(_costPanelNode('span', 'TokenUsageTracker 未加载', 'color:var(--ink-300,#aaa);'));
   }
-  // 成本历史·折叠
   if (costHistory.length > 0) {
-    var maxCalls = costHistory.reduce(function(m, e) { return Math.max(m, e.totalCalls || 0); }, 1);
-    html += '<details style="margin-top:0.5rem;"><summary style="cursor:pointer;color:#d4a843;font-size:0.82rem;">成本历史·最近 ' + costHistory.length + ' 回合 (点开)</summary>';
-    html += '<div style="margin-top:0.3rem;font-family:monospace;font-size:0.74rem;line-height:1.4;">';
+    var maxCalls = costHistory.reduce(function(m, e) { return Math.max(m, _costPanelCount(e && e.totalCalls, 0)); }, 1);
+    var historyDetails = _costPanelNode('details', null, 'margin-top:0.5rem;');
+    historyDetails.appendChild(_costPanelNode('summary', '成本历史·最近 ' + costHistory.length + ' 回合 (点开)', 'cursor:pointer;color:#d4a843;font-size:0.82rem;'));
+    var historyBody = _costPanelNode('div', null, 'margin-top:0.3rem;font-family:monospace;font-size:0.74rem;line-height:1.4;');
     costHistory.slice(-15).forEach(function(e) {
-      var bar = '█'.repeat(Math.max(1, Math.round(((e.totalCalls || 0) / maxCalls) * 12)));
-      var costEst = e.tokenUsage ? (e.tokenUsage.totalTokens * 5 / 1000000) : 0;
-      html += 'T' + (e.turn || '?') + '·' + bar.padEnd(13) + '·' + (e.totalCalls || 0) + ' 调用·' + _formatCostTime(e.totalTimeMs || 0) + (costEst > 0 ? '·~' + _formatCostMoney(costEst) : '') + (e.errors ? '·错' + e.errors : '') + (e.sc1StrictFallback ? '·strict↓' : '') + '<br/>';
+      e = e && typeof e === 'object' ? e : {};
+      var calls = _costPanelCount(e.totalCalls, 0);
+      var bar = '█'.repeat(Math.max(1, Math.min(12, Math.round((calls / maxCalls) * 12))));
+      var tokenTotal = _costPanelCount(e.tokenUsage && e.tokenUsage.totalTokens, 0);
+      var costEst = tokenTotal * 5 / 1000000;
+      var turn = _costPanelFinite(e.turn, null);
+      var line = 'T' + (turn === null ? '?' : Math.floor(turn)) + '·' + bar.padEnd(13) + '·' + calls + ' 调用·' + _formatCostTime(Math.max(0, _costPanelFinite(e.totalTimeMs, 0)));
+      if (costEst > 0) line += '·~' + _formatCostMoney(costEst);
+      var errors = _costPanelCount(e.errors, 0);
+      if (errors) line += '·错' + errors;
+      if (e.sc1StrictFallback) line += '·strict↓';
+      _costPanelLine(historyBody, line);
     });
-    html += '</div></details>';
+    historyDetails.appendChild(historyBody);
+    zone3.appendChild(historyDetails);
   }
-  // 按 subcall 拆分
   if (stats && stats.byId && Object.keys(stats.byId).length > 0) {
-    html += '<details style="margin-top:0.4rem;"><summary style="cursor:pointer;color:#d4a843;font-size:0.82rem;">按 subcall 拆分</summary>';
-    html += '<div style="margin-top:0.3rem;font-family:monospace;font-size:0.74rem;line-height:1.4;">';
-    var sortedIds = Object.keys(stats.byId).sort(function(a, b) { return (stats.byId[b].estimatedCostUSD || 0) - (stats.byId[a].estimatedCostUSD || 0); });
+    var splitDetails = _costPanelNode('details', null, 'margin-top:0.4rem;');
+    splitDetails.appendChild(_costPanelNode('summary', '按 subcall 拆分', 'cursor:pointer;color:#d4a843;font-size:0.82rem;'));
+    var splitBody = _costPanelNode('div', null, 'margin-top:0.3rem;font-family:monospace;font-size:0.74rem;line-height:1.4;');
+    var sortedIds = Object.keys(stats.byId).sort(function(a, b) { return _costPanelFinite(stats.byId[b] && stats.byId[b].estimatedCostUSD, 0) - _costPanelFinite(stats.byId[a] && stats.byId[a].estimatedCostUSD, 0); });
     sortedIds.slice(0, 15).forEach(function(id) {
-      var b = stats.byId[id];
-      html += _escForCostPanel(id).padEnd(20) + ' ' + (b.calls || 0) + '次·' + (b.promptTokens + b.completionTokens) + ' tok·' + _formatCostMoney(b.estimatedCostUSD) + '<br/>';
+      var b = stats.byId[id] && typeof stats.byId[id] === 'object' ? stats.byId[id] : {};
+      var tokens = _costPanelCount(b.promptTokens, 0) + _costPanelCount(b.completionTokens, 0);
+      _costPanelLine(splitBody, String(id).padEnd(20) + ' ' + _costPanelCount(b.calls, 0) + '次·' + tokens + ' tok·' + _formatCostMoney(_costPanelFinite(b.estimatedCostUSD, 0)));
     });
-    html += '</div></details>';
+    splitDetails.appendChild(splitBody);
+    zone3.appendChild(splitDetails);
   }
-  // 导出按钮
-  html += '<div style="margin-top:0.6rem;"><button onclick="if(window.TM&&TM.ai&&TM.ai.exportDiagnostics){TM.ai.exportDiagnostics();}else if(typeof exportAIDiagnosticsJSON===\'function\'){exportAIDiagnosticsJSON();}" style="background:#5a3520;color:#e8e0d0;border:1px solid #8b5028;padding:0.3rem 0.8rem;border-radius:3px;cursor:pointer;font-size:0.82rem;">↓ 导出 AI 诊断 JSON</button></div>';
-  html += '</div></details>';
-  // ─── 区4·诊断 (debug) ───
-  html += '<details style="margin-bottom:0.3rem;border-left:3px solid #4a5a8a;padding-left:0.6rem;"><summary style="cursor:pointer;font-weight:600;color:#8aa8d8;">区4·诊断 (debug·错误日志)</summary>';
-  html += '<div style="padding:0.4rem 0;font-size:0.78rem;line-height:1.5;">';
-  // GM 状态摘要
+  var exportWrap = _costPanelNode('div', null, 'margin-top:0.6rem;');
+  var exportButton = _costPanelNode('button', '↓ 导出 AI 诊断 JSON', 'background:#5a3520;color:#e8e0d0;border:1px solid #8b5028;padding:0.3rem 0.8rem;border-radius:3px;cursor:pointer;font-size:0.82rem;');
+  exportButton.type = 'button';
+  exportButton.addEventListener('click', function() {
+    if (window.TM && window.TM.ai && typeof window.TM.ai.exportDiagnostics === 'function') window.TM.ai.exportDiagnostics();
+    else if (typeof exportAIDiagnosticsJSON === 'function') exportAIDiagnosticsJSON();
+  });
+  exportWrap.appendChild(exportButton);
+  zone3.appendChild(exportWrap);
+  var zone4 = _costPanelDetails(panel, '区4·诊断 (debug·错误日志)', '#8aa8d8', '#4a5a8a', false, 'padding:0.4rem 0;font-size:0.78rem;line-height:1.5;');
   if (G) {
-    html += 'sc28 snapshot·' + (G._lastSc28Snapshot ? 'T' + G._lastSc28Snapshot.turn : '无') + '<br/>';
-    html += 'sc25c·' + (G._turnAiResults && G._turnAiResults.subcall25c ? (G._turnAiResults.subcall25c._dualCallSucceeded ? '双调用成功' : '部分') : '无') + '<br/>';
-    html += 'sc1q·' + (G._turnAiResults && G._turnAiResults.subcall1q ? ((G._turnAiResults.subcall1q.dialogue_commitments||[]).length + ' 承诺') : '无') + '·missed·' + ((G._sc1qMissedLastTurn||[]).length) + '<br/>';
-    html += 'strict fallback·' + (G._turnAiResults && G._turnAiResults._sc1StrictFallback ? '本回合触发' : '未触发') + '<br/>';
-    html += 'sysP cache·' + _escForCostPanel(G._sysCacheMode || 'none') + '<br/>';
+    var snapshotTurn = G._lastSc28Snapshot ? _costPanelFinite(G._lastSc28Snapshot.turn, null) : null;
+    _costPanelLine(zone4, 'sc28 snapshot·' + (snapshotTurn === null ? '无' : 'T' + Math.floor(snapshotTurn)));
+    _costPanelLine(zone4, 'sc25c·' + (G._turnAiResults && G._turnAiResults.subcall25c ? (G._turnAiResults.subcall25c._dualCallSucceeded ? '双调用成功' : '部分') : '无'));
+    _costPanelLine(zone4, 'sc1q·' + (G._turnAiResults && G._turnAiResults.subcall1q ? (_costPanelCount(G._turnAiResults.subcall1q.dialogue_commitments && G._turnAiResults.subcall1q.dialogue_commitments.length, 0) + ' 承诺') : '无') + '·missed·' + _costPanelCount(G._sc1qMissedLastTurn && G._sc1qMissedLastTurn.length, 0));
+    _costPanelLine(zone4, 'strict fallback·' + (G._turnAiResults && G._turnAiResults._sc1StrictFallback ? '本回合触发' : '未触发'));
+    _costPanelLine(zone4, 'sysP cache·' + String(G._sysCacheMode || 'none'));
+    if (typeof _aiCacheStats !== 'undefined' && (_aiCacheStats.hits + _aiCacheStats.misses) > 0) {
+      var _cPct = _aiCacheStats.totalInputTokens > 0 ? Math.round(_aiCacheStats.savedTokens * 100 / _aiCacheStats.totalInputTokens) + '%' : '-';
+      _costPanelLine(zone4, 'prompt cache·命中 ' + _aiCacheStats.hits + '/' + (_aiCacheStats.hits + _aiCacheStats.misses) + '·省 ' + _aiCacheStats.savedTokens + ' tok (' + _cPct + ')');
+    }
   }
-  // 错误日志
   if (d && Array.isArray(d.subcallErrors) && d.subcallErrors.length > 0) {
-    html += '<div style="margin-top:0.5rem;color:#d4a843;font-weight:600;font-size:0.78rem;">subcall 错误 (最近 ' + Math.min(10, d.subcallErrors.length) + '·共 ' + d.subcallErrors.length + ')·</div>';
-    html += '<div style="margin-top:0.2rem;font-family:monospace;font-size:0.72rem;line-height:1.4;max-height:120px;overflow:auto;">';
+    zone4.appendChild(_costPanelNode('div', 'subcall 错误 (最近 ' + Math.min(10, d.subcallErrors.length) + '·共 ' + d.subcallErrors.length + ')·', 'margin-top:0.5rem;color:#d4a843;font-weight:600;font-size:0.78rem;'));
+    var errorBody = _costPanelNode('div', null, 'margin-top:0.2rem;font-family:monospace;font-size:0.72rem;line-height:1.4;max-height:120px;overflow:auto;');
     d.subcallErrors.slice(-10).forEach(function(e) {
-      html += '[' + _escForCostPanel(e.subcall) + ':' + _escForCostPanel(e.phase) + '] ' + _escForCostPanel(String(e.err).slice(0, 150)) + '<br/>';
+      _costPanelLine(errorBody, '[' + String(e && e.subcall || '') + ':' + String(e && e.phase || '') + '] ' + String(e && e.err || '').slice(0, 150));
     });
-    html += '</div>';
+    zone4.appendChild(errorBody);
   }
-  html += '</div></details>';
-  html += '<div style="text-align:right;margin-top:0.5rem;font-size:0.72rem;color:var(--ink-400,#888);">T' + currentTurn + ' · ' + new Date().toLocaleString() + '</div>';
-  html += '</div></div>';
-  return html;
+  panel.appendChild(_costPanelNode('div', 'T' + currentTurn + ' · ' + new Date().toLocaleString(), 'text-align:right;margin-top:0.5rem;font-size:0.72rem;color:var(--ink-400,#888);'));
+  return backdrop;
 }
 function showAICostPanel() {
   if (typeof document === 'undefined') return;
   var prev = document.getElementById('ai-cost-panel-backdrop');
   if (prev) prev.remove();
-  var html = _buildAICostPanelHTML();
-  var div = document.createElement('div');
-  div.innerHTML = html;
-  document.body.appendChild(div.firstChild);
+  var panel = _buildAICostPanelElement();
+  if (panel) document.body.appendChild(panel);
 }
 
 // Phase 7.5 D·sysP cache 失效·P.ai.prompt / P.ai.rules / summaryRule 改后清 GM._lastSysPHash

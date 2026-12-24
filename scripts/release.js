@@ -13,6 +13,7 @@
 //    node scripts/release.js --publish --version 1.3.4.9 --notes "本版说明"
 //  选项：
 //    --with-installer        把 E:\版本\测试版<V> 的 latest.yml/exe/blockmap 一起发（exe 同卷别名零拷贝直传）
+//    --full-installers       prepare 完善同版全量安装输入；publish 已验收 EXE/APK 与锁定源码 Pages（独立 full-* tag，不动 OTA）
 //    --min-app-version X     热更 feed 标注所需最低本体版本（触发客户端「需更新本体」流程）
 //    --no-delta              capgo 只出全量（不出差量 manifest/对象包）
 //    --no-upload             publish 的本地构建模式·允许非 main/dirty·绝不写 GitHub/服务器
@@ -30,6 +31,7 @@ const { mapBuildToSemver } = require('./version-map');
 const os = require('os');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
+const windowsSigning = require('./lib/windows-signing.js');
 
 const REAL_ROOT = path.resolve(__dirname, '..');
 
@@ -82,6 +84,9 @@ const CFG = {
   minAppVersion: String(arg('min-app-version', '') || ''),
   withInstaller: flag('with-installer'),
   noDelta: flag('no-delta'),
+  webOnly: flag('web-only'),
+  fullInstallers: flag('full-installers'),
+  assetRoot: String(arg('asset-root', '') || ''),
   noUpload: flag('no-upload'),
   prepare: flag('prepare'),
   publish: flag('publish'),
@@ -93,6 +98,7 @@ const CFG = {
 };
 const P = {
   pkg: () => path.join(CFG.root, 'package.json'),
+  pkgLock: () => path.join(CFG.root, 'package-lock.json'),
   gradle: () => path.join(CFG.root, 'mobile', 'android', 'app', 'build.gradle'),
   mobileReleaseVersion: () => path.join(CFG.root, 'mobile', 'release-version.json'),
   web: () => path.join(CFG.root, 'web'),
@@ -123,6 +129,8 @@ function validateModeFacts(facts) {
 
 function gateMode() {
   const problems = validateModeFacts(CFG);
+  if (CFG.webOnly && (CFG.withInstaller || CFG.minAppVersion || CFG.noDelta)) problems.push('--web-only 不接受安装包或 OTA 专用选项');
+  if (CFG.fullInstallers && (CFG.webOnly || CFG.withInstaller || CFG.minAppVersion || CFG.noDelta)) problems.push('--full-installers 不可混用网页或 OTA 专用选项');
   if (!CFG.noUpload && CFG.root !== REAL_ROOT) problems.push('prepare/正式 publish 不允许 --repo-root 指向其他仓库');
   if (problems.length) die(problems.join('；'));
 }
@@ -265,6 +273,12 @@ function preparedVersionProblems(code, requireBaseline) {
   const pkg = readJson(P.pkg());
   if (!pkg.build || pkg.build.buildVersion !== CFG.version) problems.push('package.json buildVersion 未盖戳');
   if (pkg.version !== mapBuildToSemver(CFG.version)) problems.push('package.json semver 未按四段版本映射');
+  if (!fs.existsSync(P.pkgLock())) problems.push('缺 package-lock.json');
+  else {
+    const lock = readJson(P.pkgLock());
+    const lockRootVersion = lock.packages && lock.packages[''] && lock.packages[''].version;
+    if (lock.version !== pkg.version || lockRootVersion !== pkg.version) problems.push('package-lock.json 根版本未与 package.json 同步');
+  }
   if (pkg.build && pkg.build.directories && !String(pkg.build.directories.output || '').endsWith('测试版' + CFG.version)) problems.push('package.json output 未盖戳');
   if (pkg.build && typeof pkg.build.artifactName === 'string' && !pkg.build.artifactName.includes(CFG.version)) problems.push('package.json artifactName 未盖戳');
   if (!fs.existsSync(P.mobileReleaseVersion())) problems.push('缺 mobile/release-version.json');
@@ -322,60 +336,189 @@ async function gateLive() {
   return { capgoManifest: capgo && Array.isArray(capgo.manifest) ? capgo.manifest : null };
 }
 
-// ── ④ 版本扇出盖戳（全部带「恰一处匹配」断言 + .bak 备份 + 写后回读复核） ────
+// ── ④ 版本扇出盖戳（只读规划 → 全量验证 → 原子写入；任一步失败恢复全部原字节） ──
+function _fanOutError(message, cause) {
+  const error = new Error(message);
+  error.code = 'release-version-fanout-failed';
+  if (cause) error.cause = cause;
+  return error;
+}
+
+function _readFanOutFile(file, description) {
+  if (!fs.existsSync(file)) throw _fanOutError('扇出失败·缺 ' + description + '（' + file + '）');
+  return fs.readFileSync(file);
+}
+
+function _parseFanOutJson(buffer, description) {
+  let raw = buffer.toString('utf-8');
+  if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    throw _fanOutError('扇出失败·' + description + ' 不是合法 JSON', error);
+  }
+}
+
+function _replaceFanOutAnchor(source, description, expression, replacement) {
+  const flags = expression.flags.indexOf('g') >= 0 ? expression.flags : expression.flags + 'g';
+  const matches = source.match(new RegExp(expression.source, flags)) || [];
+  if (matches.length !== 1) {
+    throw _fanOutError('扇出失败·' + description + '·期望恰 1 处匹配·实得 ' + matches.length);
+  }
+  return source.replace(expression, replacement);
+}
+
+function planVersionFanOut(code) {
+  const semver = mapBuildToSemver(CFG.version);
+  const packageFile = P.pkg();
+  const packageOriginal = _readFanOutFile(packageFile, 'package.json');
+  const pkg = _parseFanOutJson(packageOriginal, 'package.json');
+  // ★2026-07-04·四段 buildVersion 映射为 a.b.(c*100+d)，避免连续安装包共享三段版本。
+  pkg.version = semver;
+  pkg.build = pkg.build || {};
+  pkg.build.buildVersion = CFG.version;
+  if (pkg.build.directories && /测试版[\d.]+$/.test(String(pkg.build.directories.output || ''))) {
+    pkg.build.directories.output = String(pkg.build.directories.output).replace(/测试版[\d.]+$/, '测试版' + CFG.version);
+  }
+  if (typeof pkg.build.artifactName === 'string' && /[\d]+(\.[\d]+){2,3}/.test(pkg.build.artifactName)) {
+    pkg.build.artifactName = pkg.build.artifactName.replace(/[\d]+(\.[\d]+){2,3}/, CFG.version);
+  }
+
+  const lockFile = P.pkgLock();
+  const lockOriginal = _readFanOutFile(lockFile, 'package-lock.json');
+  const lock = _parseFanOutJson(lockOriginal, 'package-lock.json');
+  if (!lock.packages || !lock.packages['']) {
+    throw _fanOutError('扇出失败·package-lock.json 缺 packages[""]');
+  }
+  lock.version = semver;
+  lock.packages[''].version = semver;
+
+  const mobileFile = P.mobileReleaseVersion();
+  const mobileOriginal = _readFanOutFile(mobileFile, 'mobile/release-version.json');
+  _parseFanOutJson(mobileOriginal, 'mobile/release-version.json');
+
+  const versionFile = P.versionJson();
+  const versionOriginal = _readFanOutFile(versionFile, 'web/version.json');
+  _parseFanOutJson(versionOriginal, 'web/version.json');
+
+  const indexFile = P.indexHtml();
+  const indexOriginal = _readFanOutFile(indexFile, 'web/index.html');
+  let indexNext = indexOriginal.toString('utf-8');
+  indexNext = _replaceFanOutAnchor(indexNext, 'index.html meta tm-version',
+    /(<meta\s+name="tm-version"\s+content=")[\d.]+(")/, '$1' + CFG.version + '$2');
+  indexNext = _replaceFanOutAnchor(indexNext, 'index.html footer 版本号',
+    /(<span id="tm-foot-ver">)[\d.]+(<\/span>)/, '$1' + CFG.version + '$2');
+
+  return {
+    version: CFG.version,
+    versionCode: code,
+    semver,
+    descriptions: [
+      'package.json·version/buildVersion/output/artifactName',
+      'package-lock.json·version/packages[""]',
+      'mobile/release-version.json·version/versionCode',
+      'web/version.json',
+      'index.html meta tm-version',
+      'index.html footer 版本号'
+    ],
+    edits: [
+      { path: packageFile, original: packageOriginal, content: Buffer.from(JSON.stringify(pkg, null, 2) + '\n') },
+      { path: lockFile, original: lockOriginal, content: Buffer.from(JSON.stringify(lock, null, 2) + '\n') },
+      { path: mobileFile, original: mobileOriginal, content: Buffer.from(JSON.stringify({ version: CFG.version, versionCode: code }, null, 2) + '\n') },
+      { path: versionFile, original: versionOriginal, content: Buffer.from(JSON.stringify({ version: CFG.version, date: today(), notes: CFG.notes || '' }, null, 2) + '\n') },
+      { path: indexFile, original: indexOriginal, content: Buffer.from(indexNext) }
+    ]
+  };
+}
+
+function validateVersionFanOutPlan(plan) {
+  if (!plan || !Array.isArray(plan.edits) || plan.edits.length !== 5) {
+    throw _fanOutError('扇出计划必须完整包含 5 个目标文件');
+  }
+  const paths = new Set();
+  plan.edits.forEach(edit => {
+    if (!edit || !edit.path || !Buffer.isBuffer(edit.original) || !Buffer.isBuffer(edit.content)) {
+      throw _fanOutError('扇出计划包含非法编辑项');
+    }
+    const resolved = path.resolve(edit.path);
+    if (paths.has(resolved)) throw _fanOutError('扇出计划重复目标·' + resolved);
+    paths.add(resolved);
+  });
+  const byPath = new Map(plan.edits.map(edit => [path.resolve(edit.path), edit.content]));
+  const pkg = _parseFanOutJson(byPath.get(path.resolve(P.pkg())), '计划 package.json');
+  if (!pkg.build || pkg.build.buildVersion !== plan.version || pkg.version !== plan.semver) {
+    throw _fanOutError('扇出计划校验失败·package.json 版本');
+  }
+  const lock = _parseFanOutJson(byPath.get(path.resolve(P.pkgLock())), '计划 package-lock.json');
+  if (lock.version !== plan.semver || !lock.packages || !lock.packages[''] || lock.packages[''].version !== plan.semver) {
+    throw _fanOutError('扇出计划校验失败·package-lock.json 根版本');
+  }
+  const mobile = _parseFanOutJson(byPath.get(path.resolve(P.mobileReleaseVersion())), '计划 mobile/release-version.json');
+  if (mobile.version !== plan.version || Number(mobile.versionCode) !== Number(plan.versionCode)) {
+    throw _fanOutError('扇出计划校验失败·mobile/release-version.json');
+  }
+  const webVersion = _parseFanOutJson(byPath.get(path.resolve(P.versionJson())), '计划 web/version.json');
+  if (webVersion.version !== plan.version) throw _fanOutError('扇出计划校验失败·web/version.json');
+  const html = byPath.get(path.resolve(P.indexHtml())).toString('utf-8');
+  const escaped = plan.version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!(new RegExp('<meta\\s+name="tm-version"\\s+content="' + escaped + '"')).test(html)
+    || !(new RegExp('<span id="tm-foot-ver">' + escaped + '<\\/span>')).test(html)) {
+    throw _fanOutError('扇出计划校验失败·index.html 版本锚点');
+  }
+  return plan;
+}
+
+function _writeReleaseFileAtomic(file, content) {
+  const tmp = file + '.tmp-release-' + process.pid + '-' + crypto.randomUUID();
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+    try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+    throw error;
+  }
+}
+
+function applyVersionFanOutPlanAtomically(plan) {
+  validateVersionFanOutPlan(plan);
+  plan.edits.forEach(edit => {
+    const current = fs.readFileSync(edit.path);
+    if (!current.equals(edit.original)) {
+      throw _fanOutError('扇出源文件在规划后发生变化·' + edit.path);
+    }
+  });
+  try {
+    plan.edits.forEach(edit => {
+      _writeReleaseFileAtomic(edit.path + '.bak-release-' + CFG.ts, edit.original);
+      _writeReleaseFileAtomic(edit.path, edit.content);
+    });
+    plan.edits.forEach(edit => {
+      const written = fs.readFileSync(edit.path);
+      if (!written.equals(edit.content)) throw _fanOutError('扇出写后回读不一致·' + edit.path);
+    });
+    return plan;
+  } catch (error) {
+    const rollbackFailures = [];
+    plan.edits.slice().reverse().forEach(edit => {
+      try { _writeReleaseFileAtomic(edit.path, edit.original); }
+      catch (rollbackError) { rollbackFailures.push(edit.path + '·' + (rollbackError && rollbackError.message || rollbackError)); }
+    });
+    const failure = _fanOutError('版本扇出已回滚·' + (error && error.message || error), error);
+    if (rollbackFailures.length) failure.rollbackFailures = rollbackFailures;
+    throw failure;
+  }
+}
+
 function fanOutVersions(code) {
-  const edits = [];
-  function backup(file) { fs.copyFileSync(file, file + '.bak-release-' + CFG.ts); }
-  function regexEdit(file, desc, re, replacement) {
-    const src = fs.readFileSync(file, 'utf-8');
-    const matches = src.match(new RegExp(re.source, re.flags.replace('g', '') + 'g')) || [];
-    if (matches.length !== 1) die('扇出失败·' + desc + '·期望恰 1 处匹配·实得 ' + matches.length + '（' + file + '）');
-    backup(file);
-    const next = src.replace(re, replacement);
-    fs.writeFileSync(file, next, 'utf-8');
-    const verify = fs.readFileSync(file, 'utf-8');
-    if (verify.indexOf(typeof replacement === 'string' ? replacement.replace(/\$\d/g, '') : '') === -1 && !re.test(verify) === false) { /* 回读由具体调用断言 */ }
-    edits.push(desc);
-  }
-  // package.json·JSON round-trip（保键序·无注释·安全）
-  {
-    const file = P.pkg();
-    const pkg = readJson(file);
-    backup(file);
-    // ★2026-07-04·根治「新安装包打开仍旧版」：旧实现 `CFG.version.split('.').slice(0,3)` 把四段
-    //   1.3.4.5/1.3.4.6 一律截成 "1.3.4" → electron-builder/NSIS/electron-updater 认它·连续版同版本号
-    //   → 新安装包不当升级。改用映射 a.b.(c*100+d)·每版随 buildVersion 递增(见 scripts/version-map.js)。
-    pkg.version = mapBuildToSemver(CFG.version);
-    pkg.build = pkg.build || {};
-    pkg.build.buildVersion = CFG.version;
-    if (pkg.build.directories && /测试版[\d.]+$/.test(String(pkg.build.directories.output || ''))) {
-      pkg.build.directories.output = String(pkg.build.directories.output).replace(/测试版[\d.]+$/, '测试版' + CFG.version);
-    }
-    if (typeof pkg.build.artifactName === 'string' && /[\d]+(\.[\d]+){2,3}/.test(pkg.build.artifactName)) {
-      pkg.build.artifactName = pkg.build.artifactName.replace(/[\d]+(\.[\d]+){2,3}/, CFG.version);
-    }
-    fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n', 'utf-8');
-    const back = readJson(file);
-    if (back.build.buildVersion !== CFG.version) die('扇出回读失败·package.json buildVersion');
-    edits.push('package.json·version/buildVersion/output/artifactName');
-  }
-  {
-    const file = P.mobileReleaseVersion();
-    if (fs.existsSync(file)) backup(file);
-    fs.writeFileSync(file, JSON.stringify({ version: CFG.version, versionCode: code }, null, 2) + '\n', 'utf-8');
-    const back = readJson(file);
-    if (back.version !== CFG.version || Number(back.versionCode) !== code) die('扇出回读失败·mobile/release-version.json');
-    edits.push('mobile/release-version.json·version/versionCode');
-  }
-  {
-    const file = P.versionJson();
-    if (fs.existsSync(file)) backup(file);
-    fs.writeFileSync(file, JSON.stringify({ version: CFG.version, date: today(), notes: CFG.notes || '' }, null, 2) + '\n', 'utf-8');
-    edits.push('web/version.json');
-  }
-  regexEdit(P.indexHtml(), 'index.html meta tm-version', /(<meta\s+name="tm-version"\s+content=")[\d.]+(")/, '$1' + CFG.version + '$2');
-  regexEdit(P.indexHtml(), 'index.html footer 版本号', /(<span id="tm-foot-ver">)[\d.]+(<\/span>)/, '$1' + CFG.version + '$2');
-  log('④ 版本扇出·' + edits.length + ' 处盖戳完成（各留 .bak-release-' + CFG.ts + '）');
+  const plan = planVersionFanOut(code);
+  applyVersionFanOutPlanAtomically(plan);
+  log('④ 版本扇出·' + plan.descriptions.length + ' 处盖戳完成（各文件留 .bak-release-' + CFG.ts + '）');
 }
 
 function syncGeneratedAndroidVersion() {
@@ -420,7 +563,9 @@ function refreshBaseline() {
     log('⑥ self-test 基线刷新·manifest fixture → canonical');
     return;
   }
-  const result = spawnSync(process.execPath, [P.hotBaselineSync(), '--write', '--version', CFG.version], { cwd: CFG.root, stdio: 'inherit' });
+  const baselineArgs = [P.hotBaselineSync(), '--write', '--version', CFG.version];
+  if (CFG.assetRoot) baselineArgs.push('--asset-root', path.resolve(CFG.assetRoot));
+  const result = spawnSync(process.execPath, baselineArgs, { cwd: CFG.root, stdio: 'inherit' });
   if (result.status !== 0) die('canonical 热更基线同步失败');
   log('⑥ canonical 基线刷新·production hot collector → web/.hot-update-manifest.json');
 }
@@ -619,6 +764,13 @@ function stageInstaller(stagingDir) {
   if (!fs.existsSync(exe)) die('latest.yml path 指向的安装包不存在·' + exe);
   const actual = crypto.createHash('sha512').update(fs.readFileSync(exe)).digest('base64');
   if (actual !== ysha.trim()) die('安装包 sha512 与 latest.yml 不符（构建后被改动？）');
+  let signature;
+  try {
+    const publisher = windowsSigning.requirePublisher(process.env);
+    signature = windowsSigning.verifyAuthenticode(exe, publisher);
+  } catch (error) {
+    die('安装包 Authenticode 发布者/时间戳闸失败·' + (error && error.message || error));
+  }
   const alias = 'tianming-setup-' + CFG.version + '-x64.exe';   // gh 资产 ASCII 别名·deploy.py 按 yml path 还原中文名
   fs.copyFileSync(path.join(dir, 'latest.yml'), path.join(stagingDir, 'latest.yml'));
   const out = [
@@ -627,7 +779,7 @@ function stageInstaller(stagingDir) {
   ];
   const bm = exe + '.blockmap';
   if (fs.existsSync(bm)) out.push({ name: alias + '.blockmap', path: ensureAlias(bm, path.join(dir, alias + '.blockmap')) });
-  log('⑨ 安装包就位·' + ypath.trim() + ' → ' + alias + '（sha512 ✓·同卷别名零拷贝）');
+  log('⑨ 安装包就位·' + ypath.trim() + ' → ' + alias + '（sha512 ✓·Authenticode ' + signature.subject + ' ✓·时间戳 ✓·同卷别名零拷贝）');
   return out;
 }
 
@@ -793,6 +945,9 @@ function selfTest() {
   fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({
     version: '1.3.3', build: { buildVersion: '1.3.3.5', directories: { output: 'E:\\版本\\测试版1.3.3.5' }, artifactName: '天命-1.3.3.5-${arch}.${ext}' }
   }, null, 2));
+  fs.writeFileSync(path.join(tmp, 'package-lock.json'), JSON.stringify({
+    name: 'tianming', version: '1.3.3', lockfileVersion: 3, packages: { '': { name: 'tianming', version: '1.3.3' } }
+  }, null, 2));
   fs.writeFileSync(path.join(tmp, 'mobile', 'android', 'app', 'build.gradle'),
     'android {\n  defaultConfig {\n        versionCode 1335\n        versionName "1.3.3.5"\n  }\n}\n');
   fs.writeFileSync(path.join(tmp, 'mobile', 'release-version.json'), JSON.stringify({ version: '1.3.3.5', versionCode: 1335 }, null, 2));
@@ -825,7 +980,43 @@ function selfTest() {
   const code = gatePrepareVersion();
   ok(code === 9999, 'versionCode 显式');
   gateChangelog();
+  const transactionPlan = planVersionFanOut(code);
+  const originalFanOutBytes = new Map(transactionPlan.edits.map(edit => [edit.path, Buffer.from(edit.original)]));
+  let injectedFanOutFailure = null;
+  const originalRenameSync = fs.renameSync;
+  let injectedThirdWrite = false;
+  fs.renameSync = function (source, destination) {
+    if (!injectedThirdWrite && path.resolve(destination) === path.resolve(transactionPlan.edits[2].path)) {
+      injectedThirdWrite = true;
+      throw new Error('injected third-file write failure');
+    }
+    return originalRenameSync.apply(this, arguments);
+  };
+  try {
+    applyVersionFanOutPlanAtomically(transactionPlan);
+  } catch (error) {
+    injectedFanOutFailure = error;
+  } finally {
+    fs.renameSync = originalRenameSync;
+  }
+  ok(injectedFanOutFailure && injectedFanOutFailure.code === 'release-version-fanout-failed',
+    'fanOut·第三文件故障返回结构化事务错误');
+  ok(transactionPlan.edits.every(edit => fs.readFileSync(edit.path).equals(originalFanOutBytes.get(edit.path))),
+    'fanOut·中途失败后五个目标恢复原字节');
+  ok(transactionPlan.edits.every(edit => {
+    const backup = edit.path + '.bak-release-' + CFG.ts;
+    return !fs.existsSync(backup) || fs.readFileSync(backup).equals(originalFanOutBytes.get(edit.path));
+  }), 'fanOut·故障后现存备份与真实原状态一致');
+  const releaseTemps = [];
+  transactionPlan.edits.forEach(edit => {
+    fs.readdirSync(path.dirname(edit.path)).forEach(name => {
+      if (name.indexOf(path.basename(edit.path) + '.tmp-release-') === 0) releaseTemps.push(name);
+    });
+  });
+  ok(releaseTemps.length === 0, 'fanOut·失败回滚不遗留原子写临时文件');
   fanOutVersions(code);
+  ok(transactionPlan.edits.every(edit => !fs.readFileSync(edit.path).equals(originalFanOutBytes.get(edit.path))),
+    'fanOut·回滚后第二次执行可完整成功');
   ok(preparedVersionProblems(code, false).length === 0, 'publish 读取已盖戳版本·不再 fanOut');
   ok(!fs.existsSync(P.hotBaseline()), 'fresh tree·prepare 前可无 canonical 基线');
   fs.mkdirSync(path.join(tmp, 'release-hot', 'manifests'), { recursive: true });
@@ -842,6 +1033,8 @@ function selfTest() {
   ok(verifyBuiltBaseline(true), 'fresh tree·publish 重建基线语义全等');
   const pkg = readJson(path.join(tmp, 'package.json'));
   ok(pkg.version === '9.9.909', 'pkg.version 三段 semver·映射自四段(9.9.9.9→9.9.909·每版递增·不再截断冻结)');
+  const lock = readJson(path.join(tmp, 'package-lock.json'));
+  ok(lock.version === pkg.version && lock.packages[''].version === pkg.version, 'package-lock 两处根版本与 package.json 同步');
   ok(pkg.build.buildVersion === '9.9.9.9', 'buildVersion 4 段');
   ok(pkg.build.directories.output.endsWith('测试版9.9.9.9'), 'output 目录');
   ok(pkg.build.artifactName === '天命-9.9.9.9-${arch}.${ext}', 'artifactName');
@@ -893,6 +1086,19 @@ function selfTest() {
 // ── 主流程 ───────────────────────────────────────────────────────────────────
 async function prepareRelease() {
   gatePrepareRepository();
+  if (CFG.fullInstallers) {
+    const code=targetVersionCode(),pkg=readJson(P.pkg()),full=require('./release-full-installers.js');
+    const existingTag=remoteTagCommit('full-'+CFG.version);
+    if(CFG.version===pkg.build.buildVersion){full.assertCompletion({version:CFG.version,current:pkg.build.buildVersion,code,mobileVersion:readJson(P.mobileReleaseVersion()),existingTag});gatePreparedVersion(false);}
+    else {if(existingTag)die('Full-installer tag already exists');gatePrepareVersion();}
+    gateChangelog();await gateLive();
+    if(CFG.dryRun){log('FULL_INSTALLERS_DRY_RUN: refresh same prepared version inputs; no archives or uploads');return;}
+    fanOutVersions(code);syncGeneratedAndroidVersion();
+    const inventory=spawnSync(process.execPath,[path.join(CFG.root,'scripts/build-native-preparation-manifest.cjs'),'--write'],{cwd:CFG.root,stdio:'inherit'});
+    if(inventory.status!==0)die('原生开局资源清单刷新失败');
+    refreshBaseline();gateReleaseContracts();gatePreparedVersion(true);
+    log('FULL_INSTALLERS_PREPARED: build and compare complete EXE/APK before pushing the reviewed source; then publish from clean merged main.');return;
+  }
   gateReleaseContracts();
   const code = gatePrepareVersion();
   gateChangelog();
@@ -903,6 +1109,14 @@ async function prepareRelease() {
     return;
   }
   fanOutVersions(code);
+  if (CFG.webOnly) {
+    const inventory = spawnSync(process.execPath, [path.join(CFG.root, 'scripts/build-native-preparation-manifest.cjs'), '--write'], { cwd: CFG.root, stdio: 'inherit' });
+    if (inventory.status !== 0) die('原生开局资源清单刷新失败');
+    refreshBaseline();
+    gatePreparedVersion(true);
+    log('WEB_ONLY_PREPARED: canonical version/inventory only; no installers, hot or Capgo archives built. Commit via PR before publish.');
+    return;
+  }
   buildDesktop();
   refreshBaseline();
   gatePreparedVersion(true);
@@ -918,6 +1132,24 @@ async function publishRelease() {
   gatePreparedVersion(true);
   gateChangelog();
   const live = await gateLive();
+  if (CFG.fullInstallers) {
+    const full=require('./release-full-installers.js'),directory=P.installerDir();
+    const receipt=full.verify({root:CFG.root,version:CFG.version,directory});
+    if(CFG.dryRun||CFG.noUpload){log('FULL_INSTALLERS_VERIFIED: exact prepared source and EXE/APK hashes; no external writes');return;}
+    gatePublishRepository('上传前');gateGitHubOwner();
+    full.publish({root:CFG.root,version:CFG.version,head:CFG.publishHead,directory,notes:CFG.notes,receipt});return;
+  }
+  if (CFG.webOnly) {
+    if (CFG.dryRun) { log('WEB_ONLY_DRY_RUN: verify static runtime, publish source release and pinned Pages; no installer/OTA writes'); return; }
+    const webOnly = require('./release-web-only.js');
+    const target = webOnly.stage(CFG.root, CFG.version);
+    log('WEB_ONLY_STAGED ' + target);
+    if (CFG.noUpload) return;
+    gatePublishRepository('上传前');
+    gateGitHubOwner();
+    webOnly.publish({ root: CFG.root, version: CFG.version, head: CFG.publishHead, notes: CFG.notes });
+    return;
+  }
   if (CFG.dryRun) {
     log('（dry-run）publish 将执行·⑤桌面重建 → ⑥已提交基线复验 → ⑦安卓构建'
       + (CFG.noDelta ? '(全量)' : '(差量' + (live.capgoManifest ? '·有线上基线' : '·无基线全打') + ')')

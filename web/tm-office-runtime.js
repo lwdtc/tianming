@@ -18,7 +18,7 @@
 // v10·三朝 tab 配置（通用古制·跨朝代适配）
 var OFFICE_SUBTABS = {
   central: [
-    { key:'all', name:'\u5168 \u90E8', desc:'\u4E2D\u592E\u8862\u95E8\u00B7\u4E0D\u5206\u7C7B' },
+    { key:'all', name:'全 部', desc:'中央衙门·不分类' },
     { key:'shuji', name:'\u67A2 \u673A \u8F85 \u653F', desc:'\u76F8\u8F85\u00B7\u79E6\u6C49\u4E09\u516C/\u5510\u4E09\u7701/\u5B8B\u4E8C\u5E9C/\u660E\u9601/\u6E05\u519B\u673A' },
     { key:'liucao', name:'\u516D \u66F9 \u767E \u53F8', desc:'\u540F\u6237\u793C\u5175\u5211\u5DE5\u00B7\u79E6\u6C49\u4E5D\u537F\u2192\u5510\u5B8B\u516D\u90E8' },
     { key:'taijian', name:'\u53F0 \u8C0F \u98CE \u5BAA', desc:'\u5FA1\u53F2\u53F0/\u90FD\u5BDF\u9662/\u516D\u79D1\u00B7\u98CE\u5BAA\u76D1\u5BDF' },
@@ -29,7 +29,7 @@ var OFFICE_SUBTABS = {
     { key:'all', name:'\u5168 \u90E8', desc:'\u5185\u5EF7\u00B7\u4E0D\u5206\u7C7B' },
     { key:'zhongchao', name:'\u4E2D \u671D \u673A \u8981', desc:'\u8FD1\u4F8D\u6279\u9605\u00B7\u6C49\u4E2D\u671D/\u660E\u53F8\u793C/\u6E05\u519B\u673A\u6C49\u5316\u524D' },
     { key:'tiqi', name:'\u7F07 \u9A91 \u8033 \u76EE', desc:'\u4FA6\u7F09\u7279\u52A1\u00B7\u6C49\u7EE3\u8863/\u660E\u9526\u8863\u536B\u4E1C\u5382' },
-    { key:'suwei', name:'\u5BBF \u536B \u7981 \u519B', desc:'\u5BAB\u7981\u7532\u5175\u00B7\u6C49\u5357\u5317\u519B/\u5510\u5317\u8862/\u660E\u5FA1\u9A6C\u56DB\u536B/\u6E05\u4F8D\u536B' },
+    { key:'suwei', name:'宿 卫 禁 军', desc:'宫禁甲兵·汉南北军/唐北衙/明御马四卫/清侍卫' },
     { key:'gongyu', name:'\u4F9B \u5FA1 \u5BAB \u52A1', desc:'\u5BAB\u95F1\u4F9B\u5FA1\u00B7\u6C49\u5C11\u5E9C/\u5510\u6BBF\u4E2D/\u660E\u4E8C\u5341\u56DB\u76D1/\u6E05\u5185\u52A1\u5E9C' }
   ],
   region: [
@@ -47,27 +47,27 @@ var _OFFICE_CLASSIFIER_PATTERNS = [
   // 中央·寺监聚合（九寺/五监等合并节点·名内含子司名·须先于个别寺/监正则·跨朝代通用·非单朝专名）
   [/九寺|五监/, { court:'central', group:'sijian' }],
   // 内廷·中朝机要
-  [/\u53F8\u793C\u76D1|\u4E1C\u5382|\u4E2D\u66F8\u79D1|\u4FBF\u6BBF/, { court:'inner', group:'zhongchao' }],
+  [/司礼监|东厂|中书科|便殿/, { court:'inner', group:'zhongchao' }],
   // 内廷·缇骑耳目
   [/\u9526\u8863|\u897F\u5382|\u7ED3\u9526|\u7EE3\u8863|\u7F07\u9A91/, { court:'inner', group:'tiqi' }],
   // 内廷·宿卫禁军
-  [/\u5FA1\u9A6C|\u56DB\u536B|\u4E94\u519B\u90FD\u7763|\u4F8D\u536B|\u5357\u5317\u519B|\u671F\u95E8|\u7FBD\u6797|\u5317\u8862|\u5343\u725B|\u7687\u57CE|\u8BF8\u73ED\u76F4|\u73ED\u76F4/, { court:'inner', group:'suwei' }],
+  [/御马|四卫|五军都督|侍卫|南北军|期门|羽林|北衙|千牛|皇城|诸班直|班直/, { court:'inner', group:'suwei' }],
   // 内廷·供御宫务
-  [/\u5185\u5B98\u76D1|\u5C1A\u8863|\u5C1A\u81B3|\u5C1A\u5BB6|\u5C1A\u529E|\u4E0A\u6797\u82D1|\u5185\u627F\u8FD0|\u795E\u5BAB|\u76F4\u6BBF|\u5185\u5EF7|\u6BBF\u4E2D\u7701|\u5C11\u5E9C|\u5185\u52A1/, { court:'inner', group:'gongyu' }],
+  [/内官监|尚衣|尚膳|尚宫|尚功|上林苑|内承运|神宫|直殿|内廷|殿中省|少府|内务/, { court:'inner', group:'gongyu' }],
   // 地方·边镇节帅
   [/\u603B\u5175|\u4E5D\u8FB9|\u8FB9\u9547|\u536B\u6240|\u5C06\u519B/, { court:'region', group:'bianzhen' }],
   // 地方·封疆督抚
-  [/\u603B\u7763|\u5DE1\u629A|\u7ECF\u7565|\u6309\u629A|\u7BC0\u5EA6|\u5B89\u629A|\u89C2\u5BDF|\u8F6C\u8FD0|\u7559\u5B88|\u5BA3\u629A|\u5236\u7F6E|\u62DB\u629A|\u7ECF\u5236|\u9547\u629A|\u7763\u629A/, { court:'region', group:'fengjiang' }],
+  [/总督|巡抚|经略|按抚|节度|安抚|观察|转运|留守|宣抚|制置|招抚|经制|镇抚|督抚/, { court:'region', group:'fengjiang' }],
   // 地方·藩臬三司
   [/\u5E03\u653F|\u6309\u5BDF|\u90FD\u6307\u6325|\u53C2\u653F|\u53C2\u8BAE|\u76D1\u53F8|\u6F15\u53F8|\u5BAA\u53F8|\u4ED3\u53F8|\u77E5\u5E9C|\u77E5\u5DDE|\u77E5\u53BF|\u5E9C\u5DDE|\u519B\u76D1|\u8BF8\u8DEF|\u8DEF\u5206|\u53BF|\u4EB2\u6C11|\u8D64\u757F/, { court:'region', group:'fannie' }],
   // 中央·枢机辅政
   [/\u5185\u9601|\u7FF0\u6797|\u8A79\u4E8B|\u4E2D\u4E66\u7701|\u95E8\u4E0B\u7701|\u5C1A\u4E66\u7701|\u540C\u5E73\u7AE0\u4E8B|\u53C2\u77E5\u653F\u4E8B|\u4E1E\u76F8|\u5927\u5B66\u58EB|\u519B\u673A|\u653F\u4E8B\u5802|\u4E2D\u4E66\u95E8\u4E0B|\u67A2\u5BC6|\u5E73\u7AE0|\u5BB0\u6267|\u90FD\u5802|\u6BBF\u9601/, { court:'central', group:'shuji' }],
   // 中央·台谏风宪（先于六部匹配·避免都察院被判为六部）
-  [/\u90FD\u5BDF\u9662|\u5FA1\u53F2|\u5927\u7406|\u901A\u653F|\u516D\u79D1|\u7ED9\u4E8B\u4E2D|\u8C0F\u9662|\u8C0F\u8BAE|\u53F8\u9685|\u94F6\u53F0|\u767B\u95FB|\u901A\u8FDB|\u9F13\u9662/, { court:'central', group:'taijian' }],
+  [/都察院|御史|大理|通政|六科|给事中|谏院|谏议|司隶|银台|登闻|通进|鼓院/, { court:'central', group:'taijian' }],
   // 中央·六曹百司
-  [/\u5409\u90E8|\u6237\u90E8|\u793C\u90E8|\u5175\u90E8|\u5211\u90E8|\u5DE5\u90E8|\u540F\u90E8|\u5C1A\u4E66|\u4F8D\u90CE|\u4E5D\u537F(?!\u5BFA)|\u592A\u5E38|\u592A\u4EC6|\u592A\u5C09|\u5EF7\u5C09|\u5927\u9E3F\u81FA|\u5927\u53F8\u519C|\u5927\u884C\u4EBA/, { court:'central', group:'liucao' }],
+  [/吏部|户部|礼部|兵部|刑部|工部|吏部|尚书|侍郎|九卿(?!寺)|太常|太仆|太尉|廷尉|大鸿胪|大司农|大行人/, { court:'central', group:'liucao' }],
   // 中央·寺监九卿
-  [/\u5149\u7984|\u592A\u4EC6|\u9E3F\u80EA|\u5C1A\u5B9D|\u56FD\u5B50|\u94A6\u5929|\u6B3D\u5929|\u592A\u533B|\u5BFA\u5378|\u76D1\u5378|\u5B9D\u6E90|\u79D8\u4E66|\u5DE6\u98DE|\u79D1\u9053|\u53F8\u5929|\u592A\u53F2|\u5C06\u4F5C|\u519B\u5668|\u90FD\u6C34/, { court:'central', group:'sijian' }],
+  [/光禄|太仆|鸿胪|尚宝|国子|钦天|欽天|太医|寺卿|监卿|宝源|秘书|左飞|科道|司天|太史|将作|军器|都水/, { court:'central', group:'sijian' }],
   // 中央·勋戚加衔
   [/\u5B97\u4EBA|\u4E09\u516C|\u4E09\u5B64|\u4E09\u5C11|\u592A\u5E08|\u592A\u5085|\u592A\u4FDD|\u5C11\u5E08|\u5C11\u5085|\u5C11\u4FDD|\u987A\u5929\u5E9C|\u5E94\u5929\u5E9C|\u7235|\u4F2F\u7235|\u4FAF|\u7687\u65CF|\u5B97\u5BA4/, { court:'central', group:'xunqi' }]
 ];
@@ -291,11 +291,12 @@ function toggleListDept(deptIdx) {
 
 // 统计部门（含子部门）的编制/实有/空缺
 function _officeCountDept(d) {
-  var r = { posCount:0, filCount:0, vacCount:0 };
+  var r = { posCount:0, filCount:0, vacCount:0, unrecordedCount:0 };
   (function _walk(node){
     (node.positions||[]).forEach(function(p){
       r.posCount++;
-      if (p.holder) r.filCount++;
+      if (p.occupancyStatus==='unrecorded'){r.filCount++;r.unrecordedCount++;}
+      else if (p.holder) r.filCount++;
       else r.vacCount++;
     });
     (node.subs||[]).forEach(_walk);
@@ -306,8 +307,8 @@ function _officeCountDept(d) {
 // 筛选通过判断·列表视图用
 function _officePosMatchFilter(p, mode) {
   if (p && p._pendingEdict && p._pendingEdict.turn === (GM && GM.turn)) return true;
-  if (mode === 'empty') return !p.holder;
-  if (mode === 'filled') return !!p.holder;
+  if (mode === 'empty') return !_offOccupancy(p).occupied;
+  if (mode === 'filled') return _offOccupancy(p).occupied;
   return true;
 }
 
@@ -522,7 +523,7 @@ function _renderOfficeTreeList(container) {
     var cls = (typeof _officeClassifyDept === 'function') ? _officeClassifyDept(d) : { court:'central', group:'sijian' };
     (d.positions||[]).forEach(function(p){
       perCourt[cls.court].pos++;
-      if (!p.holder) perCourt[cls.court].vac++;
+      if (!_offOccupancy(p).occupied) perCourt[cls.court].vac++;
     });
   });
 
@@ -629,18 +630,17 @@ function renderOfficeTree(force){
   // 整棵 SVG 衙门树+摘要对隐藏 tab 纯浪费)·switchGTab 切入钩/官制 standalone 都是先显后调·不受影响
   if(!force && typeof _gtTabVisible==='function' && !_gtTabVisible('gt-office')) return;
   var el=_$("office-tree");if(!el)return;
-  // 容错：如果 GM.officeTree 为空但 P.officeTree 有数据，恢复
-  if ((!GM.officeTree || GM.officeTree.length===0) && P.officeTree && P.officeTree.length > 0) {
-    try { GM.officeTree = deepClone(P.officeTree); } catch(_e) { GM.officeTree = P.officeTree; }
-  }
+  // Runtime office assignments are authoritative. Loading/import owns migration; rendering cannot restore source-scenario appointments.
   if(!GM.officeTree||GM.officeTree.length===0){
     // \u7A7A\u6001\u5206\u652F\u63D0\u524D\u8FD4\u56DE\u00B7\u6B64\u5904\u4E5F\u987B\u6302\u5236\u5EA6\u5FD7\u6309\u94AE(\u5426\u5219\u5B98\u5236\u672A\u914D\u7F6E\u65F6\u4F11\u7720 shim \u8DF3\u6765\u65E0\u5165\u53E3\u00B7\u300C\u5E38\u663E\u300D\u4E0D\u6210\u7ACB)
     var _icBarEmpty = (typeof _offInstitutionsChronicleBar === 'function') ? _offInstitutionsChronicleBar() : '';
     el.innerHTML=_icBarEmpty+'<div style="color:var(--txt-d);font-size:0.82rem;padding:1rem;text-align:center;">\u5B98\u5236\u672A\u914D\u7F6E\u3002\u8BF7\u5728\u5267\u672C\u7F16\u8F91\u5668\u7684\u300C\u653F\u5E9C\u300D\u6216\u300C\u5B98\u5236\u300D\u9762\u677F\u4E2D\u914D\u7F6E\uFF0C\u6216\u70B9\u4E0A\u65B9\u300C\uFF0B \u90E8\u95E8\u300D\u6DFB\u52A0</div>';
+    try { if (TM.OfficeTenure && TM.OfficeTenure.renderPanel) el.insertAdjacentHTML('afterbegin', TM.OfficeTenure.renderPanel()); } catch (_) {}
+    try { if (TM.NPC && TM.NPC.LocalAI && TM.NPC.LocalAI.renderDutyPanel) el.insertAdjacentHTML('afterbegin', TM.NPC.LocalAI.renderDutyPanel()); } catch (_) {}
     return;
   }
   // 单一真相源:渲染前从人物 officialTitle 派生官制树任职者(状态未变则跳过)
-  try { if (typeof _offSyncHoldersFromChars === 'function') _offSyncHoldersFromChars((((typeof GM!=="undefined"&&GM.chars)||[]).some(function(c){return c&&c.alive!==false&&c.officialTitle;})?{ force: true }:{ ifChanged: true })); } catch (_) {}
+  try { if (typeof _offSyncHoldersFromChars === 'function') _offSyncHoldersFromChars({readOnly:true}); } catch (_) {}
   // v10·初始化默认折叠+分类
   if (typeof _officeInitDefaults === 'function') _officeInitDefaults();
   // 视图模式·v10 默认 tree（预览同）·仅当玩家手动切过才保留其选择
@@ -672,6 +672,77 @@ function renderOfficeTree(force){
   try { var _prbHtml = (typeof _offPendingReformsBanner === 'function') ? _offPendingReformsBanner() : ''; if (_prbHtml) el.insertAdjacentHTML('afterbegin', _prbHtml); } catch (_prbE) {}
   // 制度志入口按钮·常显于面板头部(不随机构增减隐现)·点击弹专用弹窗·走 PhaseF5 命名空间绕开被覆盖的全局名
   try { var _icBarHtml = (typeof _offInstitutionsChronicleBar === 'function') ? _offInstitutionsChronicleBar() : ''; if (_icBarHtml) el.insertAdjacentHTML('afterbegin', _icBarHtml); } catch (_icBarE) {}
+  try { if (TM.OfficeTenure && TM.OfficeTenure.renderPanel) el.insertAdjacentHTML('afterbegin', TM.OfficeTenure.renderPanel()); } catch (_tenurePanelE) {}
+  try { if (TM.NPC && TM.NPC.LocalAI && TM.NPC.LocalAI.renderDutyPanel) el.insertAdjacentHTML('afterbegin', TM.NPC.LocalAI.renderDutyPanel()); } catch (_dutyPanelE) {}
+  if (!el._officeTenureBound && typeof el.addEventListener === 'function') {
+    el.addEventListener('click', function (ev) {
+      var t = ev.target && ev.target.closest ? ev.target.closest('[data-office-tenure]') : null;
+      var duty = ev.target && ev.target.closest ? ev.target.closest('[data-office-duty]') : null;
+      var dutyResponse = ev.target && ev.target.closest ? ev.target.closest('[data-office-duty-response]') : null;
+      if (dutyResponse && TM.NPC && TM.NPC.ActionLedger && TM.NPC.ActionLedger.playerRespond) {
+        var responsePanel = dutyResponse.closest('[data-office-duty-panel]'), responsePlan = dutyResponse.getAttribute('data-office-duty-plan'), response = dutyResponse.getAttribute('data-office-duty-response'), phase = dutyResponse.getAttribute('data-office-duty-phase'), refs = [];
+        if (phase === 'agree' && responsePanel) responsePanel.querySelectorAll('[data-office-duty-material]').forEach(function (select) { if (select.getAttribute('data-office-duty-material') !== responsePlan) return; Array.prototype.forEach.call(select.selectedOptions || [], function (option) { try { refs.push(JSON.parse(option.value)); } catch (_) {} }); });
+        var responsePosition = responsePanel && responsePanel.querySelector('[data-office-duty-position="' + responsePlan + '"]'), responseAssignment = responsePosition && responsePosition.selectedOptions && responsePosition.selectedOptions[0];
+        var responseRevision = Number(dutyResponse.getAttribute('data-office-duty-revision')), responseTerms = Number(dutyResponse.getAttribute('data-office-duty-terms'));
+        var responseReceipt = TM.NPC.ActionLedger.playerRespond(responsePlan, response, response === 'accept' ? '已确认当前事项与材料版本' : response === 'deliver' ? '已按当前决定执行并提交回执' : '玩家已作出当前事项选择', { expectedRevision: responseRevision, termsVersion: responseTerms, sourceRefs: refs, actingPositionId: responsePosition && responsePosition.value || '', appointmentId: responseAssignment && responseAssignment.dataset.appointment || '' });
+        var responseFeedback = responsePanel && responsePanel.querySelector('[data-office-duty-plan-feedback]');
+        if (responseFeedback) responseFeedback.textContent = responseReceipt && responseReceipt.reason || '当前选择已记录';
+        if (responseReceipt && /^(submitted|completed)$/.test(responseReceipt.outcome) && TM.NPC.LocalAI && TM.NPC.LocalAI.wake) TM.NPC.LocalAI.wake('response', responseReceipt);
+        renderOfficeTree(true);
+        return;
+      }
+      if (duty && duty.getAttribute('data-office-duty') === 'create-matter' && TM.NPC && TM.NPC.LocalAI && TM.NPC.LocalAI.createDutyMatter) {
+        var createPanel = duty.closest('[data-office-duty-panel]'), creator = (GM.chars || []).find(function (c) { return c && c.isPlayer; }), materialSelect = createPanel && createPanel.querySelector('[data-duty-new-material]'), materialOption = materialSelect && materialSelect.selectedOptions[0], createPurpose = createPanel && createPanel.querySelector('[data-duty-new-purpose]'), createAmount = createPanel && createPanel.querySelector('[data-duty-new-amount]'), createFeedback = createPanel && createPanel.querySelector('[data-duty-create-feedback]'), materialRef = null;
+        try { materialRef = materialOption && JSON.parse(materialOption.value); } catch (_) { materialRef = null; }
+        var createAmountNumber = Number(createAmount && createAmount.value), createText = String(createPurpose && createPurpose.value || '').trim();
+        if (!creator || !materialRef || !createText || !Number.isFinite(createAmountNumber) || createAmountNumber <= 0 || createAmountNumber !== Math.floor(createAmountNumber)) { if (createFeedback) createFeedback.textContent = '请先选择已取得的材料并填写用途与金额。'; return; }
+        var createReceipt = TM.NPC.LocalAI.createDutyMatter(creator, { actionId: 'ui-duty-matter:' + GM.turn + ':' + creator.id + ':' + materialRef.id, title: createText, purpose: createText, amount: createAmountNumber, organizationId: materialOption.dataset.org || '', subjectId: materialOption.dataset.subject || '', fromAccount: materialOption.dataset.from || '', toAccount: materialOption.dataset.to || '', sourceRefs: [materialRef] }, true);
+        if (createFeedback) createFeedback.textContent = createReceipt && createReceipt.reason || '事项依据已登记';
+        if (typeof toast === 'function') toast(createReceipt && createReceipt.reason || '事项依据已登记');
+        if (createReceipt && /^(submitted|completed)$/.test(createReceipt.outcome)) renderOfficeTree(true);
+        return;
+      }
+      if (duty && duty.getAttribute('data-office-duty') === 'request-transfer' && TM.NPC && TM.NPC.LocalAI && TM.NPC.LocalAI.requestPublicTransfer) {
+        var panel = duty.closest('[data-office-duty-panel]'), player = (GM.chars || []).find(function (c) { return c && c.isPlayer; });
+        var matter = panel && panel.querySelector('[data-duty-matter]'), position = panel && panel.querySelector('[data-duty-position]'), target = panel && panel.querySelector('[data-duty-target]');
+        var from = panel && panel.querySelector('[data-duty-from]'), to = panel && panel.querySelector('[data-duty-to]');
+        var amount = panel && panel.querySelector('[data-duty-amount]'), purpose = panel && panel.querySelector('[data-duty-purpose]');
+        var selectedMatter = matter && matter.selectedOptions[0], matterRefs = [];
+        try { matterRefs = selectedMatter && selectedMatter.dataset.refs ? JSON.parse(selectedMatter.dataset.refs) : []; } catch (_) { matterRefs = []; }
+        var pos = position && position.value && TM.OfficeHolderState && TM.OfficeHolderState.position(GM, { positionId: position.value, organizationId: position.selectedOptions[0] && position.selectedOptions[0].dataset.org });
+        var organizationId = pos && pos.organizationId || selectedMatter && selectedMatter.dataset.org || '';
+        var fromId = from && from.value || selectedMatter && selectedMatter.dataset.from || '', toId = to && to.value || selectedMatter && selectedMatter.dataset.to || '';
+        var n = Number(amount && amount.value), text = String(purpose && purpose.value || '').trim();
+        var feedback = panel && panel.querySelector('[data-duty-feedback]');
+        if (!player || !matter || !selectedMatter || !fromId || !toId || fromId === toId || !Number.isFinite(n) || n <= 0 || n !== Math.floor(n) || !text) {
+          if (feedback) feedback.textContent = '请补全有依据的事项、用途、金额和不同的收支账户。';
+          return;
+        }
+        var receipt = TM.NPC.LocalAI.requestPublicTransfer(player, { actionId: 'ui-duty:' + GM.turn + ':' + player.id + ':' + (pos && pos.pos.id || selectedMatter.value), targetId: target && target.value || '', target: target && target.selectedOptions[0] && target.selectedOptions[0].textContent, organizationId: organizationId, actingPositionId: pos && pos.positionId || '', appointmentId: pos && pos.appointmentId || '', fromAccount: fromId, toAccount: toId, amounts: { money: n }, purpose: text, intent: text,
+          matter: { kind: selectedMatter.dataset.kind, id: selectedMatter.value, version: Number(selectedMatter.dataset.version || 1) }, sourceRefs: matterRefs }, true);
+        if (feedback) feedback.textContent = receipt && receipt.reason || (receipt && receipt.outcome === 'submitted' ? '事项已提出，待承办人收到并核办。' : '当前事项暂不能提交。');
+        if (typeof toast === 'function') toast(receipt && receipt.reason || (receipt && receipt.outcome === 'submitted' ? '事项已提出' : '事项未能提交'));
+        if (receipt && /^(submitted|completed)$/.test(receipt.outcome) && TM.NPC.LocalAI.wake) TM.NPC.LocalAI.wake('response', receipt);
+        return;
+      }
+      if (!t || !TM.OfficeTenure) return;
+      var action = t.getAttribute('data-office-tenure'), pid = t.getAttribute('data-position-id'), lid = t.getAttribute('data-leave-id');
+      if (action === 'request' && TM.OfficeTenure.uiRequest) TM.OfficeTenure.uiRequest(pid);
+      if (action === 'report' && TM.OfficeTenure.uiReport) TM.OfficeTenure.uiReport(pid, lid);
+    });
+    el.addEventListener('change', function (ev) {
+      var matter = ev.target && ev.target.closest ? ev.target.closest('[data-duty-matter]') : null;
+      if (!matter) return;
+      var panel = matter.closest('[data-office-duty-panel]'), option = matter.selectedOptions && matter.selectedOptions[0];
+      if (!panel || !option) return;
+      var amount = panel.querySelector('[data-duty-amount]'), purpose = panel.querySelector('[data-duty-purpose]'), from = panel.querySelector('[data-duty-from]'), to = panel.querySelector('[data-duty-to]');
+      if (amount && option.dataset.amount) amount.value = option.dataset.amount;
+      if (purpose && option.dataset.purpose) purpose.value = option.dataset.purpose;
+      if (from && option.dataset.from) from.value = option.dataset.from;
+      if (to && option.dataset.to) to.value = option.dataset.to;
+    });
+    el._officeTenureBound = true;
+  }
 }
 
 /** v2 helper：每个节点的可视高度（部门 ~120，职位 ~196·有「待下诏书」条时 +34） */
@@ -716,7 +787,7 @@ function _ogRenderDeptCard(fi, idx, NW, cardH, pathStr) {
 
   var psCount = (nd.positions || []).length;
   var subCount = (nd.subs || []).length;
-  var vacCount = (nd.positions||[]).filter(function(p){return !p.holder;}).length;
+  var vacCount = (nd.positions||[]).filter(function(p){return !_offOccupancy(p).occupied;}).length;
   var filledCount = psCount - vacCount;
   var canCollapse = (psCount + subCount > 0) && !isEmperor;
   var isColl = fi.collapsed;
@@ -726,7 +797,7 @@ function _ogRenderDeptCard(fi, idx, NW, cardH, pathStr) {
   if (!isEmperor && psCount > 0) {
     (nd.positions||[]).forEach(function(p) {
       if (p.holder) {
-        var _pc = findCharByName(p.holder);
+        var _pc = _offOccupancy(p).primary;
         var _rl = typeof getRankLevel === 'function' ? getRankLevel(p.rank) : 10;
         _deptPower += (_pc ? ((_pc.intelligence||50)+(_pc.administration||50))/2 : 30) + Math.max(0, (18 - _rl)) * 3;
       }
@@ -799,7 +870,7 @@ function _ogRenderDeptCard(fi, idx, NW, cardH, pathStr) {
     html += '<button class="og-dept-btn" onclick="event.stopPropagation();_offReformToEdict(\'add_pos\',\'' + _safeDept + '\')" title="\u589E\u8BBE\u5B98\u804C">+\u5B98</button>';
     html += '<button class="og-dept-btn" onclick="event.stopPropagation();_offReformToEdict(\'add_sub\',\'' + _safeDept + '\')" title="\u589E\u8BBE\u4E0B\u5C5E\u90E8\u95E8">+\u5C40</button>';
     html += '<button class="og-dept-btn" onclick="event.stopPropagation();_offReformToEdict(\'rename\',\'' + _safeDept + '\')" title="\u6539\u540D">\u6539</button>';
-    html += '<button class="og-dept-btn danger" onclick="event.stopPropagation();_offReformToEdict(\'abolish\',\'' + _safeDept + '\')" title="\u88C1\u6492">\u88C1</button>';
+    html += '<button class="og-dept-btn danger" onclick="event.stopPropagation();_offReformToEdict(\'abolish\',\'' + _safeDept + '\')" title="裁撤">裁</button>';
     html += '</div>';
   }
   html += '</div>'; // .og-dept-body
@@ -812,18 +883,21 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
   var nd = fi.node;
   if (typeof _offMigratePosition === 'function') _offMigratePosition(nd);
 
-  var _holder = nd.holder ? findCharByName(nd.holder) : null;
+  var _holder = _offOccupancy(nd).primary;
+  var _unrecorded=_offOccupancy(nd).occupied&&!_holder;
   var _deptName = fi.parent && fi.parent.node ? (fi.parent.node.name||'') : '';
   var _parentFunc = fi.parent && fi.parent.node && fi.parent.node.functions ? (fi.parent.node.functions[0]||'') : '';
 
   var _rankCls = _ogRankClass(nd.rank);
   var _rankInfo = nd.rank && typeof getRankInfo === 'function' ? getRankInfo(nd.rank) : null;
 
-  var _hc = nd.headCount || 1;
-  var _ac = nd.actualCount || 0;
-  var _mc = typeof _offMaterializedCount === 'function' ? _offMaterializedCount(nd) : (nd.holder ? 1 : 0);
-  var _vacant = (_hc||1) - (_ac||0);
-  var _unmat = (_ac||0) - _mc;
+  var _posStats = typeof _offPositionStats === 'function' ? _offPositionStats(nd) : null;
+  var _hc = _posStats ? _posStats.headCount : (nd.headCount || 1);
+  var _ac = _posStats ? _posStats.actualCount : (nd.actualCount || 0);
+  var _mc = _posStats ? _posStats.materialized : (typeof _offMaterializedCount === 'function' ? _offMaterializedCount(nd) : (nd.holder ? 1 : 0));
+  var _vacant = _posStats ? _posStats.vacant : Math.max(0, (_hc||1) - (_ac||0));
+  var _overstaffed = _posStats ? _posStats.overstaffed : Math.max(0, (_ac||0) - (_hc||1));
+  var _unmat = _posStats ? _posStats.unmaterialized : Math.max(0, (_ac||0) - _mc);
 
   var _tenureKey = _deptName + (nd.name||'');
   var _tenureVal = (_holder && _holder._tenure && _tenureKey) ? (_holder._tenure[_tenureKey]||0) : 0;
@@ -838,7 +912,7 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
   var _mainBtn = '';
   if (nd.holder) {
     _mainBtn = '<button class="og-pos-action-btn change" onclick="event.stopPropagation();_offOpenPicker(' + _safePath + ',\'' + _safeDept + '\',\'' + _safePos + '\',\'' + escHtml(nd.holder||'').replace(/'/g,"\\'") + '\')" title="\u6539\u6362\u5728\u4EFB\u8005">\u6539 \u6362</button>';
-  } else if (_unmat > 0 && _ac > 0) {
+  } else if (!_unrecorded && _unmat > 0 && _ac > 0) {
     _mainBtn = '<button class="og-pos-action-btn concretize" onclick="event.stopPropagation();if(typeof _offMaterialize===\'function\')_offMaterialize(\'' + _safeDept + '\',\'' + _safePos + '\')" title="\u5177\u8C61\u5316">\u5177 \u8C61</button>';
   } else {
     _mainBtn = '<button class="og-pos-action-btn appoint" onclick="event.stopPropagation();_offOpenPicker(' + _safePath + ',\'' + _safeDept + '\',\'' + _safePos + '\',\'\')" title="\u4EFB\u547D">\u4EFB \u547D</button>';
@@ -852,7 +926,7 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
     _holderCls = _loy >= 70 ? 'loyal' : _loy < 35 ? 'danger' : 'mid';
   }
 
-  var _isVacantCard = !_holder;
+  var _isVacantCard = !_holder&&!_unrecorded;
   // 状态识别：丁忧守制（已存在数据）·其他（告病/权摄/兼任/贬谪/致仕）为未来扩展预留 CSS
   var _stateCls = '';
   var _stateBadge = '';
@@ -900,9 +974,9 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
     html += '<div class="og-pos-portrait" style="background:var(--gold-d,#8a6d2f);color:#fff;font-weight:600;">群</div>';
     html += '<div class="og-pos-holder-info">';
     html += '<div class="og-pos-name-line"><span style="color:var(--gold);font-weight:600;">群僚·冗员</span>';
-    html += '<span class="og-hc-chip' + (_vacant<=0?' full':' part') + '">编' + _hc + '·实' + _ac + '</span>';
+    html += '<span class="og-hc-chip' + (_vacant<=0?' full':' part') + '">编' + _hc + '·实' + _ac + (_overstaffed > 0 ? '·超' + _overstaffed : '') + '</span>';
     html += '</div>';
-    html += '<div class="og-pos-sub-line" style="color:var(--txt-d);">在职 ' + _ac + ' 员·缺 ' + Math.max(0,_vacant) + '·岁耗俸禄</div>';
+    html += '<div class="og-pos-sub-line" style="color:var(--txt-d);">在职 ' + _ac + ' 员·缺 ' + _vacant + (_overstaffed > 0 ? '·超 ' + _overstaffed : '') + '·岁耗俸禄</div>';
     html += '</div>';
   } else if (_holder) {
     var _portrait = _holder.portrait ? '<img src="' + escHtml(_holder.portrait) + '">' : escHtml(String(_holder.name||'?').charAt(0));
@@ -918,7 +992,7 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
       var _ptyCls = _ogPartyClass(_pty);
       html += '<span class="og-party-tag' + (_ptyCls?' '+_ptyCls:'') + '">' + escHtml(String(_pty).slice(0,4)) + '</span>';
     }
-    if (_hc > 1) html += '<span class="og-hc-chip' + (_vacant===0?' full':_vacant>0?' part':'') + '">\u7F16' + _hc + '\u00B7\u5B9E' + _ac + '</span>';
+    if (_hc > 1 || _overstaffed > 0) html += '<span class="og-hc-chip' + (_vacant===0?' full':' part') + '">\u7F16' + _hc + '\u00B7\u5B9E' + _ac + (_overstaffed > 0 ? '\u00B7\u8D85' + _overstaffed : '') + '</span>';
     html += '</div>';
     // 年龄/任期/满意度
     var subLine = [];
@@ -932,6 +1006,8 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
       html += '<div class="og-pos-sub-line">' + subLine.map(function(p, i){ return (i>0?'<span class="sep">\u00B7</span>':'') + p; }).join('') + '</div>';
     }
     html += '</div>';
+  } else if (_unrecorded) {
+    html += '<div class="og-pos-holder-info"><div class="og-pos-name-line">任官未详</div><div class="og-pos-sub-line">官署照常供职，掌官姓名未载。</div></div>';
   } else if (_listMode) {
     // 列表模式·空缺·极简只显警告·对齐预览
     html += '<div style="flex:1;text-align:center;padding:14px 0;font-style:italic;letter-spacing:0.3em;color:var(--ink-300,#7a6e54);font-size:13px;">\u3014 \u7A7A \u7F3A \u00B7 \u5F85 \u8865 \u3015</div>';
@@ -956,6 +1032,8 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
     html += '<span class="og-stat-box"><span class="lbl">\u519B</span><span class="v">' + (_holder.military||50) + '</span><span class="og-stat-bar-mini" style="--w:' + (_holder.military||50) + '%;"></span></span>';
     html += '<span class="og-stat-box loy ' + _loyCls + '"><span class="lbl">\u5FE0</span><span class="v">' + _loyVal + '</span><span class="og-stat-bar-mini" style="--w:' + _loyVal + '%;"></span></span>';
     html += '</div>';
+  } else if (_unrecorded) {
+    html += '';
   } else if (!_listMode) {
     html += '<div class="og-empty-msg">\u6B64\u804C\u65E0\u4EBA\u00B7\u653F\u52A1\u505C\u6EDE</div>';
   } else {
@@ -1017,22 +1095,22 @@ function _ogRenderPosCard(fi, idx, NW, cardH) {
       else if (typeof _mp.turnsLeft === 'number') _mt += '·还需 <b>' + _mp.turnsLeft + '</b> 回合';
       else _mt += '<b> 27</b> 月再起';
       html += '<div class="og-state-note mourn">' + _mt + '</div>';
-    } else if (_holder._sickLeave) {
+    } else if (_holder && _holder._sickLeave) {
       var _sk = _holder._sickLeave;
       var _skTxt = escHtml(_sk.reason || '\u75C5\u6682\u79BB');
       var _skDays = _sk.days || _sk.duration;
       html += '<div class="og-sick-banner"><span class="icon">\u2695</span><span class="sec-lbl">\u544A \u75C5</span><span>' + _skTxt + '</span>' + (_skDays ? '<span style="margin-left:auto;">\u2192 <b>' + _skDays + ' \u65E5</b></span>' : '') + '</div>';
-    } else if (_holder._actingPos) {
+    } else if (_holder && _holder._actingPos) {
       var _ap = _holder._actingPos;
-      var _apNote = _ap.note || ('\u4EE5' + (_ap.fromPos||'\u4F9B\u804C') + '\u6444' + (nd.name||'\u5C1A\u4E66') + '\u4E8B\u00B7\u4FDF\u9662\u4E0B\u7B80\u62D4\u6B63\u5B98');
+      var _apNote = _ap.note || ('以' + (_ap.fromPos||'供职') + '摄' + (nd.name||'尚书') + '事·俟陛下简拔正官');
       html += '<div class="og-acting-note">' + escHtml(_apNote) + '</div>';
-    } else if (_holder._demoted) {
+    } else if (_holder && _holder._demoted) {
       var _dm = _holder._demoted;
-      var _dmReason = _dm.reason || '\u88AB\u8D2C\u00B7\u56DE\u4EFB\u5E0C\u671B\u6E3A\u8302';
+      var _dmReason = _dm.reason || '被贬·回任希望渺茫';
       html += '<div class="og-state-note demoted">' + escHtml(_dmReason) + '</div>';
-    } else if (_holder._retirePending) {
+    } else if (_holder && _holder._retirePending) {
       var _rp = _holder._retirePending;
-      var _rpTxt = (_holder.age ? _holder.age + '\u5C81' : '\u5E74\u9AD8') + (_rp.count ? '\u00B7' + _rp.count + '\u5EA6\u8BF7\u8F9E' : '\u00B7\u8BF7\u9AB8\u9AA8\u5F52') + '\u00B7\u9661\u4E0B\u672A\u5141';
+      var _rpTxt = (_holder.age ? _holder.age + '岁' : '年高') + (_rp.count ? '·' + _rp.count + '度请辞' : '·请骸骨归') + '·陛下未允';
       html += '<div class="og-state-note retire">' + escHtml(_rpTxt) + '</div>';
     }
     if (_holder._concurrentWith) {
@@ -1103,7 +1181,7 @@ function _renderOfficeTreeSVG(container) {
     var cls = (typeof _officeClassifyDept === 'function') ? _officeClassifyDept(d) : { court:'central', group:'sijian' };
     (d.positions||[]).forEach(function(p){
       perCourt[cls.court].pos++;
-      if (!p.holder) perCourt[cls.court].vac++;
+      if (!_offOccupancy(p).occupied) perCourt[cls.court].vac++;
     });
   });
 
@@ -1112,7 +1190,7 @@ function _renderOfficeTreeSVG(container) {
   for (var _ci = 0; _ci < flat.length; _ci++) {
     var _cfi = flat[_ci];
     if (_cfi.type !== 'pos') continue;
-    if (_cfi.node && _cfi.node.holder) filCount++;
+    if (_cfi.node && (_cfi.node.holder||_cfi.node.occupancyStatus==='unrecorded')) filCount++;
     else empCount++;
   }
   var allCount = empCount + filCount;
@@ -1123,8 +1201,8 @@ function _renderOfficeTreeSVG(container) {
     if (fi.type !== 'pos') return true;
     if (fi.node && fi.node._pendingEdict && fi.node._pendingEdict.turn === GM.turn) return true;
     if (_kw && typeof _officePosMatchKw === 'function' && !_officePosMatchKw(fi.node, _kw)) return false;
-    if (_fm === 'empty') return !fi.node.holder;
-    if (_fm === 'filled') return !!fi.node.holder;
+    if (_fm === 'empty') return !_offOccupancy(fi.node).occupied;
+    if (_fm === 'filled') return _offOccupancy(fi.node).occupied;
     return true;
   }
 
@@ -1369,7 +1447,7 @@ function _renderOfficeTreeSVG(container) {
 function _ogRenderDeptCardV10(fi, courtKey) {
   var nd = fi.node;
   var psCount = (nd.positions||[]).length;
-  var vac = (nd.positions||[]).filter(function(p){ return !p.holder; }).length;
+  var vac = (nd.positions||[]).filter(function(p){ return !_offOccupancy(p).occupied; }).length;
   var actual = psCount - vac;
   var seal = (nd.seal || (nd.name||'\u00B7').replace(/\s/g,'').slice(0,1));
   var themeCls = courtKey === 'inner' ? ' theme-inner' : (courtKey === 'region' ? ' theme-region' : '');
@@ -1396,21 +1474,21 @@ function _ogRenderDeptCardV10(fi, courtKey) {
 function _ogRenderPosCardV10(fi, courtKey) {
   var nd = fi.node;
   if (typeof _offMigratePosition === 'function') _offMigratePosition(nd);
-  var _holder = nd.holder ? findCharByName(nd.holder) : null;
+  var _holder = _offOccupancy(nd).primary;
   var _deptName = (fi.parent && fi.parent.node) ? (fi.parent.node.name||'') : '';
   var _rankLvl = typeof getRankLevel === 'function' ? getRankLevel(nd.rank) : 18;
   var _rankCls = _rankLvl <= 2 ? 'rank-top' : _rankLvl <= 6 ? 'rank-high' : _rankLvl <= 12 ? 'rank-mid' : 'rank-low';
   var _sealCls = _rankLvl <= 6 ? '' : (_rankLvl <= 12 ? 'mid-lvl' : 'low-lvl');
 
   // 态识别（参考旧版 _ogRenderPosCard 数据源）
-  var _isVacant = !_holder;
+  var _isVacant = !_offOccupancy(nd).occupied;
   var _state = '';
   if (_isVacant) _state = 'vacant';
-  else if (_holder._mourning) _state = 'mourning';
-  else if (_holder._sickLeave) _state = 'sick';
-  else if (_holder._actingPos) _state = 'acting';
-  else if (_holder._demoted) _state = 'demoted';
-  else if (_holder._retirePending) _state = 'retire';
+  else if (_holder && _holder._mourning) _state = 'mourning';
+  else if (_holder && _holder._sickLeave) _state = 'sick';
+  else if (_holder && _holder._actingPos) _state = 'acting';
+  else if (_holder && _holder._demoted) _state = 'demoted';
+  else if (_holder && _holder._retirePending) _state = 'retire';
   var _hasPending = nd._pendingEdict && nd._pendingEdict.turn === GM.turn;
   var _concurrentWith = _holder && _holder._concurrentWith;
   // 赴任态·识别新模型 _travelTo 与旧模型 _enRouteToOffice
@@ -1497,6 +1575,8 @@ function _ogRenderPosCardV10(fi, courtKey) {
   if (_isVacant) {
     html += '<div class="og-v10-pos-holder"></div>';
     html += '<div class="og-v10-pos-meta" style="color:var(--vermillion-300,#d97b6b);justify-content:center;padding:10px 12px;"><span>\u6B64 \u804C \u65E0 \u4EBA</span></div>';
+  } else if (!_holder) {
+    html += '<div class="og-v10-pos-holder">' + escHtml(_offOccupancy(nd).label) + '</div>';
   } else {
     // 在任者行
     var initial = (nd.holder||'?').slice(0,1);
@@ -1577,7 +1657,7 @@ function _ogRenderPosCardV10(fi, courtKey) {
     }
     if (_state === 'retire' && _holder._retirePending) {
       var refusals = _holder._retirePending.refusals || 1;
-      html += '<div class="og-v10-retire-note"><span>' + (_holder.age||70) + ' \u5C81\u00B7' + refusals + ' \u5EA6\u8BF7\u8F9E\u00B7\u965B\u4E0B\u672A\u5141</span></div>';
+      html += '<div class="og-v10-retire-note"><span>' + (typeof getValidAge === 'function' ? getValidAge(_holder, 70) : (Number.isFinite(_holder.age) && _holder.age >= 0 ? _holder.age : 70)) + ' \u5C81\u00B7' + refusals + ' \u5EA6\u8BF7\u8F9E\u00B7\u965B\u4E0B\u672A\u5141</span></div>';
     }
 
     // 待下诏书
@@ -1618,7 +1698,7 @@ function _ogRenderGroupBanner(fi, themeSuffix) {
   fi.children.forEach(function(d){
     (d.node.positions || []).forEach(function(p){
       pos++;
-      if (!p.holder) vac++;
+      if (!_offOccupancy(p).occupied) vac++;
     });
   });
   var style = 'left:' + fi.x + 'px;top:' + fi.y + 'px;width:' + fi.w + 'px;height:' + fi.h + 'px;';
@@ -1629,7 +1709,7 @@ function _ogRenderGroupBanner(fi, themeSuffix) {
   html += '<div class="og-group-desc">' + escHtml(g.desc || '') + '</div>';
   html += '</div>';
   html += '<div class="og-group-stats">';
-  html += '<span>\u8862 <span class="dept-count"><b>' + deptCnt + '</b></span></span>';
+  html += '<span>衙 <span class="dept-count"><b>' + deptCnt + '</b></span></span>';
   html += '<span>\u7F16 <b>' + pos + '</b></span>';
   if (vac > 0) html += '<span class="vac">\u7F3A <b>' + vac + '</b></span>';
   html += '</div>';
@@ -1660,7 +1740,7 @@ function _countSubtabPos(courtKey, subKey) {
     if (subKey !== 'all' && cls.group !== subKey) return;
     (d.positions||[]).forEach(function(p){
       r.pos++;
-      if (!p.holder) r.vac++;
+      if (!_offOccupancy(p).occupied) r.vac++;
     });
   });
   return r;
@@ -1765,7 +1845,8 @@ function _officeApplyBindingHint(root, ch, dept, pos, grade, partyName, config) 
 function _officeDismissCandidateScore(item) {
   var ch = item.ch || {};
   var rankLevel = (typeof getRankLevel === 'function') ? getRankLevel(item.pos && item.pos.rank) : 18;
-  return (_officeCharStat(ch, 'prestige', 50) || 0) + Math.max(0, 20 - rankLevel) * 3 + (_officeCharStat(ch, 'power', 0) || 0);
+  var seniority = typeof getRankSeniorityScore === 'function' ? getRankSeniorityScore(rankLevel) : Math.max(1, 19 - rankLevel);
+  return (_officeCharStat(ch, 'prestige', 50) || 0) + seniority * 3 + (_officeCharStat(ch, 'power', 0) || 0);
 }
 
 function officeApplyDismissalPressure(root) {
@@ -1782,7 +1863,7 @@ function officeApplyDismissalPressure(root) {
     var candidates = [];
     _officeWalkPositions(root, function(dept, pos) {
       if (!pos || !pos.holder) return;
-      var ch = _officeFindCharByName(pos.holder, root);
+      var ch = _offOccupancy(pos, root).primary;
       var charParty = ch && (ch.party || ch.faction);
       if (charParty !== partyName) return;
       candidates.push({ ch: ch, dept: dept, pos: pos, score: _officeDismissCandidateScore({ ch: ch, pos: pos }) });

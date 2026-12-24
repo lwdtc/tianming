@@ -6,21 +6,30 @@
  */
 
 // 引入 Electron 和 Node.js 的模块
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, protocol, net, session } = require('electron');
+const { app, BrowserWindow, ipcMain: electronIpcMain, dialog, shell, Menu, protocol, net, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const { pathToFileURL } = require('url');
-const AdmZip = require('adm-zip');
+const dns = require('dns').promises;
+const nodeNet = require('net');
+const { pathToFileURL, fileURLToPath } = require('url');
+const yauzl = require('yauzl');
+const { pipeline } = require('stream');
 const { autoUpdater } = require('electron-updater');
+const { createTurnDataCommitter } = require('./main-turn-data-commit.js');
+const { createWorkshopTransactions } = require('./main-workshop-transaction.js');
+const { createAccountRequests } = require('./main-account-requests.js');
+const { readJsonFileOffMainThread } = require('./main-json-file.js');
+const { readImageFile } = require('./main-image-file.js');
+const { withMapData: withOfficialMapData } = require('./main-official-scenario.js');
 
 // ============================================================
 //  基本配置
 // ============================================================
 
 // 存档保存位置（项目目录下）
-// 2026-06-10·热更 main (_app_main.js) 下 __dirname = 热更版本目录·安装包资源须锚 app.getAppPath()
+// 安装包资源始终锚定 app.getAppPath()，不依赖进程工作目录。
 //   （app 模块 require 时即可用·函数声明提升使 bundledAppRoot 在此可调）
 const APP_ROOT_DIR = (function () {
   try {
@@ -33,12 +42,14 @@ const USER_DATA_DIR = app.getPath('userData');
 const BUNDLED_SCENARIOS_DIR = path.join(APP_ROOT_DIR, 'scenarios');
 const OFFICIAL_SCENARIO_FILES = [
   '天启七年·九月（官方）.json',
-  '绍宋·建炎元年八月（官方）.json'
+  '绍宋·建炎元年八月（官方）.json',
+  '晚唐·开成五年（官方）.json'
 ];
 
 // Writable runtime data must live under userData. Packaged builds may place
 // __dirname inside app.asar, which is readable but not a directory for writes.
 const SAVE_DIR      = path.join(USER_DATA_DIR, 'saves');
+const SAVE_METADATA_DIR = path.join(SAVE_DIR, '.metadata');
 const SCENARIOS_DIR = path.join(USER_DATA_DIR, 'scenarios');
 const TURN_DATA_DIR = path.join(USER_DATA_DIR, 'turn-data');
 const CONFIG_FILE   = path.join(USER_DATA_DIR, 'app_config.json');
@@ -55,6 +66,13 @@ const ACCOUNT_SESSION_FILE = path.join(CONTENT_DIR, 'account-session.json');
 const DEFAULT_HOT_UPDATE_FEED_URL = 'https://api.themisfitserspeople.top/tianming/hot/hot-latest.json';
 const DEFAULT_WORKSHOP_CATALOG_URL = 'https://api.themisfitserspeople.top/tianming-api/workshop/catalog';
 const DEFAULT_ONLINE_API_URL = 'https://api.themisfitserspeople.top/tianming-api/';
+const HOT_UPDATE_APP_ID = 'com.tianming.history';
+const HOT_UPDATE_CHANNEL = 'stable';
+const HOT_UPDATE_PUBLIC_KEY_FILE = path.join(APP_ROOT_DIR, 'resources', 'hot-update-public-key.pem');
+const WORKSHOP_CATALOG_AUTHORIZATIONS = new Map();
+// 测试闸只允许未打包开发进程显式开启。打包产物即使继承了同名环境变量，
+// 也不得替换发布公钥、放行未签名文档、访问 localhost 或导出内部函数。
+const TEST_MODE = !app.isPackaged && process.env.TIANMING_TEST_EXPORTS === '1';
 
 // ============================================================
 //  调试日志 (debug logger)·2026-05-28
@@ -137,7 +155,7 @@ function ensureWritableDir(dir) {
 }
 
 function ensureSaveDir() {
-  [SAVE_DIR, SCENARIOS_DIR, TURN_DATA_DIR, UPDATE_DIR, OFFICIAL_CONTENT_DIR, WORKSHOP_DIR, WORKSHOP_PACKS_DIR, HOT_UPDATE_DIR, HOT_UPDATE_VERSIONS_DIR].forEach(d => {
+  [SAVE_DIR, SAVE_METADATA_DIR, SCENARIOS_DIR, TURN_DATA_DIR, UPDATE_DIR, OFFICIAL_CONTENT_DIR, WORKSHOP_DIR, WORKSHOP_PACKS_DIR, HOT_UPDATE_DIR, HOT_UPDATE_VERSIONS_DIR].forEach(d => {
     ensureWritableDir(d);
   });
 }
@@ -149,19 +167,73 @@ function sanitize(name) {
   return /^\.+$/.test(s) ? '_' : s;
 }
 
-// 回合号段消毒：只允许数字·防 '../' 路径穿越（saveName 已 sanitize·turn 之前漏网，见审核报告 P1）
+function stableStorageKey(name) {
+  const raw = String(name == null ? '' : name);
+  if (!raw.trim()) throw new Error('名称不能为空');
+  const stem = sanitize(raw).replace(/[. ]+$/g, '_').substring(0, 72) || '_';
+  const digest = crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+  return stem + '--' + digest;
+}
+
+function isSafeStorageKey(key) {
+  key = String(key == null ? '' : key);
+  return key.length > 18 && key.length <= 100 && /^[^<>:"/\\|?*]+--[0-9a-f]{16}$/.test(key)
+    && path.basename(key) === key && key !== '.' && key !== '..';
+}
+
+function saveFileRef(ref) {
+  function exactFile(key) {
+    // Legacy keys are literal filenames, never sanitized aliases or paths.
+    if (!key || key.length > 240 || /[<>:"/\\|?*\x00-\x1f]/.test(key) || /[. ]$/.test(key)
+        || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(key)) throw new Error('存档标识非法');
+    const file = path.join(SAVE_DIR, key + '.json');
+    if (fs.existsSync(file) && (!fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink())) throw new Error('存档不是普通文件');
+    return { key, path: file, legacy: !isSafeStorageKey(key) };
+  }
+  const storageKey = ref && typeof ref === 'object' ? String(ref.storageKey || '') : '';
+  if (storageKey) {
+    return exactFile(storageKey);
+  }
+  const displayName = String(ref && typeof ref === 'object' ? ref.name || '' : ref == null ? '' : ref);
+  if (!displayName || /[\/\\\x00-\x1f]/.test(displayName)) throw new Error('存档名称不是安全引用');
+  const key = stableStorageKey(displayName);
+  const canonical = path.join(SAVE_DIR, key + '.json');
+  if (fs.existsSync(canonical)) return exactFile(key);
+  // 只读兼容旧版无 hash 文件；新写入一律使用 canonical key，消除 sanitize 碰撞。
+  if (!/[<>:"|?*]/.test(displayName)) {
+    const legacy = exactFile(displayName);
+    if (fs.existsSync(legacy.path)) return legacy;
+  }
+  return exactFile(key);
+}
+
+function turnDataRoot(saveName, forWrite) {
+  const canonical = path.join(TURN_DATA_DIR, stableStorageKey(saveName));
+  if (forWrite || fs.existsSync(canonical)) return canonical;
+  const legacy = path.join(TURN_DATA_DIR, sanitize(saveName));
+  return fs.existsSync(legacy) ? legacy : canonical;
+}
+
+// 回合号段严格规范化：拒绝负数、浮点、指数、前导零和混入字符，
+// 防止 -3→3、"3.5"→35 一类不同输入别名到同一目录。
 function turnSeg(turn) {
-  const s = String(turn).replace(/[^0-9]/g, '');
-  if (!s) throw new Error('非法回合号: ' + turn);
-  return s;
+  const raw = typeof turn === 'number' ? turn : String(turn == null ? '' : turn).trim();
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0 || raw > 10000000) throw new Error('非法回合号: ' + turn);
+    return String(raw);
+  }
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) throw new Error('非法回合号: ' + turn);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n > 10000000) throw new Error('非法回合号: ' + turn);
+  return String(n);
 }
 
 function readJsonSafe(file, fallback) {
   try {
-    if (!fs.existsSync(file)) return fallback;
     return JSON.parse(fs.readFileSync(file, 'utf-8'));
   } catch (e) {
-    return fallback;
+    if (e && e.code === 'ENOENT') return fallback;
+    throw e;
   }
 }
 
@@ -173,9 +245,245 @@ function writeJson(file, data) {
 // 2026-06-10·原子写（tmp + rename·同目录 NTFS 原子）·热更状态文件写一半掉电不再损毁
 function writeJsonAtomic(file, data) {
   ensureWritableDir(path.dirname(file));
-  const tmp = file + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify(data, null, 2), 'utf-8');
+}
+
+function writeFileAtomic(file, data, encoding) {
+  ensureWritableDir(path.dirname(file));
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomUUID();
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, data, encoding);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+    try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+    throw e;
+  }
+}
+
+function _readAppConfigForAtomicUpdate() {
+  if (!fs.existsSync(CONFIG_FILE)) return {};
+  const original = fs.readFileSync(CONFIG_FILE);
+  try {
+    const parsed = JSON.parse(original.toString('utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('app_config.json 根节点必须是对象');
+    }
+    return parsed;
+  } catch (error) {
+    const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 17);
+    const backup = CONFIG_FILE + '.corrupt-' + stamp + '-' + process.pid + '-' + crypto.randomUUID();
+    writeFileAtomic(backup, original);
+    console.warn('[config] app_config.json 无法解析·已原字节备份后重建·'
+      + path.basename(backup) + '·' + (error && error.message || error));
+    return {};
+  }
+}
+
+function _normalizeWindowBounds(bounds) {
+  if (!bounds || typeof bounds !== 'object') throw new Error('窗口位置数据缺失');
+  const normalized = {};
+  ['x', 'y', 'width', 'height'].forEach(key => {
+    const value = Number(bounds[key]);
+    if (!Number.isFinite(value) || ((key === 'width' || key === 'height') && value <= 0)) {
+      throw new Error('窗口位置字段非法·' + key);
+    }
+    normalized[key] = value;
+  });
+  return normalized;
+}
+
+function _persistWindowBoundsForExit(targetWindow) {
+  try {
+    if (!targetWindow
+      || (typeof targetWindow.isDestroyed === 'function' && targetWindow.isDestroyed())
+      || typeof targetWindow.getBounds !== 'function') {
+      return { ok: true, skipped: true };
+    }
+    const bounds = _normalizeWindowBounds(targetWindow.getBounds());
+    const previous = _readAppConfigForAtomicUpdate();
+    writeJsonAtomic(CONFIG_FILE, Object.assign({}, previous, { window: bounds }));
+    return { ok: true, bounds };
+  } catch (error) {
+    console.warn('[config] 关闭前窗口配置原子写入失败·' + (error && error.message || error));
+    return {
+      ok: false,
+      code: 'window-config-write-failed',
+      reason: error && error.message || String(error)
+    };
+  }
+}
+
+function desktopSaveMetadataPath(storageKey) {
+  storageKey = String(storageKey == null ? '' : storageKey);
+  if (!storageKey || storageKey.length > 140 || path.basename(storageKey) !== storageKey || /[<>:"/\\|?*]/.test(storageKey)) {
+    throw new Error('存档元数据标识非法');
+  }
+  return path.join(SAVE_METADATA_DIR, storageKey + '.json');
+}
+
+function desktopSaveGenerationPath(storageKey) {
+  storageKey = String(storageKey == null ? '' : storageKey);
+  if (!storageKey || storageKey.length > 140 || path.basename(storageKey) !== storageKey || /[<>:"/\\|?*]/.test(storageKey)) {
+    throw new Error('存档代际标识非法');
+  }
+  return path.join(SAVE_METADATA_DIR, storageKey + '.generation.json');
+}
+
+function normalizeDesktopSaveGeneration(value) {
+  value = String(value || '').trim();
+  return value.length >= 16 && value.length <= 160 && /^[A-Za-z0-9._:-]+$/.test(value) ? value : '';
+}
+
+function desktopSaveGenerationFromData(data) {
+  return normalizeDesktopSaveGeneration(data && data.__tmDesktopSaveGeneration);
+}
+
+function prepareDesktopSavePayload(data, requestedGeneration) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('存档正文必须是对象');
+  // 每次正文提交必须轮换 generation；不得复用 renderer 随存档带回的旧值，
+  // 否则同尺寸快速覆盖且 sidecar 写失败时，旧元数据仍可能被误认作当前。
+  const generation = normalizeDesktopSaveGeneration(requestedGeneration) || crypto.randomUUID();
+  // generation 必须位于 JSON 前缀，列表页只读一个很小的正文头即可将 sidecar/commit marker
+  // 绑定到真实 payload，而不必解析几十至数百 MB 的世界正文。
+  const preparedData = Object.assign({ __tmDesktopSaveGeneration: generation }, data);
+  preparedData.__tmDesktopSaveGeneration = generation;
+  return { data: preparedData, generation, text: JSON.stringify(preparedData) };
+}
+
+function desktopSavePayloadStamp(stats) {
+  if (!stats || !Number.isFinite(Number(stats.size)) || !Number.isFinite(Number(stats.mtimeMs))) return null;
+  const stamp = { size: Number(stats.size), mtimeMs: Number(stats.mtimeMs) };
+  if (Number.isFinite(Number(stats.ctimeMs))) stamp.ctimeMs = Number(stats.ctimeMs);
+  if (Number.isFinite(Number(stats.birthtimeMs))) stamp.birthtimeMs = Number(stats.birthtimeMs);
+  if (Number.isFinite(Number(stats.ino))) stamp.ino = Number(stats.ino);
+  if (Number.isFinite(Number(stats.dev))) stamp.dev = Number(stats.dev);
+  return stamp;
+}
+
+function desktopSavePayloadStampMatches(recorded, current) {
+  if (!recorded || !current || recorded.size !== current.size || recorded.mtimeMs !== current.mtimeMs) return false;
+  return ['ctimeMs', 'birthtimeMs', 'ino', 'dev'].every(key => recorded[key] == null || recorded[key] === current[key]);
+}
+
+function desktopSaveMetadataFromData(data, storageKey, payloadStats, payloadGeneration) {
+  const envelope = data && data.__tmAutoSaveEnvelope === 1 ? data.data : data;
+  const meta = envelope && envelope._saveMeta && typeof envelope._saveMeta === 'object' ? envelope._saveMeta : {};
+  const state = envelope && envelope.gameState;
+  const gm = state && state.GM && typeof state.GM === 'object' ? state.GM : state;
+  const clean = (value, max) => String(value == null ? '' : value).slice(0, max);
+  const rawTurn = meta.turn != null ? Number(meta.turn) : Number(gm && gm.turn);
+  const turn = Number.isSafeInteger(rawTurn) && rawTurn >= 0 ? rawTurn : 0;
+  const canonicalName = String(storageKey) === '__autosave__'
+    ? '__autosave__'
+    : clean(meta.name || meta.saveName || (gm && gm.saveName) || storageKey, 200);
+  return {
+    version: 3,
+    storageKey: String(storageKey),
+    name: canonicalName,
+    meta: {
+      scenario: clean(meta.scenario || meta.scenarioName, 200),
+      turn,
+      time: clean(meta.time, 100),
+      date: clean(meta.date, 100),
+      version: clean(meta.version, 40),
+      campaignId: clean(gm && gm._campaignId, 128),
+      timelineId: clean(gm && gm._timelineId, 128)
+    },
+    payload: desktopSavePayloadStamp(payloadStats),
+    payloadGeneration: normalizeDesktopSaveGeneration(payloadGeneration) || desktopSaveGenerationFromData(data),
+    metadataGeneration: crypto.randomUUID(),
+    updatedAt: Date.now()
+  };
+}
+
+function writeDesktopSaveGeneration(storageKey, payloadGeneration) {
+  payloadGeneration = normalizeDesktopSaveGeneration(payloadGeneration);
+  if (!payloadGeneration) throw new Error('存档正文缺少真实代际');
+  writeJsonAtomic(desktopSaveGenerationPath(storageKey), {
+    version: 1,
+    storageKey: String(storageKey),
+    payloadGeneration,
+    updatedAt: Date.now()
+  });
+  return payloadGeneration;
+}
+
+function invalidateDesktopSaveGeneration(storageKey) {
+  try { fs.unlinkSync(desktopSaveGenerationPath(storageKey)); }
+  catch (error) { if (!(error && error.code === 'ENOENT')) throw error; }
+}
+
+async function readDesktopSavePayloadGeneration(payloadPath) {
+  let handle = null;
+  try {
+    handle = await fs.promises.open(payloadPath, 'r');
+    const buffer = Buffer.alloc(512);
+    const result = await handle.read(buffer, 0, buffer.length, 0);
+    const prefix = buffer.subarray(0, result.bytesRead).toString('utf8').replace(/^\uFEFF/, '');
+    const match = /^\s*\{\s*"__tmDesktopSaveGeneration"\s*:\s*"([A-Za-z0-9._:-]{16,160})"/.exec(prefix);
+    return normalizeDesktopSaveGeneration(match && match[1]);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return '';
+    console.warn('[save-metadata] payload generation read failed:', payloadPath, error && error.message || error);
+    return '';
+  } finally {
+    if (handle) {
+      try { await handle.close(); } catch (_) {}
+    }
+  }
+}
+
+async function readDesktopSaveGeneration(storageKey, payloadPath) {
+  try {
+    const raw = await fs.promises.readFile(desktopSaveGenerationPath(storageKey), 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.version !== 1 || String(parsed.storageKey || '') !== String(storageKey)) return '';
+    const markerGeneration = normalizeDesktopSaveGeneration(parsed.payloadGeneration);
+    const payloadGeneration = await readDesktopSavePayloadGeneration(payloadPath);
+    return markerGeneration && markerGeneration === payloadGeneration ? markerGeneration : '';
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return '';
+    console.warn('[save-metadata] generation read failed:', storageKey, error && error.message || error);
+    return '';
+  }
+}
+
+function writeDesktopSaveMetadata(storageKey, data, payloadStats, payloadGeneration) {
+  payloadGeneration = normalizeDesktopSaveGeneration(payloadGeneration) || desktopSaveGenerationFromData(data);
+  const record = desktopSaveMetadataFromData(data, storageKey, payloadStats, payloadGeneration);
+  if (!record.payload || !record.payloadGeneration) throw new Error('存档 sidecar 缺少正文版本戳或代际');
+  writeDesktopSaveGeneration(storageKey, payloadGeneration);
+  writeJsonAtomic(desktopSaveMetadataPath(storageKey), record);
+  return record;
+}
+
+function fallbackDesktopSaveName(storageKey) {
+  return String(storageKey || '').replace(/--[0-9a-f]{16}$/i, '') || '未命名存档';
+}
+
+async function readDesktopSaveMetadata(storageKey, payloadStats, payloadGeneration) {
+  try {
+    const raw = await fs.promises.readFile(desktopSaveMetadataPath(storageKey), 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || ![1, 2, 3].includes(parsed.version) || String(parsed.storageKey || '') !== String(storageKey)) return null;
+    const current = desktopSavePayloadStamp(payloadStats);
+    const recorded = desktopSavePayloadStamp(parsed.payload);
+    const currentGeneration = normalizeDesktopSaveGeneration(payloadGeneration);
+    parsed._payloadCurrent = !!(parsed.version === 3 && currentGeneration
+      && normalizeDesktopSaveGeneration(parsed.payloadGeneration) === currentGeneration
+      && desktopSavePayloadStampMatches(recorded, current));
+    return parsed;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    console.warn('[save-metadata] sidecar read failed:', storageKey, error && error.message || error);
+    return null;
+  }
 }
 
 function scenarioFileName(filename) {
@@ -268,6 +576,54 @@ function isInsideDir(parent, target) {
   return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function isTrustedRendererUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    if (parsed.protocol !== 'file:') return false;
+    const target = fileURLToPath(parsed);
+    const roots = [getBaseWebRoot(), getActiveWebRoot()].filter(Boolean);
+    return roots.some(root => isInsideDir(root, target));
+  } catch (_) {
+    return false;
+  }
+}
+
+function assertTrustedIpcSender(event) {
+  const frame = event && event.senderFrame;
+  const sender = event && event.sender;
+  if (!frame || !sender || frame !== sender.mainFrame || frame.parent) {
+    throw new Error('IPC rejected: sender must be the trusted top-level renderer frame');
+  }
+  if (!isTrustedRendererUrl(frame.url)) {
+    throw new Error('IPC rejected: untrusted renderer URL');
+  }
+}
+
+function createTrustedIpcMain(rawIpcMain) {
+  return {
+    handle(channel, listener) {
+      return rawIpcMain.handle(channel, function (event) {
+        assertTrustedIpcSender(event);
+        return listener.apply(null, arguments);
+      });
+    },
+    on(channel, listener) {
+      return rawIpcMain.on(channel, function (event) {
+        try {
+          assertTrustedIpcSender(event);
+          return listener.apply(null, arguments);
+        } catch (error) {
+          console.warn('[ipc-security] rejected sync IPC ' + channel + '·' + (error && error.message || error));
+          event.returnValue = { success: false, error: 'IPC source rejected' };
+        }
+      });
+    }
+  };
+}
+
+// Every registered IPC entry point goes through the same sender-frame gate.
+const ipcMain = createTrustedIpcMain(electronIpcMain);
+
 function safeRmDir(target, root) {
   if (!isInsideDir(root, target)) throw new Error('Refuse to remove path outside managed directory');
   fs.rmSync(target, { recursive: true, force: true });
@@ -286,10 +642,56 @@ function compareVersions(a, b) {
   return 0;
 }
 
-// 2026-06-10·安装包根锚点·热更 main (_app_main.js) 下 __dirname = 热更版本目录·
-//   安装包内资源（web/、preload.js shim、package.json、scenarios/）必须锚到 app.getAppPath()
-//   （= 启动入口 main.js shim 所在的 asar/app 根·无论 main 实现从哪加载都不变）·
-//   否则热更 main 一上线·zip 兜底基线 / preload shim / 版本读取 / stale 回退全部断链
+let _hotUpdatePublicKey = null;
+function getHotUpdatePublicKey() {
+  if (_hotUpdatePublicKey) return _hotUpdatePublicKey;
+  const override = TEST_MODE && process.env.TIANMING_HOT_UPDATE_PUBLIC_KEY
+    ? path.resolve(process.env.TIANMING_HOT_UPDATE_PUBLIC_KEY)
+    : HOT_UPDATE_PUBLIC_KEY_FILE;
+  if (!fs.existsSync(override)) throw new Error('应用缺少固定热更新公钥');
+  _hotUpdatePublicKey = crypto.createPublicKey(fs.readFileSync(override));
+  return _hotUpdatePublicKey;
+}
+
+function getHotUpdateKeyId(key) {
+  const der = key.export({ type: 'spki', format: 'der' });
+  return crypto.createHash('sha256').update(der).digest('hex').slice(0, 24);
+}
+
+function verifyAuthenticatedUpdateDocument(document, expectedType) {
+  const allowUnsignedTest = TEST_MODE;
+  const auth = document && document.auth;
+  if (!auth) {
+    if (allowUnsignedTest) return document;
+    throw new Error('热更新文档缺少 Ed25519 发布者签名');
+  }
+  if (auth.algorithm !== 'Ed25519') throw new Error('热更新签名算法不受信任');
+  if (typeof auth.payload !== 'string' || typeof auth.signature !== 'string') throw new Error('热更新签名字段不完整');
+  const payloadBytes = Buffer.from(auth.payload, 'base64');
+  const signature = Buffer.from(auth.signature, 'base64');
+  if (!payloadBytes.length || signature.length !== 64
+      || payloadBytes.toString('base64') !== auth.payload
+      || signature.toString('base64') !== auth.signature) {
+    throw new Error('热更新签名编码非法');
+  }
+  const publicKey = getHotUpdatePublicKey();
+  if (auth.keyId !== getHotUpdateKeyId(publicKey)) throw new Error('热更新签名 keyId 不匹配');
+  if (!crypto.verify(null, payloadBytes, publicKey, signature)) throw new Error('热更新发布者签名验证失败');
+  let payload;
+  try { payload = JSON.parse(payloadBytes.toString('utf8')); }
+  catch (_) { throw new Error('热更新已签名载荷不是有效 JSON'); }
+  if (!payload || payload.type !== expectedType) throw new Error('热更新已签名载荷 type 不匹配');
+  if (payload.appId !== HOT_UPDATE_APP_ID) throw new Error('热更新 appId 不匹配');
+  if (payload.channel !== HOT_UPDATE_CHANNEL) throw new Error('热更新 channel 不匹配');
+  const expiresAt = Date.parse(payload.expiresAt || '');
+  if (!Number.isFinite(expiresAt) || expiresAt < Date.now() - 5 * 60 * 1000) throw new Error('热更新签名已过期或缺少有效期');
+  const outer = Object.assign({}, document);
+  delete outer.auth;
+  if (JSON.stringify(outer) !== JSON.stringify(payload)) throw new Error('热更新签名外层字段与载荷不一致');
+  return payload;
+}
+
+// 安装包根锚点：web、preload、package.json 与 scenarios 均从 app 根读取。
 function bundledAppRoot() {
   try {
     const p = app.getAppPath && app.getAppPath();
@@ -429,19 +831,6 @@ function isStrictRendererUpgrade(remoteVersion) {
 function getActiveWebRoot() {
   const active = getActiveHotUpdate();
   return active.active ? active.root : getBaseWebRoot();
-}
-
-// 2026-05-23·preload 也可热更·从 active hot dir 找 _app_preload.js·main shim 通过 additionalArguments 传给 preload shim
-//   active hot 判定与 getActiveHotUpdate 一致 (gate enabled + version > buildVersion)
-//   返回·string·有 hot _app_preload.js 时 absolute path·没 hot 时 ''
-function getHotPreloadCandidate() {
-  try {
-    const active = getActiveHotUpdate();
-    if (!active.active || !active.root) return '';
-    const candidate = path.join(active.root, '_app_preload.js');
-    if (fs.existsSync(candidate)) return candidate;
-  } catch (_) {}
-  return '';
 }
 
 function getHotUpdatePublicStatus() {
@@ -634,8 +1023,28 @@ const ALLOWED_HOT_UPDATE_EXTS = new Set([
   '.html', '.htm', '.js', '.mjs', '.css', '.json', '.geojson', '.png', '.jpg', '.jpeg', '.webp',
   '.bmp', '.svg', '.ico', '.mp3', '.ogg', '.wav', '.md', '.txt', '.csv', '.woff', '.woff2',
   '.ttf', '.wasm', '.map',
-  '.glb', '.gltf', '.bin' // 3D 资产（御驾亲征兵模等）。此名单在壳层、热更改不到，放宽只能随安装包发布
+  '.glb', '.gltf', '.bin', // 3D 资产（御驾亲征兵模等）
+  '.onnx' // 本地语义模型；壳层能力自 1.3.4.12 起，发布器会自动抬高 minAppVersion
 ]);
+const WORKSHOP_ZIP_LIMITS = Object.freeze({
+  maxEntries: 4096,
+  maxTotalBytes: 250 * 1024 * 1024,
+  maxFileBytes: 128 * 1024 * 1024,
+  maxCompressionRatio: 250,
+  compressionRatioMinBytes: 1024 * 1024,
+  maxNameBytes: 240,
+  maxDepth: 16
+});
+const HOT_UPDATE_ZIP_LIMITS = Object.freeze({
+  maxEntries: 8192,
+  maxArchiveBytes: 2 * 1024 * 1024 * 1024,
+  maxTotalBytes: 2 * 1024 * 1024 * 1024,
+  maxFileBytes: 1024 * 1024 * 1024,
+  maxCompressionRatio: 1000,
+  compressionRatioMinBytes: 1024 * 1024,
+  maxNameBytes: 320,
+  maxDepth: 32
+});
 
 function walkPackFiles(root) {
   const out = [];
@@ -716,26 +1125,288 @@ function createTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function extractZipToTemp(zipPath) {
-  const temp = createTempDir('tianming-pack-');
-  const zip = new AdmZip(zipPath);
-  zip.getEntries().forEach(entry => {
-    const target = path.resolve(temp, entry.entryName);
-    if (!isInsideDir(temp, target)) throw new Error('压缩包包含越界路径: ' + entry.entryName);
+function openWorkshopZip(zipPath) {
+  return new Promise((resolve, reject) => {
+    yauzl.open(zipPath, {
+      lazyEntries: true,
+      autoClose: false,
+      decodeStrings: true,
+      validateEntrySizes: true,
+      strictFileNames: true
+    }, (error, zip) => error ? reject(error) : resolve(zip));
   });
-  zip.extractAllTo(temp, true);
-  return temp;
 }
 
-function extractZipToTempChecked(zipPath, prefix) {
-  const temp = createTempDir(prefix || 'tianming-hot-');
-  const zip = new AdmZip(zipPath);
-  zip.getEntries().forEach(entry => {
-    const target = path.resolve(temp, entry.entryName);
-    if (!isInsideDir(temp, target)) throw new Error('压缩包包含越界路径: ' + entry.entryName);
+function validateZipEntryByPolicy(entry, seenPaths, limits, blockedExts, allowedExts, label) {
+  limits = limits || WORKSHOP_ZIP_LIMITS;
+  label = label || '压缩包';
+  const rawName = String(entry && entry.fileName || '');
+  if (!rawName || rawName.indexOf('\0') >= 0) throw new Error('压缩包包含空文件名或 NUL 字节');
+  if (rawName.indexOf('\\') >= 0 || rawName[0] === '/' || /^[a-zA-Z]:/.test(rawName)) {
+    throw new Error('压缩包包含绝对或非规范路径: ' + rawName);
+  }
+  if (Buffer.byteLength(rawName, 'utf8') > limits.maxNameBytes) {
+    throw new Error('压缩包文件名过长: ' + rawName.slice(0, 80));
+  }
+  const isDirectory = /\/$/.test(rawName);
+  const normalized = isDirectory ? rawName.slice(0, -1) : rawName;
+  const segments = normalized.split('/');
+  if (!normalized || segments.some(part => !part || part === '.' || part === '..')) {
+    throw new Error('压缩包包含越界或非规范路径: ' + rawName);
+  }
+  if (segments.length > limits.maxDepth) {
+    throw new Error('压缩包目录层级过深: ' + rawName);
+  }
+  const canonical = segments.join('/');
+  const duplicateKey = canonical.toLocaleLowerCase('en-US');
+  if (seenPaths && seenPaths.has(duplicateKey)) throw new Error('压缩包包含重复路径: ' + rawName);
+  if (seenPaths) seenPaths.add(duplicateKey);
+
+  const mode = (Number(entry.externalFileAttributes) >>> 16) & 0xffff;
+  if ((mode & 0xf000) === 0xa000) throw new Error(label + '不允许包含符号链接: ' + rawName);
+  if ((Number(entry.generalPurposeBitFlag) & 1) !== 0) throw new Error(label + '不允许加密条目: ' + rawName);
+
+  const compressedSize = Number(entry.compressedSize);
+  const uncompressedSize = Number(entry.uncompressedSize);
+  if (!Number.isSafeInteger(compressedSize) || compressedSize < 0 ||
+      !Number.isSafeInteger(uncompressedSize) || uncompressedSize < 0) {
+    throw new Error('压缩包条目大小非法: ' + rawName);
+  }
+  if (uncompressedSize > limits.maxFileBytes) {
+    throw new Error(label + '单文件声明解压体积超过上限: ' + rawName);
+  }
+  if (!isDirectory && uncompressedSize >= limits.compressionRatioMinBytes) {
+    const ratio = compressedSize > 0 ? uncompressedSize / compressedSize : Infinity;
+    if (ratio > limits.maxCompressionRatio) {
+      throw new Error(label + '条目压缩比异常，疑似 ZIP 炸弹: ' + rawName);
+    }
+  }
+  if (!isDirectory) {
+    const ext = path.posix.extname(canonical).toLowerCase();
+    if (blockedExts && blockedExts.has(ext)) throw new Error(label + '包含有禁止类型文件: ' + rawName);
+    if (allowedExts && !allowedExts.has(ext)) throw new Error(label + '包含有未允许的文件类型: ' + rawName);
+  }
+  return { rawName, canonical, isDirectory, compressedSize, uncompressedSize };
+}
+
+function validateWorkshopZipEntry(entry, seenPaths) {
+  return validateZipEntryByPolicy(entry, seenPaths, WORKSHOP_ZIP_LIMITS, BLOCKED_PACK_EXTS, ALLOWED_PACK_EXTS, '工坊包');
+}
+
+function validateHotUpdateZipEntry(entry, seenPaths) {
+  return validateZipEntryByPolicy(entry, seenPaths, HOT_UPDATE_ZIP_LIMITS, null, ALLOWED_HOT_UPDATE_EXTS, '热更新包');
+}
+
+async function preflightCheckedZip(zipPath, limits, validateEntry, label) {
+  limits = limits || WORKSHOP_ZIP_LIMITS;
+  label = label || '压缩包';
+  const archiveStat = fs.statSync(zipPath);
+  if (!archiveStat.isFile()) throw new Error(label + '不是普通文件');
+  if (limits.maxArchiveBytes && archiveStat.size > limits.maxArchiveBytes) {
+    throw new Error(label + '压缩体积超过上限');
+  }
+  const zip = await openWorkshopZip(zipPath);
+  return new Promise((resolve, reject) => {
+    const seenPaths = new Set();
+    let entries = 0;
+    let files = 0;
+    let totalBytes = 0;
+    let settled = false;
+    function closeQuietly() { try { zip.close(); } catch (_) {} }
+    function fail(error) {
+      if (settled) return;
+      settled = true;
+      closeQuietly();
+      reject(error);
+    }
+    function finish() {
+      if (settled) return;
+      settled = true;
+      closeQuietly();
+      resolve({
+        entries,
+        files,
+        totalBytes,
+        archiveSize: archiveStat.size,
+        archiveMtimeMs: archiveStat.mtimeMs
+      });
+    }
+    zip.on('error', fail);
+    zip.on('entry', entry => {
+      try {
+        entries += 1;
+        if (entries > limits.maxEntries) throw new Error(label + '文件数量超过上限');
+        const info = validateEntry(entry, seenPaths);
+        if (!info.isDirectory) {
+          files += 1;
+          totalBytes += info.uncompressedSize;
+          if (!Number.isSafeInteger(totalBytes) || totalBytes > limits.maxTotalBytes) {
+            throw new Error(label + '声明解压体积超过上限');
+          }
+        }
+        zip.readEntry();
+      } catch (error) {
+        fail(error);
+      }
+    });
+    zip.on('end', finish);
+    if (Number(zip.entryCount) > limits.maxEntries) {
+      fail(new Error(label + '文件数量超过上限'));
+      return;
+    }
+    zip.readEntry();
   });
-  zip.extractAllTo(temp, true);
-  return temp;
+}
+
+function preflightWorkshopZip(zipPath) {
+  return preflightCheckedZip(zipPath, WORKSHOP_ZIP_LIMITS, validateWorkshopZipEntry, '工坊包');
+}
+
+function preflightHotUpdateZip(zipPath) {
+  return preflightCheckedZip(zipPath, HOT_UPDATE_ZIP_LIMITS, validateHotUpdateZipEntry, '热更新包');
+}
+
+function streamCheckedZipEntry(zip, entry, target, counters, limits, label) {
+  limits = limits || WORKSHOP_ZIP_LIMITS;
+  label = label || '压缩包';
+  return new Promise((resolve, reject) => {
+    zip.openReadStream(entry, (openError, readStream) => {
+      if (openError) { reject(openError); return; }
+      let entryBytes = 0;
+      let quotaError = null;
+      const writeStream = fs.createWriteStream(target, { flags: 'wx', mode: 0o600 });
+      readStream.on('data', chunk => {
+        entryBytes += chunk.length;
+        counters.totalBytes += chunk.length;
+        if (entryBytes > limits.maxFileBytes ||
+            counters.totalBytes > limits.maxTotalBytes ||
+            entryBytes > Number(entry.uncompressedSize)) {
+          quotaError = new Error(label + '实际解压体积超过配额: ' + entry.fileName);
+          readStream.destroy(quotaError);
+        }
+      });
+      pipeline(readStream, writeStream, error => {
+        const finalError = quotaError || error;
+        if (finalError) {
+          try { fs.rmSync(target, { force: true }); } catch (_) {}
+          reject(finalError);
+          return;
+        }
+        if (entryBytes !== Number(entry.uncompressedSize)) {
+          try { fs.rmSync(target, { force: true }); } catch (_) {}
+          reject(new Error(label + '条目解压大小与中央目录不一致: ' + entry.fileName));
+          return;
+        }
+        resolve(entryBytes);
+      });
+    });
+  });
+}
+
+async function extractCheckedZipStreamed(zipPath, temp, expected, limits, validateEntry, label) {
+  limits = limits || WORKSHOP_ZIP_LIMITS;
+  label = label || '压缩包';
+  const zip = await openWorkshopZip(zipPath);
+  return new Promise((resolve, reject) => {
+    const seenPaths = new Set();
+    const counters = { entries: 0, files: 0, totalBytes: 0 };
+    let settled = false;
+    function closeQuietly() { try { zip.close(); } catch (_) {} }
+    function fail(error) {
+      if (settled) return;
+      settled = true;
+      closeQuietly();
+      reject(error);
+    }
+    function finish() {
+      if (settled) return;
+      if (counters.entries !== expected.entries || counters.files !== expected.files ||
+          counters.totalBytes !== expected.totalBytes) {
+        fail(new Error(label + '在预检后发生变化，拒绝安装'));
+        return;
+      }
+      settled = true;
+      closeQuietly();
+      resolve(counters);
+    }
+    zip.on('error', fail);
+    zip.on('entry', entry => {
+      if (settled) return;
+      let info;
+      try {
+        counters.entries += 1;
+        if (counters.entries > limits.maxEntries) throw new Error(label + '文件数量超过上限');
+        info = validateEntry(entry, seenPaths);
+        const target = path.resolve(temp, info.canonical);
+        if (!isInsideDir(temp, target)) throw new Error('压缩包包含越界路径: ' + info.rawName);
+        if (info.isDirectory) {
+          fs.mkdirSync(target, { recursive: true });
+          zip.readEntry();
+          return;
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        counters.files += 1;
+        streamCheckedZipEntry(zip, entry, target, counters, limits, label).then(() => {
+          if (!settled) zip.readEntry();
+        }, fail);
+      } catch (error) {
+        fail(error);
+      }
+    });
+    zip.on('end', finish);
+    zip.readEntry();
+  });
+}
+
+function extractWorkshopZipStreamed(zipPath, temp, expected) {
+  return extractCheckedZipStreamed(zipPath, temp, expected, WORKSHOP_ZIP_LIMITS, validateWorkshopZipEntry, '工坊包');
+}
+
+function extractHotUpdateZipStreamed(zipPath, temp, expected) {
+  return extractCheckedZipStreamed(zipPath, temp, expected, HOT_UPDATE_ZIP_LIMITS, validateHotUpdateZipEntry, '热更新包');
+}
+
+async function extractZipToTemp(zipPath) {
+  // 中央目录配额、路径、类型和压缩比必须在创建输出目录及写出任何条目前全部通过。
+  const preflight = await preflightWorkshopZip(zipPath);
+  const currentStat = fs.statSync(zipPath);
+  if (currentStat.size !== preflight.archiveSize || currentStat.mtimeMs !== preflight.archiveMtimeMs) {
+    throw new Error('工坊包在预检后发生变化，拒绝安装');
+  }
+  const temp = createTempDir('tianming-pack-');
+  try {
+    await extractWorkshopZipStreamed(zipPath, temp, preflight);
+    return temp;
+  } catch (error) {
+    try {
+      if (isInsideDir(os.tmpdir(), temp) && path.basename(temp).indexOf('tianming-pack-') === 0) {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
+    } catch (_) {}
+    throw error;
+  }
+}
+
+async function extractZipToTempChecked(zipPath, prefix) {
+  // 热更新 ZIP 同样先完整扫描中央目录，再以实际字节配额逐项流式解压。
+  // 这里不能调用 adm-zip：受污染的 size header 会在业务配额检查前触发巨量 Buffer 分配。
+  const preflight = await preflightHotUpdateZip(zipPath);
+  const currentStat = fs.statSync(zipPath);
+  if (currentStat.size !== preflight.archiveSize || currentStat.mtimeMs !== preflight.archiveMtimeMs) {
+    throw new Error('热更新包在预检后发生变化，拒绝安装');
+  }
+  const temp = createTempDir(prefix || 'tianming-hot-');
+  try {
+    await extractHotUpdateZipStreamed(zipPath, temp, preflight);
+    return temp;
+  } catch (error) {
+    try {
+      if (isInsideDir(os.tmpdir(), temp) && path.basename(temp).indexOf(prefix || 'tianming-hot-') === 0) {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
+    } catch (_) {}
+    throw error;
+  }
 }
 
 function createScenarioPackFromJson(jsonPath) {
@@ -764,7 +1435,7 @@ function readWorkshopIndex() {
 
 function writeWorkshopIndex(idx) {
   idx.updatedAt = new Date().toISOString();
-  writeJson(WORKSHOP_INDEX_FILE, idx);
+  writeJsonAtomic(WORKSHOP_INDEX_FILE, idx);
 }
 
 function packPublicInfo(pack, installPath, enabled) {
@@ -792,6 +1463,9 @@ function registerContentProtocol() {
       const rawParts = url.pathname.split('/').filter(Boolean).map(part => decodeURIComponent(part));
       const packId = normalizePackId(rawParts.shift() || '');
       if (!packId || !rawParts.length) return new Response('not found', { status: 404 });
+      // A renderer may request an installed asset before opening the workshop list after a crash.
+      // Recover the directory/index transaction before exposing either side of it.
+      workshopTransactions.recover();
       const packRoot = path.join(WORKSHOP_PACKS_DIR, packId);
       const filePath = path.resolve(packRoot, rawParts.join(path.sep));
       if (!isInsideDir(packRoot, filePath) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
@@ -809,37 +1483,93 @@ function registerContentProtocol() {
 function isAllowedRemoteUrl(rawUrl) {
   const parsed = new URL(rawUrl);
   const isLocalHttp = parsed.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(parsed.hostname);
-  return parsed.protocol === 'https:' || isLocalHttp;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.protocol === 'https:' && parsed.port && parsed.port !== '443') return false;
+  return parsed.protocol === 'https:' || (isLocalHttp && TEST_MODE);
 }
 
 function resolveRemoteUrl(rawUrl, baseUrl) {
   const resolved = new URL(rawUrl, baseUrl || undefined).toString();
-  if (!isAllowedRemoteUrl(resolved)) throw new Error('远程地址必须使用 HTTPS；本机调试允许 localhost HTTP。');
+  if (!isAllowedRemoteUrl(resolved)) throw new Error('远程地址必须使用 HTTPS；显式测试模式才允许 localhost HTTP。');
   return resolved;
+}
+
+function remoteHostname(parsed) {
+  return String(parsed && parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+}
+
+const safeRemote = require('./main-safe-remote.js').createSafeRemote({
+  resolveUrl: resolveRemoteUrl, lookup: (host, options) => dns.lookup(host, options), allowLocal: TEST_MODE
+});
+function isPrivateNetworkAddress(address) {
+  return require('./main-safe-remote.js').isPrivateNetworkAddress(address);
+}
+async function assertSafeRemoteUrl(rawUrl) { return safeRemote.assertSafeRemoteUrl(rawUrl); }
+async function fetchRemoteResponse(rawUrl, init = {}, maxRedirects = 5) {
+  return safeRemote.fetchRemoteResponse(rawUrl, init, maxRedirects);
+}
+
+async function readRemoteTextLimited(resp, maxBytes, idleTimeoutMs = 30000) {
+  const limit = Math.max(1, Number(maxBytes) || 1);
+  const declared = Number(resp.headers && resp.headers.get && resp.headers.get('content-length') || 0);
+  if (declared > limit) throw new Error('远程响应超过大小上限');
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    let timer;
+    const ab = await Promise.race([
+      resp.arrayBuffer(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('远程响应读取超时')), idleTimeoutMs); })
+    ]).finally(() => { if (timer) clearTimeout(timer); });
+    const buf = Buffer.from(ab);
+    if (buf.length > limit) throw new Error('远程响应超过大小上限');
+    return buf.toString('utf8');
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      let timer;
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('远程响应读取超时')), idleTimeoutMs); })
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      if (chunk.done) break;
+      const buf = Buffer.from(chunk.value);
+      total += buf.length;
+      if (total > limit) throw new Error('远程响应超过大小上限');
+      chunks.push(buf);
+    }
+  } finally {
+    try { await reader.cancel(); } catch (_) {}
+    try { reader.releaseLock(); } catch (_) {}
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 async function fetchJsonRemote(rawUrl, maxBytes = 2 * 1024 * 1024) {
   const url = resolveRemoteUrl(rawUrl);
-  const resp = await net.fetch(url, { bypassCustomProtocolHandlers: true });
+  const fetched = await fetchRemoteResponse(url);
+  const resp = fetched.response;
   if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
-  const text = await resp.text();
-  if (Buffer.byteLength(text, 'utf-8') > maxBytes) throw new Error('远程 JSON 超过大小上限');
+  const text = await readRemoteTextLimited(resp, maxBytes);
   return JSON.parse(text);
 }
 
 async function requestJsonRemote(rawUrl, options = {}) {
   const url = resolveRemoteUrl(rawUrl);
   const method = String(options.method || 'GET').toUpperCase();
+  if (!/^(?:GET|HEAD|POST|PUT|PATCH|DELETE)$/.test(method)) throw new Error('远程请求方法不受允许');
   const headers = Object.assign({ Accept: 'application/json' }, options.headers || {});
-  const init = { method, headers, bypassCustomProtocolHandlers: true };
+  const init = { method, headers };
   if (options.body !== undefined) {
     headers['Content-Type'] = headers['Content-Type'] || 'application/json';
     init.body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
+    if (Buffer.byteLength(init.body, 'utf8') > 4 * 1024 * 1024) throw new Error('远程请求正文超过大小上限');
   }
-  const resp = await net.fetch(url, init);
-  const text = await resp.text();
+  const fetched = await fetchRemoteResponse(url, init);
+  const resp = fetched.response;
   const maxBytes = options.maxBytes || 2 * 1024 * 1024;
-  if (Buffer.byteLength(text || '', 'utf-8') > maxBytes) throw new Error('远程 JSON 超过大小上限');
+  const text = await readRemoteTextLimited(resp, maxBytes);
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
   if (!resp.ok) {
@@ -902,7 +1632,8 @@ async function _downloadRemoteFileOnce(url, dest, maxBytes, onProgress, opts = {
   _armIdle();
   let resp;
   try {
-    resp = await net.fetch(url, { bypassCustomProtocolHandlers: true, headers, signal: _ac.signal });
+    const fetched = await fetchRemoteResponse(url, { headers, signal: _ac.signal });
+    resp = fetched.response;
   } finally {
     _disarmIdle();
   }
@@ -986,8 +1717,8 @@ async function _downloadRemoteFileOnce(url, dest, maxBytes, onProgress, opts = {
   return { path: dest, size: buf.length, sha256: sha256File(dest) };
 }
 
-function getOnlineApiUrl(options = {}) {
-  const raw = String(options.apiUrl || options.url || DEFAULT_ONLINE_API_URL || '').trim();
+function getOnlineApiUrl() {
+  const raw = String(DEFAULT_ONLINE_API_URL || '').trim();
   if (!raw) return '';
   const resolved = resolveRemoteUrl(raw);
   return resolved.endsWith('/') ? resolved : resolved + '/';
@@ -1005,35 +1736,76 @@ function readAccountSession() {
   const session = readJsonSafe(ACCOUNT_SESSION_FILE, {});
   return {
     token: String(session.token || ''),
-    apiUrl: String(session.apiUrl || DEFAULT_ONLINE_API_URL),
+    apiUrl: String(DEFAULT_ONLINE_API_URL),
     user: session.user && typeof session.user === 'object' ? session.user : null,
     loggedInAt: session.loggedInAt || ''
   };
 }
 
+function toPublicAccountUser(user) {
+  if (!user || typeof user !== 'object' || Array.isArray(user)) return null;
+  const out = {};
+  ['id', 'username', 'nickname', 'avatarUrl', 'email', 'emailVerified'].forEach(key => {
+    if (Object.prototype.hasOwnProperty.call(user, key)) out[key] = user[key];
+  });
+  return out;
+}
+
+function toPublicAccountSession(session = readAccountSession()) {
+  return {
+    loggedIn: !!(session && session.token),
+    user: toPublicAccountUser(session && session.user),
+    loggedInAt: session && session.loggedInAt || ''
+  };
+}
+
+const ONLINE_SECRET_FIELD_NAMES = new Set([
+  'token', 'accesstoken', 'refreshtoken', 'idtoken', 'authorization', 'sessionsecret',
+  'jwt', 'password', 'passwordhash', 'verificationsecret', 'recoverycodes'
+]);
+
+function sanitizeOnlineResponse(value, seen = new WeakSet()) {
+  if (value == null || typeof value !== 'object') return value;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map(item => sanitizeOnlineResponse(item, seen));
+  const out = {};
+  Object.keys(value).forEach(key => {
+    const normalized = String(key).replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (ONLINE_SECRET_FIELD_NAMES.has(normalized)) return;
+    out[key] = sanitizeOnlineResponse(value[key], seen);
+  });
+  return out;
+}
+
+function sanitizeAccountOnlineResponse(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const out = sanitizeOnlineResponse(source);
+  if (Object.prototype.hasOwnProperty.call(source, 'user')) out.user = toPublicAccountUser(source.user);
+  return out;
+}
+
 function writeAccountSession(session) {
   ensureSaveDir();
-  writeJson(ACCOUNT_SESSION_FILE, {
+  writeJsonAtomic(ACCOUNT_SESSION_FILE, {
     token: String(session.token || ''),
-    apiUrl: String(session.apiUrl || DEFAULT_ONLINE_API_URL),
+    apiUrl: String(DEFAULT_ONLINE_API_URL),
     user: session.user || null,
     loggedInAt: session.loggedInAt || new Date().toISOString()
   });
 }
 
 function clearAccountSession() {
-  try {
-    if (fs.existsSync(ACCOUNT_SESSION_FILE)) fs.rmSync(ACCOUNT_SESSION_FILE, { force: true });
-  } catch (e) {}
+  if (fs.existsSync(ACCOUNT_SESSION_FILE)) fs.rmSync(ACCOUNT_SESSION_FILE);
 }
 
-function getAccountApiUrl(options = {}) {
-  const session = readAccountSession();
-  return getOnlineApiUrl({ apiUrl: options.apiUrl || session.apiUrl || DEFAULT_ONLINE_API_URL });
+function getAccountApiUrl() {
+  return getOnlineApiUrl();
 }
 
 function getAccountAuthHeaders(options = {}) {
-  const token = String(options.token || readAccountSession().token || '').trim();
+  const supplied = Object.prototype.hasOwnProperty.call(options, 'token');
+  const token = String(supplied ? options.token : (readAccountSession().token || '')).trim();
   return token ? { Authorization: 'Bearer ' + token } : {};
 }
 
@@ -1051,6 +1823,83 @@ async function getOnlineApi(pathname, options = {}) {
   return requestJsonRemote(url, { method: 'GET', headers, maxBytes: options.maxBytes });
 }
 
+const ONLINE_RENDERER_ROUTES = Object.freeze({
+  GET: new Set([
+    'health', 'account/me', 'arena', 'arenas', 'chronicles', 'chronicles/chain',
+    'circle', 'circles', 'collection', 'collections', 'commissions', 'feed',
+    'follow', 'friends', 'friends/requests', 'messages/conversation',
+    'messages/inbox', 'notifications', 'revisions', 'workshop/author',
+    'workshop/catalog', 'workshop/comments', 'workshop/favorites',
+    'workshop/featured', 'workshop/lineage', 'workshop/pack'
+  ]),
+  POST: new Set([
+    'account/email-code', 'account/email-login', 'account/login', 'account/logout',
+    'account/register', 'account/request-reset', 'account/reset', 'account/set-email',
+    'arena/create', 'arena/submit', 'chronicles/publish', 'circle/create',
+    'circle/join', 'collection/create', 'collection/item', 'commission/close',
+    'commission/post', 'feed/like', 'feed/post', 'follow', 'friends/remove',
+    'friends/request', 'friends/respond', 'messages/send', 'notifications/read',
+    'revision/propose', 'revision/respond', 'workshop/comment', 'workshop/endorse',
+    'workshop/favorite', 'workshop/rate', 'workshop/upload'
+  ])
+});
+
+const ONLINE_RENDERER_BODY_LIMIT_DEFAULT = 1024 * 1024;
+const ONLINE_RENDERER_BODY_LIMIT_LARGE = 4 * 1024 * 1024;
+const ONLINE_RENDERER_LARGE_BODY_ROUTES = new Set([
+  'arena/submit', 'chronicles/publish', 'revision/propose', 'workshop/upload'
+]);
+
+function getOnlineRendererBodyLimit(route) {
+  return ONLINE_RENDERER_LARGE_BODY_ROUTES.has(String(route || ''))
+    ? ONLINE_RENDERER_BODY_LIMIT_LARGE
+    : ONLINE_RENDERER_BODY_LIMIT_DEFAULT;
+}
+
+function assertOnlineRendererBodySize(route, body) {
+  if (body == null) return 0;
+  const encoded = JSON.stringify(body);
+  const bytes = Buffer.byteLength(encoded, 'utf8');
+  const limit = getOnlineRendererBodyLimit(route);
+  if (bytes > limit) throw new Error('在线请求内容超过 ' + Math.floor(limit / (1024 * 1024)) + 'MB 上限');
+  return bytes;
+}
+
+function normalizeOnlineRendererRoute(method, rawPathname) {
+  const verb = String(method || '').toUpperCase();
+  if (!ONLINE_RENDERER_ROUTES[verb]) throw new Error('在线请求方法不受支持');
+  const raw = String(rawPathname || '');
+  if (!raw || raw.includes('\\') || raw.includes('#') || /^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//')) {
+    throw new Error('在线请求路径非法');
+  }
+  let rawDecodedPath;
+  try { rawDecodedPath = decodeURIComponent(raw.split('?')[0]); } catch (_) { throw new Error('在线请求路径编码非法'); }
+  if (rawDecodedPath.split('/').some(part => part === '.' || part === '..')) throw new Error('在线请求路径非法');
+  const parsed = new URL(raw.replace(/^\/+/, ''), 'https://tianming.invalid/');
+  const route = parsed.pathname.replace(/^\/+/, '');
+  let decoded;
+  try { decoded = decodeURIComponent(route); } catch (_) { throw new Error('在线请求路径编码非法'); }
+  if (!route || decoded.split('/').some(part => part === '.' || part === '..') || !ONLINE_RENDERER_ROUTES[verb].has(route)) {
+    throw new Error('在线请求路径未获授权');
+  }
+  return { method: verb, pathname: route + parsed.search, route };
+}
+
+async function handleOnlineRendererRequest(method, pathname, body) {
+  const req = normalizeOnlineRendererRoute(method, pathname);
+  assertOnlineRendererBodySize(req.route, body);
+  if (/^account\//.test(req.route)) return accountRequests.request(req, body);
+  // Non-account routes do not own session state and retain their existing response contract.
+  const options = req.route === 'health' ? { token: '' } : {};
+  const response = req.method === 'GET' ? await getOnlineApi(req.pathname, options)
+    : await postOnlineApi(req.pathname, body == null ? {} : body, options);
+  return Object.assign({ success: false }, sanitizeOnlineResponse(response || {}));
+}
+
+const accountRequests = createAccountRequests({ read: readAccountSession, write: writeAccountSession,
+  clear: clearAccountSession, publicSession: toPublicAccountSession, sanitize: sanitizeAccountOnlineResponse,
+  send: (req, body, options) => req.method === 'GET' ? getOnlineApi(req.pathname, options) : postOnlineApi(req.pathname, body == null ? {} : body, options) });
+
 function updateInfoSize(info) {
   if (!info) return 0;
   if (Number(info.size) > 0) return Number(info.size);
@@ -1061,7 +1910,8 @@ function updateInfoSize(info) {
 function validateHotUpdateBundle(bundleDir) {
   const manifestPath = path.join(bundleDir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) throw new Error('热更新包缺少 manifest.json');
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+  const manifestDocument = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+  const manifest = verifyAuthenticatedUpdateDocument(manifestDocument, 'tianming-hot-update');
   if (manifest.type !== 'tianming-hot-update') throw new Error('manifest.type 必须是 tianming-hot-update');
   const version = String(manifest.version || '').trim();
   if (!version) throw new Error('热更新包缺少 version');
@@ -1078,6 +1928,11 @@ function validateHotUpdateBundle(bundleDir) {
   files.forEach(item => {
     const rel = String(item.path || '').replace(/\\/g, '/');
     if (!rel || rel.startsWith('/') || rel.includes('..')) throw new Error('热更新文件路径非法: ' + rel);
+    if (/^(?:_app_main\.js|_app_preload\.js)$/i.test(rel)
+      || /(^|\/)node_modules(\/|$)/i.test(rel)
+      || /\.(?:node|exe|dll|msi|bat|cmd|ps1|vbs|com|scr|dylib|so)$/i.test(rel)) {
+      throw new Error('热更新不得包含 Electron/原生可执行代码: ' + rel);
+    }
     const ext = path.extname(rel).toLowerCase();
     if (!ALLOWED_HOT_UPDATE_EXTS.has(ext)) throw new Error('热更新包含未允许的文件类型: ' + rel);
     const src = path.resolve(bundleDir, rel);
@@ -1160,12 +2015,13 @@ async function _fetchIncrementalManifest(feedInfo) {
   // resolveRemoteUrl 把相对路径解析到 feed 同一目录·确保结尾 /
   let filesBaseUrl = resolveRemoteUrl(filesBaseUrlRaw, feedInfo.feedUrl);
   if (!filesBaseUrl.endsWith('/')) filesBaseUrl += '/';
-  const newManifest = await fetchJsonRemote(manifestUrl, 5 * 1024 * 1024);
+  const manifestDocument = await fetchJsonRemote(manifestUrl, 5 * 1024 * 1024);
+  const newManifest = verifyAuthenticatedUpdateDocument(manifestDocument, 'tianming-hot-update');
   if (newManifest.type !== 'tianming-hot-update') throw new Error('manifest type mismatch');
   if (String(newManifest.version || '').trim() !== feedInfo.version) throw new Error('manifest version != feed version');
   const newFiles = Array.isArray(newManifest.files) ? newManifest.files : [];
   if (!newFiles.length) throw new Error('manifest.files 空');
-  return { manifestUrl, filesBaseUrl, newManifest, newFiles };
+  return { manifestUrl, filesBaseUrl, manifestDocument, newManifest, newFiles };
 }
 
 async function installHotUpdate_incremental(feedInfo, currentState) {
@@ -1234,7 +2090,7 @@ async function installHotUpdate_rebaseline(feedInfo, currentState) {
 }
 
 async function _incrementalSyncFromReuseMap(feedInfo, plan, reuseSrcByPath, installedFrom) {
-  const { manifestUrl, filesBaseUrl, newManifest, newFiles } = plan;
+  const { manifestUrl, filesBaseUrl, manifestDocument, newManifest, newFiles } = plan;
   const toFetch = newFiles.filter(f => {
     const sha = String(f.sha256 || '').toLowerCase();
     return !sha || !reuseSrcByPath[String(f.path)];
@@ -1320,7 +2176,7 @@ async function _incrementalSyncFromReuseMap(feedInfo, plan, reuseSrcByPath, inst
     });
 
     // write manifest.json (required by validate)
-    writeJson(path.join(staging, 'manifest.json'), newManifest);
+    writeJson(path.join(staging, 'manifest.json'), manifestDocument);
 
     // validate + finalize·validate 会 sha-check 每个文件·hardlinked + fetched 都过一遍·安全
     const hot = validateHotUpdateBundle(staging);
@@ -1341,13 +2197,15 @@ async function _incrementalSyncFromReuseMap(feedInfo, plan, reuseSrcByPath, inst
   }
 }
 
-function getHotUpdateFeedUrl(options = {}) {
-  return String(options.feedUrl || options.url || DEFAULT_HOT_UPDATE_FEED_URL || '').trim();
+function getHotUpdateFeedUrl() {
+  const devOverride = !app.isPackaged ? String(process.env.TIANMING_DEV_HOT_UPDATE_FEED_URL || '').trim() : '';
+  return devOverride || String(DEFAULT_HOT_UPDATE_FEED_URL || '').trim();
 }
 
 async function readHotUpdateFeed(options = {}) {
   const feedUrl = resolveRemoteUrl(getHotUpdateFeedUrl(options));
-  const feed = await fetchJsonRemote(feedUrl, 1024 * 1024);
+  const feedDocument = await fetchJsonRemote(feedUrl, 1024 * 1024);
+  const feed = verifyAuthenticatedUpdateDocument(feedDocument, 'tianming-hot-update-feed');
   if (feed.type && feed.type !== 'tianming-hot-update-feed') throw new Error('hot update feed type mismatch');
   const version = String(feed.version || '').trim();
   if (!version) throw new Error('hot update feed missing version');
@@ -1495,7 +2353,7 @@ async function installHotUpdateFromFeed_zipFallback(feedInfo, options = {}) {
       throw new Error('hot update package sha256 mismatch');
     }
     sendHotUpdateStatus('downloaded', { version: feedInfo.version, size: fileInfo.size, sha256: fileInfo.sha256 });
-    tempDir = extractZipToTempChecked(zipPath, 'tianming-hot-');
+    tempDir = await extractZipToTempChecked(zipPath, 'tianming-hot-');
     sendHotUpdateStatus('verifying', { version: feedInfo.version });
     const installed = installHotUpdateFromBundle(tempDir, {
       feedUrl: feedInfo.feedUrl,
@@ -1704,6 +2562,188 @@ function cleanupHotUpdateArtifacts() {
 //  主窗口
 // ============================================================
 let mainWindow = null;
+// 2026-08-10·display-metrics-changed 监听只注册一次（createWindow 在 macOS activate 时会重入）
+let displayFitHooked = false;
+const APP_CLOSE_FLUSH_TIMEOUT_MS = 10000;
+let _allowAppClose = false;
+let _appQuitRequestPromise = null;
+let _appQuitRequestKind = '';
+let _appCloseFlushSequence = 0;
+const _pendingAppCloseFlushes = new Map();
+
+function _finishAppCloseFlush(requestId, result) {
+  const pending = _pendingAppCloseFlushes.get(String(requestId || ''));
+  if (!pending) return false;
+  _pendingAppCloseFlushes.delete(pending.requestId);
+  clearTimeout(pending.timer);
+  if (pending.webContents && pending.onDestroyed
+      && typeof pending.webContents.removeListener === 'function') {
+    pending.webContents.removeListener('destroyed', pending.onDestroyed);
+  }
+  pending.resolve(result);
+  return true;
+}
+
+function requestRendererCloseFlush(win, reason, timeoutMs) {
+  if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())
+      || !win.webContents
+      || (typeof win.webContents.isDestroyed === 'function' && win.webContents.isDestroyed())) {
+    return Promise.resolve({ ok: true, skipped: true, reason: 'renderer-unavailable' });
+  }
+  const waitMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 0
+    ? Number(timeoutMs)
+    : APP_CLOSE_FLUSH_TIMEOUT_MS;
+  const requestId = 'close-flush:' + Date.now().toString(36) + ':' + (++_appCloseFlushSequence).toString(36);
+  return new Promise(resolve => {
+    const pending = {
+      requestId,
+      webContents: win.webContents,
+      resolve,
+      timer: null,
+      onDestroyed: null
+    };
+    pending.timer = setTimeout(() => {
+      _finishAppCloseFlush(requestId, {
+        ok: false,
+        code: 'background-save-flush-timeout',
+        reason: 'renderer did not acknowledge background save flush before timeout'
+      });
+    }, waitMs);
+    pending.onDestroyed = () => {
+      _finishAppCloseFlush(requestId, {
+        ok: false,
+        code: 'renderer-destroyed-before-flush',
+        reason: 'renderer closed before background saves were flushed'
+      });
+    };
+    _pendingAppCloseFlushes.set(requestId, pending);
+    if (typeof win.webContents.once === 'function') {
+      win.webContents.once('destroyed', pending.onDestroyed);
+    }
+    try {
+      win.webContents.send('app-close-flush-request', {
+        requestId,
+        reason: String(reason || 'app-quit')
+      });
+    } catch (error) {
+      _finishAppCloseFlush(requestId, {
+        ok: false,
+        code: 'background-save-flush-request-failed',
+        reason: error && error.message || String(error)
+      });
+    }
+  });
+}
+
+ipcMain.on('app-close-flush-complete', (event, payload) => {
+  const requestId = payload && String(payload.requestId || '');
+  const pending = _pendingAppCloseFlushes.get(requestId);
+  if (!pending || event.sender !== pending.webContents) return;
+  const ok = payload && payload.ok === true;
+  _finishAppCloseFlush(requestId, ok ? {
+    ok: true,
+    reason: String(payload.reason || 'background-saves-flushed')
+  } : {
+    ok: false,
+    code: String(payload && payload.code || 'background-save-flush-failed'),
+    reason: String(payload && payload.reason || 'renderer reported background save flush failure')
+  });
+});
+
+function _resetApplicationExitRequest() {
+  _appQuitRequestPromise = null;
+  _appQuitRequestKind = '';
+}
+
+function _requestApplicationExit(kind, reason, exitAction, winOverride) {
+  const targetWindow = arguments.length >= 4 ? winOverride : mainWindow;
+  if (_allowAppClose) {
+    try {
+      exitAction();
+      return Promise.resolve({ success: true, alreadyFlushed: true, kind });
+    } catch (error) {
+      return Promise.resolve({ success: false, code: 'application-exit-action-failed', error: error && error.message || String(error) });
+    }
+  }
+  if (_appQuitRequestPromise) {
+    if (_appQuitRequestKind === kind) return _appQuitRequestPromise;
+    return Promise.resolve({
+      success: false,
+      code: 'application-exit-request-in-flight',
+      error: '已有另一种应用退出请求正在等待保存握手'
+    });
+  }
+  _appQuitRequestKind = kind;
+  _appQuitRequestPromise = requestRendererCloseFlush(targetWindow, reason).then(result => {
+    if (!(result && result.ok === true)) {
+      console.warn('[app-close] 已取消退出·后台保存未安全完成·'
+        + String(result && (result.code || result.reason) || 'unknown'));
+      _resetApplicationExitRequest();
+      return {
+        success: false,
+        code: String(result && result.code || 'background-save-flush-failed'),
+        error: String(result && result.reason || '后台保存未安全完成')
+      };
+    }
+    const configResult = _persistWindowBoundsForExit(targetWindow);
+    if (!(configResult && configResult.ok === true)) {
+      _resetApplicationExitRequest();
+      return {
+        success: false,
+        code: String(configResult && configResult.code || 'window-config-write-failed'),
+        error: String(configResult && configResult.reason || '窗口配置未安全写入')
+      };
+    }
+    try {
+      _allowAppClose = true;
+      exitAction();
+      return { success: true, kind, flush: result, config: configResult };
+    } catch (error) {
+      _allowAppClose = false;
+      _resetApplicationExitRequest();
+      console.warn('[app-close] 已取消退出·退出动作失败·' + (error && error.message || error));
+      return {
+        success: false,
+        code: 'application-exit-action-failed',
+        error: error && error.message || String(error)
+      };
+    }
+  }).catch(error => {
+    _resetApplicationExitRequest();
+    console.warn('[app-close] 已取消退出·关闭握手异常·' + (error && error.message || error));
+    return {
+      success: false,
+      code: 'background-save-flush-exception',
+      error: error && error.message || String(error)
+    };
+  });
+  return _appQuitRequestPromise;
+}
+
+function requestApplicationQuit(reason, winOverride) {
+  return _requestApplicationExit('quit', reason, () => {
+    setImmediate(() => app.quit());
+  }, arguments.length >= 2 ? winOverride : mainWindow);
+}
+
+function requestApplicationRelaunch(reason, winOverride) {
+  return _requestApplicationExit('relaunch', reason, () => {
+    app.relaunch();
+    // 保留旧路径的短暂 ack 窗口；真正退出仍走 app.quit()，不再以强制 exit 绕过生命周期。
+    setTimeout(() => app.quit(), 100);
+  }, arguments.length >= 2 ? winOverride : mainWindow);
+}
+
+function requestApplicationUpdateInstall(reason, winOverride) {
+  return _requestApplicationExit('update-install', reason, () => {
+    autoUpdater.quitAndInstall(false, true);
+  }, arguments.length >= 2 ? winOverride : mainWindow);
+}
+
+function _resetApplicationExitStateForTest() {
+  _allowAppClose = false;
+  _resetApplicationExitRequest();
+}
 
 function createWindow() {
   // 尝试读取上次关闭时的窗口位置和大小
@@ -1714,6 +2754,24 @@ function createWindow() {
       if (saved.window) winState = saved.window;
     }
   } catch (e) { /* 第一次启动没有配置文件，忽略 */ }
+
+  // 2026-08-10·防御：保存的窗口位置整体落在当前所有显示器可视区外（显示器拔了/分辨率降了）
+  //   就丢弃保存值回默认居中——反正 ready-to-show 会 setFullScreen(true)，这只是兜底
+  try {
+    if (winState.x != null && winState.y != null) {
+      const { screen } = require('electron');
+      const r = {
+        x: winState.x, y: winState.y,
+        width: winState.width || 1440, height: winState.height || 900
+      };
+      const onAnyDisplay = screen.getAllDisplays().some(d => {
+        const wa = d.workArea;
+        return r.x < wa.x + wa.width && r.x + r.width > wa.x
+          && r.y < wa.y + wa.height && r.y + r.height > wa.y;
+      });
+      if (!onAnyDisplay) winState = { width: 1440, height: 900 };
+    }
+  } catch (_) {}
 
   // 创建浏览器窗口
   mainWindow = new BrowserWindow({
@@ -1730,24 +2788,43 @@ function createWindow() {
     fullscreen: true,
     autoHideMenuBar: true,
     webPreferences: {
-      // 2026-06-10·preload shim 只在安装包里（热更包只带 _app_preload.js）·热更 main 下 __dirname 指错地方
-      preload: path.join(bundledAppRoot(), 'preload.js'),
+      // preload 属于安装包信任边界，内容 OTA 不可替换。
+      // Sandboxed preload cannot require relative CommonJS files. Load the single
+      // self-contained bridge from the signed installation, never the content OTA.
+      preload: path.join(bundledAppRoot(), 'preload-impl.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      // 2026-05-23·sandbox: false·让 preload shim 能 require 外部文件 (hot dir 的 _app_preload.js / bundled preload-impl.js)
-      //   contextIsolation 仍 true·renderer 仍无法访问 preload 全局·安全模型仅 preload 信任域扩大
-      sandbox: false,
+      sandbox: true,
       spellcheck: false,
-      backgroundThrottling: false,
-      // 2026-05-23·把 hot _app_preload.js 路径 (有则) 透传给 preload shim·preload 进程读 process.argv 取
-      additionalArguments: (function(){
-        var hp = getHotPreloadCandidate();
-        return hp ? ['--hot-preload=' + hp] : [];
-      })()
+      backgroundThrottling: false
     },
     show: false,
     focusable: true,
     icon: path.join(bundledAppRoot(), 'web', 'icon.png'),
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // 渲染层 console.error / 未捕获异常同样落进桌面日志（2026-10-13）：玩家过回合报错只剩一句 toast，
+  // 之前主进程日志里查不到渲染层堆栈。Electron 33 事件签名是 (event, level, message, line, sourceId)，
+  // 新版改成 (details)，两种都接。只收 warning 以上，避免把普通 console.log 全写盘。
+  try {
+    mainWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
+      let lvl = level, msg = message, ln = line, src = sourceId;
+      if (event && typeof event === 'object' && event.message !== undefined && level === undefined) {
+        lvl = event.level; msg = event.message; ln = event.lineNumber; src = event.sourceId;
+      }
+      const isError = lvl === 3 || lvl === 'error';
+      const isWarn = lvl === 2 || lvl === 'warning';
+      if (!isError && !isWarn) return;
+      const where = src ? ' (' + String(src).split(/[\\/]/).pop() + ':' + ln + ')' : '';
+      appendDebugLog(isError ? 'error' : 'warn', 'renderer', String(msg).slice(0, 8000) + where);
+    });
+  } catch (_) {}
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedRendererUrl(targetUrl)) event.preventDefault();
+  });
+  mainWindow.webContents.on('will-redirect', (event, targetUrl) => {
+    if (!isTrustedRendererUrl(targetUrl)) event.preventDefault();
   });
 
   // 加载游戏网页：热更新启用时优先加载用户目录中已校验的 web 前端。
@@ -1764,14 +2841,62 @@ function createWindow() {
     mainWindow.webContents.focus();
   });
 
-  // 窗口关闭前，保存窗口的位置和大小·merge 进 CONFIG_FILE 而不是覆盖 (保 webRootOverride 等字段)
-  mainWindow.on('close', () => {
-    try {
-      const bounds = mainWindow.getBounds();
-      const prev = readJsonSafe(CONFIG_FILE, {});
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(Object.assign({}, prev, { window: bounds }), null, 2), 'utf-8');
-    } catch (e) { /* 忽略 */ }
+  // 第一次 close 先阻止退出；renderer 存档握手成功后，统一入口再原子保存最新窗口位置。
+  mainWindow.on('close', event => {
+    if (!_allowAppClose && event && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+      requestApplicationQuit('window-close').catch(error => {
+        console.warn('[app-close] 窗口关闭握手失败·' + (error && error.message || error));
+      });
+    }
   });
+
+  // 2026-08-10·运行中切换系统显示分辨率时重新贴合新显示边界。
+  //   无边框全屏窗口（frame:false + fullscreen）在 Windows 下不跟踪分辨率变更，
+  //   窗口滞留旧尺寸 → 右侧界面被切到屏外（玩家实测 2K→1080p 顶栏/内帑面板出屏·不该要重启）。
+  //   screen 只能在 app ready 后 require；分辨率切换会连发多个事件，去抖 200ms 收敛成一次。
+  if (!displayFitHooked) {
+    displayFitHooked = true;
+    try {
+      const { screen } = require('electron');
+      let refitTimer = null;
+      screen.on('display-metrics-changed', () => {
+        if (refitTimer) clearTimeout(refitTimer);
+        refitTimer = setTimeout(() => {
+          refitTimer = null;
+          try {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            if (mainWindow.isFullScreen()) {
+              // 全屏滞留旧尺寸的标准修法：退出全屏紧接着再进全屏，窗口即贴合新显示边界；
+              // 退出/重进会改写正常档边界，先存下、事后 set 回去（失败就居中）
+              const normalBounds = mainWindow.getNormalBounds();
+              mainWindow.setFullScreen(false);
+              mainWindow.setFullScreen(true);
+              try {
+                if (normalBounds) mainWindow.setBounds(normalBounds);
+              } catch (_) {
+                try { mainWindow.center(); } catch (_) {}
+              }
+            } else {
+              // 窗口模式：把窗口夹进所在显示器的工作区（超宽就缩·出界就拉回）
+              const b = mainWindow.getBounds();
+              const wa = screen.getDisplayMatching(b).workArea;
+              let { x, y, width, height } = b;
+              width = Math.min(width, wa.width);
+              height = Math.min(height, wa.height);
+              if (x + width > wa.x + wa.width) x = wa.x + wa.width - width;
+              if (y + height > wa.y + wa.height) y = wa.y + wa.height - height;
+              if (x < wa.x) x = wa.x;
+              if (y < wa.y) y = wa.y;
+              if (x !== b.x || y !== b.y || width !== b.width || height !== b.height) {
+                mainWindow.setBounds({ x, y, width, height });
+              }
+            }
+          } catch (_) {}
+        }, 200);
+      });
+    } catch (_) {}
+  }
 
   // 设置菜单栏
   createMenu();
@@ -1804,7 +2929,7 @@ function createMenu() {
         {
           label: '退出',
           accelerator: 'CmdOrCtrl+Q',
-          click: () => app.quit()
+          click: () => requestApplicationQuit('menu-quit')
         }
       ]
     },
@@ -1861,8 +2986,7 @@ function createMenu() {
             }
             try {
               const prev = readJsonSafe(CONFIG_FILE, {});
-              fs.writeFileSync(CONFIG_FILE, JSON.stringify(
-                Object.assign({}, prev, { webRootOverride: picked }), null, 2), 'utf-8');
+              writeJsonAtomic(CONFIG_FILE, Object.assign({}, prev, { webRootOverride: picked }));
               const choice = await dialog.showMessageBox(mainWindow, {
                 type: 'info', title: 'dev web override 已保存',
                 message: '已保存·' + picked,
@@ -1887,7 +3011,7 @@ function createMenu() {
                 return;
               }
               delete prev.webRootOverride;
-              fs.writeFileSync(CONFIG_FILE, JSON.stringify(prev, null, 2), 'utf-8');
+              writeJsonAtomic(CONFIG_FILE, prev);
               const choice = await dialog.showMessageBox(mainWindow, {
                 type: 'info', title: '已清除',
                 message: '已清除 web 目录覆盖·回到 bundled web',
@@ -1954,6 +3078,24 @@ function createMenu() {
 }
 
 // 从菜单触发导入
+const fileImports = new WeakMap();
+async function runFileImport(event, task) {
+  const sender = event.sender;
+  const controller = new AbortController();
+  let pending = fileImports.get(sender);
+  if (!pending) { pending = new Set(); fileImports.set(sender, pending); }
+  if (pending.size >= 10) throw new Error('待处理导入过多');
+  pending.add(controller);
+  const abort = () => controller.abort();
+  if (typeof sender.once === 'function') sender.once('destroyed', abort);
+  try { return await task(controller.signal); }
+  finally { pending.delete(controller); if (!pending.size) fileImports.delete(sender); if (typeof sender.removeListener === 'function') sender.removeListener('destroyed', abort); }
+}
+ipcMain.handle('cancel-file-imports', event => {
+  const pending = fileImports.get(event.sender);
+  if (pending) for (const controller of pending) controller.abort();
+  return { success: true, cancelled: pending ? pending.size : 0 };
+});
 async function handleMenuImport() {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '导入天命项目',
@@ -1962,8 +3104,7 @@ async function handleMenuImport() {
   });
   if (!result.canceled && result.filePaths.length > 0) {
     try {
-      const raw = fs.readFileSync(result.filePaths[0], 'utf-8');
-      const data = JSON.parse(raw);
+      const data = await runFileImport({ sender: mainWindow.webContents }, signal => readJsonFileOffMainThread(result.filePaths[0], { signal }));
       mainWindow.webContents.send('import-project-data', data);
     } catch (e) {
       dialog.showErrorBox('导入失败', e.message);
@@ -1973,17 +3114,26 @@ async function handleMenuImport() {
 
 // ============================================================
 //  IPC：响应网页发来的请求
-//  网页通过 preload.js 桥接调用这些函数
+//  网页通过 preload-impl.js 单文件桥接调用这些函数
 // ============================================================
 
 // --- 存档：保存 ---
 ipcMain.handle('save-project', async (event, { filename, data }) => {
   try {
     ensureSaveDir();
-    const filepath = path.join(SAVE_DIR, sanitize(filename) + '.json');
+    const key = stableStorageKey(filename);
+    const filepath = path.join(SAVE_DIR, key + '.json');
+    const prepared = prepareDesktopSavePayload(data);
     // 2026-06-10·紧凑写盘:同 auto-save·缩进占体积 55%·手动存档同步砍半
-    fs.writeFileSync(filepath, JSON.stringify(data), 'utf-8');
-    return { success: true, path: filepath };
+    invalidateDesktopSaveGeneration(key);
+    writeFileAtomic(filepath, prepared.text, 'utf-8');
+    let metadataWarning = '';
+    try { writeDesktopSaveMetadata(key, prepared.data, fs.statSync(filepath), prepared.generation); }
+    catch (metadataError) {
+      metadataWarning = String(metadataError && metadataError.message || metadataError);
+      console.warn('[save-project] 正文已保存，sidecar 写入失败:', metadataWarning);
+    }
+    return { success: true, path: filepath, storageKey: key, metadataWarning };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -1992,10 +3142,20 @@ ipcMain.handle('save-project', async (event, { filename, data }) => {
 // --- 存档：读取 ---
 ipcMain.handle('load-project', async (event, filename) => {
   try {
-    const filepath = path.join(SAVE_DIR, sanitize(filename) + '.json');
-    if (!fs.existsSync(filepath)) return { success: false, error: '文件不存在' };
-    const data = JSON.parse(fs.readFileSync(filepath, 'utf-8'));
-    return { success: true, data };
+    const ref = saveFileRef(filename);
+    if (!fs.existsSync(ref.path)) return { success: false, error: '文件不存在' };
+    const beforeRead = await fs.promises.stat(ref.path).catch(() => null);
+    const data = await readJsonFileOffMainThread(ref.path);
+    // 读取必须保持只读：旧 payload 没有 generation 时仍立即允许加载，绝不能
+    // 因目录只读、磁盘已满或同步软件锁文件而把合法存档判成加载失败。generation
+    // 与 sidecar 在下一次真正保存时升级；列表此前保持 metadataPending。
+    const payloadGeneration = desktopSaveGenerationFromData(data);
+    // A copied JSON may contain a generation too. Only the separate local
+    // commit record for the exact payload confers continuation authority.
+    const afterRead = await fs.promises.stat(ref.path).catch(() => null);
+    const unchanged = desktopSavePayloadStampMatches(desktopSavePayloadStamp(beforeRead), desktopSavePayloadStamp(afterRead));
+    const local = unchanged && payloadGeneration && await readDesktopSaveMetadata(ref.key, afterRead, payloadGeneration);
+    return { success: true, data, storageKey: ref.key, metadataPending: !payloadGeneration, continuesOriginal: local?._payloadCurrent === true };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2005,37 +3165,82 @@ ipcMain.handle('load-project', async (event, filename) => {
 ipcMain.handle('list-saves', async () => {
   try {
     ensureSaveDir();
-    const files = fs.readdirSync(SAVE_DIR)
-      .filter(f => f.endsWith('.json'))
-      .map(f => {
+    const entries = await fs.promises.readdir(SAVE_DIR, { withFileTypes: true });
+    const files = await Promise.all(entries
+      .filter(entry => entry.isFile() && entry.name.endsWith('.json'))
+      .map(async entry => {
+        const f = entry.name;
         const fp = path.join(SAVE_DIR, f);
-        const stats = fs.statSync(fp);
-        let _saveMeta = null;
-        try {
-          const raw = fs.readFileSync(fp, 'utf-8');
-          const parsed = JSON.parse(raw);
-          if (parsed._saveMeta) _saveMeta = parsed._saveMeta;
-        } catch (e) {}
+        const stats = await fs.promises.stat(fp);
+        const storageKey = f.replace(/\.json$/i, '');
+        const payloadGeneration = await readDesktopSaveGeneration(storageKey, fp);
+        const sidecar = await readDesktopSaveMetadata(storageKey, stats, payloadGeneration);
+        const sidecarCurrent = !!(sidecar && sidecar._payloadCurrent === true);
+        const _saveMeta = sidecarCurrent && sidecar.meta || null;
         return {
-          name: f.replace('.json', ''),
+          name: (sidecarCurrent && typeof sidecar.name === 'string' && sidecar.name) || fallbackDesktopSaveName(storageKey),
+          storageKey,
+          referenceVersion: 2,
+          legacy: !isSafeStorageKey(storageKey),
           size: stats.size,
           modified: stats.mtimeMs,
           modifiedStr: new Date(stats.mtimeMs).toLocaleString('zh-CN'),
-          _saveMeta
+          _saveMeta,
+          meta: _saveMeta,
+          metadataPending: !sidecarCurrent,
+          corrupt: false,
+          error: ''
         };
-      })
-      .sort((a, b) => b.modified - a.modified);
+      }));
+    files.sort((a, b) => b.modified - a.modified);
     return { success: true, files };
   } catch (e) {
     return { success: false, error: e.message };
   }
 });
 
+// renderer 的 IndexedDB GC 必须同时计算桌面文件存档引用。任何 sidecar 缺失/陈旧时
+// 返回 complete=false，让 renderer fail closed，绝不因看不见桌面引用而误删编年或 receipt。
+ipcMain.handle('list-save-timeline-refs', async () => {
+  try {
+    ensureSaveDir();
+    const entries = await fs.promises.readdir(SAVE_DIR, { withFileTypes: true });
+    const refs = [];
+    let complete = true;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const storageKey = entry.name.replace(/\.json$/i, '');
+      const payloadPath = path.join(SAVE_DIR, entry.name);
+      const stats = await fs.promises.stat(payloadPath);
+      const payloadGeneration = await readDesktopSaveGeneration(storageKey, payloadPath);
+      const sidecar = await readDesktopSaveMetadata(storageKey, stats, payloadGeneration);
+      if (!(sidecar && sidecar._payloadCurrent === true && sidecar.meta)) {
+        complete = false;
+        continue;
+      }
+      const campaignId = String(sidecar.meta.campaignId || '');
+      const timelineId = String(sidecar.meta.timelineId || '');
+      if (!campaignId || !timelineId) {
+        complete = false;
+        continue;
+      }
+      refs.push({ storageKey, campaignId, timelineId });
+    }
+    return { success: true, complete, refs };
+  } catch (e) {
+    return { success: false, complete: false, refs: [], error: e.message };
+  }
+});
+
 // --- 存档：删除 ---
 ipcMain.handle('delete-save', async (event, filename) => {
   try {
-    const filepath = path.join(SAVE_DIR, sanitize(filename) + '.json');
-    if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
+    const ref = saveFileRef(filename);
+    if (fs.existsSync(ref.path)) fs.unlinkSync(ref.path);
+    try { fs.unlinkSync(desktopSaveMetadataPath(ref.key)); }
+    catch (metadataError) { if (!(metadataError && metadataError.code === 'ENOENT')) throw metadataError; }
+    try { fs.unlinkSync(desktopSaveGenerationPath(ref.key)); }
+    catch (generationError) { if (!(generationError && generationError.code === 'ENOENT')) throw generationError; }
     return { success: true };
   } catch (e) {
     return { success: false, error: e.message };
@@ -2096,13 +3301,27 @@ ipcMain.on('auto-save-session-rotate', (event, requestedToken) => {
 let autoSaveWriteQueue = Promise.resolve();
 ipcMain.handle('auto-save', (event, payload) => {
   const wrapped = !!(payload && payload.__tmAutoSaveEnvelope === 1);
-  const data = wrapped ? payload.data : payload;
+  const textOnly = wrapped && Object.prototype.hasOwnProperty.call(payload, 'dataJson');
+  let data = wrapped ? payload.data : payload;
+  const json = textOnly ? payload.dataJson : null;
   let requestToken = normalizeAutoSaveSessionToken(wrapped ? payload.sessionToken : (data && data._tmAutoSaveSessionToken));
   // 所有 renderer 调用共享同一 .tmp；主进程串行化才可保证 write+rename 这一对不互踩。
   const task = autoSaveWriteQueue.then(async () => {
     try {
-      ensureSaveDir();
       let currentToken = getAutoSaveSessionToken();
+      if (textOnly) {
+        // Validate in the existing serial main-process queue, not in the
+        // renderer/preload heap. Invalid input changes neither files nor session.
+        if (Object.prototype.hasOwnProperty.call(payload, 'data') || typeof json !== 'string') {
+          return { success: false, code: 'AUTO_SAVE_JSON_INVALID', error: '自动存档 JSON 请求必须只有文本正文' };
+        }
+        try { data = JSON.parse(json); }
+        catch (_) { return { success: false, code: 'AUTO_SAVE_JSON_INVALID', error: '自动存档 JSON 无效' }; }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          return { success: false, code: 'AUTO_SAVE_JSON_INVALID', error: '自动存档正文必须是对象' };
+        }
+      }
+      ensureSaveDir();
       // 新桥第一次运行且尚无 sidecar 时，由主进程创建 token 并随回包同步给 preload。
       if (wrapped && !requestToken && !currentToken) {
         requestToken = persistAutoSaveSessionToken(crypto.randomUUID());
@@ -2120,18 +3339,22 @@ ipcMain.handle('auto-save', (event, payload) => {
       const diskPayload = requestToken
         ? { __tmAutoSaveEnvelope: 1, sessionToken: requestToken, data: data }
         : data;
+      const prepared = prepareDesktopSavePayload(diskPayload);
       // 2026-06-10·紧凑写盘:pretty-print 缩进占存档体积 55%(实测 113MB→48MB)·机器读写无人看·JSON.parse 两者通吃
-      await fs.promises.writeFile(tmpFile, JSON.stringify(diskPayload), 'utf-8');
+      await fs.promises.writeFile(tmpFile, prepared.text, 'utf-8');
       // writeFile 在途可跨越 renderer 的同步 rotate；rename 前必须按 sidecar 再验。
       if (requestToken && !autoSaveSessionMatches(requestToken)) {
         try { await fs.promises.unlink(tmpFile); } catch (_) {}
         return { success: false, stale: true, error: '自动存档写入期间已跨档失效', sessionToken: getAutoSaveSessionToken() };
       }
+      invalidateDesktopSaveGeneration('__autosave__');
       await fs.promises.rename(tmpFile, AUTO_SAVE_FILE);
       // rotate 可与原子 rename 的系统调用并行完成；即使旧 envelope 已落下，sidecar 不匹配也使其不可恢复。
       if (requestToken && !autoSaveSessionMatches(requestToken)) {
         return { success: false, stale: true, error: '自动存档提交期间已跨档失效', sessionToken: getAutoSaveSessionToken() };
       }
+      try { writeDesktopSaveMetadata('__autosave__', prepared.data, await fs.promises.stat(AUTO_SAVE_FILE), prepared.generation); }
+      catch (metadataError) { console.warn('[auto-save] sidecar 写入失败:', metadataError && metadataError.message || metadataError); }
       return { success: true, sessionToken: requestToken || '' };
     } catch (e) {
       return { success: false, error: e.message };
@@ -2143,21 +3366,36 @@ ipcMain.handle('auto-save', (event, payload) => {
 
 ipcMain.handle('load-auto-save', async () => {
   try {
+    await autoSaveWriteQueue;
     if (!fs.existsSync(AUTO_SAVE_FILE)) return { success: false };
-    const parsed = JSON.parse(fs.readFileSync(AUTO_SAVE_FILE, 'utf-8'));
+    const beforeRead = await fs.promises.stat(AUTO_SAVE_FILE).catch(() => null);
+    const parsed = await readJsonFileOffMainThread(AUTO_SAVE_FILE);
     if (parsed && parsed.__tmAutoSaveEnvelope === 1) {
       const fileToken = normalizeAutoSaveSessionToken(parsed.sessionToken);
       let currentToken = getAutoSaveSessionToken();
-      // 兼容 sidecar 丢失但 canonical envelope 完整的安装：以文件 token 自愈 sidecar。
-      if (!currentToken && fileToken) currentToken = persistAutoSaveSessionToken(fileToken);
+      // 兼容 session sidecar 丢失但 canonical envelope 完整的安装：本次会话仅在
+      // 内存采用文件 token。读取路径不得因磁盘只读而失败，也不得改动任何文件；
+      // 下一次真正保存/轮换 session 时自然会写入新的 canonical sidecar。
+      if (!currentToken && fileToken) {
+        autoSaveSessionToken = fileToken;
+        autoSaveSessionLoaded = true;
+        currentToken = fileToken;
+      }
       if (!fileToken || fileToken !== currentToken) {
         return { success: false, stale: true, error: '自动存档属于已失效的旧局' };
       }
-      return { success: true, data: parsed.data, sessionToken: fileToken };
+      const payloadGeneration = desktopSaveGenerationFromData(parsed);
+      const afterRead = await fs.promises.stat(AUTO_SAVE_FILE).catch(() => null);
+      const unchanged = desktopSavePayloadStampMatches(desktopSavePayloadStamp(beforeRead), desktopSavePayloadStamp(afterRead));
+      const local = unchanged && payloadGeneration && await readDesktopSaveMetadata('__autosave__', afterRead, payloadGeneration);
+      if (!autoSaveSessionMatches(fileToken)) return { success: false, stale: true, error: '自动存档属于已失效的旧局' };
+      return { success: true, data: parsed.data, sessionToken: fileToken, metadataPending: !payloadGeneration,
+        continuesOriginal: local?._payloadCurrent === true };
     }
     // 首次升级前的无 envelope 旧档仅在 sidecar 尚不存在时兼容读取。
     if (getAutoSaveSessionToken()) return { success: false, stale: true, error: '旧自动存档已被新局失效' };
-    return { success: true, data: parsed, sessionToken: '' };
+    const payloadGeneration = desktopSaveGenerationFromData(parsed);
+    return { success: true, data: parsed, sessionToken: '', metadataPending: !payloadGeneration };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2177,7 +3415,7 @@ ipcMain.handle('dialog-export', async (event, data, opts) => {
   });
   if (!result.canceled && result.filePath) {
     try {
-      fs.writeFileSync(result.filePath, JSON.stringify(data, null, 2), 'utf-8');
+      writeFileAtomic(result.filePath, JSON.stringify(data, null, 2), 'utf-8');
       return { success: true, path: result.filePath };
     } catch (e) {
       return { success: false, error: e.message };
@@ -2187,7 +3425,9 @@ ipcMain.handle('dialog-export', async (event, data, opts) => {
 });
 
 // --- 系统对话框：导入 ---
-ipcMain.handle('dialog-import', async () => {
+const exportVerifiedArtifact = require('./main-artifact-export.js').createArtifactExporter({dialog,window:()=>mainWindow,writeFileAtomic});
+ipcMain.handle('dialog-export-artifact', (_event, bytes, meta) => exportVerifiedArtifact(bytes, meta));
+ipcMain.handle('dialog-import', async event => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '导入天命项目',
     filters: [
@@ -2198,8 +3438,7 @@ ipcMain.handle('dialog-import', async () => {
   });
   if (!result.canceled && result.filePaths.length > 0) {
     try {
-      const raw = fs.readFileSync(result.filePaths[0], 'utf-8');
-      const data = JSON.parse(raw);
+      const data = await runFileImport(event, signal => readJsonFileOffMainThread(result.filePaths[0], { signal }));
       return { success: true, data, path: result.filePaths[0] };
     } catch (e) {
       return { success: false, error: '文件解析失败: ' + e.message };
@@ -2209,7 +3448,7 @@ ipcMain.handle('dialog-import', async () => {
 });
 
 // --- 系统对话框：选择地图图片 ---
-ipcMain.handle('dialog-load-image', async () => {
+ipcMain.handle('dialog-load-image', async event => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '选择地图图片',
     filters: [
@@ -2219,11 +3458,7 @@ ipcMain.handle('dialog-load-image', async () => {
   });
   if (!result.canceled && result.filePaths.length > 0) {
     try {
-      const buffer = fs.readFileSync(result.filePaths[0]);
-      const ext = path.extname(result.filePaths[0]).toLowerCase().replace('.', '');
-      const mimeMap = { png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp', bmp:'image/bmp' };
-      const dataUrl = `data:${mimeMap[ext]||'image/png'};base64,${buffer.toString('base64')}`;
-      return { success: true, dataUrl };
+      return { success: true, ...await runFileImport(event, signal => readImageFile(result.filePaths[0], { signal })) };
     } catch (e) {
       return { success: false, error: e.message };
     }
@@ -2232,7 +3467,7 @@ ipcMain.handle('dialog-load-image', async () => {
 });
 
 // --- 系统对话框：选择 GeoJSON ---
-ipcMain.handle('dialog-load-geojson', async () => {
+ipcMain.handle('dialog-load-geojson', async event => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '导入 GeoJSON 地图数据',
     filters: [{ name: 'GeoJSON', extensions: ['json', 'geojson'] }],
@@ -2240,8 +3475,7 @@ ipcMain.handle('dialog-load-geojson', async () => {
   });
   if (!result.canceled && result.filePaths.length > 0) {
     try {
-      const raw = fs.readFileSync(result.filePaths[0], 'utf-8');
-      return { success: true, data: JSON.parse(raw) };
+      return { success: true, data: await runFileImport(event, signal => readJsonFileOffMainThread(result.filePaths[0], { kind: 'geojson', signal })) };
     } catch (e) {
       return { success: false, error: e.message };
     }
@@ -2256,8 +3490,35 @@ ipcMain.handle('open-save-dir', () => {
 });
 
 // --- 退出应用 ---
-ipcMain.handle('app-quit', () => {
-  app.quit();
+ipcMain.handle('app-quit', () => requestApplicationQuit('renderer-quit'));
+
+// ============================================================
+//  读 web 目录文本文件（国师源码工具·桌面端 IPC 通道）
+//  编辑器在桌面端跑在 file:// origin，Chromium fetch 不支持 file: scheme，
+//  故由主进程代读 getActiveWebRoot()（热更感知的 web 根）下的文本文件。
+//  防穿越：拆段丢 '..'/'.'/空段（与编辑器 _safeSrcPath 同款思路）
+//  + 扩展名白名单 + 8MB 上限 + isInsideDir 复核。
+// ============================================================
+const READ_WEB_FILE_MAX_BYTES = 8 * 1024 * 1024;
+const READ_WEB_FILE_EXTS = ['.js', '.json', '.html', '.css', '.md', '.txt'];
+ipcMain.handle('read-web-file', async (event, relPath) => {
+  try {
+    const safe = String(relPath || '').replace(/\\/g, '/').split('/')
+      .filter(x => x && x !== '..' && x !== '.').join('/');
+    if (!safe) return { success: false, error: '需要相对路径' };
+    const ext = path.extname(safe).toLowerCase();
+    if (READ_WEB_FILE_EXTS.indexOf(ext) < 0) return { success: false, error: '不允许的文件类型 ' + (ext || '(无扩展名)') };
+    const root = path.resolve(getActiveWebRoot());
+    const target = path.resolve(root, safe);
+    if (!isInsideDir(root, target)) return { success: false, error: '路径越界 ' + safe };
+    if (!fs.existsSync(target)) return { success: false, error: '文件不存在 ' + safe };
+    const st = fs.statSync(target);
+    if (!st.isFile()) return { success: false, error: '不是普通文件 ' + safe };
+    if (st.size > READ_WEB_FILE_MAX_BYTES) return { success: false, error: '文件超过 8MB 上限 ' + safe };
+    return { success: true, path: safe, text: fs.readFileSync(target, 'utf-8') };
+  } catch (e) {
+    return { success: false, error: e && e.message || String(e) };
+  }
 });
 
 // ============================================================
@@ -2353,7 +3614,9 @@ ipcMain.handle('load-scenario', async (event, filename) => {
   try {
     const resolved = resolveScenarioPath(filename);
     if (!resolved.path) return { success: false, error: 'Scenario file not found' };
-    const data = JSON.parse(fs.readFileSync(resolved.path, 'utf-8'));
+    let data = JSON.parse(fs.readFileSync(resolved.path, 'utf-8'));
+    // 随包的官方剧本真源只存 map 一份，交给页面前补回 mapData；玩家自己的剧本原样不动。
+    if (resolved.source === 'official' || resolved.source === 'hot-update') data = withOfficialMapData(data);
     return { success: true, data, source: resolved.source, path: resolved.path };
   } catch (e) {
     return { success: false, error: e.message };
@@ -2385,101 +3648,58 @@ ipcMain.handle('open-scenarios-dir', () => {
 //  每回合数据 (turn-data) IPC
 // ============================================================
 
-// 写入一回合的数据  { saveName, turn, data }
-// data 结构：{ context, playerInput, aiResults, varChanges, scenario (仅首回合) }
-ipcMain.handle('write-turn-data', async (event, { saveName, turn, data }) => {
-  try {
-    ensureSaveDir();
-    const saveRoot = path.join(TURN_DATA_DIR, sanitize(saveName));
-    const turnDir = path.join(saveRoot, turnSeg(turn));
-    fs.mkdirSync(turnDir, { recursive: true });
-
-    // 1. 主上下文文件（兼容旧格式：如果data没有子结构，直接写入）
-    if (data.context) {
-      fs.writeFileSync(path.join(turnDir, 'context.json'), JSON.stringify(data.context, null, 2), 'utf-8');
-    } else {
-      // 兼容旧调用方式
-      fs.writeFileSync(path.join(turnDir, 'context.json'), JSON.stringify(data, null, 2), 'utf-8');
-    }
-
-    // 2. 玩家操作记录
-    if (data.playerInput) {
-      fs.writeFileSync(path.join(turnDir, 'player-input.json'), JSON.stringify(data.playerInput, null, 2), 'utf-8');
-    }
-
-    // 3. AI推演全部结果（各Sub-call的原始返回值）
-    if (data.aiResults) {
-      fs.writeFileSync(path.join(turnDir, 'ai-results.json'), JSON.stringify(data.aiResults, null, 2), 'utf-8');
-    }
-
-    // 4. 变量资源变化文件
-    if (data.varChanges) {
-      fs.writeFileSync(path.join(turnDir, 'var-changes.json'), JSON.stringify(data.varChanges, null, 2), 'utf-8');
-    }
-
-    // 5. 剧本快照（仅首回合或指定时保存）
-    if (data.scenario) {
-      const scenarioFile = path.join(saveRoot, 'scenario.json');
-      if (!fs.existsSync(scenarioFile)) {
-        fs.writeFileSync(scenarioFile, JSON.stringify(data.scenario, null, 2), 'utf-8');
-      }
-    }
-
-    // 6. 严格史实模式的参考文件
-    if (data.refText) {
-      const refFile = path.join(saveRoot, 'reference.txt');
-      if (!fs.existsSync(refFile)) {
-        fs.writeFileSync(refFile, data.refText, 'utf-8');
-      }
-    }
-
-    return { success: true, path: turnDir };
-  } catch (e) {
-    return { success: false, error: e.message };
-  }
+const turnDataCommitter = createTurnDataCommitter({
+  fs, path, crypto, turnDataDir: TURN_DATA_DIR, turnDataRoot, turnSeg,
+  ensureWritableDir, writeJson, writeJsonAtomic, writeFileAtomic
 });
 
-// 读取某存档某回合数据（返回该回合目录下所有文件）
-ipcMain.handle('read-turn-data', async (event, { saveName, turn }) => {
+async function runTurnDataCommit(action, payload) {
   try {
-    const turnDir = path.join(TURN_DATA_DIR, sanitize(saveName), turnSeg(turn));
-    if (!fs.existsSync(turnDir)) return { success: false, error: '数据不存在' };
-    const result = {};
-    const files = fs.readdirSync(turnDir).filter(f => f.endsWith('.json'));
-    files.forEach(f => {
-      try {
-        const key = f.replace('.json', '');
-        result[key] = JSON.parse(fs.readFileSync(path.join(turnDir, f), 'utf-8'));
-      } catch (e) { /* skip corrupt files */ }
-    });
-    return { success: true, data: result };
+    ensureSaveDir();
+    return await Promise.resolve(turnDataCommitter[action](payload || {}));
+  } catch (e) {
+    return { success: false, error: e && e.message || String(e) };
+  }
+}
+
+// 新回合先写 .staging；只有 canonical 存档事务成功后才 publish 到正式回合目录。
+ipcMain.handle('stage-turn-data', (event, payload) => runTurnDataCommit('stage', payload));
+ipcMain.handle('publish-turn-data', (event, payload) => runTurnDataCommit('publish', payload));
+ipcMain.handle('recover-turn-data', (event, payload) => runTurnDataCommit('recover', payload));
+ipcMain.handle('discard-turn-data', (event, payload) => runTurnDataCommit('discard', payload));
+
+// 兼容旧 renderer：单次调用内部仍走 stage -> publish，不再维护第二套落盘实现。
+ipcMain.handle('write-turn-data', (event, payload) => runTurnDataCommit('writeLegacy', payload));
+
+// 读取某存档某回合数据（返回该回合目录下所有文件）
+ipcMain.handle('read-turn-data', async (event, input) => {
+  try {
+    return turnDataCommitter.read(input);
   } catch (e) {
     return { success: false, error: e.message };
   }
 });
 
 // 批量读取多回合数据摘要（供AI打包推演用）
-ipcMain.handle('read-turns-summary', async (event, { saveName, fromTurn, toTurn }) => {
+ipcMain.handle('read-turns-summary', async (event, input) => {
   try {
-    const saveDir = path.join(TURN_DATA_DIR, sanitize(saveName));
-    if (!fs.existsSync(saveDir)) return { success: true, turns: [] };
+    const { fromTurn, toTurn } = input;
+    const available = turnDataCommitter.list(input);
     const turns = [];
-    let _from = Math.floor(Number(fromTurn)), _to = Math.floor(Number(toTurn));
-    if (!Number.isFinite(_from) || !Number.isFinite(_to)) return { success: true, turns: [] };
+    let _from, _to;
+    try { _from = Number(turnSeg(fromTurn)); _to = Number(turnSeg(toTurn)); }
+    catch (_) { return { success: true, turns: [] }; }
     // 2026-07-09·加固：钳安全整数域 + 回合上限 + 跨度封顶
     //   防 (a) toTurn≫fromTurn 十亿级循环冻结主进程·(b) ≥2^53 时 t++ 自增停滞死循环·
     //   (c) 负 fromTurn 经 turnSeg 别名读错回合。上限 1e7 远超任何真实对局。
     if (!Number.isSafeInteger(_from) || !Number.isSafeInteger(_to)) return { success: true, turns: [] };
-    if (_from < 0) _from = 0;
     if (_to < _from) return { success: true, turns: [] };
     _from = Math.min(_from, 10000000);
     _to   = Math.min(_to, _from + 20000, 10000000);
     if (_to < _from) return { success: true, turns: [] };
     for (let t = _from; t <= _to; t++) {
-      const contextFile = path.join(saveDir, turnSeg(t), 'context.json');
-      if (fs.existsSync(contextFile)) {
-        try {
-          const ctx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+      if (available.turns.includes(t)) {
+          const ctx = turnDataCommitter.read(Object.assign({}, input, { turn: t })).data.context;
           // 只提取摘要级别的数据（控制大小）
           turns.push({
             turn: t,
@@ -2488,7 +3708,6 @@ ipcMain.handle('read-turns-summary', async (event, { saveName, fromTurn, toTurn 
             playerStatus: ctx.playerStatus || '',
             playerInner: ctx.playerInner || ''
           });
-        } catch (e) { /* skip */ }
       }
     }
     return { success: true, turns };
@@ -2498,21 +3717,16 @@ ipcMain.handle('read-turns-summary', async (event, { saveName, fromTurn, toTurn 
 });
 
 // 列出某存档的所有回合
-ipcMain.handle('list-turn-data', async (event, saveName) => {
+ipcMain.handle('list-turn-data', async (event, input) => {
   try {
-    const saveDir = path.join(TURN_DATA_DIR, sanitize(saveName));
-    if (!fs.existsSync(saveDir)) return { success: true, turns: [] };
-    const turns = fs.readdirSync(saveDir)
-      .filter(d => /^\d+$/.test(d))
-      .map(d => parseInt(d))
-      .sort((a, b) => a - b);
-    return { success: true, turns };
+    return turnDataCommitter.list(input);
   } catch (e) {
     return { success: false, error: e.message };
   }
 });
 
 // 打开回合数据目录
+ipcMain.handle('delete-turn-data', (event, input) => runTurnDataCommit('remove', input));
 ipcMain.handle('open-turn-data-dir', () => {
   ensureSaveDir();
   shell.openPath(TURN_DATA_DIR);
@@ -2544,15 +3758,10 @@ ipcMain.handle('debug-log-info', () => ({ success: true, dir: LOG_DIR, file: _lo
 //  在线更新 IPC
 // ============================================================
 
-ipcMain.handle('update-check', async (event, options = {}) => {
+ipcMain.handle('update-check', async () => {
   try {
-    const feedUrl = String(options.feedUrl || options.url || getDefaultUpdateFeedUrl() || '').trim();
-    if (!feedUrl) return { success: false, error: '请先填写更新源地址（latest.yml 所在目录）。' };
-    const parsed = new URL(feedUrl);
-    const isLocalHttp = parsed.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(parsed.hostname);
-    if (parsed.protocol !== 'https:' && !isLocalHttp) {
-      return { success: false, error: '更新源必须使用 HTTPS；本机调试允许 localhost HTTP。' };
-    }
+    const devOverride = !app.isPackaged ? String(process.env.TIANMING_DEV_INSTALLER_FEED_URL || '').trim() : '';
+    const feedUrl = resolveRemoteUrl(devOverride || getDefaultUpdateFeedUrl());
     ensureSaveDir();
     lastUpdateInfo = null;
     autoUpdater.setFeedURL({ provider: 'generic', url: feedUrl });
@@ -2584,8 +3793,7 @@ ipcMain.handle('update-download', async () => {
 ipcMain.handle('update-install', async () => {
   try {
     if (!lastUpdateInfo || !isStrictUpgrade(lastUpdateInfo.version)) return { success: false, error: '没有可安装的高版本更新。' };
-    autoUpdater.quitAndInstall(false, true);
-    return { success: true };
+    return await requestApplicationUpdateInstall('installer-update');
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2692,15 +3900,13 @@ ipcMain.handle('hot-update-rollback', async () => {
 });
 
 ipcMain.handle('hot-update-reload', async () => {
-  // 2026-05-23·B1 修·main + preload 也热更后·loadFile 只重 renderer·main/preload 不换 (module cache 锁死)
-  //   必须完整重启 app·main shim 重新 detect hot _app_main / _app_preload·三层都新
-  //   游戏 state 全在 disk (saves / localStorage / IndexedDB)·重启安全·user 看 app 闪一下
+  // 重新启动确保 renderer 从刚安装的已验签内容目录加载；main/preload 始终使用安装包版本。
   try {
-    setTimeout(() => {  // 让 IPC return 先发回去·renderer 拿到 ack 再被关
-      try { app.relaunch(); app.exit(0); }
-      catch (e) { console.warn('[hot-update-reload] relaunch failed:', e && e.message || e); }
-    }, 100);
-    return { success: true, status: getHotUpdatePublicStatus(), relaunch: true };
+    const result = await requestApplicationRelaunch('hot-update-reload');
+    return Object.assign({}, result, {
+      status: getHotUpdatePublicStatus(),
+      relaunch: !!(result && result.success)
+    });
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2729,7 +3935,27 @@ ipcMain.handle('online-service-status', async (event, options = {}) => {
   }
 });
 
-ipcMain.handle('account-session', async () => ({ success: true, session: readAccountSession() }));
+// 国师「读网页」：只读公网 https 页面，校验与连接都走 safeRemote（逐跳 DNS 校验、钉地址、不带凭据、不走代理）
+const authoringWebFetch = require('./main-web-fetch.js').createWebFetch({
+  fetchRemoteResponse: (url, init, maxRedirects) => safeRemote.fetchRemoteResponse(url, init, maxRedirects)
+});
+ipcMain.handle('web-fetch', async (event, request = {}) => {
+  try {
+    return Object.assign({ success: true }, await authoringWebFetch.fetchPage(request && request.url));
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('online-request', async (event, request = {}) => {
+  try {
+    return await handleOnlineRendererRequest(request.method, request.pathname, request.body);
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('account-session', async () => ({ success: true, session: toPublicAccountSession() }));
 
 ipcMain.handle('account-register', async (event, options = {}) => {
   try {
@@ -2738,11 +3964,7 @@ ipcMain.handle('account-register', async (event, options = {}) => {
       password: String(options.password || ''),
       nickname: String(options.nickname || '').trim()
     };
-    const res = await postOnlineApi('account/register', payload, { apiUrl: options.apiUrl });
-    if (res && res.success && res.token) {
-      writeAccountSession({ token: res.token, apiUrl: getAccountApiUrl(options), user: res.user || null });
-    }
-    return Object.assign({ success: false }, res || {});
+    return await handleOnlineRendererRequest('POST', 'account/register', payload);
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2754,11 +3976,7 @@ ipcMain.handle('account-login', async (event, options = {}) => {
       username: String(options.username || '').trim(),
       password: String(options.password || '')
     };
-    const res = await postOnlineApi('account/login', payload, { apiUrl: options.apiUrl });
-    if (res && res.success && res.token) {
-      writeAccountSession({ token: res.token, apiUrl: getAccountApiUrl(options), user: res.user || null });
-    }
-    return Object.assign({ success: false }, res || {});
+    return await handleOnlineRendererRequest('POST', 'account/login', payload);
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2767,26 +3985,18 @@ ipcMain.handle('account-login', async (event, options = {}) => {
 ipcMain.handle('account-me', async (event, options = {}) => {
   try {
     const session = readAccountSession();
-    if (!session.token) return { success: true, loggedIn: false, session };
-    const res = await getOnlineApi('account/me', { apiUrl: options.apiUrl || session.apiUrl, token: session.token });
-    if (res && res.success && res.user) writeAccountSession({ token: session.token, apiUrl: options.apiUrl || session.apiUrl, user: res.user });
-    return Object.assign({ loggedIn: !!(res && res.user), session: readAccountSession() }, res || {});
+    if (!session.token) return { success: true, loggedIn: false, session: toPublicAccountSession(session) };
+    return await handleOnlineRendererRequest('GET', 'account/me');
   } catch (e) {
-    return { success: false, error: e.message, session: readAccountSession() };
+    return { success: false, error: e.message, session: toPublicAccountSession() };
   }
 });
 
 ipcMain.handle('account-logout', async (event, options = {}) => {
   try {
-    const session = readAccountSession();
-    if (session.token) {
-      try { await postOnlineApi('account/logout', {}, { apiUrl: options.apiUrl || session.apiUrl, token: session.token }); } catch (e) {}
-    }
-    clearAccountSession();
-    return { success: true };
+    return await handleOnlineRendererRequest('POST', 'account/logout', {});
   } catch (e) {
-    clearAccountSession();
-    return { success: true, warning: e.message };
+    return { success: false, error: e.message };
   }
 });
 
@@ -2796,7 +4006,7 @@ ipcMain.handle('account-logout', async (event, options = {}) => {
 
 function listWorkshopPacksInternal() {
   ensureSaveDir();
-  const idx = readWorkshopIndex();
+  const idx = workshopTransactions.read();
   return idx.packs.map(item => {
     const installPath = path.join(WORKSHOP_PACKS_DIR, normalizePackId(item.id));
     return Object.assign({}, item, { enabled: item.enabled !== false, installed: fs.existsSync(installPath), path: installPath });
@@ -2804,48 +4014,45 @@ function listWorkshopPacksInternal() {
 }
 
 function installWorkshopPackFromDir(sourceDir, options = {}) {
-  const pack = validateWorkshopPack(sourceDir);
-  const target = path.join(WORKSHOP_PACKS_DIR, pack.id);
-  if (fs.existsSync(target) && !options.overwrite) {
-    return { success: false, error: '已存在同 ID 工坊包：' + pack.id, exists: true, pack: packPublicInfo(pack, target, true) };
-  }
-  if (fs.existsSync(target)) safeRmDir(target, WORKSHOP_PACKS_DIR);
-  copyDirRecursive(sourceDir, target);
-  const installed = validateWorkshopPack(target);
-  const idx = readWorkshopIndex();
-  idx.packs = idx.packs.filter(item => normalizePackId(item.id) !== installed.id);
-  idx.packs.push(Object.assign(packPublicInfo(installed, target, true), {
-    installedAt: new Date().toISOString(),
-    source: options.source || ''
-  }));
-  writeWorkshopIndex(idx);
-  return { success: true, pack: packPublicInfo(installed, target, true) };
+  return workshopTransactions.install(sourceDir, options);
 }
 
+const workshopTransactions = createWorkshopTransactions({ fs, path, crypto, root: WORKSHOP_DIR,
+  packsRoot: WORKSHOP_PACKS_DIR, indexFile: WORKSHOP_INDEX_FILE, writeJsonAtomic,
+  validate: validateWorkshopPack, publicInfo: packPublicInfo, normalizeId: normalizePackId });
+
 async function readWorkshopCatalog(options = {}) {
-  const catalogUrl = resolveRemoteUrl(String(options.catalogUrl || options.url || DEFAULT_WORKSHOP_CATALOG_URL || '').trim());
+  const base = new URL(DEFAULT_WORKSHOP_CATALOG_URL);
+  const requested = new URL(String(options.catalogUrl || options.url || base.toString()).trim(), base);
+  if (requested.origin !== base.origin || requested.pathname !== base.pathname) {
+    throw new Error('工坊目录地址由应用固定，renderer 只能提交查询参数');
+  }
+  const catalogUrl = resolveRemoteUrl(requested.toString());
   const catalog = await fetchJsonRemote(catalogUrl, 4 * 1024 * 1024);
   if (catalog.type && catalog.type !== 'tianming-workshop-catalog') throw new Error('workshop catalog type mismatch');
   const packs = Array.isArray(catalog.packs) ? catalog.packs : [];
+  const publicPacks = packs.map(item => {
+    const packageRef = item.packageUrl || item.url || item.file || item.pack;
+    return {
+      id: normalizePackId(item.id || item.name || item.title || packageRef),
+      title: String(item.title || item.name || item.id || '未命名工坊包'),
+      version: String(item.version || '1.0.0'),
+      author: String(item.author || ''),
+      description: String(item.description || ''),
+      tags: Array.isArray(item.tags) ? item.tags.slice(0, 20).map(String) : [],
+      type: String(item.type || 'scenario'),
+      size: Number(item.size || item.bytes || 0) || 0,
+      sha256: String(item.sha256 || item.hash || '').toLowerCase(),
+      packageUrl: packageRef ? resolveRemoteUrl(String(packageRef), catalogUrl) : ''
+    };
+  }).filter(item => item.packageUrl && /^[0-9a-f]{64}$/.test(item.sha256));
+  WORKSHOP_CATALOG_AUTHORIZATIONS.clear();
+  publicPacks.forEach(item => WORKSHOP_CATALOG_AUTHORIZATIONS.set(item.packageUrl, item.sha256));
   return {
     catalogUrl,
     title: String(catalog.title || '天命创意工坊'),
     updatedAt: catalog.updatedAt || '',
-    packs: packs.map(item => {
-      const packageRef = item.packageUrl || item.url || item.file || item.pack;
-      return {
-        id: normalizePackId(item.id || item.name || item.title || packageRef),
-        title: String(item.title || item.name || item.id || '未命名工坊包'),
-        version: String(item.version || '1.0.0'),
-        author: String(item.author || ''),
-        description: String(item.description || ''),
-        tags: Array.isArray(item.tags) ? item.tags.slice(0, 20).map(String) : [],
-        type: String(item.type || 'scenario'),
-        size: Number(item.size || item.bytes || 0) || 0,
-        sha256: String(item.sha256 || item.hash || '').toLowerCase(),
-        packageUrl: packageRef ? resolveRemoteUrl(String(packageRef), catalogUrl) : ''
-      };
-    }).filter(item => item.packageUrl)
+    packs: publicPacks
   };
 }
 
@@ -2861,8 +4068,7 @@ ipcMain.handle('content-status', async () => {
     defaultWorkshopCatalogUrl: DEFAULT_WORKSHOP_CATALOG_URL,
     defaultOnlineApiUrl: DEFAULT_ONLINE_API_URL,
     hotUpdate: getHotUpdatePublicStatus(),
-    account: readAccountSession(),
-    dirs: { saveDir: SAVE_DIR, scenariosDir: SCENARIOS_DIR, bundledScenariosDir: BUNDLED_SCENARIOS_DIR, turnDataDir: TURN_DATA_DIR, updateDir: UPDATE_DIR, officialContentDir: OFFICIAL_CONTENT_DIR, workshopDir: WORKSHOP_DIR, workshopPacksDir: WORKSHOP_PACKS_DIR, hotUpdateDir: HOT_UPDATE_DIR },
+    account: toPublicAccountSession(),
     workshopPacks: listWorkshopPacksInternal()
   };
 });
@@ -2886,12 +4092,15 @@ ipcMain.handle('workshop-install-from-url', async (event, options = {}) => {
     ensureSaveDir();
     const packageUrl = resolveRemoteUrl(String(options.packageUrl || options.url || '').trim());
     if (!packageUrl) return { success: false, error: '缺少工坊包下载地址。' };
-    zipPath = path.join(WORKSHOP_DIR, 'downloads', 'tianming-workshop-' + Date.now() + '.tm-pack');
-    const fileInfo = await downloadRemoteFile(packageUrl, zipPath, 250 * 1024 * 1024);
+    const authorizedHash = WORKSHOP_CATALOG_AUTHORIZATIONS.get(packageUrl);
+    if (!authorizedHash) throw new Error('工坊包地址未获官方目录授权，请先刷新在线目录');
     const expectedHash = String(options.sha256 || options.hash || '').toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(expectedHash)) throw new Error('工坊包缺少 sha256 校验值，拒绝安装（请更新工坊目录使其携带 hash）。');
+    if (expectedHash !== authorizedHash) throw new Error('工坊包 sha256 与官方目录不一致');
+    zipPath = path.join(WORKSHOP_DIR, 'downloads', 'tianming-workshop-' + Date.now() + '.tm-pack');
+    const fileInfo = await downloadRemoteFile(packageUrl, zipPath, 250 * 1024 * 1024);
     if (expectedHash !== fileInfo.sha256.toLowerCase()) throw new Error('工坊包 sha256 不一致');
-    tempDir = extractZipToTemp(zipPath);
+    tempDir = await extractZipToTemp(zipPath);
     return installWorkshopPackFromDir(tempDir, { overwrite: !!options.overwrite, source: packageUrl });
   } catch (e) {
     return { success: false, error: e.message };
@@ -2949,7 +4158,7 @@ ipcMain.handle('workshop-import-pack', async (event, options = {}) => {
     if (!stat.isDirectory()) {
       const ext = path.extname(selected).toLowerCase();
       if (ext === '.zip' || ext === '.tm-pack') {
-        tempDir = extractZipToTemp(selected);
+        tempDir = await extractZipToTemp(selected);
         sourceDir = tempDir;
       } else if (ext === '.json') {
         tempDir = createScenarioPackFromJson(selected);
@@ -2958,17 +4167,7 @@ ipcMain.handle('workshop-import-pack', async (event, options = {}) => {
         return { success: false, error: '不支持的工坊包格式。' };
       }
     }
-    const pack = validateWorkshopPack(sourceDir);
-    const target = path.join(WORKSHOP_PACKS_DIR, pack.id);
-    if (fs.existsSync(target) && !options.overwrite) return { success: false, error: '已存在同 ID 工坊包：' + pack.id, exists: true, pack: packPublicInfo(pack, target, true) };
-    if (fs.existsSync(target)) safeRmDir(target, WORKSHOP_PACKS_DIR);
-    copyDirRecursive(sourceDir, target);
-    const installed = validateWorkshopPack(target);
-    const idx = readWorkshopIndex();
-    idx.packs = idx.packs.filter(item => normalizePackId(item.id) !== installed.id);
-    idx.packs.push(Object.assign(packPublicInfo(installed, target, true), { installedAt: new Date().toISOString() }));
-    writeWorkshopIndex(idx);
-    return { success: true, pack: packPublicInfo(installed, target, true) };
+    return installWorkshopPackFromDir(sourceDir, options);
   } catch (e) {
     return { success: false, error: e.message };
   } finally {
@@ -2979,12 +4178,7 @@ ipcMain.handle('workshop-import-pack', async (event, options = {}) => {
 ipcMain.handle('workshop-set-enabled', async (event, { id, enabled }) => {
   try {
     const packId = normalizePackId(id);
-    const idx = readWorkshopIndex();
-    const item = idx.packs.find(p => normalizePackId(p.id) === packId);
-    if (!item) return { success: false, error: '找不到工坊包：' + packId };
-    item.enabled = !!enabled;
-    writeWorkshopIndex(idx);
-    return { success: true, pack: item };
+    return workshopTransactions.setEnabled(packId, enabled);
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2993,12 +4187,7 @@ ipcMain.handle('workshop-set-enabled', async (event, { id, enabled }) => {
 ipcMain.handle('workshop-uninstall', async (event, id) => {
   try {
     const packId = normalizePackId(id);
-    const target = path.join(WORKSHOP_PACKS_DIR, packId);
-    if (fs.existsSync(target)) safeRmDir(target, WORKSHOP_PACKS_DIR);
-    const idx = readWorkshopIndex();
-    idx.packs = idx.packs.filter(item => normalizePackId(item.id) !== packId);
-    writeWorkshopIndex(idx);
-    return { success: true };
+    return workshopTransactions.remove(packId);
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -3046,113 +4235,8 @@ ipcMain.handle('get-app-info', () => ({
   platform: process.platform,
 }));
 
-// ============================================================
-//  不安全 TLS·中转站证书放行（2026-06-11）
-//  ── 背景 ──
-//   玩家 BYOK 用的第三方 API 中转站常证书配错（域名与访问地址不匹配 /
-//   自签名 / 证书链不全）→ Chromium 网络栈拒绝 → 渲染层 fetch 失败 →
-//   「所有有反代的中转站都用不了」。
-//  ── 设计（owner 拍板：开关 + 只放行玩家填的 API 地址）──
-//   • 默认严格（callback(false)）。仅当玩家在设置里开启开关、且请求 host
-//     精确命中玩家配置的中转站 host 时才放行（event.preventDefault + callback(true)）。
-//   • 官方域名（热更/账号/工坊）写死永不放行——纵深防御·杜绝 MITM 推恶意热更。
-//   • 配置经 IPC set-insecure-tls-config 由渲染层下发·并落盘 CONTENT_DIR·
-//     下次启动先读盘（覆盖渲染层尚未下发的启动窗口）。
-// ============================================================
-const INSECURE_TLS_FILE = path.join(CONTENT_DIR, 'insecure-tls-config.json');
-// 官方服务域名永不放行（即便白名单误含也拒绝）
-const INSECURE_TLS_OFFICIAL_DENY = ['api.themisfitserspeople.top', 'themisfitserspeople.top'];
-let _insecureTlsState = { enabled: false, hosts: [] };
-
-function _insecureTlsHostOf(u) {
-  try {
-    if (!u) return '';
-    var s = String(u).trim();
-    if (!s) return '';
-    // 已是裸 host（无协议/路径/端口分隔）直接用
-    if (s.indexOf('://') < 0 && s.indexOf('/') < 0 && s.indexOf(':') < 0) return s.toLowerCase();
-    var parsed = new URL(s.indexOf('://') >= 0 ? s : ('https://' + s));
-    return (parsed.hostname || '').toLowerCase();
-  } catch (e) { return ''; }
-}
-
-function _insecureTlsShouldBypass(url) {
-  var st = _insecureTlsState;
-  if (!st || !st.enabled || !st.hosts || !st.hosts.length) return false;
-  var host = _insecureTlsHostOf(url);
-  if (!host) return false;
-  if (INSECURE_TLS_OFFICIAL_DENY.indexOf(host) >= 0) return false;  // 官方域名永不放行
-  for (var i = 0; i < st.hosts.length; i++) {
-    if (host === st.hosts[i]) return true;
-  }
-  return false;
-}
-
-// 启动先读盘·让渲染层尚未下发前的早期请求也按上次配置
-try {
-  if (fs.existsSync(INSECURE_TLS_FILE)) {
-    var _itRaw = JSON.parse(fs.readFileSync(INSECURE_TLS_FILE, 'utf-8'));
-    if (_itRaw && typeof _itRaw === 'object') {
-      _insecureTlsState = {
-        enabled: !!_itRaw.enabled,
-        hosts: Array.isArray(_itRaw.hosts) ? _itRaw.hosts.filter(function (h) { return typeof h === 'string' && h; }) : []
-      };
-    }
-  }
-} catch (e) { console.warn('[insecure-tls] 读盘失败(忽略)·' + (e && e.message || e)); }
-
-// 渲染层下发：{ enabled:boolean, hosts:string[] }
-ipcMain.handle('set-insecure-tls-config', async (event, options = {}) => {
-  try {
-    var enabled = !!(options && options.enabled);
-    var hosts = [];
-    if (options && Array.isArray(options.hosts)) {
-      options.hosts.forEach(function (h) {
-        var hh = _insecureTlsHostOf(h);
-        if (hh && INSECURE_TLS_OFFICIAL_DENY.indexOf(hh) < 0 && hosts.indexOf(hh) < 0) hosts.push(hh);
-      });
-    }
-    _insecureTlsState = { enabled: enabled, hosts: hosts };
-    try { fs.writeFileSync(INSECURE_TLS_FILE, JSON.stringify(_insecureTlsState), 'utf-8'); } catch (_) {}
-    console.log('[insecure-tls] 配置更新·enabled=' + enabled + '·hosts=[' + hosts.join(',') + ']');
-    return { success: true, enabled: enabled, hosts: hosts };
-  } catch (e) {
-    return { success: false, error: e && e.message || String(e) };
-  }
-});
-
-// 证书校验失败时·仅对玩家显式放行的中转站 host 放行·其余一律严格拒绝
-app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-  try {
-    if (_insecureTlsShouldBypass(url)) {
-      console.warn('[insecure-tls] 放行证书错误·host=' + _insecureTlsHostOf(url) + '·err=' + error);
-      event.preventDefault();
-      callback(true);
-      return;
-    }
-  } catch (e) {
-    console.warn('[insecure-tls] certificate-error 处理异常·' + (e && e.message || e));
-  }
-  callback(false);  // 默认严格（官方通道防 MITM）
-});
-
-// 更可靠的拦截：Electron 33(network service) 下 certificate-error 对渲染层 fetch 触发不稳，
-// setCertificateVerifyProc 在握手期对每个请求生效。放行 host 返回 0(接受)，
-// 其余返回 -3(用 Chromium 默认校验结果·保持严格)——绝不返回 0 以免弱化全局。
-function _installCertVerifyProc() {
-  try {
-    var ses = session && session.defaultSession;
-    if (!ses || typeof ses.setCertificateVerifyProc !== 'function') return;
-    ses.setCertificateVerifyProc(function (request, callback) {
-      try {
-        if (_insecureTlsShouldBypass(request && request.hostname)) { callback(0); return; }
-      } catch (e) { /* 落到默认严格 */ }
-      callback(-3);  // -3 = 用 Chromium 默认验证结果（严格）
-    });
-  } catch (e) {
-    console.warn('[insecure-tls] setCertificateVerifyProc 安装失败(忽略)·' + (e && e.message || e));
-  }
-}
+// TLS certificate validation uses Chromium's strict default. There is no
+// renderer-controlled or persisted bypass.
 
 // ============================================================
 //  应用生命周期
@@ -3160,8 +4244,11 @@ function _installCertVerifyProc() {
 
 // 应用准备好后创建窗口
 app.whenReady().then(() => {
-  // 2026-06-11·中转站证书放行·握手期拦截器（defaultSession 在 ready 后可用）
-  try { _installCertVerifyProc(); } catch (_) {}
+  const defaultSession = session.defaultSession;
+  defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+  if (typeof defaultSession.setPermissionCheckHandler === 'function') {
+    defaultSession.setPermissionCheckHandler(() => false);
+  }
   // 2026-06-10·热更自愈三连·修状态 → 崩溃环检测 → 建窗·磁盘清理延后 15s 不占启动关键路径
   try { repairHotUpdateState(); } catch (_) {}
   try { _bootHealthCheckOnStartup(); } catch (_) {}
@@ -3185,14 +4272,50 @@ app.on('activate', () => {
 //  测试出口·仅 TIANMING_TEST_EXPORTS=1 时暴露·生产零影响
 //  （verify-* 脚本用 Module._load 桩掉 electron 后 require 本文件取内部函数）
 // ============================================================
-if (process.env.TIANMING_TEST_EXPORTS) {
+if (TEST_MODE) {
   module.exports.__test = {
     compareVersions,
+    isAllowedRemoteUrl,
+    assertSafeRemoteUrl,
+    fetchRemoteResponse,
+    readRemoteTextLimited,
+    isPrivateNetworkAddress,
+    isTrustedRendererUrl,
+    assertTrustedIpcSender,
+    toPublicAccountSession,
+    toPublicAccountUser,
+    sanitizeOnlineResponse,
+    sanitizeAccountOnlineResponse,
+    normalizeOnlineRendererRoute,
+    getOnlineRendererBodyLimit,
+    assertOnlineRendererBodySize,
+    requestRendererCloseFlush,
+    requestApplicationQuit,
+    requestApplicationRelaunch,
+    requestApplicationUpdateInstall,
+    persistWindowBoundsForExit: _persistWindowBoundsForExit,
+    resetApplicationExitStateForTest: _resetApplicationExitStateForTest,
+    APP_CLOSE_FLUSH_TIMEOUT_MS,
+    preflightWorkshopZip,
+    extractZipToTemp,
+    WORKSHOP_ZIP_LIMITS,
+    preflightHotUpdateZip,
+    extractZipToTempChecked,
+    HOT_UPDATE_ZIP_LIMITS,
+    verifyAuthenticatedUpdateDocument,
     getCurrentComparableVersion,
     getPackageBuildVersion,
     isStrictUpgrade,
     isStrictRendererUpgrade,
     sanitize,
+    saveFileRef,
+    stableStorageKey,
+    writeFileAtomic,
+    desktopSaveMetadataFromData,
+    prepareDesktopSavePayload,
+    desktopSavePayloadStampMatches,
+    normalizeDesktopSaveGeneration,
+    fallbackDesktopSaveName,
     downloadRemoteFile,
     sha256FileStream,
     sha256File,
@@ -3213,18 +4336,13 @@ if (process.env.TIANMING_TEST_EXPORTS) {
     cleanupHotUpdateArtifacts,
     _bootHealthCheckOnStartup,
     getActiveHotUpdate,
-    _insecureTls: {
-      hostOf: _insecureTlsHostOf,
-      shouldBypass: _insecureTlsShouldBypass,
-      setState: function (s) { _insecureTlsState = s; },
-      installCertVerifyProc: _installCertVerifyProc,
-      officialDeny: INSECURE_TLS_OFFICIAL_DENY
-    },
     paths: {
+      SAVE_DIR,
       HOT_UPDATE_DIR,
       HOT_UPDATE_VERSIONS_DIR,
       HOT_UPDATE_STATE_FILE,
-      BOOT_ATTEMPT_FILE
+      BOOT_ATTEMPT_FILE,
+      CONFIG_FILE
     }
   };
 }

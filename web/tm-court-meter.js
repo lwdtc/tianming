@@ -79,7 +79,7 @@ function _settleCourtMeter() {
     (GM.chars || []).forEach(function(c) {
       if (c && c.alive !== false && (c.integrity || 50) > 60) {
         if (typeof adjustCharacterLoyalty === 'function') {
-          adjustCharacterLoyalty(c, 1, '\u8FDE\u4E09\u6708\u52E4\u653F\u53CC\u671D', { source:'court-meter-diligent:' + (m.diligentStreak || 0), oncePerTurn:true });
+          adjustCharacterLoyalty(c, 1, '连三月勤政视朝', { source:'court-meter-diligent:' + (m.diligentStreak || 0), oncePerTurn:true });
         } else {
           var oldDiligentL = (typeof c.loyalty === 'number' && isFinite(c.loyalty)) ? c.loyalty : 50;
           c.loyalty = Math.min(100, oldDiligentL + 1);
@@ -101,37 +101,37 @@ function _settleCourtMeter() {
 //   · AI 先完：暂存 payload，绿 banner 提示；朝会毕时弹史记
 //   · 朝会先完：若 AI 仍在跑，自然过渡到加载进度
 function _showPostTurnCourtPromptAndStartEndTurn() {
-  if (GM.busy) return;
+  if (GM.busy || document.getElementById('post-turn-court-prompt')) return;
   var _bg = document.createElement('div');
   _bg.className = 'modal-bg show';
   _bg.id = 'post-turn-court-prompt';
   _bg.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.55);display:flex;align-items:center;justify-content:center;z-index:5000;';
   _bg.innerHTML = '<div style="background:var(--bg-1);border:1px solid var(--gold-d);border-radius:10px;padding:1.4rem 1.6rem;min-width:360px;max-width:460px;text-align:center;">'
-    + '<div style="font-size:1.05rem;color:var(--gold);font-weight:700;margin-bottom:0.7rem;">\u3014\u4ECA\u56DE\u5408\u5DF2\u7EC8\uFF0C\u6B32\u5F00\u4F8B\u884C\u671D\u4F1A\uFF1F\u3015</div>'
-    + '<div style="font-size:0.8rem;color:var(--txt-s);line-height:1.7;margin-bottom:1.1rem;text-align:left;padding:0 0.4rem;">'
-      + '\u00B7 \u9009\u5F00\u671D\uFF1A\u6709\u53F8\u540E\u53F0\u63A8\u6F14\u540C\u65F6\uFF0C\u5F00\u6B21\u6708\u6714\u671D\uFF1B\u672C\u671D\u4F1A\u7B97\u6B21\u56DE\u5408\u7684\u671D\u4F1A\uFF0C\u5F71\u54CD\u6B21\u56DE\u5408\u63A8\u6F14\n'
-      + '\u00B7 \u9009\u5426\uFF1A\u76F4\u63A5\u7B49\u5F85\u63A8\u6F14\u5B8C\u6BD5\uFF0C\u4E0D\u5F00\u671D\n'
-      + '\u00B7 \u52E4\u653F\u6807\u51C6\uFF1A\u6BCF\u56DE\u5408\u4EFB\u4E00\u6B21\u671D\u4F1A\uFF08\u6708\u521D\u6714\u671D\u6216\u6708\u4E2D\u5E38\u671D\uFF09\u5373\u8BA1\u52E4'
-    + '</div>'
+    + '<div style="font-size:1.05rem;color:var(--gold);font-weight:700;margin-bottom:0.7rem;">是否另召群臣议事？</div>'
+    + '<div style="font-size:0.8rem;color:var(--txt-s);line-height:1.7;margin-bottom:1.1rem;">有司承办诏令之际，可另听群臣陈事。朝会上议定的旨意，另行颁付有司。</div>'
     + '<div style="display:flex;gap:0.6rem;justify-content:center;">'
-      + '<button class="bt bp" style="padding:8px 24px;" onclick="_postTurnCourtChoose(true)">\uD83D\uDCDC \u5F00\u6714\u671D</button>'
-      + '<button class="bt" style="padding:8px 24px;" onclick="_postTurnCourtChoose(false)">\u9759\u5019\u6709\u53F8</button>'
-    + '</div>'
-    + '</div>';
+    + '<button class="bt bp" style="padding:8px 24px;" onclick="_postTurnCourtChoose(true)">召集朝会</button>'
+    + '<button class="bt" style="padding:8px 24px;" onclick="_postTurnCourtChoose(false)">静候有司</button>'
+    + '</div></div>';
   document.body.appendChild(_bg);
+  if (typeof _tmPresentModal === 'function') _tmPresentModal(_bg, function(){
+    if (typeof endTurn === 'function') endTurn._preSubmitInFlight = false;
+    _tmCloseModalLayer(_bg);
+  }, 'button:last-child');
+  else _bg.style.zIndex = '10031';
 }
 
 function _postTurnCourtChoose(openCourt) {
   var _bg = _$('post-turn-court-prompt');
-  if (_bg) _bg.remove();
+  if (_bg) { if (typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(_bg); else _bg.remove(); }
+  if (typeof endTurn === 'function') endTurn._preSubmitInFlight = false;
   if (openCourt) {
-    // 先标记 courtDone=false 并启动 AI 推演（后台）
-    GM._pendingShijiModal = { aiReady: false, courtDone: false, payload: null, source: 'post-turn-court', startedTurn: GM.turn || 0 };
-    GM._isPostTurnCourt = true;
     // 并发：启动 endTurn 主流程（不 await·让 AI 在后台跑）
-    _endTurnInternal();
+    _endTurnInternal({ postTurnCourt: true });
+    var courtWorld = GM, modal = GM._pendingShijiModal, generation = globalThis._tmLoadGen || 0;
     // 同时开朝——先打开 chaoyi-modal 再直跳常朝准备
     setTimeout(function(){
+      if (GM !== courtWorld || GM._pendingShijiModal !== modal || !GM._isPostTurnCourt || generation !== (globalThis._tmLoadGen || 0)) return;
       try {
         // 朔朝·直接走 v3 _cc3_open（与早朝完全一致流程·区别仅在 GM._isPostTurnCourt 标志触发的标题/时间/system prompt）
         // 频次记录（post-turn 不受 in-turn 限制·_cc3_open 内有 _isPostTurnCourt 判定跳过频率闸）
@@ -147,14 +147,25 @@ function _postTurnCourtChoose(openCourt) {
         if (typeof CY !== 'undefined') { CY.mode = 'changchao'; CY.topic = ''; }
         // 4) 添加底栏进度 banner
         if (typeof _showPostTurnCourtBanner === 'function') _showPostTurnCourtBanner();
-      } catch(_e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_e, 'postTurnCourt] openFailed:') : console.error('[postTurnCourt] openFailed:', _e); }
+      } catch(_e) { _onPostTurnCourtEnd(); (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_e, 'postTurnCourt] openFailed:') : console.error('[postTurnCourt] openFailed:', _e); }
     }, 200);
   } else {
     // 不开朝——直接跑 endTurn，显示加载条
-    GM._pendingShijiModal = { aiReady: false, courtDone: true, payload: null, source: 'post-turn-skip', startedTurn: GM.turn || 0 };
-    GM._isPostTurnCourt = false;
-    _endTurnInternal();
+    _endTurnInternal({ postTurnCourt: false });
   }
+}
+
+// 后朝状态只由朝会子系统写入；end-turn core 在事务快照后调用本写口。
+function _beginPostTurnCourtState(openCourt) {
+  var shouldOpen = !!openCourt;
+  GM._pendingShijiModal = {
+    aiReady: false,
+    courtDone: !shouldOpen,
+    payload: null,
+    source: shouldOpen ? 'post-turn-court' : 'post-turn-skip',
+    startedTurn: GM.turn || 0
+  };
+  GM._isPostTurnCourt = shouldOpen;
 }
 
 // 底栏进度 banner（朝会期间常驻）
@@ -164,7 +175,7 @@ function _showPostTurnCourtBanner() {
   var el = document.createElement('div');
   el.id = 'post-turn-court-banner';
   el.style.cssText = 'position:fixed;bottom:0;left:0;right:0;z-index:4900;background:linear-gradient(90deg,rgba(184,154,83,0.18),rgba(184,154,83,0.08));border-top:2px solid var(--gold-d);padding:6px 14px;display:flex;align-items:center;gap:10px;font-size:0.76rem;color:var(--gold);';
-  el.innerHTML = '<span style="font-weight:700;">〔朔朝〕</span><span id="post-turn-court-banner-msg">有司推演中……本朝决议施于次回合</span><span style="margin-left:auto;font-size:0.71rem;color:var(--txt-d);">AI 后台推演</span>';
+  el.innerHTML = '<span style="font-weight:700;">〔朝会〕</span><span id="post-turn-court-banner-msg">有司承办诏令中，此间议定之事另候颁行</span><span style="margin-left:auto;font-size:0.71rem;color:var(--txt-d);">候报</span>';
   document.body.appendChild(el);
 }
 
@@ -182,35 +193,15 @@ function _hidePostTurnCourtBanner() {
   if (_el) _el.remove();
 }
 
-function _postTurnCourtShowRenderFallback(error) {
-  var msg = (error && (error.message || error.toString())) || 'unknown render error';
-  var safeMsg = String(msg).replace(/[&<>"']/g, function(ch) {
-    return ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch];
-  });
-  try { if (typeof hideLoading === 'function') hideLoading(); } catch(_hideE) {}
-  var html =
-    '<div style="padding:1rem;line-height:1.8;color:var(--txt);">' +
-      '<h3 style="color:var(--gold);margin:0 0 0.8rem;">史记弹窗渲染失败</h3>' +
-      '<p>本回合推演与数值结算已经完成，但结果弹窗在渲染时出错。游戏已解除等待状态，可继续操作；请把控制台诊断发给开发者。</p>' +
-      '<pre style="white-space:pre-wrap;color:var(--red,#c44);background:rgba(0,0,0,0.22);padding:0.75rem;border:1px solid rgba(200,80,70,0.35);">' + safeMsg + '</pre>' +
-    '</div>';
-  try {
-    if (typeof showTurnResult === 'function') {
-      var idx = Math.max(0, ((GM && GM.shijiHistory && GM.shijiHistory.length) || 1) - 1);
-      showTurnResult(html, idx);
-    } else if (typeof toast === 'function') {
-      toast('史记弹窗渲染失败，但回合推演已完成。');
-    }
-  } catch(_fallbackE) {
-    try { console.error('[postTurnCourt] fallback render failed:', _fallbackE); } catch(_){}
+function _finishPostTurnCourtState() {
+  GM._isPostTurnCourt = false;
+  if (GM._pendingShijiModal) {
+    GM._pendingShijiModal.courtDone = true;
+    GM._pendingShijiModal.deferredPhase5 = null;
   }
-  try {
-    var btn = (typeof _$ === 'function') ? (_$('btn-end') || _$('btn-end-turn')) : null;
-    if (btn) { btn.textContent = '⏳ 静待时变'; btn.style.opacity = '1'; }
-  } catch(_btnE) {}
 }
 
-// 朝会结束时调用——顺序：先弹史记，其他模态（keju/事件等）排队其后
+// 朝会结束时调用——先完成关键收官/原子存档/commit，再弹史记并放行其他模态。
 async function _onPostTurnCourtEnd() {
   if (!GM._pendingShijiModal) { GM._isPostTurnCourt = false; return; }
   if (GM._pendingShijiModal.courtDone !== false && !GM._pendingShijiModal.aiReady && !GM._pendingShijiModal.payload) {
@@ -228,31 +219,36 @@ async function _onPostTurnCourtEnd() {
     showLoading('\u65F6\u79FB\u4E8B\u53BB', 50);
     return;
   }
-  var _payload = GM._pendingShijiModal.payload;
+  var courtWorld = GM, courtSettings = typeof P !== 'undefined' && P, courtGen = globalThis._tmLoadGen || 0;
+  var modal = GM._pendingShijiModal, campaign = GM._campaignId, timeline = GM._timelineId;
+  function ownsCourt() {
+    return GM === courtWorld && courtSettings === (typeof P !== 'undefined' && P) &&
+      GM._pendingShijiModal === modal && courtGen === (globalThis._tmLoadGen || 0) &&
+      campaign === GM._campaignId && timeline === GM._timelineId;
+  }
   var _deferredPhase5 = GM._pendingShijiModal.deferredPhase5;
   GM._pendingShijiModal.payload = null;
   GM._pendingShijiModal.aiReady = false;
-  GM._pendingShijiModal.deferredPhase5 = null;
 
-  // 1) 先弹史记（临时放开 courtDone，让 showTurnResult 直通）
-  GM._pendingShijiModal.courtDone = true;
-  try {
-    _endTurn_render.apply(null, _payload);
-  } catch(_e) {
-    (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_e, 'postTurnCourt] render:') : console.error('[postTurnCourt] render:', _e);
-    _postTurnCourtShowRenderFallback(_e);
-  }
-
-  // 2) 重新启用"队列模式"，让 phase5 产生的模态都进队列·不立即弹
+  // 收官状态与记录仍属于同一个回合事务；先保持队列模式，完成关键结算、原子存档与 commit，
+  // 再由共享事务入口显示史记。任何记录落账失败都不得伪装成 UI 故障。
   GM._pendingShijiModal.courtDone = false; // 假装朝会还在
   if (typeof _deferredPhase5 === 'function') {
-    try { await _deferredPhase5(); } catch(_ph5){ (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_ph5, 'postTurnCourt] deferredPhase5:') : console.warn('[postTurnCourt] deferredPhase5:', _ph5); }
+    try { if (await _deferredPhase5() === false) return; }
+    catch(_ph5){
+      if (!ownsCourt()) return;
+      (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_ph5, 'postTurnCourt] deferredPhase5:') : console.warn('[postTurnCourt] deferredPhase5:', _ph5);
+      try { if (typeof toast === 'function') toast('回合收官失败，请查看存档状态与耗时诊断。'); } catch (_) {}
+      _finishPostTurnCourtState();
+      return;
+    }
   }
 
-  // 3) 收官：恢复正常状态 + 延迟 1s 后按队列依次弹出其他模态（给用户看史记的时间）
-  GM._isPostTurnCourt = false;
-  GM._pendingShijiModal.courtDone = true;
+  if (!ownsCourt()) return;
+  // 收官：恢复正常状态 + 延迟 1s 后按队列依次弹出其他模态（给用户看史记的时间）
+  _finishPostTurnCourtState();
   setTimeout(function(){
+    if (!ownsCourt()) return;
     try { if (typeof _flushPostTurnModalQueue === 'function') _flushPostTurnModalQueue(); } catch(_fq){ (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_fq, 'postTurnCourt] flush:') : console.warn('[postTurnCourt] flush:', _fq); }
   }, 1000);
 }

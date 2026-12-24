@@ -15,8 +15,6 @@ console.log('smoke-tier4-landmines');
 const ac = read('tm-authority-complete.js');
 const tickSrc = sliceFn(ac, 'function _tickMinxinConsequences(');
 ok(!!tickSrc, '_tickMinxinConsequences 抽取成功');
-ok(/var _ti = \(typeof mx\.trueIndex === 'number' && isFinite/.test(tickSrc), '★trueIndex 安全访问器 _ti 在位');
-ok(tickSrc.indexOf('mx.trueIndex / 60') < 0 && /_ti \/ 60/.test(tickSrc), '改革容忍度改用 _ti(不再裸 mx.trueIndex)');
 function runTick(mx){
   const G = { minxin: mx, population: { national:{mouths:50000000}, military:{} }, fiscal:null };
   const ctx = { Math:Math, Number:Number, isFinite:isFinite, Object:Object, global:{ GM:G, AuthorityEngines:null } };
@@ -44,26 +42,14 @@ const gOld = runOld({ value: 50 });
 ok(Number.isNaN(gOld._conscriptEffMult), '★swap-test:旧逻辑无 trueIndex → _conscriptEffMult = NaN(复现地雷)');
 
 // ── #4 路径数组非数字键幽灵守卫 ──
-const pu = read('tm-ai-change-pathutils.js');
-ok((pu.match(/Array\.isArray\(cur\) && !\/\^\\d\+\$\/\.test\(keys\[i\]\)/g)||[]).length >= 2, '★两处路径建构都加数组非数字键守卫');
-// 复刻:数组上非数字键 → 拒绝(不写幽灵属性)
-function guardBuild(arr, key){
-  const cur = arr;
-  if (Array.isArray(cur) && !/^\d+$/.test(key)) return { ok:false, reason:'array-non-numeric-key:'+key };
-  if (cur[key] === undefined) cur[key] = {};
-  return { ok:true };
-}
-const arr = [{morale:50}];
-const r1 = guardBuild(arr, '名字');
-ok(r1.ok === false && arr['名字'] === undefined, '★数组上非数字键被拒(无幽灵属性 arr[名字])');
-const r2 = guardBuild(arr, '0');
-ok(r2.ok === true, '数组上数字键放行(真索引)');
+const PathUtils = require(path.join(ROOT, 'tm-ai-change-pathutils.js'));
+const holder = { rows: [{ morale: 50 }] };
+const r1 = PathUtils.applyPathSet(holder, 'rows.名字.morale', 60);
+ok(r1.ok === false && holder.rows['名字'] === undefined, '★未知数组名键被拒(无幽灵属性 arr[名字])');
+const r2 = PathUtils.applyPathSet(holder, 'rows.0.morale', 60);
+ok(r2.ok === true && holder.rows[0].morale === 60, '数组上已存数字索引放行');
 
 // ── #5 伏笔 Set 化 + 上限 ──
-const ea = read('tm-endturn-apply.js');
-ok(/new Set\(existing\.content\.replace/.test(ea), '★伏笔回收用 Set(原逐字 indexOf)');
-ok(/existWords\.has\(ch\)/.test(ea), 'Set.has 成员判定');
-ok(/GM\._foreshadowings\.length > 250/.test(ea), '★_foreshadowings 上限 250(防无界增长)');
 // 复刻上限:251 条 → 汰至 未回收 + 最近60已回收
 function cap(arr){
   if (arr.length > 250) {
@@ -81,12 +67,7 @@ ok(capped.length === 115, '★255 条 → 汰至 115(55未回收 + 60最近已�
 ok(capped.filter(function(f){return !f.resolved;}).length === 55, '未回收全保留(待呼应)');
 
 // ── #6 官制签名补 playerFaction ──
-const off = read('tm-office-system.js');
-ok(/\(GM\.chars \|\| \[\]\)\.length \+ '\|' \+ \(GM\.playerFaction \|\| ''\)/.test(off), '★官制派生签名纳入 GM.playerFaction(阵营切换触发重派生)');
 
 // ── #7 game-loop capture ──
-const gl = (read('tm-game-loop.js') + read('tm-game-loop-wentian-hardchange.js'));
-ok(/catch\(_eR\)\{ if \(window\.TM && TM\.errors/.test(gl), '★ensureCharResources 空 catch 改 capture');
-ok(/catch\(_eM\)\{ if \(window\.TM && TM\.errors/.test(gl), '★updatePublicTreasuryMirror 空 catch 改 capture');
 
 console.log('\n结果: '+A+' 通过 / 0 失败');

@@ -28,6 +28,16 @@
 // ============================================================
 //  ESC暂停菜单
 // ============================================================
+// A resumable world can still exist on the title screen. Keyboard actions belong
+// to the visible game surface, not merely to that retained world's running flag.
+function _tmPlayerGameSurfaceActive(){
+  if(!GM || !GM.running)return false;
+  function visible(id){
+    var el=document.getElementById(id);if(!el || el.hidden)return false;
+    return (typeof getComputedStyle==='function'?getComputedStyle(el).display:el.style.display)!=='none';
+  }
+  return visible('G') && !visible('launch') && !visible('scn-page') && !visible('E');
+}
 document.addEventListener("keydown",function(e){
   if(e.key==="Escape"){
     e.preventDefault();
@@ -38,11 +48,11 @@ document.addEventListener("keydown",function(e){
     if(_$("turn-modal").classList.contains("show")){closeTurnResult();return;}
     if(_$("settings-bg").classList.contains("show")){closeSettings();return;}
     if(_$("pause-bg").classList.contains("show")){closePause();return;}
-    if(GM.running){openPause();return;}
+    if(_tmPlayerGameSurfaceActive()){openPause();return;}
     openSettings();return;
   }
   // 4.3: 快捷键系统（仅在游戏中且无弹窗时生效）
-  if(!GM.running)return;
+  if(!_tmPlayerGameSurfaceActive())return;
   if(_$("settings-bg").classList.contains("show")||_$("pause-bg").classList.contains("show"))return;
   if(_$("turn-modal").classList.contains("show"))return;
   if(document.querySelector('.modal-bg.show'))return;
@@ -57,7 +67,7 @@ document.addEventListener("keydown",function(e){
 });
 function openPause(){
   // 回合推演中禁止暂停（防止状态竞争）
-  if (GM._endTurnBusy) return;
+  if (!_tmPlayerGameSurfaceActive() || GM._endTurnBusy) return;
   var _pi = typeof tmIcon === 'function' ? tmIcon : function(){return '';};
   _$("pause-bg").innerHTML="<div class=\"pause-menu\"><div class=\"pause-title\">\u3014 \u5929 \u547D \u3015</div><button class=\"pause-btn\" onclick=\"closePause()\">\u7EE7 \u7EED</button><button class=\"pause-btn\" onclick=\"closePause();openSaveManager()\">"+_pi('save',16)+" \u6848\u5377\u7BA1\u7406</button><button class=\"pause-btn\" onclick=\"closePause();openSettings()\">"+_pi('settings',16)+" \u8BBE \u7F6E</button><button class=\"pause-btn\" onclick=\"closePause();openShiji()\">"+_pi('history',16)+" \u53F2 \u8BB0</button><button class=\"pause-btn\" onclick=\"closePause();openAbdication()\">\u7985\u8BA9\u9000\u4F4D</button><button class=\"pause-btn\" style=\"color:var(--vermillion-400);\" onclick=\"closePause();backToLaunch()\">\u5F52\u53BB\u6765\u516E</button></div>";
   _$("pause-bg").classList.add("show");
@@ -66,19 +76,26 @@ function closePause(){_$("pause-bg").classList.remove("show");}
 
 // N8: 退位/禅让系统
 function openAbdication() {
-  var pc = GM.chars && GM.chars.find(function(c){ return c.isPlayer; });
+  var pc = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function')
+    ? TM.Player.getCharacter(GM)
+    : (GM.chars || []).find(function(c){ return c && c.isPlayer === true; });
   if (!pc) { toast('未找到玩家角色'); return; }
   // 候选继承人：同势力存活角色——国本刀(2026-07-07)：储君/皇嗣置顶(此前只按官阶·亲子沉底甚至挤出前十)
-  var _cpName = pc.designatedHeirId || (GM.harem && GM.harem.crownPrince) || '';
+  var _cpRef = pc.designatedHeirId || (GM.harem && (GM.harem.crownPrinceId || GM.harem.crownPrince)) || '';
+  var _cpById = (GM.chars || []).filter(function(c){ return c && c.id != null && String(c.id) === String(_cpRef); });
+  var _cpByName = _cpById.length ? [] : (GM.chars || []).filter(function(c){ return c && c.name === _cpRef; });
+  var _cpChar = _cpById.length === 1 ? _cpById[0] : (_cpByName.length === 1 ? _cpByName[0] : null);
+  var _cpName = _cpChar ? _cpChar.name : '';
   var _kidSet = {};
-  (pc.childrenIds || []).forEach(function(n){ _kidSet[n] = true; });
-  function _abdRank(c) { return c.name === _cpName ? 2 : (_kidSet[c.name] || c._royalChild) ? 1 : 0; }
+  (pc.childrenIds || []).forEach(function(n){ _kidSet[String(n)] = true; });
+  function _abdRank(c) { return c.name === _cpName ? 2 : (_kidSet[String(c.id)] || _kidSet[c.name] || c._royalChild) ? 1 : 0; }
   var candidates = (GM.chars || []).filter(function(c) {
     return c.alive !== false && !c.isPlayer && c.faction === pc.faction;
   }).sort(function(a, b) {
     var _d = _abdRank(b) - _abdRank(a);
     if (_d) return _d;
-    return (b.rankLevel || 9) - (a.rankLevel || 9);
+    if (typeof getRankSeniorityScore === 'function') return getRankSeniorityScore(b) - getRankSeniorityScore(a);
+    return finiteNumberOr(a.rankLevel, 99) - finiteNumberOr(b.rankLevel, 99);
   });
   var html = '<div style="padding:1.5rem;max-width:480px;">';
   html += '<div style="text-align:center;margin-bottom:1rem;"><div style="font-size:1.2rem;color:var(--gold);font-weight:700;">\u7985\u8BA9\u9000\u4F4D</div>';
@@ -88,10 +105,10 @@ function openAbdication() {
   } else {
     html += '<div style="max-height:250px;overflow-y:auto;">';
     candidates.slice(0, 10).forEach(function(c, i) {
-      var intel = c.intelligence || 50, admin = c.administration || 50;
-      var _safeName = escHtml(c.name).replace(/'/g, '&#39;').replace(/\\/g, '\\\\');
-      html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:0.5rem;margin-bottom:0.3rem;background:var(--bg-2);border-radius:6px;cursor:pointer;" onclick="_confirmAbdication(\'' + _safeName + '\')">';
-      var _kinTag = c.name === _cpName ? '<span style="color:var(--gold);font-size:0.7rem;margin-left:4px;">\u3010\u50A8\u541B\u3011</span>' : (_kidSet[c.name] || c._royalChild) ? '<span style="color:var(--gold);font-size:0.7rem;margin-left:4px;">\u3010\u7687\u55E3\u3011</span>' : '';
+      var intel = finiteNumberOr(c.intelligence, 50), admin = finiteNumberOr(c.administration, 50);
+      var _safeId = escHtml(String(c.id || '')).replace(/'/g, '&#39;').replace(/\\/g, '\\\\');
+      html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:0.5rem;margin-bottom:0.3rem;background:var(--bg-2);border-radius:6px;cursor:pointer;" onclick="_confirmAbdication(\'' + _safeId + '\')">';
+      var _kinTag = c.name === _cpName ? '<span style="color:var(--gold);font-size:0.7rem;margin-left:4px;">\u3010\u50A8\u541B\u3011</span>' : (_kidSet[String(c.id)] || c._royalChild) ? '<span style="color:var(--gold);font-size:0.7rem;margin-left:4px;">\u3010\u7687\u55E3\u3011</span>' : '';
       html += '<div><div style="font-size:0.85rem;font-weight:700;">' + escHtml(c.name) + _kinTag + '</div><div style="font-size:0.7rem;color:var(--txt-d);">' + escHtml(c.title || '') + ' \u667A' + intel + ' \u653F' + admin + '</div></div>';
       html += '<span style="font-size:0.75rem;color:var(--gold);">\u9009\u62E9</span></div>';
     });
@@ -104,21 +121,26 @@ function openAbdication() {
   ov.innerHTML = '<div class="modal" style="max-width:500px;">' + html + '</div>';
   document.body.appendChild(ov);
 }
-function _confirmAbdication(heirName) {
-  if (!confirm('\u786E\u5B9A\u5C06\u5E1D\u4F4D\u7985\u8BA9\u7ED9' + heirName + '\uFF1F\u6B64\u4E3E\u4E0D\u53EF\u64A4\u56DE\u3002')) return;
-  var pc = GM.chars.find(function(c){ return c.isPlayer; });
-  var heir = findCharByName(heirName);
-  if (!pc || !heir) return;
-  // 禅让
-  pc.isPlayer = false;
-  pc.title = (pc.title || '') + '（太上皇）';
-  heir.isPlayer = true;
-  // 更新P.playerInfo——用继承人数据替换旧玩家信息
-  P.playerInfo.characterName = heir.name;
-  P.playerInfo.characterTitle = heir.title || heir.officialTitle || '';
-  P.playerInfo.characterBio = heir.bio || '';
-  P.playerInfo.characterPersonality = heir.personality || '';
-  if (heir.faction) P.playerInfo.factionName = heir.faction;
+function _confirmAbdication(heirId) {
+  var pc = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function')
+    ? TM.Player.getCharacter(GM)
+    : (GM.chars || []).find(function(c){ return c && c.isPlayer === true; });
+  var heirs = (GM.chars || []).filter(function(c) {
+    return c && c.id != null && String(c.id) === String(heirId || '');
+  });
+  var heir = heirs.length === 1 ? heirs[0] : null;
+  if (!pc || !heir) {
+    if (typeof toast === 'function') toast('禅让失败：继承人稳定身份无效');
+    return false;
+  }
+  if (!confirm('\u786E\u5B9A\u5C06\u5E1D\u4F4D\u7985\u8BA9\u7ED9' + heir.name + '\uFF1F\u6B64\u4E3E\u4E0D\u53EF\u64A4\u56DE\u3002')) return false;
+  var succession = (typeof TM !== 'undefined' && TM.Succession && typeof TM.Succession.transferPlayerControl === 'function')
+    ? TM.Succession.transferPlayerControl({ from: pc, to: heir, reason: 'abdication' })
+    : { ok: false, reason: 'succession-provider-missing' };
+  if (!succession.ok) {
+    if (typeof toast === 'function') toast('禅让失败：' + (succession.reason || '未知错误'));
+    return false;
+  }
   // 更新年号提示
   if (typeof addEB === 'function') addEB('\u7985\u8BA9', pc.name + '\u7985\u8BA9\u5E1D\u4F4D\u4E8E' + heir.name);
   if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.addMemory) {
@@ -128,6 +150,7 @@ function _confirmAbdication(heirName) {
   document.querySelectorAll('.modal-bg').forEach(function(m){ m.remove(); });
   toast('\u7985\u8BA9\u5B8C\u6210\uFF0C' + heir.name + '\u5DF2\u7EE7\u4F4D');
   if (typeof renderGameState === 'function') renderGameState();
+  return true;
 }
 
 // 史记浮动按钮
@@ -207,7 +230,7 @@ function _historyCompare() {
   }).join('\n');
   var currentState = '';
   if (GM.eraState) currentState += '阶段：' + (GM.eraState.dynastyPhase || '?');
-  var factions = (GM.facs || []).map(function(f) { return f.name + '(实力' + (f.strength||50) + ')'; }).join('、');
+  var factions = (GM.facs || []).map(function(f) { return f.name + '(实力' + finiteNumberOr(f.strength, 50) + ')'; }).join('、');
 
   var prompt = '你是一位历史学家。以下是一个' + dynasty + (era ? '·' + era : '') + '时期的历史模拟游戏当前状态（' + turnInfo + '，第' + GM.turn + '回合）：\n\n'
     + '【当前国势】' + currentState + '\n'
@@ -251,25 +274,19 @@ function _shijiDownload(txt){
     P.ai.key   = c.key   || P.ai.key   || "";
     P.ai.url   = c.url   || P.ai.url   || "";
     P.ai.model = c.model || P.ai.model || "";
-    if (c.temp != null) P.ai.temp = parseFloat(c.temp) || 0.8;
-    if (c.tok != null) P.ai.tok = parseInt(c.tok, 10) || 2000;
-    if (c.mem != null) P.ai.mem = parseInt(c.mem, 10) || 20;
+    if (c.temp != null) P.ai.temp = finiteNumberOr(parseFloat(c.temp), 0.8);
+    if (c.tok != null) P.ai.tok = finiteNumberOr(parseInt(c.tok, 10), 2000);
+    if (c.mem != null) P.ai.mem = finiteNumberOr(parseInt(c.mem, 10), 20);
     if (c.prompt != null) P.ai.prompt = c.prompt;
     if (c.rules != null) P.ai.rules = c.rules;
   }
   if(window.tianming&&window.tianming.isDesktop){
-    // ★2026-07-03·修「桌面(Electron)重启后主 API key 丢·其余 API 设置尚在」:
-    //   autoSave 经 _tmStripAiKeyView 故意剥掉 key(不进可分享存档·安全)·key 真源在设备本地
-    //   localStorage.tm_api(sSaveAPI 保存时写入)。原桌面分支只读被剥 key 的 autoSave 后即 return·
-    //   从不回落 tm_api·故 key 只活内存、重启即失。此处先从 tm_api 补回 key(与浏览器路径、
-    //   tm-save-lifecycle _preservedAi 同范式)·随后 autoSave 再覆盖 url/model 等(_applyAiCfg 以 || 回落·key 不被空值冲掉)。
-    try{var _tmApiRaw=localStorage.getItem("tm_api");if(_tmApiRaw){_applyAiCfg(JSON.parse(_tmApiRaw));}}catch(_e){ console.warn("[catch] tm_api 回落主 key:", _e.message||_e); }
-    window.tianming.loadAutoSave().then(function(res){
-      if(res&&res.success&&res.data&&res.data.ai) _applyAiCfg(res.data.ai);
-    }).catch(function(e){ (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'catch] async:') : console.warn('[catch] async:', e); });
+    // Key 真源在设备 tm_api；项目恢复由 tm-utils 统一负责并回灌设备配置。
+    // 不再为 API 字段额外反序列化整份桌面自动存档。
+    try{var _tmApiRaw=(globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem("tm_api");if(_tmApiRaw){_applyAiCfg(JSON.parse(_tmApiRaw));}}catch(_e){ console.warn("[catch] tm_api 回落主 key:", _e.message||_e); }
     return;
   }
-  try{var s=localStorage.getItem("tm_api");if(s){_applyAiCfg(JSON.parse(s));}}
+  try{var s=(globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem("tm_api");if(s){_applyAiCfg(JSON.parse(s));}}
   catch(e){ console.warn("[catch] 静默异常:", e.message || e); }
 })();
 
@@ -298,7 +315,7 @@ var _CRED_META = {
   'high':   { label:'\u53EF\u4FE1',       color:'var(--green)' },  // 可信（钦差/账册/确证）
   'medium': { label:'\u53C2\u8003',       color:'var(--gold)'  },  // 参考（士林风议/部分证据）
   'low':    { label:'\u98CE\u95FB',       color:'var(--txt-d)' },  // 风闻（流言/未核实）
-  'biased': { label:'\u504F\u9882',       color:'var(--purple,#8a5cf5)' } // 偏颇（宦官耳报/党人揭发）
+  'biased': { label:'偏颇',       color:'var(--purple,#8a5cf5)' } // 偏颇（宦官耳报/党人揭发）
 };
 
 function _fmtEvt(e){
@@ -317,7 +334,7 @@ function _fmtEvt(e){
 // 风闻录事（原"大事记"）
 // @param {string} type - 事件类型（朝代/人事/…/告状/风议/密札/耳报）
 // @param {string} text - 事件文本
-// @param {Object} [opts] - 可选字段：{credibility, subject, source, ref}
+// @param {Object} [opts] - 可选字段：{credibility, subject, source, ref, eventKind}
 //   credibility: 'high'|'medium'|'low'|'biased' —— 风闻四类建议填写
 //   subject: 被指涉的角色ID（可点击查看）
 //   source: 情报来源角色ID（门生/御史/宦官）
@@ -329,6 +346,7 @@ function addEB(type,text,opts){
     if (opts.subject)     entry.subject     = opts.subject;
     if (opts.source)      entry.source      = opts.source;
     if (opts.ref)         entry.ref         = opts.ref;
+    if (type === '军务' && opts.eventKind === 'army-desertion') entry.eventKind = opts.eventKind;
   }
   GM.evtLog.push(entry);
   // 防止evtLog无限增长——保留最近500条
@@ -589,20 +607,21 @@ function _showWorkDetail(idx) {
   if (w.narrativeContext) {
     html += '<div style="font-size:0.82rem;color:var(--color-foreground-secondary);background:var(--bg-2);padding:0.5rem 0.7rem;border-radius:var(--radius-sm);margin-bottom:0.6rem;line-height:1.7;"><b style="color:' + cat.color + ';">创作背景：</b>' + escHtml(w.narrativeContext) + '</div>';
   }
+  if (w.circulation) html += '<div style="font-size:0.82rem;line-height:1.7;margin-bottom:0.6rem;"><b>传写：</b>' + escHtml(w.circulation) + '</div>';
   // 元数据
   html += '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:4px 12px;font-size:0.72rem;margin-bottom:0.6rem;">';
-  html += '<div><b style="color:' + cat.color + ';">触发：</b>' + cat.label + (w.trigger ? ' · ' + w.trigger : '') + '</div>';
+  html += '<div><b style="color:' + cat.color + ';">缘起：</b>' + cat.label + (w.trigger ? ' · ' + w.trigger : '') + '</div>';
   html += '<div><b style="color:var(--gold-400);">文体：</b>' + genreLbl + (w.subtype ? ' · ' + w.subtype : '') + '</div>';
   if (w.mood) html += '<div><b>情绪：</b>' + w.mood + '</div>';
   if (w.theme) html += '<div><b>题材：</b>' + w.theme + '</div>';
   if (w.motivation) html += '<div><b>动机：</b>' + w.motivation + '</div>';
   if (w.elegance) html += '<div><b>雅俗：</b>' + w.elegance + '</div>';
-  html += '<div><b>质量：</b>' + (w.quality || 0) + '</div>';
-  html += '<div><b>风险：</b>' + (w.politicalRisk || 'low') + '</div>';
+  html += '<div><b>质量：</b>' + (Number(w.quality) > 0 ? Number(w.quality) : '未品') + '</div>';
+  html += '<div><b>风险：</b>' + ({low:'平和',medium:'有议论',high:'争议甚广'}[w.politicalRisk || 'low'] || escHtml(w.politicalRisk)) + '</div>';
   if (w.isPreserved) html += '<div style="color:var(--gold-400);">★ 传世之作</div>';
   if (w.isForbidden) html += '<div style="color:var(--vermillion-400);">⚠ 已查禁</div>';
   html += '</div>';
-  if (w.politicalImplication) html += '<div style="font-size:0.78rem;color:var(--vermillion-400);margin-bottom:0.5rem;padding:0.3rem 0.5rem;background:rgba(192,57,43,0.08);border-radius:4px;">政治暗讽：' + escHtml(w.politicalImplication) + '</div>';
+  if (w.politicalImplication) html += '<div style="font-size:0.78rem;color:var(--vermillion-400);margin-bottom:0.5rem;padding:0.3rem 0.5rem;background:rgba(192,57,43,0.08);border-radius:4px;">弦外之意：' + escHtml(w.politicalImplication) + '</div>';
   if (w.dedicatedTo && w.dedicatedTo.length) html += '<div style="font-size:0.72rem;color:var(--color-foreground-muted);">赠：' + w.dedicatedTo.map(escHtml).join('、') + '</div>';
   // 玩家操作
   html += '<div style="display:flex;gap:6px;margin-top:0.8rem;flex-wrap:wrap;justify-content:flex-end;">';
@@ -645,13 +664,13 @@ function _workAction(idx, action) {
   var content = '';
   if (action === 'appreciate') content = '赐阅 ' + w.author + '《' + w.title + '》，表嘉赏之意';
   else if (action === 'inscribe') content = '御题 ' + w.author + '《' + w.title + '》——亲笔题跋或作序，准其刊行';
-  else if (action === 'echo') content = '命 ' + w.author + ' 或朝中文臣追和《' + w.title + '》——再作一篇次韵酬答';
-  else if (action === 'circulate') content = '将 ' + w.author + '《' + w.title + '》传抄行世，刻本广布';
+  else if (action === 'echo') content = '命朝中文臣追和《' + w.title + '》——再作一篇次韵酬答';
+  else if (action === 'circulate') content = '将 ' + w.author + '《' + w.title + '》缮写副本，传抄流布';
   else if (action === 'ban') content = '查禁 ' + w.author + '《' + w.title + '》——此作' + (w.politicalImplication ? '有' + w.politicalImplication + '之嫌，' : '') + '不宜流布';
   else if (action === 'unban') content = '解禁 ' + w.author + '《' + w.title + '》——准其重新流布，刊本发还';
   if (content) {
-    GM._edictSuggestions.push({ source: '\u6587\u4E8B', from: w.author, content: content, turn: GM.turn, used: false });
-    _recordPlayerActionSignal('edict', content, { source: 'cultural-work-action', action: action, actor: w.author, topic: w.title || '' });
+    GM._edictSuggestions.push({ source: '\u6587\u4E8B', from: '御前', custodian: w.custodian || '', content: content, turn: GM.turn, used: false });
+    _recordPlayerActionSignal('edict', content, { source: 'cultural-work-action', action: action, actor: (GM.playerInfo && GM.playerInfo.characterName) || '御前', topic: w.title || '' });
     toast('已录入诏令建议库');
     if (typeof _renderEdictSuggestions === 'function') _renderEdictSuggestions();
   }
@@ -686,13 +705,13 @@ function _renderDifangPanel(force) {
   var grid = _$('difang-grid'); if (!grid) return;
   if(!force&&!_dfIsPanelVisible()){_dfNeedsRender=true;return;}
   _dfNeedsRender=false;
-  // 优先读运行时 GM.adminHierarchy（与左侧栏一致·含推演更新的民心/腐败/人口）·回退剧本 P.adminHierarchy
-  var ah = (GM && GM.adminHierarchy && Object.keys(GM.adminHierarchy).length > 0) ? GM.adminHierarchy : P.adminHierarchy;
+  // 读运行时 GM.adminHierarchy（与左侧栏一致·含推演更新的民心/腐败/人口）
+  var ah = (GM && GM.adminHierarchy) || {};   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
   if (!ah) { grid.innerHTML = '<div style="color:var(--txt-d);text-align:center;">未设置行政区划</div>'; return; }
 
   // 启动时按需派生管辖类型（首次或势力变更后）
   if (typeof applyAutonomyToAllDivisions === 'function') applyAutonomyToAllDivisions();
-  var _playerFac = (P.playerInfo && P.playerInfo.factionName) || '';
+  var _playerFac = (typeof getRuntimePlayerInfo === 'function' && getRuntimePlayerInfo().factionName) || '';
 
   // 收集所有顶级区划（扁平化）+ 附带管辖信息（dedupe 同名区划：只取第一个出现的）
   var _allDivs = [];
@@ -747,10 +766,10 @@ function _renderDifangPanel(force) {
       acc.fugitives += sub.fugitives; acc.hiddenCount += sub.hiddenCount;
       acc.remit += sub.remit; acc.actual += sub.actual;
       acc.pubMoney += sub.pubMoney; acc.pubGrain += sub.pubGrain; acc.pubCloth += sub.pubCloth;
-      var w = sub.mouths || 1;
+      var w = finiteNumberOr(sub.mouths, 1);
       if (sub.minxin != null) acc.minxinW += sub.minxin * w;
       if (sub.corruption != null) acc.corrW += sub.corruption * w;
-      acc.envLoadSum += (sub.envLoad || 0) * (sub.count||1);
+      acc.envLoadSum += finiteNumberOr(sub.envLoad, 0) * finiteNumberOr(sub.count, 1);
       acc.count += sub.count;
     });
     var totalW = acc.mouths || 1;
@@ -774,11 +793,11 @@ function _renderDifangPanel(force) {
     var _agg = _dfRecurseAggregate(d);
     // 新字段：population 是对象
     if (d.population && typeof d.population === 'object' && d.population.mouths > 0) {
-      item.pop = d.population.mouths || 0;
-      item.households = d.population.households || 0;
-      item.ding = d.population.ding || 0;
-      item.fugitives = d.population.fugitives || 0;
-      item.hiddenCount = d.population.hiddenCount || 0;
+      item.pop = finiteNumberOr(d.population.mouths, 0);
+      item.households = finiteNumberOr(d.population.households, 0);
+      item.ding = finiteNumberOr(d.population.ding, 0);
+      item.fugitives = finiteNumberOr(d.population.fugitives, 0);
+      item.hiddenCount = finiteNumberOr(d.population.hiddenCount, 0);
     } else if (_agg && _agg.mouths > 0) {
       // 顶级没自身人口 → 用叶子聚合
       item.pop = _agg.mouths;
@@ -787,8 +806,9 @@ function _renderDifangPanel(force) {
       item.fugitives = _agg.fugitives;
       item.hiddenCount = _agg.hiddenCount;
     } else {
-      item.pop = (typeof d.population === 'number' ? d.population : 0) || (ps ? ps.population : 0) || 0;
-      item.households = d.households || (ps ? ps.households : 0) || Math.floor(item.pop/5);
+      item.pop = typeof d.population === 'number' && Number.isFinite(d.population)
+        ? d.population : finiteNumberOr(ps && ps.population, 0);
+      item.households = finiteNumberOr(d.households, finiteNumberOr(ps && ps.households, Math.floor(item.pop/5)));
       item.ding = Math.floor(item.pop*0.25);
       item.fugitives = 0; item.hiddenCount = 0;
     }
@@ -796,7 +816,7 @@ function _renderDifangPanel(force) {
     item.minxin = (typeof d.minxin === 'number') ? d.minxin : (_agg && _agg.minxin != null ? _agg.minxin : null);
     item.corruption = (typeof d.corruption === 'number') ? d.corruption : (_agg && _agg.corruption != null ? _agg.corruption : ((ps && ps.corruption) || 0));
     item.unrest = item.minxin != null ? Math.max(0, 100 - item.minxin) : ((ps && ps.unrest) || 0);
-    item.prosperity = d.prosperity || (ps ? (ps.prosperity||ps.development) : 0) || 0;
+    item.prosperity = finiteNumberOr(d.prosperity, finiteNumberOr(ps && ps.prosperity, finiteNumberOr(ps && ps.development, 0)));
     item.remit = (d.fiscal && d.fiscal.remittedToCenter) || (_agg && _agg.remit) || 0;
     item.actualRevenue = (d.fiscal && d.fiscal.actualRevenue) || (_agg && _agg.actual) || 0;
     item.taxRevenue = item.remit || item.actualRevenue || (ps ? ps.taxRevenue : 0) || 0;
@@ -812,14 +832,16 @@ function _renderDifangPanel(force) {
       item.stability = item.minxin;
     } else {
       var localChars = (GM.chars || []).filter(function(c) { return c.alive !== false && _isSameLocation(c.location, d.name); });
-      var avgLoy = localChars.length > 0 ? Math.round(localChars.reduce(function(s,c){ return s+(c.loyalty||50); },0)/localChars.length) : 50;
+      var avgLoy = localChars.length > 0 ? Math.round(localChars.reduce(function(s,c){ return s + finiteNumberOr(c.loyalty, 50); },0)/localChars.length) : 50;
       item.stability = Math.max(0, Math.min(100, avgLoy - item.unrest * 0.5));
     }
     // 趋势
     var prev = GM._prevProvinceStats && GM._prevProvinceStats[d.name];
     item.trend = {};
     if (prev) {
-      item.trend.prosperity = (item.prosperity||0) > (prev.prosperity||prev.development||0) ? '\u2191' : (item.prosperity||0) < (prev.prosperity||prev.development||0) ? '\u2193' : '';
+      var _curProsperity = finiteNumberOr(item.prosperity, 0);
+      var _prevProsperity = finiteNumberOr(prev.prosperity, finiteNumberOr(prev.development, 0));
+      item.trend.prosperity = _curProsperity > _prevProsperity ? '\u2191' : _curProsperity < _prevProsperity ? '\u2193' : '';
       item.trend.corruption = (item.corruption||0) > (prev.corruption||0) ? '\u2191' : (item.corruption||0) < (prev.corruption||0) ? '\u2193' : '';
       item.trend.unrest = (item.unrest||0) > (prev.unrest||0) ? '\u2191' : (item.unrest||0) < (prev.unrest||0) ? '\u2193' : '';
     }
@@ -838,7 +860,7 @@ function _renderDifangPanel(force) {
   _allDivs.sort(function(a,b) {
     if (_dfSort === 'unrest') return (b.unrest||0) - (a.unrest||0);
     if (_dfSort === 'corruption') return (b.corruption||0) - (a.corruption||0);
-    if (_dfSort === 'population') return (b.pop||0) - (a.pop||0);
+    if (_dfSort === 'population') return finiteNumberOr(b.pop, 0) - finiteNumberOr(a.pop, 0);
     if (_dfSort === 'tax') return (b.taxRevenue||b.tax||0) - (a.taxRevenue||a.tax||0);
     return a.name.localeCompare(b.name);
   });
@@ -942,7 +964,7 @@ function _renderDifangPanel(force) {
       var holderLbl = t === 'fanguo' ? (item.autonomy.subtype === 'real' ? '\u5B9E\u5C01\u85E9\u738B' : '\u865A\u5C01\u85E9\u738B') : t === 'jimi' ? '\u571F\u53F8' : t === 'fanzhen' ? '\u8282\u5EA6\u4F7F' : t === 'chaogong' ? '\u5916\u85E9\u738B' : '';
       html += '<div style="font-size:11.5px;color:var(--auton-c);font-family:var(--font-serif);letter-spacing:0.08em;">' + holderLbl + '\uFF1A' + escHtml(item.autonomy.holder);
       if (item.autonomy.loyalty !== undefined) html += ' \u00B7 \u5FE0 ' + item.autonomy.loyalty;
-      if (item.autonomy.tributeRate) html += ' \u00B7 \u8D21\u7387 ' + Math.round(item.autonomy.tributeRate*100) + '%';
+      if (Number.isFinite(item.autonomy.tributeRate)) html += ' \u00B7 \u8D21\u7387 ' + Math.round(item.autonomy.tributeRate*100) + '%';
       html += '</div>';
     }
 
@@ -951,7 +973,7 @@ function _renderDifangPanel(force) {
     var _mxVal = item.minxin != null ? Math.round(item.minxin) : null;
     var _crCls = item.corruption >= 60 ? ' hi' : item.corruption >= 40 ? ' mid' : '';
     var _crVal = Math.round(item.corruption||0);
-    var _prVal = Math.round(item.prosperity||0);
+    var _prVal = Math.round(finiteNumberOr(item.prosperity, 0));
     var _unCls = item.unrest >= 60 ? ' hi' : item.unrest >= 35 ? ' mid' : '';
     var _unVal = Math.round(item.unrest||0);
     html += '<div class="df-bars">';
@@ -1044,7 +1066,7 @@ function _renderDifangPanel(force) {
       var _hasWar = GM.activeWars.some(function(w) { return (w.location||'').indexOf(item.name) >= 0 || (w.province||'') === item.name; });
       if (_hasWar) _evChips.push({ cls:'war', txt:'\u6218\u4E8B' });
     }
-    if ((item.yearOutput||1) > 1.2 && !isCrisis) _evChips.push({ cls:'bumper', txt:'\u4E30\u79BB' });
+    if (finiteNumberOr(item.yearOutput, 1) > 1.2 && !isCrisis) _evChips.push({ cls:'bumper', txt:'丰稔' });
     if (_evChips.length) {
       html += '<div class="df-events">';
       _evChips.slice(0, 5).forEach(function(e) { html += '<span class="df-event-chip ' + e.cls + '">' + escHtml(e.txt) + '</span>'; });
@@ -1057,7 +1079,7 @@ function _renderDifangPanel(force) {
       var _portChar = item.governor ? item.governor.charAt(0) : '?';
       var _portImg = (item.govCh && item.govCh.portrait) ? '<img src="' + escHtml(item.govCh.portrait) + '" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">' : escHtml(_portChar);
       html += '<div class="df-gov-portrait">' + _portImg + '</div>';
-      var _loy = item.govCh ? (item.govCh.loyalty || 50) : 50;
+      var _loy = item.govCh ? finiteNumberOr(item.govCh.loyalty, 50) : 50;
       var _loyCls = _loy >= 70 ? '' : _loy >= 40 ? 'mid' : 'lo';
       var _gTitle = _isDirect ? '\u5DE1\u629A' : (t === 'fanzhen' ? '\u603B\u5175\u5B98' : t === 'jimi' ? '\u5BA3\u6170\u4F7F' : '\u957F\u5B98');
       html += '<div class="df-gov-info"><div class="df-gov-title">' + _gTitle + '</div><div class="df-gov-name">' + escHtml(item.governor) + '<span class="loyalty ' + _loyCls + '">\u5FE0 ' + _loy + '</span></div></div>';
@@ -1083,17 +1105,6 @@ function _renderDifangPanel(force) {
     html += '</div>'; // .df-card
   });
   grid.innerHTML = html;
-}
-
-/** 数据条辅助·兼容旧调用 */
-function _dfBar(label, val, color, trend) {
-  var v = Math.round(val||0);
-  var tStr = trend ? '<span style="font-size:0.62rem;color:' + (trend==='\u2191'?'var(--vermillion-400)':'var(--celadon-400)') + ';">' + trend + '</span>' : '';
-  return '<div style="display:flex;align-items:center;gap:3px;margin-top:2px;font-size:0.66rem;">'
-    + '<span style="width:24px;color:var(--color-foreground-muted);">' + label + '</span>'
-    + '<div style="flex:1;height:3px;background:var(--color-border-subtle);border-radius:2px;overflow:hidden;"><div style="height:100%;width:' + Math.min(100,v) + '%;background:' + color + ';border-radius:2px;"></div></div>'
-    + '<span style="width:20px;text-align:right;color:var(--color-foreground-muted);">' + v + '</span>' + tStr
-    + '</div>';
 }
 
 /** 下旨——预填诏令建议库 */
@@ -1254,14 +1265,48 @@ function _dfTalentCohortsHtml() {
 
 /** 修建建筑弹窗——御案宣纸皮·剧本工籍 + 自拟营造（推诏令建议库·不直改账面） */
 var _DF_BUILD_CAT_CN = { economic: '经济', military: '军事', cultural: '文化', administrative: '行政', religious: '宗教', infrastructure: '基础设施' };
+function _dfBuildForm() {
+  return {
+    name: (document.getElementById('_bmCustName') || {}).value || '',
+    category: (document.getElementById('_bmCustCat') || {}).value || 'economic',
+    description: (document.getElementById('_bmCustDesc') || {}).value || ''
+  };
+}
+function _dfBuildContextCurrent(modal, divName) {
+  var ctx = modal && modal._dfBuildContext;
+  return !!(ctx && modal.isConnected && document.getElementById('_dfBuildModal') === modal &&
+    ctx.divName === divName && typeof _tmWorldLeaseCurrent === 'function' && _tmWorldLeaseCurrent(ctx.lease));
+}
+function _dfBuildAppraisalCurrent(op) {
+  if (!op || !_dfBuildContextCurrent(op.modal, op.divName) || op.modal._dfAppraiseOp !== op) return false;
+  var req = _dfBuildForm();
+  return req.name === op.req.name && req.category === op.req.category && req.description === op.req.description;
+}
+function _dfInvalidateBuildAppraisal(modal) {
+  if (!modal) return;
+  var op = modal._dfAppraiseOp;
+  modal._dfAppraiseOp = null;
+  if (op && op.controller) op.controller.abort();
+  if (window._dfPendingAppraisal && window._dfPendingAppraisal.op === op) window._dfPendingAppraisal = null;
+  if (document.getElementById('_dfBuildModal') === modal) {
+    var btn = document.getElementById('_bmAppraise'); if (btn) btn.disabled = false;
+  }
+}
+function _dfCloseBuildModal() {
+  var modal = document.getElementById('_dfBuildModal');
+  _dfInvalidateBuildAppraisal(modal);
+  if (modal) modal.remove();
+}
 function _dfBuildModal(divName) {
-  var _old = document.getElementById('_dfBuildModal'); if (_old) _old.remove();
+  _dfCloseBuildModal();
+  window._dfPendingAppraisal = null;
+  if (typeof _tmCaptureWorldLease !== 'function' || typeof _tmWorldLeaseCurrent !== 'function') { toast('营造尚未就绪，请稍后重试'); return; }
   var types = (P.buildingSystem && P.buildingSystem.buildingTypes) || [];
   var BW = (window.TM && TM.BuildingWorks) || null;
   var enc = encodeURIComponent(divName);
-  var html = '<div class="modal-bg show tmjz-veil" id="_dfBuildModal" onclick="if(event.target===this)this.remove()">';
+  var html = '<div class="modal-bg show tmjz-veil" id="_dfBuildModal" onclick="if(event.target===this)_dfCloseBuildModal()">';
   html += '<div class="tmjz">';
-  html += '<div class="tmjz-hd"><div class="tmjz-seal">营</div><div class="tmjz-ti"><b>兴 造</b><span>于 ' + escHtml(divName) + ' 营造工役 · 录入诏令建议库，纳入后颁行</span></div><button type="button" class="tmjz-x" onclick="var m=document.getElementById(\'_dfBuildModal\');if(m)m.remove();">×</button></div>';
+  html += '<div class="tmjz-hd"><div class="tmjz-seal">营</div><div class="tmjz-ti"><b>兴 造</b><span>于 ' + escHtml(divName) + ' 营造工役 · 录入诏令建议库，纳入后颁行</span></div><button type="button" class="tmjz-x" onclick="_dfCloseBuildModal()">×</button></div>';
   html += '<div class="tmjz-tabs"><button type="button" class="tmjz-tab active" id="_bmTabPre" onclick="_dfBuildTab(\'pre\')">剧 本 工 籍</button><button type="button" class="tmjz-tab" id="_bmTabCustom" onclick="_dfBuildTab(\'cus\')">自 拟 营 造</button></div>';
   html += '<div class="tmjz-body">';
 
@@ -1281,7 +1326,7 @@ function _dfBuildModal(divName) {
       if (b.description) html += '<p>' + escHtml(b.description.substring(0, 110)) + (b.description.length > 110 ? '…' : '') + '</p>';
       if (fx.length) html += '<div class="ji-fx">' + fx.slice(0, 4).map(function(x) { return '<em>' + escHtml(x) + '</em>'; }).join('') + '</div>';
       html += '</div>';
-      html += '<div class="ji-meta">基费 <i>' + (b.baseCost || 0) + '</i> 两<br>工期 <i>' + (b.buildTime || 3) + '</i> 回合 · 至 ' + (b.maxLevel || 5) + ' 级</div>';
+      html += '<div class="ji-meta">基费 <i>' + finiteNumberOr(b.baseCost, 0) + '</i> 两<br>工期 <i>' + finiteNumberOr(b.buildTime, 3) + '</i> 回合 · 至 ' + finiteNumberOr(b.maxLevel, 5) + ' 级</div>';
       html += '</div>';
     });
   }
@@ -1306,13 +1351,21 @@ function _dfBuildModal(divName) {
   html += '</div>';
   // A1·自拟营建 agent：开关开 + 有 API key 时，自拟页提供「请有司核议」即时核定（玩家点按钮才调·无则回落原录入路径）
   var _agentOn = !!(window.TM && TM.CustomBuildAgent && typeof TM.CustomBuildAgent.enabled === 'function' && TM.CustomBuildAgent.enabled() && P.ai && P.ai.key);
-  html += '<div class="tmjz-foot"><div class="tmjz-note">营造不直改账面——' + (_agentOn ? '可先「请有司核议」即时核定，再' : '经诏令颁行后，') + '由有司核其合理、费用、工期与实效。</div>';
-  html += '<button type="button" class="tmjz-bt" onclick="var m=document.getElementById(\'_dfBuildModal\');if(m)m.remove();">撤 案</button>';
+  html += '<div class="tmjz-foot"><div class="tmjz-note">此处只拟案，不扣款、不计工期。' + (_agentOn ? '核议可随建议纳入诏书；' : '') + '须在原诏书中颁行，再由回合推演执行。</div>';
+  html += '<button type="button" class="tmjz-bt" onclick="_dfCloseBuildModal()">撤 案</button>';
   if (_agentOn) html += '<button type="button" class="tmjz-bt" id="_bmAppraise" style="display:none;" onclick="_dfAppraiseCustomBuild(&quot;' + enc + '&quot;)">请 有 司 核 议</button>';
   html += '<button type="button" class="tmjz-bt zhu" id="_bmSubmit" style="display:none;" onclick="_dfSubmitBuild(&quot;' + enc + '&quot;,-1,true)">录 入 诏 令</button>';
   html += '</div></div></div>';
 
   var tmp = document.createElement('div'); tmp.innerHTML = html; document.body.appendChild(tmp.firstChild);
+  var modal = document.getElementById('_dfBuildModal');
+  modal._dfBuildContext = { divName: divName, lease: _tmCaptureWorldLease() };
+  modal.addEventListener('input', function(event) {
+    if (!event.target || !/^_bmCust(Name|Cat|Desc)$/.test(event.target.id)) return;
+    _dfInvalidateBuildAppraisal(modal);
+    var box = document.getElementById('_bmAppraiseResult');
+    if (box) { box.style.display = 'block'; box.innerHTML = '<div style="padding:8px;color:#7a6a52;font-size:13px;">规制已修改，旧核议不再采用；可重新核议或直接录入诏令。</div>'; }
+  });
 }
 
 /** 兴造弹窗页签切换 */
@@ -1336,46 +1389,83 @@ function _dfBuildTab(which) {
 /** 提交修建请求到诏令建议库 */
 function _dfSubmitBuild(divNameEnc, typeIdx, isCustom) {
   var divName = decodeURIComponent(divNameEnc);
+  var modal = document.getElementById('_dfBuildModal');
+  if (!_dfBuildContextCurrent(modal, divName)) { toast('当前局势已变化，请重新打开营造拟案'); return; }
   var content = '';
+  var orderReq, orderAppraisal = null;
   if (isCustom) {
     var name = (document.getElementById('_bmCustName')||{}).value || '';
     var cat = (document.getElementById('_bmCustCat')||{}).value || 'economic';
     var desc = (document.getElementById('_bmCustDesc')||{}).value || '';
     if (!name.trim() || !desc.trim()) { toast('请填写工役名目与规制'); return; }
     var catCN = _DF_BUILD_CAT_CN[cat] || cat;
+    orderReq = { name: name, category: cat, description: desc };
     content = '于 ' + divName + ' 修建【自定义 · ' + cat + '（' + catCN + '）】' + name + '：' + desc + '。——请AI判定此建筑的合理性、成本、工期与实际效果。';
+    var pend = window._dfPendingAppraisal;
+    if (pend && _dfBuildAppraisalCurrent(pend.op) && pend.appraisal.feasibility !== '不合理') {
+      var a = pend.appraisal;
+      orderAppraisal = a;
+      // 参考与请求同属原建议正文：旧/正式诏书的纳入、存档、润色、回合收集都沿用这份文本。
+      // 不另立待执行队列；未纳入/未颁行的建议绝不视作已经开工。
+      content += '\n【有司核议参考，尚未开工】' + a.feasibility + '；估造价 ' + a.costActual + ' 两；工期 ' + a.timeActual + ' 回合。';
+      content += '\n核定效果：' + (a.judgedEffects || '') + '；判语：' + (a.reason || '无') + '。';
+      content += '\n效果账目（仍须按正式执行硬门核定）：' + JSON.stringify(a.effectsStructured || {}) + '。';
+      if (a.globalRule) content += '\n国是风气参考：' + JSON.stringify(a.globalRule) + '。';
+      content += '\n原流程颁行后方可执行，不因核议或录入建议提前扣款、入账或开始工期。';
+    }
   } else {
     var types = (P.buildingSystem && P.buildingSystem.buildingTypes) || [];
     var b = types[typeIdx]; if (!b) return;
-    content = '于 ' + divName + ' 修建 ' + b.name + (b.baseCost?'（预计费用 '+b.baseCost+' 两，工期 '+(b.buildTime||3)+' 回合）':'') + '。——请AI按其描述综合判定实际效果。';
+    orderReq = { name: b.name, category: b.category || 'economic', description: b.description || '' };
+    orderAppraisal = { costActual: finiteNumberOr(b.baseCost, 0), timeActual: finiteNumberOr(b.buildTime, 3), source: 'catalogue' };
+    content = '于 ' + divName + ' 修建 ' + b.name + (finiteNumberOr(b.baseCost, 0) > 0 ? '（预计费用 '+b.baseCost+' 两，工期 '+finiteNumberOr(b.buildTime, 3)+' 回合）' : '') + '。——请AI按其描述综合判定实际效果。';
   }
+  var orders = window.TM && TM.BuildingOrders;
+  if (!orders) { toast('营造案登记未就绪，请重新加载后重试'); return; }
+  var proposal = orders.propose(GM, P, divName, orderReq, orderAppraisal, content);
+  if (!proposal.ok) { toast(proposal.reason); return; }
   if (!GM._edictSuggestions) GM._edictSuggestions = [];
-  GM._edictSuggestions.push({ source: '工程', from: divName, content: content, turn: GM.turn, used: false });
-  _recordPlayerActionSignal('construction', content, { source: 'district-build-action', target: divName });
+  GM._edictSuggestions.push({ source: '工程', from: divName, topic: orderReq.name + '营造案', content: proposal.content, buildingOrderId: proposal.id, turn: GM.turn, used: false });
+  // 建议不是已颁行命令，不提前向政治/阶层校准器登记 construction 行动。
   toast('已录入诏令建议库——请在诏令区纳入后颁诏');
   if (typeof _renderEdictSuggestions === 'function') _renderEdictSuggestions();
-  var m = document.getElementById('_dfBuildModal'); if (m) m.remove();
+  _dfCloseBuildModal();
   try { document.dispatchEvent(new CustomEvent('tm-yingzao-submitted', { detail: { divName: divName } })); } catch (_e) {}
 }
 
 /** A1·自拟营建 agent 即时核议（请有司核议）——当场核定可行性/造价/工期/效果并展示。
- *  A1 仅展示供参考；准奏开工 + 注入回合推演在 A3，effectsStructured 硬门在 A2。
+ *  仅展示供拟诏参考；正式执行仍走原回合流程，effectsStructured 硬门不变。
  *  失败/未启用/无 key → 提示玩家走原「录入诏令」路径，不阻断。 */
 async function _dfAppraiseCustomBuild(divNameEnc) {
   var divName = decodeURIComponent(divNameEnc);
+  var modal = document.getElementById('_dfBuildModal');
+  if (!_dfBuildContextCurrent(modal, divName)) { toast('当前局势已变化，请重新打开营造拟案'); return; }
   var name = (document.getElementById('_bmCustName') || {}).value || '';
   var cat = (document.getElementById('_bmCustCat') || {}).value || 'economic';
   var desc = (document.getElementById('_bmCustDesc') || {}).value || '';
   if (!name.trim() || !desc.trim()) { toast('请先填写工役名目与规制'); return; }
+  _dfInvalidateBuildAppraisal(modal);
+  var op = { modal: modal, divName: divName, req: { name: name, category: cat, description: desc }, controller: typeof AbortController === 'function' ? new AbortController() : null };
+  modal._dfAppraiseOp = op;
   var box = document.getElementById('_bmAppraiseResult');
   var btn = document.getElementById('_bmAppraise');
   if (box) { box.style.display = 'block'; box.innerHTML = '<div style="padding:8px;color:#7a6a52;font-size:13px;">有司勘议中……</div>'; }
   if (btn) btn.disabled = true;
   var CBA = (window.TM && TM.CustomBuildAgent) || null;
   try {
-    var r = CBA ? await CBA.appraise(divName, { name: name, category: cat, description: desc }, { P: P }) : null;
+    var r = CBA ? await CBA.appraise(divName, op.req, { P: P, GM: GM, signal: op.controller && op.controller.signal }) : null;
+    if (!_dfBuildAppraisalCurrent(op)) return;
     if (!r || !r.ok) {
       var why = (r && r.reason) || '未配置或未启用';
+      if (r && r.error && typeof _tmAiErrHuman === 'function') why = _tmAiErrHuman(r.error) || why;
+      if (r && r.reason === 'tool-choice-unsupported') why = '模型不接受当前工具调用参数，请核对营造所用的次要 API 与模型配置后重试';
+      else if (r && r.reason === 'tool-http-error' && r.error && r.error.status === 400) why = '核议请求被接口拒绝（HTTP 400），请核对营造所用的次要 API、模型与参数配置';
+      else if (r && r.reason === 'tool-timeout') why = '核议响应超时，本次已停止；请稍后重试或检查次要 API 的响应速度';
+      else if (r && r.reason === 'aborted') why = '本次核议已取消';
+      else if (r && r.reason === 'appraisal-truncated') why = '模型输出达到上限，未提交完整核议；请调整营造核议输出额度或换用兼容模型后重试';
+      else if (r && r.reason === 'appraisal-invalid') why = '模型核议缺少有效的可行性、造价或工期，本次未予采用，请重试';
+      else if (r && (r.reason === 'no-appraisal' || r.reason === 'no-resp' || r.reason === 'tool-response-invalid')) why = '模型未提交可用的结构化核议，请重试；普通问对可用不代表工具调用也兼容';
+      else if (r && (r.reason === 'tool-call-failed' || r.reason === 'call-failed')) why = '核议调用失败，请检查营造所用的次要 API 配置与网络后重试';
       if (box) box.innerHTML = '<div style="padding:8px;color:#8a4a3a;font-size:13px;">有司未能核议（' + escHtml(why) + '）——可直接「录入诏令」，由回合推演核定。</div>';
     } else {
       var a = r.appraisal;
@@ -1393,11 +1483,12 @@ async function _dfAppraiseCustomBuild(divNameEnc) {
       }
       if (a.judgedEffects) h += '<div style="margin-top:6px;color:#5a4a32;">' + escHtml(a.judgedEffects) + '</div>';
       if (a.reason) h += '<div style="margin-top:4px;color:#7a6a52;font-style:italic;">判语：' + escHtml(a.reason) + '</div>';
-      h += '<div style="margin-top:6px;color:#9a8a72;font-size:12px;">效用已按白名单与费效之度核削。</div>';
-      // A3·准奏开工：存此次核议供准奏取用；据可行性给准奏钮（不合理不予兴造）
-      window._dfPendingAppraisal = { divName: divName, req: { name: name, category: cat, description: desc }, appraisal: a };
+      h += '<div style="margin-top:6px;color:#6a5638;font-size:12px;">效用已按白名单与费效之度核削。此处不扣款、不计工期。正式营建工具从中央国库支付造价；完工养护、灾后修缮由地方库银承担。</div>';
+      if (typeof a.upkeep === 'number') h += '<div style="color:#6a5638;font-size:12px;">预计完工后地方养护：' + escHtml(a.upkeep) + ' 两/回合；最终以落账建筑为准。</div>';
+      window._dfPendingAppraisal = { divName: divName, req: op.req, appraisal: a };
+      Object.defineProperty(window._dfPendingAppraisal, 'op', { value: op }); // 生命周期引用不参与存档/诊断序列化
       if (a.feasibility !== '不合理') {
-        h += '<div style="margin-top:8px;text-align:right;"><button type="button" class="tmjz-bt zhu" onclick="_dfApproveBuild()">准 奏 开 工</button></div>';
+        h += '<div style="margin-top:8px;text-align:right;"><button type="button" class="tmjz-bt zhu" onclick="_dfApproveBuild()">录 入 核 议 建 议</button></div>';
       } else {
         h += '<div style="margin-top:8px;color:#9a3a2a;font-size:12px;text-align:right;">有司核为不合理——不予兴造（可改规制后重核）</div>';
       }
@@ -1405,47 +1496,37 @@ async function _dfAppraiseCustomBuild(divNameEnc) {
       if (box) box.innerHTML = h;
     }
   } catch (e) {
-    if (box) box.innerHTML = '<div style="padding:8px;color:#8a4a3a;font-size:13px;">核议异常：' + escHtml(String((e && e.message) || e)) + '</div>';
+    if (_dfBuildAppraisalCurrent(op) && box) box.innerHTML = '<div style="padding:8px;color:#8a4a3a;font-size:13px;">核议异常：' + escHtml(String((e && e.message) || e)) + '</div>';
   } finally {
-    if (btn) btn.disabled = false;
+    if (document.getElementById('_dfBuildModal') === modal && modal._dfAppraiseOp === op && btn) btn.disabled = false;
+    // The reply grows below the proposal inside a scrolling body; reveal it
+    // without stealing focus, including failures, but never scroll a closed dialog.
+    try { if (_dfBuildAppraisalCurrent(op) && box && box.isConnected && typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'nearest' }); }
+    catch (_scrollError) { console.warn('[custom-build] 核议结果滚动定位失败'); }
   }
 }
 
-/** A3·准奏开工——玩家准奏即扣银(国库) + 落库(过既有工期 tick 完工入账) + 注入回合推演(不隔绝)。 */
+/** 旧入口名保留兼容：只把有效核议录入原建议库，不得调用正式扣款/开工接口。 */
 function _dfApproveBuild() {
   var pend = window._dfPendingAppraisal;
   if (!pend || !pend.appraisal) { toast('请先「请有司核议」'); return; }
+  if (!_dfBuildAppraisalCurrent(pend.op)) { toast('核议已过期或规制已修改，请重新核议'); return; }
   if (pend.appraisal.feasibility === '不合理') { toast('有司核为不合理·不予兴造'); return; }
-  var CBA = (window.TM && TM.CustomBuildAgent) || null;
-  if (!CBA || typeof CBA.approveBuild !== 'function') { toast('准奏功能未就绪'); return; }
-  var r;
-  try { r = CBA.approveBuild(pend.divName, pend.appraisal, pend.req, { P: P, GM: GM }); }
-  catch (e) { toast('开工失败：' + ((e && e.message) || e)); return; }
-  if (!r || !r.ok) { toast('开工失败：' + ((r && r.reason) || '未知')); return; }
-  // 注入推演信号（party/class calibrator·与 GM._pendingCustomBuilds 推演段双通道·不隔绝）
-  try {
-    _recordPlayerActionSignal('construction',
-      '准奏兴造「' + pend.req.name + '」于' + pend.divName + '（有司核' + pend.appraisal.feasibility + '·造价' + pend.appraisal.costActual + '两·工期' + pend.appraisal.timeActual + '回合）',
-      { source: 'custom-build-agent-approve', target: pend.divName });
-  } catch (_e) {}
-  var def = (r.spent && r.spent.deficit > 0) ? ('·国库不继欠 ' + r.spent.deficit + ' 两') : '';
-  toast('已准奏兴造「' + pend.req.name + '」·出帑 ' + ((r.spent && r.spent.money) || 0) + ' 两' + def + '·' + (r.building && r.building.remainingTurns) + ' 回合工成');
-  window._dfPendingAppraisal = null;
-  var m = document.getElementById('_dfBuildModal'); if (m) m.remove();
-  try { document.dispatchEvent(new CustomEvent('tm-yingzao-submitted', { detail: { divName: pend.divName, building: r.building } })); } catch (_e2) {}
+  _dfSubmitBuild(encodeURIComponent(pend.divName), -1, true);
 }
 
 /** 非直辖区划——中国化操作路径弹窗 */
 function _dfNonDirectAction(divName, autonomyType) {
   // 找到该区划及其 autonomy
   var _found = null;
-  if (P.adminHierarchy) {
-    Object.keys(P.adminHierarchy).forEach(function(fk) {
-      var fh = P.adminHierarchy[fk];
+  if (GM.adminHierarchy) {   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+    Object.keys(GM.adminHierarchy).forEach(function(fk) {
+      var fh = GM.adminHierarchy[fk];
       if (!fh || !fh.divisions) return;
       (function _walk(ds) {
         ds.forEach(function(d) {
           if (d.name === divName) _found = d;
+          if (d.children) _walk(d.children);
           if (d.divisions) _walk(d.divisions);
         });
       })(fh.divisions);
@@ -1460,37 +1541,37 @@ function _dfNonDirectAction(divName, autonomyType) {
   var _title = '', _desc = '';
   if (autonomyType === 'fanguo') {
     _title = '\u5BF9\u85E9\u56FD\u3010' + divName + '\u3011\u53EF\u884C\u4E4B\u7B56';
-    _desc = '\u6B64\u4E43 ' + holder + ' \u4E4B\u5C01\u56FD\u3002\u9675\u4E0B\u82E5\u6B32\u7F6E\u5587\uFF0C\u6709\u6570\u7B56\u53EF\u884C\uFF1A';
+    _desc = '此乃 ' + holder + ' 之封国。陛下若欲置喙，有数策可行：';
     _actions = [
-      { label: '\u884C\u63A8\u6069\u4EE4', hint: '\u5F3A\u5236\u5206\u5C01\u5176\u5B50\u7B49\u2014\u2014\u5982\u6C49\u6B66\u6545\u4E8B\uFF0C\u6BCF\u4EE3\u5206\u8584\uFF0C\u4E94\u4EE3\u540E\u85E9\u6743\u81EA\u6D88', action: 'edict:\u5BF9' + divName + '\u8840\u8109\u884C\u63A8\u6069\u4EE4\uFF0C\u4EE4' + holder + '\u540E\u5D3F\u7686\u5E94\u5206\u5C01\uFF0C\u6BCF\u4EE3\u5206\u8584\u5176\u571F' },
-      { label: '\u65AD\u7136\u524A\u85E9', hint: '\u76F4\u63A5\u5269\u593A\u85E9\u738B\u7235\u571F\u2014\u2014\u5FE0\u8BDA\u66B4\u8DCC\uFF0C\u5F88\u53EF\u80FD\u5F15\u53D1\u53DB\u4E71(\u5982\u4E03\u56FD\u4E4B\u4E71\u3001\u9756\u96BE\u4E4B\u5F79)', action: 'edict:\u524A\u85E9' + divName + '\uFF0C\u5269\u593A' + holder + '\u7235\u571F\uFF0C\u539F\u5C01\u5730\u6536\u5F52\u671D\u5EF7\u76F4\u8F96' },
+      { label: '行推恩令', hint: '强制分封其子等——如汉武故事，每代分薄，五代后藩权自消', action: 'edict:对' + divName + '血脉行推恩令，令' + holder + '后嗣皆应分封，每代分薄其土' },
+      { label: '断然削藩', hint: '直接剥夺藩王爵土——忠诚暴跌，很可能引发叛乱(如七国之乱、靖难之役)', action: 'edict:削藩' + divName + '，剥夺' + holder + '爵土，原封地收归朝廷直辖' },
       { label: '\u4F20\u65E8\u89C4\u8C0F', hint: '\u5229\u7528\u73B0\u6709\u8BCF\u4EE4\u5668\u68B0\u8F93\u9001\u610F\u5FD7\u2014\u2014\u6267\u884C\u529B\u770B\u85E9\u738B\u5FE0\u8BDA', action: 'edict:\u547D' + holder + '\u6574\u6CBB' + divName + '\uFF0C\u5174\u5229\u9664\u5F0A' },
-      { label: '\u6696\u6BEB\u62DC\u547D', hint: '\u8D50\u7269\u3001\u52A0\u5C01\u3001\u4EE5\u6069\u62C9\u62E2\u85E9\u738B\u5FE0\u5FC3', action: 'edict:\u8D50' + holder + '\u6042\u5149\uFF0C\u63D0\u9AD8\u5176\u5BF9\u671D\u5EF7\u5FE0\u8BDA' }
+      { label: '厚赐加封', hint: '赐物、加封、以恩拉拢藩王忠心', action: 'edict:赐' + holder + '恩光，提高其对朝廷忠诚' }
     ];
   } else if (autonomyType === 'jimi') {
     _title = '\u5BF9\u7F81\u7E3B\u571F\u53F8\u3010' + divName + '\u3011\u53EF\u884C\u4E4B\u7B56';
-    _desc = '\u6B64\u4E43 ' + holder + ' \u4E16\u88AD\u4E4B\u571F\u3002\u671D\u5EF7\u4F8B\u4E0D\u7F6E\u6D41\u5B98\uFF0C\u9675\u4E0B\u53EF\u884C\uFF1A';
+    _desc = '此乃 ' + holder + ' 世袭之土。朝廷例不置流官，陛下可行：';
     _actions = [
       { label: '\u6539\u571F\u5F52\u6D41', hint: '\u5C06\u571F\u53F8\u4E4B\u5730\u6539\u4E3A\u6D41\u5B98\u7BA1\u8F96\u2014\u2014\u987B\u5F85\u571F\u53F8\u53DB\u4E71\u6216\u7EDD\u55E3\uFF0C\u6216\u629B\u5F00\u540E\u679C\u5F3A\u63A8', action: 'edict:\u884C\u6539\u571F\u5F52\u6D41\u4E8E' + divName + '\uFF0C\u53D6\u6D88' + holder + '\u571F\u53F8\u8EAB\u4EFD\uFF0C\u7F6E\u6D41\u5B98\u8F96\u5236' },
-      { label: '\u6566\u8C15\u5B89\u629A', hint: '\u9063\u4F7F\u6566\u8C15\u6216\u8D50\u5C01\u2014\u2014\u4EE5\u6069\u5B89\u629A\uFF0C\u7EF4\u6301\u5C5E\u4F7F\u5173\u7CFB', action: 'edict:\u9063\u4F7F\u6566\u8C15' + holder + '\uFF0C\u8D50\u5C01\u5B89\u629A\u4F7F\uFF0C\u6C38\u9547\u4E00\u65B9' },
+      { label: '敦谕安抚', hint: '遣使敦谕或赐封——以恩安抚，维持臣属关系', action: 'edict:遣使敦谕' + holder + '，赐封安抚使，永镇一方' },
       { label: '\u8C03\u6574\u8D21\u989D', hint: '\u589E\u51CF\u571F\u53F8\u8D21\u8D4B\u989D\u5EA6', action: 'edict:\u8C03\u6574' + holder + '\u5E74\u8D21\u989D\u5EA6' },
       { label: '\u51C6\u5176\u627F\u88AD', hint: '\u627F\u8BA4\u65B0\u4EFB\u571F\u53F8\u8EAB\u4EFD', action: 'edict:\u51C6\u4E88' + holder + '\u7236\u5B50\u627F\u88AD\u571F\u53F8\u4E4B\u804C' }
     ];
   } else if (autonomyType === 'chaogong') {
     _title = '\u5BF9\u671D\u8D21\u5916\u85E9\u3010' + divName + '\u3011\u53EF\u884C\u4E4B\u7B56';
-    _desc = '\u6B64\u4E43 ' + holder + ' \u4E4B\u56FD\uFF0C\u5C5E\u591A\u56FD\u5916\u85E9\u3002\u5929\u671D\u4E0D\u5F97\u76F4\u8F96\uFF0C\u552F\u6709\uFF1A';
+    _desc = '此乃 ' + holder + ' 之国，属朝贡外藩。天朝不得直辖，唯有：';
     _actions = [
-      { label: '\u518C\u5C01\u5176\u541B', hint: '\u9057\u4F7F\u518C\u5C01\u5176\u56FD\u738B/\u4E16\u5B50\u2014\u2014\u5F3A\u5316\u5B97\u85E9\u5173\u7CFB', action: 'edict:\u9057\u4F7F\u518C\u5C01' + holder + '\u4E3A\u5176\u56FD\u541B\u4E3B\uFF0C\u8D50\u4E88\u507D\u547D' },
-      { label: '\u52E7\u4EE4\u8FDB\u8D21', hint: '\u52E0\u4EE4\u521D\u8D21\u6216\u5047\u9053\u4ECB\u5165', action: 'edict:\u52E0\u4EE4' + holder + '\u6309\u671F\u8FDB\u8D21\uFF0C\u4EE5\u793A\u5C0A\u670F' },
-      { label: '\u6D3E\u9063\u4F7F\u81E3', hint: '\u4E34\u65F6\u6D3E\u4F7F\u8C03\u89E3\u7EAA\u5F8B\u6216\u51B2\u7A81', action: 'edict:\u6D3E\u9063\u4F7F\u81E3\u524D\u5F80' + divName + '\uFF0C\u8C03\u89E3\u5B89\u629A' },
-      { label: '\u5174\u5E08\u5F81\u8BA8', hint: '\u5F81\u8BA8\u5E76\u7F6E\u90E1\u2014\u2014\u6C49\u6B66\u706D\u5357\u8D8A\u6545\u4E8B\uFF0C\u9700\u5E74\u9A6C\u538B\u5883', action: 'edict:\u5174\u5E08\u5F81\u8BA8' + holder + '\uFF0C\u5E73\u5B9A\u540E\u4E8E\u5176\u5730\u7F6E\u90E1\u53BF' }
+      { label: '册封其君', hint: '遣使册封其国王/世子——强化宗藩关系', action: 'edict:遣使册封' + holder + '为其国君主，赐予诰命' },
+      { label: '劝令进贡', hint: '勒令入贡或假道介入', action: 'edict:勒令' + holder + '按期进贡，以示尊崇' },
+      { label: '派遣使臣', hint: '临时派使调解纠纷或冲突', action: 'edict:派遣使臣前往' + divName + '，调解安抚' },
+      { label: '兴师征讨', hint: '征讨并置郡——汉武灭南越故事，需兵马压境', action: 'edict:兴师征讨' + holder + '，平定后于其地置郡县' }
     ];
   } else if (autonomyType === 'fanzhen') {
     _title = '\u5BF9\u85E9\u9547\u3010' + divName + '\u3011\u53EF\u884C\u4E4B\u7B56';
     _desc = '\u6B64\u4E43 ' + holder + ' \u4E4B\u85E9\u9547\uFF0C\u519B\u653F\u5408\u4E00\u3002\u671D\u5EF7\u96BE\u4EE5\u8282\u5236\uFF1A';
     _actions = [
-      { label: '\u5BA3\u8C15\u5165\u671D', hint: '\u52E0\u4EE4\u8282\u5EA6\u4F7F\u5165\u671D\u2014\u2014\u4E00\u822C\u88AB\u963F\u8FDE\u6216\u53CD\u62B3', action: 'edict:\u5BA3\u8C15' + holder + '\u5165\u671D\u89C1\u9A7E\uFF0C\u4EA4\u51FA\u5175\u6743' },
-      { label: '\u963B\u5176\u4F20\u8896', hint: '\u963B\u6B62\u5176\u5B50\u7EE7\u627F\u85E9\u9547\u2014\u2014\u6613\u5F15\u81EA\u7ACB', action: 'edict:\u4E0D\u51C6' + holder + '\u4E4B\u5B50\u7EE7\u4EFB' + divName + '\u8282\u5EA6\u4F7F' },
+      { label: '宣谕入朝', hint: '勒令节度使入朝——一般被拖延或反抗', action: 'edict:宣谕' + holder + '入朝见驾，交出兵权' },
+      { label: '阻其传袭', hint: '阻止其子继承藩镇——易引自立', action: 'edict:不准' + holder + '之子继任' + divName + '节度使' },
       { label: '\u5174\u5E08\u8BA8\u4F10', hint: '\u76F4\u63A5\u51FA\u5175\u8BA8\u4F10', action: 'edict:\u5174\u5E08\u8BA8\u4F10' + holder + '\uFF0C\u5E73\u5B9A\u540E\u6539' + divName + '\u4E3A\u76F4\u8F96' }
     ];
   } else {
@@ -1602,11 +1683,8 @@ function renderLeftPanel(){
   if(_wSeal && _wName){
     var _dateForWeather=(typeof calcDateFromTurn==='function')?calcDateFromTurn(GM.turn||1):null;
     var _mon=(_dateForWeather&&(_dateForWeather.lunarMonth||_dateForWeather.solarMonth))||(((GM.turn||1)-1)%12)+1; // 1..12
-    var _s='春',_sTxt='春分',_sDesc='桃李始华';
-    if(_mon>=3&&_mon<=5){_s='春';_sTxt=['孟春','仲春','季春'][_mon-3];_sDesc=['立春·东风解冻','春分·雷乃发声','谷雨·萍始生'][_mon-3];}
-    else if(_mon>=6&&_mon<=8){_s='夏';_sTxt=['孟夏','仲夏','季夏'][_mon-6];_sDesc=['立夏·蝼蝈鸣','夏至·蜩始鸣','大暑·腐草为萤'][_mon-6];}
-    else if(_mon>=9&&_mon<=11){_s='秋';_sTxt=['孟秋','仲秋','季秋'][_mon-9];_sDesc=['立秋·凉风至','秋分·鸿雁来','霜降·草木黄落'][_mon-9];}
-    else {_s='冬';var _wi=(_mon===12?0:_mon+1);_sTxt=['孟冬','仲冬','季冬'][_wi];_sDesc=['立冬·水始冰','冬至·蚯蚓结','大寒·鸡始乳'][_wi];}
+    var _weather=typeof _tmSeasonFromDate==='function'?_tmSeasonFromDate(_dateForWeather):{season:'',name:'',description:''};
+    var _s=_weather.season,_sTxt=_weather.name,_sDesc=_weather.description;
     _wSeal.textContent=_s;
     _wName.textContent=_sTxt;
     if(_wDesc)_wDesc.textContent=_sDesc;
@@ -1626,7 +1704,7 @@ function renderLeftPanel(){
   // 摘要
   var _gsTurnSummary=_$("gs-turn-summary");
   if(_gsTurnSummary){
-    var _ec=(GM._edictSuggestions||[]).filter(function(e){return !e.used;}).length;
+    var _ec=_ltSuggestionRows(GM).filter(function(e){return e && !e.used;}).length;
     var _mc=(GM.memorials||[]).filter(function(m){return !m.reviewed;}).length;
     _gsTurnSummary.innerHTML='诏 <span class="hl">'+_ec+'</span> · 疏 <span class="hl">'+_mc+'</span>'+(_ec+_mc>0?' · <span class="warn">待处置</span>':' · <span style="color:var(--celadon-400);">朕意已决</span>');
   }
@@ -1648,15 +1726,15 @@ function renderLeftPanel(){
     phDiv.style.cssText="text-align:center;margin-bottom:0.5rem;padding:0.3rem 0.6rem;background:var(--bg-2);border-radius:6px;border:1px solid var(--bdr);";
     phDiv.innerHTML='<span style="font-size:0.9rem;">'+_pi.icon+'</span> <span style="font-size:0.78rem;color:'+_pi.color+';font-weight:700;">'+_pi.label+'</span>';
     var _es=GM.eraState;
-    var _stability=Math.round((_es.socialStability||0.5)*100);
-    var _economy=Math.round((_es.economicProsperity||0.5)*100);
-    var _central=Math.round((_es.centralControl||0.5)*100);
+    var _stability=Math.round(finiteNumberOr(_es.socialStability,0.5)*100);
+    var _economy=Math.round(finiteNumberOr(_es.economicProsperity,0.5)*100);
+    var _central=Math.round(finiteNumberOr(_es.centralControl,0.5)*100);
     phDiv.innerHTML+=' <span style="font-size:0.71rem;color:var(--txt-d);">\u7A33'+_stability+'% \u7ECF'+_economy+'% \u6743'+_central+'%</span>';
     // 可展开的详细参数
-    var _unity=Math.round((_es.politicalUnity||0.5)*100);
-    var _culture=Math.round((_es.culturalVibrancy||0.5)*100);
-    var _bureau=Math.round((_es.bureaucracyStrength||0.5)*100);
-    var _mil=Math.round((_es.militaryProfessionalism||0.5)*100);
+    var _unity=Math.round(finiteNumberOr(_es.politicalUnity,0.5)*100);
+    var _culture=Math.round(finiteNumberOr(_es.culturalVibrancy,0.5)*100);
+    var _bureau=Math.round(finiteNumberOr(_es.bureaucracyStrength,0.5)*100);
+    var _mil=Math.round(finiteNumberOr(_es.militaryProfessionalism,0.5)*100);
     phDiv.innerHTML+='<div style="font-size:0.66rem;color:var(--txt-d);margin-top:2px;">\u7EDF\u4E00'+_unity+'% \u6587\u5316'+_culture+'% \u5B98\u50DA'+_bureau+'% \u519B\u4E13'+_mil+'%</div>';
     gl.appendChild(phDiv);
     // 1.8: 时代双进度条
@@ -1679,7 +1757,7 @@ function renderLeftPanel(){
     var _btDiv = document.createElement("div");
     _btDiv.style.cssText = "margin-bottom:0.4rem;font-size:0.7rem;";
     var _btThresh = (P.mechanicsConfig && P.mechanicsConfig.borderThreat) || {};
-    var _btCol = GM.borderThreat >= (_btThresh.criticalThreshold || 80) ? 'var(--vermillion-400)' : GM.borderThreat >= (_btThresh.warningThreshold || 60) ? '#e67e22' : 'var(--txt-d)';
+    var _btCol = GM.borderThreat >= finiteNumberOr(_btThresh.criticalThreshold, 80) ? 'var(--vermillion-400)' : GM.borderThreat >= finiteNumberOr(_btThresh.warningThreshold, 60) ? '#e67e22' : 'var(--txt-d)';
     _btDiv.innerHTML = '<span style="color:' + _btCol + ';">\u8FB9\u60A3 ' + GM.borderThreat + '</span>';
     gl.appendChild(_btDiv);
   }
@@ -1711,7 +1789,7 @@ function renderLeftPanel(){
   // 资源
   var resDiv=document.createElement("div");resDiv.className="pt";resDiv.innerHTML=tmIcon('treasury',12)+' \u8D44\u6E90';gl.appendChild(resDiv);
   Object.entries(GM.vars).forEach(function(e){
-    var v=e[1];var _range=(v.max||100)-(v.min||0);var pct=_range>0?Math.round(((v.value||0)-(v.min||0))/_range*100):50;
+    var v=e[1];var _vMin=finiteNumberOr(v.min,0),_vMax=finiteNumberOr(v.max,100);var _range=_vMax-_vMin;var pct=_range>0?Math.round((finiteNumberOr(v.value,0)-_vMin)/_range*100):50;
     var _crit=pct>85||pct<15?' critical':'';
     var rd=document.createElement("div");rd.style.cssText="margin-bottom:0.5rem;";
     rd.innerHTML='<div class="res-label"><span class="res-name">'+(v.icon||"")+e[0]+'</span><span class="res-value stat-number" style="color:'+(v.color||"var(--gold-400)")+'">'+(v.value||0)+'</span></div><div class="rb"><div class="rf'+_crit+'" style="width:'+pct+'%;background:'+(v.color||"var(--gold-400)")+';"></div></div>';
@@ -1730,7 +1808,7 @@ function renderLeftPanel(){
       var _ecLbl = {prosperity:'\u7E41\u8363',stable:'\u7A33\u5B9A',recession:'\u8870\u9000',depression:'\u8427\u6761'}[ec.economicCycle] || '';
       ecHtml += ' <span style="color:' + _ecClr + ';">' + _ecLbl + '</span>';
     }
-    ecHtml += ' \u7A0E' + Math.round((ec.taxRate || 0.1) * 100) + '%';
+    ecHtml += ' \u7A0E' + Math.round(finiteNumberOr(ec.taxRate, 0.1) * 100) + '%';
     if (ec.inflationRate > 0.03) ecHtml += ' \u901A\u80C0' + Math.round(ec.inflationRate * 100) + '%';
     ecDiv.innerHTML = ecHtml;
     gl.appendChild(ecDiv);
@@ -1764,13 +1842,14 @@ function renderLeftPanel(){
   // 不显示荒淫值数值——玩家通过叙事和NPC反应感受
 
   // 主角压力显示
-  if (P.playerInfo && P.playerInfo.characterName) {
-    var _pChar = typeof findCharByName === 'function' ? findCharByName(P.playerInfo.characterName) : null;
+  var _runtimePlayer = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function') ? TM.Player.getCharacter(GM) : null;
+  if (_runtimePlayer) {
+    var _pChar = _runtimePlayer;
     if (_pChar && (_pChar.stress || 0) > 0) {
       var pStressDiv = document.createElement("div");
       pStressDiv.style.cssText = "margin-bottom:0.4rem;";
       var pStress = _pChar.stress || 0;
-      var pStressLabel = pStress > 70 ? '\u5FC3\u529B\u4EA4\u7601' : pStress > 50 ? '\u7126\u8651\u4E0D\u5B89' : pStress > 30 ? '\u7565\u611F\u7591\u60D1' : '\u5C1A\u53EF';
+      var pStressLabel = pStress > 70 ? '心力交瘁' : pStress > 50 ? '焦虑不安' : pStress > 30 ? '略感疲惫' : '尚可';
       var pStressColor = pStress > 70 ? 'var(--red)' : pStress > 50 ? '#e67e22' : pStress > 30 ? 'var(--blue)' : 'var(--txt-d)';
       var _moodIcon = '';
       if (_pChar._mood && _pChar._mood !== '\u5E73') {
@@ -1886,7 +1965,7 @@ function renderLeftPanel(){
   // P10: 上下文功能提示——根据当前游戏状态提示可做的事
   var _hints = [];
   if (GM.activeWars && GM.activeWars.length > 0) _hints.push('\u6B63\u5728\u4EA4\u6218\uFF0C\u53EF\u4E0B\u8FBE\u519B\u4EE4');
-  if (GM._edictSuggestions && GM._edictSuggestions.filter(function(s){return !s.used;}).length > 0) _hints.push('\u5EFA\u8BAE\u5E93\u6709\u672A\u91C7\u7EB3\u65B9\u6848');
+  if (GM._edictSuggestions && _ltSuggestionRows(GM).some(function(s){return s && !s.used;})) _hints.push('\u5EFA\u8BAE\u5E93\u6709\u672A\u91C7\u7EB3\u65B9\u6848');
   if (_hints.length > 0) {
     var hintDiv = document.createElement('div');
     hintDiv.style.cssText = 'margin-top:0.5rem;padding:0.4rem;background:rgba(201,169,110,0.08);border-radius:6px;border:1px dashed var(--gold-d);';
@@ -1904,7 +1983,7 @@ function openGaiyuanModal(){
   var cur=GM.eraName||"";
   var t=P.time||{};
   var di=(typeof calcDateFromTurn==='function')?calcDateFromTurn(GM.turn||1):null;
-  var y=di&&typeof di.adYear!=='undefined'?di.adYear:((typeof getCurrentYear==='function')?getCurrentYear():(t.year||1));
+  var y=di&&typeof di.adYear!=='undefined'?di.adYear:((typeof getCurrentYear==='function')?getCurrentYear():finiteNumberOr(t.year,1));
   var mo=di&&(di.lunarMonth||di.solarMonth)?(di.lunarMonth||di.solarMonth):((typeof getCurrentMonth==='function')?getCurrentMonth():(t.startMonth||1));
   var day=di&&(di.lunarDay||di.solarDay)?(di.lunarDay||di.solarDay):1;
   var html="<div style='padding:1rem'>"+
@@ -1931,6 +2010,8 @@ function openGaiyuanModal(){
     P.time.enableEraName=true;
     saveP();renderLeftPanel();
     toast("改元为"+name+"元年");
+    closeGenericModal();
+    if(document.getElementById('tm-action-edict-overlay') && typeof window.openZhao==='function') window.openZhao();
   });
 }
 // ============================================================
@@ -2013,7 +2094,7 @@ function _rwpOpenWendui(name) {
   if (!name) return;
   // 自检·不得对自己发起问对
   try {
-    var _selfNm = (P.playerInfo && P.playerInfo.characterName) || '';
+    var _selfNm = (typeof getRuntimePlayerInfo === 'function' && getRuntimePlayerInfo().characterName) || '';
     if (_selfNm && _selfNm === name) {
       if (typeof toast === 'function') toast('不能召见自己');
       return;
@@ -2034,7 +2115,7 @@ function _rwpOpenLetter(name) {
   if (!name) return;
   // 自检·不得给自己写信
   try {
-    var _selfNm = (P.playerInfo && P.playerInfo.characterName) || '';
+    var _selfNm = (typeof getRuntimePlayerInfo === 'function' && getRuntimePlayerInfo().characterName) || '';
     if (_selfNm && _selfNm === name) {
       if (typeof toast === 'function') toast('不能自寄信函');
       return;
@@ -2074,69 +2155,29 @@ function _rwpXianTier(virtue) {
   if (v >= 50) return '有闻';
   return '未识';
 }
-function _rwpXianPct(virtue) {
-  var v = typeof virtue === 'number' ? virtue : (virtue && virtue.merit) || 0;
-  var stages = [0, 50, 150, 300, 500, 800];
-  for (var i = stages.length - 1; i >= 0; i--) {
-    if (v >= stages[i]) {
-      var next = stages[i + 1] || 1000;
-      return Math.max(0, Math.min(100, ((v - stages[i]) / (next - stages[i])) * 100));
-    }
-  }
-  return 0;
-}
 function _rwpAbilityRank(v) {
   if (v >= 85) return 'excel';
   if (v >= 70) return 'good';
   if (v >= 40) return '';
   return 'poor';
 }
-function _rwpAbilityRankLabel(v) {
-  if (v >= 90) return '卓异';
-  if (v >= 80) return '优秀';
-  if (v >= 70) return '中上';
-  if (v >= 50) return '寻常';
-  if (v >= 30) return '稍逊';
-  return '下愚';
-}
 function _rwpMoodCls(emotion) {
   var map = {'喜':'happy','怒':'angry','忧':'worry','惧':'fear','恨':'hate','敬':'respect','平':'peace'};
   return map[emotion] || 'peace';
-}
-function _rwpLoyaltyTag(v) {
-  if (v >= 80) return '忠贞可托';
-  if (v >= 60) return '尚堪一用';
-  if (v >= 40) return '貌合神离';
-  if (v >= 20) return '心怀异志';
-  return '叛骨天成';
-}
-function _rwpAmbitionTag(v) {
-  if (v >= 80) return '志在九霄';
-  if (v >= 60) return '图有远略';
-  if (v >= 40) return '知进退';
-  if (v >= 20) return '安守本分';
-  return '淡泊无求';
-}
-function _rwpHeartVerdict(loy, amb) {
-  if (loy >= 70 && amb <= 60) return { cls: '', text: '可 托 以 一 方 · 良 臣 之 选' };
-  if (loy >= 70 && amb > 60) return { cls: 'warn', text: '忠 而 有 志 · 宜 善 驭 之' };
-  if (loy < 40 && amb >= 70) return { cls: 'danger', text: '心 怀 异 志 · 慎 防 反 侧' };
-  if (loy < 40) return { cls: 'warn', text: '忠 诚 可 疑 · 须 加 看 护' };
-  return { cls: '', text: '中 规 中 矩 · 可 观 后 效' };
 }
 
 /** 渲染八才雷达 SVG */
 function _rwpRenderRadar(ch) {
   // 8维：智武军政管魅交仁
   var abilities = [
-    { key: 'intelligence', label: '智', val: ch.intelligence || 50 },
-    { key: 'valor', label: '武', val: ch.valor || 50 },
-    { key: 'military', label: '军', val: ch.military || 50 },
-    { key: 'administration', label: '政', val: ch.administration || 50 },
-    { key: 'management', label: '管', val: ch.management || ch.administration || 50 },
-    { key: 'charisma', label: '魅', val: ch.charisma || 50 },
-    { key: 'diplomacy', label: '交', val: ch.diplomacy || 50 },
-    { key: 'benevolence', label: '仁', val: ch.benevolence || 50 }
+    { key: 'intelligence', label: '智', val: finiteNumberOr(ch.intelligence, 50) },
+    { key: 'valor', label: '武', val: finiteNumberOr(ch.valor, 50) },
+    { key: 'military', label: '军', val: finiteNumberOr(ch.military, 50) },
+    { key: 'administration', label: '政', val: finiteNumberOr(ch.administration, 50) },
+    { key: 'management', label: '管', val: finiteNumberOr(ch.management, finiteNumberOr(ch.administration, 50)) },
+    { key: 'charisma', label: '魅', val: finiteNumberOr(ch.charisma, 50) },
+    { key: 'diplomacy', label: '交', val: finiteNumberOr(ch.diplomacy, 50) },
+    { key: 'benevolence', label: '仁', val: finiteNumberOr(ch.benevolence, 50) }
   ];
   var cx = 110, cy = 110, rMax = 80;
   // 生成数据多边形点
@@ -2180,61 +2221,6 @@ function _rwpRenderRadar(ch) {
   return { svg: svg, abilities: abilities };
 }
 
-/** 渲染简化家族树 SVG */
-function _rwpRenderFamilyTree(ch) {
-  var members = (ch.familyMembers && Array.isArray(ch.familyMembers)) ? ch.familyMembers : [];
-  if (members.length === 0) return '<div style="padding:24px;text-align:center;color:#d4be7a;font-style:italic;">家 谱 暂 缺 · 史 笔 未 录</div>';
-  // 按代分组
-  var groups = {'-2':[],'-1':[],'0':[],'1':[],'2':[]};
-  members.forEach(function(m) {
-    var g = m.generation !== undefined ? m.generation : 0;
-    if (groups[g]) groups[g].push(m);
-  });
-  // 本人加入 gen 0
-  groups[0].unshift({ name: ch.name, zi: ch.zi, relation: '本人', self: true, age: ch.age, title: ch.title||ch.officialTitle||'' });
-  var svg = '<svg viewBox="0 0 900 580" class="rwp-ft-svg">';
-  var genLabels = {'-2':'祖 辈','-1':'父 辈','0':'同 辈','1':'子 嗣','2':'孙 辈'};
-  var yMap = {'-2':35, '-1':155, '0':275, '1':400, '2':525};
-  // 世代标签
-  svg += '<g class="ft-gen-labels" font-family="serif" font-size="11" letter-spacing="3" fill="#8a6d2b">';
-  Object.keys(genLabels).forEach(function(g) {
-    if (groups[g] && groups[g].length > 0) svg += '<text x="14" y="'+(yMap[g]+25)+'">'+genLabels[g]+'</text>';
-  });
-  svg += '<line x1="8" y1="35" x2="8" y2="555" stroke="#8a6d2b" stroke-width="1" opacity="0.4"/></g>';
-  // 节点
-  svg += '<g class="ft-nodes" font-family="serif">';
-  Object.keys(groups).forEach(function(g) {
-    var row = groups[g];
-    if (!row.length) return;
-    var startX = 60;
-    var gap = Math.min(120, (820 - 100) / row.length);
-    row.forEach(function(m, i) {
-      var x = startX + i * gap;
-      var y = yMap[g];
-      var dead = m.dead || m.deceased;
-      var inLaw = m.inLaw || m.relation && /妻|嫂|媳|姻/.test(m.relation);
-      var cls = m.self ? 'self' : (dead ? 'dead' : (inLaw ? 'in-law' : ''));
-      var rectFill = m.self ? 'rgba(184,154,83,0.12)' : (inLaw ? 'rgba(126,184,167,0.05)' : 'rgba(0,0,0,0.3)');
-      var rectStroke = m.self ? '#d4be7a' : (inLaw ? '#7eb8a7' : '#b89a53');
-      var rectStrokeW = m.self ? '2' : '1';
-      var dashAttr = inLaw ? ' stroke-dasharray="3,2"' : '';
-      var textColor = m.self ? '#d4be7a' : (dead ? '#9d917d' : (inLaw ? '#d4c9b0' : '#f8f3e8'));
-      var relColor = m.self ? '#d4be7a' : (inLaw ? '#7eb8a7' : '#b89a53');
-      svg += '<g class="ft-node '+cls+'" transform="translate('+x+','+y+')">';
-      svg += '<rect width="100" height="'+(m.self?50:40)+'" rx="4" fill="'+rectFill+'" stroke="'+rectStroke+'" stroke-width="'+rectStrokeW+'"'+dashAttr+'/>';
-      svg += '<text x="50" y="16" text-anchor="middle" font-size="9" fill="'+relColor+'" letter-spacing="2">'+(m.relation||'亲属')+'</text>';
-      svg += '<text x="50" y="'+(m.self?33:29)+'" text-anchor="middle" font-size="'+(m.self?15:13)+'" fill="'+textColor+'" '+(m.self?'font-weight="bold"':'')+'>'+escHtml((m.name||'')+(dead?' †':''))+'</text>';
-      var sub = '';
-      if (m.self) sub = (m.zi?'字'+m.zi+' · ':'') + (m.age?m.age+' · ':'') + (m.title||'');
-      else sub = (m.age?m.age+' · ':'') + (m.title||m.note||'');
-      svg += '<text x="50" y="'+(m.self?44:38)+'" text-anchor="middle" font-size="'+(m.self?9:8)+'" fill="'+(m.self?'#b89a53':'#9d917d')+'">'+escHtml(sub)+'</text>';
-      svg += '</g>';
-    });
-  });
-  svg += '</g></svg>';
-  return svg;
-}
-
 // ───────────────────────────────────────────────────────────────────
 // 快速详情面板 openCharDetail（440px 右滑，点角色名入口）
 // ───────────────────────────────────────────────────────────────────
@@ -2258,8 +2244,8 @@ function openCharDetail(charName) {
   }
   var panel = document.getElementById('_charDetailPanel');
 
-  var loy = Math.round(ch.loyalty || 50);
-  var amb = Math.round(ch.ambition || 50);
+  var loy = Math.round(finiteNumberOr(ch.loyalty, 50));
+  var amb = Math.round(finiteNumberOr(ch.ambition, 50));
   var res = ch.resources || {};
   var pub = res.publicPurse || res.publicTreasury || {};
   var priv = res.privateWealth || {};
@@ -2270,7 +2256,7 @@ function openCharDetail(charName) {
   var gender = ch.gender || (ch.isFemale ? 'female' : 'male');
   // 兼容中/英 gender 值：'女'|'female' 视为女·'男'|'male' 视为男
   var isFemale = (gender === 'female' || gender === '女' || ch.isFemale === true);
-  var age = ch.age || '';
+  var age = (ch.age !== undefined && ch.age !== null) ? ch.age : '';
   var fameS = _rwpFameSeal(fame);
   var xianTier = _rwpXianTier(virtue);
   var radar = _rwpRenderRadar(ch);
@@ -2288,7 +2274,8 @@ function openCharDetail(charName) {
   h += '</div>';
   if (ch.title || ch.officialTitle) {
     h += '<div class="qp-title">' + escHtml(ch.officialTitle || ch.title || '');
-    if (ch.rankLevel) h += ' · ' + (typeof rankLevelToText === 'function' ? rankLevelToText(ch.rankLevel) : '品级'+ch.rankLevel);
+    var _rankText=typeof getCharacterRankLabel==='function'?getCharacterRankLabel(ch,GM):'';
+    if (_rankText) h += ' · ' + esc(_rankText);
     h += '</div>';
   }
   h += '<div class="qp-location-line">';
@@ -2537,7 +2524,7 @@ function deleteCharacterByPlayer(name) {
   }
   // 8. 后宫继承人 / 孕期引用
   if (GM.harem) {
-    if (Array.isArray(GM.harem.heirs)) GM.harem.heirs = GM.harem.heirs.filter(function(h){ return h !== realName; });
+    if (Array.isArray(GM.harem.heirs)) GM.harem.heirs = GM.harem.heirs.filter(function(h){ return !(h === realName || (h && h.name === realName)); });
     if (Array.isArray(GM.harem.pregnancies)) GM.harem.pregnancies = GM.harem.pregnancies.filter(function(pg){ return pg && pg.mother !== realName; });
   }
   // 9. 写入黑名单 (随存档持久化)·AI 撞同名永不重生
@@ -2582,765 +2569,6 @@ function _rwpConfirmDelete(name) {
   document.body.appendChild(m);
 }
 
-function openCharRenwuPage(charName) {
-  var ch = typeof findCharByName === 'function' ? findCharByName(charName) : null;
-  if (!ch) { toast('未找到角色'); return; }
-  if (typeof CharFullSchema !== 'undefined' && typeof CharFullSchema.ensureFullFields === 'function') {
-    try { CharFullSchema.ensureFullFields(ch); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-game-engine');}catch(_){}}
-  }
-
-  var ov = document.getElementById('_renwuPageOv');
-  if (!ov) {
-    ov = document.createElement('div');
-    ov.id = '_renwuPageOv';
-    ov.className = 'renwu-page-overlay';
-    ov.innerHTML = '<div class="renwu-page-container" id="_renwuPageContainer"></div>';
-    ov.addEventListener('click', function(e) { if (e.target === ov) ov.classList.remove('open'); });
-    document.body.appendChild(ov);
-  }
-  var panel = document.getElementById('_renwuPageContainer');
-
-  // ─── 数据预备 ───
-  var loy = Math.round(ch.loyalty || 50);
-  var amb = Math.round(ch.ambition || 50);
-  var res = (ch.resources || {});
-  var pub = res.publicPurse || res.publicCoffers || {};
-  var priv = res.privateWealth || {};
-  var fame = res.fame !== undefined ? res.fame : (res.fameValue || 0);
-  var virtue = res.virtueMerit !== undefined ? res.virtueMerit : (res.virtue || 0);
-  var health = Math.round(res.health !== undefined ? res.health : (ch.health !== undefined ? ch.health : 80));
-  var stress = Math.round(res.stress !== undefined ? res.stress : (ch.stress || 0));
-  var gender = ch.gender || (ch.isFemale ? 'female' : 'male');
-  var isFemale = (gender === 'female' || gender === '女' || ch.isFemale === true);
-  var age = ch.age || '';
-  var fameS = _rwpFameSeal(fame);
-  var xianTier = _rwpXianTier(virtue);
-  var xianPct = _rwpXianPct(virtue);
-  var radar = _rwpRenderRadar(ch);
-
-  // ─── 头部区 ───
-  var h = '<div class="rwp-top">';
-  h += '<div class="rwp-identity-row">';
-  // 头像
-  var portraitInner = ch.portrait ? '<img src="'+escHtml(ch.portrait)+'" alt="">' : escHtml((ch.name||'').charAt(0));
-  h += '<div class="rwp-portrait'+(ch.portrait?' has-image':'')+'">'+portraitInner+'</div>';
-  // 身份体
-  h += '<div class="rwp-ident-body">';
-  h += '<div class="rwp-name-row">';
-  h += '<div class="rwp-name">' + escHtml(ch.name || '') + '</div>';
-  if (ch.zi || ch.courtesyName) h += '<div class="rwp-courtesy">'+escHtml(ch.zi || ch.courtesyName)+'</div>';
-  if (gender) h += '<span class="rwp-gender '+(isFemale?'female':'male')+'">'+(isFemale?'女':'男')+(age?' · '+age:'')+'</span>';
-  h += '</div>';
-  // 官职
-  if (ch.title || ch.officialTitle) {
-    h += '<div class="rwp-title"><b>' + escHtml(ch.officialTitle || ch.title || '') + '</b>';
-    if (ch.rankLevel) h += ' · ' + (typeof rankLevelToText === 'function' ? rankLevelToText(ch.rankLevel) : '品级'+ch.rankLevel);
-    h += '</div>';
-  }
-  // mini tags
-  h += '<div class="rwp-mini-tags">';
-  if (ch.location) {
-    h += '<span class="rwp-mini-tag loc">所在地 '+escHtml(ch.location)+'</span>';
-    if (ch._travelTo) h += '<span class="rwp-mini-tag travel">→ '+escHtml(ch._travelTo)+'</span>';
-  }
-  if (ch.faction) h += '<span class="rwp-mini-tag fac">势力 · '+escHtml(ch.faction)+'</span>';
-  if (ch.family) {
-    var tierMap = {imperial:'皇族',noble:'世家',gentry:'士族',common:'寒门'};
-    h += '<span class="rwp-mini-tag clan">'+escHtml(ch.family)+(ch.familyTier?' · '+(tierMap[ch.familyTier]||ch.familyTier):'')+'</span>';
-  }
-  if (ch.learning) h += '<span class="rwp-mini-tag origin">'+escHtml(ch.learning)+'</span>';
-  // 科举 audit Fix 6·_origin 出身标签 (G2 enke / G3 wuju / G5 tongzi / H shanzhang/disciple)
-  if (ch._origin) {
-    var _originMap = {
-      enke:      { label: '🎓 恩科进士', color: 'rgba(120,180,140,0.18)', border: '#6a9' },
-      wuju:      { label: '⚔ 武进士',   color: 'rgba(200,120,100,0.18)', border: '#c87' },
-      tongzi:    { label: '👶 童子进士', color: 'rgba(200,120,150,0.18)', border: '#c79' },
-      shanzhang: { label: '🏛 山长',     color: 'rgba(120,140,200,0.18)', border: '#779' },
-      disciple:  { label: '📜 书院弟子', color: 'rgba(160,140,200,0.15)', border: '#a8c' }
-    };
-    var _o = _originMap[ch._origin];
-    if (_o) {
-      var _extra = '';
-      if (ch._tongziArchetype) {
-        var _archMap = { late_bloomer: '·大器晚成', early_genius_died: '·体弱',
-                          turned_eccentric: '·隐士', burned_out: '·辍考' };
-        _extra = _archMap[ch._tongziArchetype] || '';
-      } else if (ch._wuArchetype) {
-        var _wuMap = { brave_brash: '·莽勇', tactician: '·智将',
-                       loyalist: '·忠勇', coward_clever: '·油子', mercenary: '·兵痞' };
-        _extra = _wuMap[ch._wuArchetype] || '';
-      } else if (ch.graduateTitle && /状元|榜眼|探花|第一名/.test(ch.graduateTitle)) {
-        _extra = '·' + ch.graduateTitle.match(/状元|榜眼|探花|第一名/)[0];
-      }
-      h += '<span class="rwp-mini-tag origin-special" style="background:'+_o.color+';border-color:'+_o.border+';">'+_o.label+_extra+'</span>';
-    }
-  }
-  if (ch.birthplace) h += '<span class="rwp-mini-tag">籍贯 '+escHtml(ch.birthplace)+'</span>';
-  if (ch.ethnicity || ch.faith) h += '<span class="rwp-mini-tag">'+(ch.ethnicity||'')+(ch.ethnicity&&ch.faith?' · ':'')+(ch.faith||'')+'</span>';
-  if (ch.culture) h += '<span class="rwp-mini-tag">'+escHtml(ch.culture)+'</span>';
-  if (ch.party) h += '<span class="rwp-mini-tag">'+escHtml(ch.party+(ch.partyRank?' · '+ch.partyRank:''))+'</span>';
-  h += '</div>';
-  h += '</div>';
-  // 操作按钮
-  h += '<div class="rwp-actions">';
-  var safeName = (ch.name||'').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-  if (GM.running) {
-    h += '<button class="rwp-act-btn" onclick="_rwpOpenWendui(\''+safeName+'\')">问 对</button>';
-    h += '<button class="rwp-act-btn" onclick="_rwpOpenLetter(\''+safeName+'\')">传 书</button>';
-    if (ch.officialTitle || ch.title) {
-      h += '<button class="rwp-act-btn" onclick="_rwpOpenOffice(\''+safeName+'\')">官 制</button>';
-    }
-  }
-  // 删除按钮·硬编码后门·仅对非主角显示 (主角更替走禅位)
-  if (!ch.isPlayer) {
-    h += '<button class="rwp-act-btn" style="color:#e57373;border-color:#a33;" onclick="_rwpConfirmDelete(\''+safeName+'\')">删 除</button>';
-  }
-  h += '<button class="rwp-act-btn close" onclick="document.getElementById(\'_renwuPageOv\').classList.remove(\'open\')">×</button>';
-  h += '</div>';
-  h += '</div>'; // identity row
-
-  // 心性二维
-  var loyFillCls = loy >= 60 ? 'loyalty-hi' : 'loyalty-lo';
-  var ambFillCls = amb >= 70 ? 'ambition-hi' : amb >= 40 ? 'ambition-mid' : 'ambition-lo';
-  h += '<div class="rwp-heart">';
-  h += '<div class="rwp-heart-item loyalty"><span class="rwp-heart-label">忠 诚</span>';
-  h += '<div class="rwp-heart-bar"><div class="rwp-heart-bar-fill '+loyFillCls+'" style="width:'+loy+'%;"></div></div>';
-  h += '<span class="rwp-heart-value">'+loy+'</span>';
-  h += '<span class="rwp-heart-tag">'+_rwpLoyaltyTag(loy)+'</span></div>';
-  h += '<div class="rwp-heart-item ambition"><span class="rwp-heart-label">野 心</span>';
-  h += '<div class="rwp-heart-bar"><div class="rwp-heart-bar-fill '+ambFillCls+'" style="width:'+amb+'%;"></div></div>';
-  h += '<span class="rwp-heart-value">'+amb+'</span>';
-  h += '<span class="rwp-heart-tag">'+_rwpAmbitionTag(amb)+'</span></div>';
-  h += '</div>';
-  var verdict = _rwpHeartVerdict(loy, amb);
-  h += '<div class="rwp-verdict'+(verdict.cls?' '+verdict.cls:'')+'">综合评估：'+verdict.text+'</div>';
-  h += '</div>'; // rwp-top
-
-  // ─── Tab 导航 ───
-  h += '<div class="rwp-tabs">';
-  ['概 要','身 世','家 谱','仕 途','心 绪','关 系'].forEach(function(t, i) {
-    h += '<button class="rwp-tab'+(i===0?' active':'')+'" onclick="_rwpSwitchTab(this,'+i+')">'+t+'</button>';
-  });
-  h += '</div>';
-
-  h += '<div class="rwp-tab-panels">';
-
-  // ═══ Tab 1: 概要 ═══
-  h += '<div class="rwp-tab-panel active">';
-  // 资源
-  h += '<div class="rwp-sec">';
-  h += '<div class="rwp-sec-title">资 源<small>公库与官职绑定，私产归个人</small></div>';
-  h += '<div class="rwp-grid-2">';
-  // 公私财富
-  h += '<div class="rwp-res-block">';
-  h += '<div class="rwp-res-subgroup"><div class="rwp-res-sublabel">公 库 · 职 权 支 配</div><div class="rwp-res-items">';
-  h += _rwpResItem(pub.money||0, '贯', 'coin');
-  h += _rwpResItem(pub.grain||0, '石', 'grain');
-  h += _rwpResItem(pub.cloth||0, '匹', 'cloth');
-  h += '</div></div>';
-  h += '<div class="rwp-res-subgroup"><div class="rwp-res-sublabel">私 产</div><div class="rwp-res-items">';
-  h += _rwpResItem(priv.money||0, '贯', 'coin');
-  h += _rwpResItem(priv.grain||0, '石', 'grain');
-  h += _rwpResItem(priv.cloth||0, '匹', 'cloth');
-  h += '</div></div>';
-  h += '</div>';
-  // 品行状态四格
-  h += '<div class="rwp-res-block">';
-  h += '<div class="rwp-res-sublabel">品 行 状 态</div>';
-  h += '<div class="rwp-stats-row">';
-  // 名望
-  h += '<div class="rwp-stat-card"><svg class="rwp-stat-card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5" y="4" width="14" height="16" rx="1"/><line x1="8" y1="8" x2="16" y2="8"/><line x1="8" y1="12" x2="16" y2="12"/></svg>';
-  h += '<div class="rwp-stat-card-label">名 望</div><div class="rwp-fame-seal '+fameS.cls+'">'+fameS.label+'</div></div>';
-  // 贤能
-  h += '<div class="rwp-stat-card rwp-xian-card"><svg class="rwp-stat-card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 4l2.5 5 5.5.8-4 3.9.9 5.5L12 16.5 7.1 19.2 8 13.7 4 9.8l5.5-.8z"/></svg>';
-  h += '<div class="rwp-stat-card-label">贤 能</div><div class="rwp-stat-card-value">'+Math.round(virtue)+'</div>';
-  h += '<div class="rwp-xian-tier">'+xianTier+'</div><div class="rwp-xian-prog"><div class="rwp-xian-prog-fill" style="width:'+xianPct.toFixed(1)+'%;"></div></div></div>';
-  // 健康
-  var hCls = health>=70?'':health>=40?'warn':'crit';
-  h += '<div class="rwp-stat-card rwp-health-card '+hCls+'"><svg class="rwp-stat-card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 20s-7-4.5-7-10a4 4 0 017-2.6A4 4 0 0119 10c0 5.5-7 10-7 10z"/></svg>';
-  h += '<div class="rwp-stat-card-label">健 康</div><div class="rwp-stat-card-value">'+health+'</div>';
-  h += '<div class="rwp-health-bar"><div class="rwp-health-bar-fill health" style="width:'+health+'%;"></div></div></div>';
-  // 压力
-  var sCls = stress>=70?'crit':stress>=40?'warn':'';
-  var sBarCls = stress>=60?'stress-hi':stress>=30?'stress-mid':'stress-lo';
-  var sSub = stress>=80?'将 崩':stress>=60?'负 重':stress>=30?'承 重':'从 容';
-  h += '<div class="rwp-stat-card rwp-health-card '+sCls+'"><svg class="rwp-stat-card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 12c1.5-3 5.5-5 7-5s5.5 2 7 5M12 7v10M8 17h8"/></svg>';
-  h += '<div class="rwp-stat-card-label">压 力</div><div class="rwp-stat-card-value">'+stress+'</div>';
-  h += '<div class="rwp-stat-card-sub">'+sSub+'</div>';
-  h += '<div class="rwp-health-bar"><div class="rwp-health-bar-fill '+sBarCls+'" style="width:'+stress+'%;"></div></div></div>';
-  h += '</div></div>';
-  h += '</div></div>';
-
-  // 能力八才
-  h += '<div class="rwp-sec">';
-  h += '<div class="rwp-sec-title">能 力 八 才<small>忠诚野心已移至顶部心性</small></div>';
-  h += '<div class="rwp-abilities">' + radar.svg;
-  h += '<div class="rwp-ability-grid">';
-  var abLabels = {intelligence:'智 力',valor:'武 勇',military:'军 事',administration:'政 务',management:'管 理',charisma:'魅 力',diplomacy:'外 交',benevolence:'仁 厚'};
-  radar.abilities.forEach(function(a) {
-    var rk = _rwpAbilityRank(a.val);
-    var label = _rwpAbilityRankLabel(a.val);
-    h += '<div class="rwp-ability-cell '+rk+'"><span class="rwp-ability-cell-name">'+abLabels[a.key]+'</span>';
-    h += '<div class="rwp-ability-cell-right"><span class="rwp-ability-cell-value">'+a.val+'</span>';
-    h += '<span class="rwp-ability-cell-rank">'+label+'</span></div></div>';
-  });
-  h += '</div></div></div>';
-
-  // 五常 + 特质
-  h += '<div class="rwp-grid-2">';
-  h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">五 常</div>';
-  if (typeof calculateWuchang === 'function') {
-    var wc = calculateWuchang(ch);
-    h += '<div class="rwp-stat-grid five">';
-    ['仁','义','礼','智','信'].forEach(function(k) {
-      h += '<div class="rwp-stat"><div class="rwp-stat-label">'+k+'</div><div class="rwp-stat-value">'+(wc[k]||0)+'</div></div>';
-    });
-    h += '</div>';
-    if (wc.气质) h += '<div style="text-align:center;font-size:12px;color:var(--gold-400);margin-top:6px;letter-spacing:0.2em;">气 质：'+wc.气质+'</div>';
-  } else {
-    h += '<div style="color:#d4be7a;font-size:12px;">五 常 未 启</div>';
-  }
-  h += '</div>';
-  h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">性 格 特 质</div>';
-  if (ch.traitIds && ch.traitIds.length > 0 && P.traitDefinitions) {
-    h += '<div>';
-    ch.traitIds.forEach(function(tid) {
-      var d = P.traitDefinitions.find(function(t) { return t.id === tid; });
-      if (!d) return;
-      var cls = 'gold';
-      if (d.dims && d.dims.boldness > 0.2) cls = 'valor';
-      else if (d.dims && d.dims.compassion > 0.2) cls = 'heart';
-      else if (d.dims && d.dims.rationality > 0.2) cls = 'mind';
-      h += '<span class="rwp-trait-tag '+cls+'">'+escHtml(d.name)+'</span>';
-    });
-    h += '</div>';
-  } else if (ch.traits && Array.isArray(ch.traits)) {
-    h += '<div>';
-    ch.traits.forEach(function(t) {
-      h += '<span class="rwp-trait-tag gold">'+escHtml(typeof t==='string'?t:(t.name||''))+'</span>';
-    });
-    h += '</div>';
-  } else {
-    h += '<div style="color:#d4be7a;font-size:12px;">特 质 未 录</div>';
-  }
-  if (ch.personality) h += '<div style="font-size:12px;color:var(--ink-300);margin-top:6px;line-height:1.6;font-style:italic;">'+escHtml(ch.personality)+'</div>';
-  h += '</div>';
-  h += '</div>';
-
-  // 志向
-  if (ch.personalGoal) {
-    var gsat = ch._goalSatisfaction !== undefined ? Math.round(ch._goalSatisfaction) : 0;
-    var gPctCls = gsat >= 60 ? 'hi' : gsat >= 30 ? 'mid' : 'lo';
-    h += '<div class="rwp-sec" style="margin-top:18px;"><div class="rwp-sec-title">个 人 志 向</div>';
-    h += '<div class="rwp-goal-card"><div class="rwp-goal-text">'+escHtml(ch.personalGoal)+'</div>';
-    h += '<div class="rwp-goal-progress"><span class="rwp-goal-label">满 足 度</span>';
-    h += '<div class="rwp-goal-bar"><div class="rwp-goal-bar-fill" style="width:'+gsat+'%;"></div></div>';
-    h += '<span class="rwp-goal-pct '+gPctCls+'">'+gsat+'%</span></div></div></div>';
-  }
-  h += '</div>'; // tab1
-
-  // ═══ Tab 2: 身世 ═══
-  h += '<div class="rwp-tab-panel">';
-  h += '<div class="rwp-sec"><div class="rwp-sec-title">身 份 档 案</div>';
-  h += '<div class="rwp-identity-grid">';
-  var idCells = [
-    {l:'性 别', v: isFemale?'女':'男'},
-    {l:'年 龄', v: age || '未详'},
-    {l:'身 份', v: ch.role || '—'},
-    {l:'职 业', v: ch.occupation || ch.officialTitle || '—'},
-    {l:'籍 贯', v: ch.birthplace || '—'},
-    {l:'所 在 地', v: ch.location + (ch._travelTo?' \u2192 '+ch._travelTo+((typeof ch._travelRemainingDays==='number'&&ch._travelRemainingDays>0)?'\uFF08\u8FD8\u9700 '+ch._travelRemainingDays+' \u65E5\uFF09':''):''), cls: ch._travelTo?'warn':''},
-    {l:'势 力', v: ch.faction || '无'},
-    {l:'民 族', v: ch.ethnicity || '—'},
-    {l:'信 仰', v: ch.faith || '—'},
-    {l:'文 化', v: ch.culture || '—'},
-    {l:'学 识', v: ch.learning || '—', cls: ch.learning?'hi':''},
-    {l:'辞 令', v: ch.diction || '—'},
-    {l:'立 场', v: ch.stance || '—', cls: ch.stance==='改革'?'hi':''},
-    {l:'党 派', v: ch.party ? ch.party+(ch.partyRank?' · '+ch.partyRank:'') : '—'},
-    {l:'家 族', v: ch.family ? ch.family+(ch.familyTier?' · '+({imperial:'皇族',noble:'世家',gentry:'士族',common:'寒门'}[ch.familyTier]||ch.familyTier):'') : '—'},
-    {l:'与 君 主', v: ch.playerRelation || '—'}
-  ];
-  idCells.forEach(function(c) {
-    h += '<div class="rwp-id-cell"><div class="rwp-id-label">'+c.l+'</div><div class="rwp-id-value'+(c.cls?' '+c.cls:'')+'">'+escHtml(c.v||'—')+'</div></div>';
-  });
-  h += '</div></div>';
-
-  // 公私身份对照
-  h += '<div class="rwp-sec"><div class="rwp-sec-title">公 私 身 份 对 照</div>';
-  h += '<div class="rwp-duo">';
-  h += '<div class="rwp-duo-col public"><div class="rwp-duo-header">官 职 身 份</div>';
-  h += '<div class="rwp-duo-row"><span class="label">官职</span><span class="val">'+escHtml(ch.officialTitle||ch.title||'—')+'</span></div>';
-  if (ch.rankLevel) h += '<div class="rwp-duo-row"><span class="label">品级</span><span class="val">'+(typeof rankLevelToText==='function'?rankLevelToText(ch.rankLevel):'品级'+ch.rankLevel)+'</span></div>';
-  if (ch.officeDuties) h += '<div class="rwp-duo-row"><span class="label">职事</span><span class="val">'+escHtml(ch.officeDuties)+'</span></div>';
-  if (ch.superior) h += '<div class="rwp-duo-row"><span class="label">上司</span><span class="val">'+escHtml(ch.superior)+'</span></div>';
-  if (ch.concurrentTitle) h += '<div class="rwp-duo-row"><span class="label">兼衔</span><span class="val">'+escHtml(ch.concurrentTitle)+'</span></div>';
-  h += '</div>';
-  h += '<div class="rwp-duo-col private"><div class="rwp-duo-header">私 人 身 份</div>';
-  if (ch.familyRole) h += '<div class="rwp-duo-row"><span class="label">家中</span><span class="val">'+escHtml(ch.familyRole)+'</span></div>';
-  if (ch.mentor) h += '<div class="rwp-duo-row"><span class="label">师承</span><span class="val">'+escHtml(ch.mentor)+'</span></div>';
-  if (ch.friends) h += '<div class="rwp-duo-row"><span class="label">好友</span><span class="val">'+escHtml(Array.isArray(ch.friends)?ch.friends.join(' · '):ch.friends)+'</span></div>';
-  if (ch.hobbies) h += '<div class="rwp-duo-row"><span class="label">爱好</span><span class="val">'+escHtml(Array.isArray(ch.hobbies)?ch.hobbies.join(' · '):ch.hobbies)+'</span></div>';
-  if (ch.zi || ch.haoName) h += '<div class="rwp-duo-row"><span class="label">字号</span><span class="val">'+(ch.zi||'')+(ch.haoName?' · 号'+ch.haoName:'')+'</span></div>';
-  h += '</div></div></div>';
-
-  if (ch.appearance) {
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">外 貌</div><div class="rwp-prose italic">'+escHtml(ch.appearance)+'</div></div>';
-  }
-  if (ch.bio) {
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">生 平</div><div class="rwp-prose">'+escHtml(ch.bio)+'</div></div>';
-  }
-  if (ch.background || ch.description) {
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">角 色 描 写</div><div class="rwp-prose">'+escHtml(ch.background || ch.description)+'</div></div>';
-  }
-  h += '</div>'; // tab2
-
-  // ═══ Tab 3: 家谱 ═══
-  h += '<div class="rwp-tab-panel">';
-  h += '<div class="rwp-sec"><div class="rwp-sec-title">家 谱 · 五 代 树<small>金框为本人 · 虚线为姻亲</small></div>';
-  h += '<div class="rwp-ft-svg-wrap">' + _rwpRenderFamilyTree(ch) + '</div>';
-  h += '<div class="rwp-ft-legend">';
-  h += '<span class="rwp-ft-lg"><span class="rwp-ft-lg-mark self"></span>本 人</span>';
-  h += '<span class="rwp-ft-lg"><span class="rwp-ft-lg-mark blood"></span>血 亲</span>';
-  h += '<span class="rwp-ft-lg"><span class="rwp-ft-lg-mark inlaw"></span>姻 亲</span>';
-  h += '<span class="rwp-ft-lg"><span class="rwp-ft-lg-mark dead"></span>已 故</span>';
-  h += '</div></div>';
-  // 家族统览
-  if (ch.family || ch.familyTier) {
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">家 族 · 统 览</div>';
-    h += '<div class="rwp-ft-clan-grid">';
-    var clanPrestige = ch.clanPrestige !== undefined ? ch.clanPrestige : 50;
-    h += '<div class="rwp-ft-clan-item"><div class="rwp-ft-clan-lb">族 望</div><div class="rwp-ft-clan-v-big">'+Math.round(clanPrestige)+'</div><div class="rwp-ft-clan-bar"><span class="rwp-ft-clan-bar-fill" style="width:'+clanPrestige+'%;"></span></div></div>';
-    var tierMap2 = {imperial:'皇族',noble:'世家',gentry:'士族',common:'寒门'};
-    h += '<div class="rwp-ft-clan-item"><div class="rwp-ft-clan-lb">门 第</div><div class="rwp-ft-clan-v-big" style="color:var(--celadon-300);">'+(tierMap2[ch.familyTier]||'—')+'</div></div>';
-    h += '<div class="rwp-ft-clan-item"><div class="rwp-ft-clan-lb">家 族 势 力</div><div class="rwp-ft-clan-v-big" style="font-size:16px;">'+escHtml(ch.party||ch.faction||'—')+'</div></div>';
-    var clanSize = (ch.familyMembers && ch.familyMembers.length) || 0;
-    h += '<div class="rwp-ft-clan-item"><div class="rwp-ft-clan-lb">族 丁 总 数</div><div class="rwp-ft-clan-v-big">'+clanSize+'</div></div>';
-    h += '</div></div>';
-  }
-  // 姻亲四族·从 familyMembers 中筛 inLaw 或关系为姻亲的·按 family 聚合
-  try {
-    var _inlaws = {};
-    (ch.familyMembers || []).forEach(function(m) {
-      if (!m) return;
-      var rel = (m.relation || m.role || '');
-      var isInLaw = m.inLaw === true || /妻|嫂|媳|姻|岳|丈人|舅|姑/.test(rel);
-      if (!isInLaw) return;
-      var fam = m.family || (m.name && m.name.length >= 2 ? m.name.charAt(0)+'氏' : '');
-      if (!fam) return;
-      if (!_inlaws[fam]) _inlaws[fam] = { family: fam, members: [], relations: [] };
-      _inlaws[fam].members.push(m.name || '');
-      if (rel) _inlaws[fam].relations.push(rel);
-    });
-    // 从 ch.family (本家) 反推母族/妻族·用 spouseClan / motherClan 字段
-    if (ch.motherClan && !_inlaws[ch.motherClan]) _inlaws[ch.motherClan] = { family: ch.motherClan, members: [], relations: ['母族'] };
-    if (ch.spouseClan && !_inlaws[ch.spouseClan]) _inlaws[ch.spouseClan] = { family: ch.spouseClan, members: [], relations: ['妻族'] };
-    var _inlawList = Object.keys(_inlaws).map(function(k){ return _inlaws[k]; });
-    if (_inlawList.length > 0) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">姻 亲 诸 族</div>';
-      h += '<div style="padding:10px 14px;background:rgba(0,0,0,0.22);border-radius:5px;">';
-      _inlawList.slice(0, 8).forEach(function(inl) {
-        var relText = inl.relations.length ? ('（'+inl.relations.slice(0,2).join('·')+'）') : '';
-        h += '<div style="font-size:12px;color:var(--ink-200);margin:3px 0;line-height:1.9;">· <span style="color:var(--celadon-300);">'+escHtml(inl.family)+'</span>'+relText;
-        if (inl.members.length) h += '<span style="color:var(--ink-400);font-size:12px;margin-left:6px;">'+inl.members.slice(0,3).map(escHtml).join('·')+'</span>';
-        h += '</div>';
-      });
-      h += '</div></div>';
-    }
-  } catch(_inlawE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_inlawE, '人物志] 姻亲段') : console.warn('[人物志] 姻亲段', _inlawE); }
-  // 在朝者·从 GM.chars 筛同 family 且有官职者
-  try {
-    if (ch.family) {
-      var _inCourt = (GM.chars || []).filter(function(cc) {
-        if (!cc || cc.dead) return false;
-        if (cc.family !== ch.family) return false;
-        return !!(cc.officialTitle || cc.title);
-      }).slice(0, 10);
-      if (_inCourt.length > 0) {
-        h += '<div class="rwp-sec"><div class="rwp-sec-title">在 朝 者</div>';
-        h += '<div style="padding:10px 14px;background:rgba(184,154,83,0.06);border:1px solid rgba(184,154,83,0.2);border-radius:3px;">';
-        _inCourt.forEach(function(cc) {
-          var isSelf = cc.name === ch.name;
-          var nmCls = isSelf ? 'var(--gold-300)' : (cc.party && cc.party === ch.party ? 'var(--celadon-300)' : 'var(--ink-50)');
-          var roleTxt = cc.name === ch.name ? '（本人）' : '';
-          var rkTxt = cc.rankLevel ? ('·'+(typeof rankLevelToText==='function'?rankLevelToText(cc.rankLevel):'品'+cc.rankLevel)) : '';
-          h += '<div style="font-size:12px;line-height:1.8;">· <b style="color:'+nmCls+';">'+escHtml(cc.name)+'</b>'+roleTxt
-             + '（'+escHtml(cc.officialTitle||cc.title||'')+rkTxt+'）</div>';
-        });
-        h += '</div></div>';
-      }
-    }
-  } catch(_incE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_incE, '人物志] 在朝者段') : console.warn('[人物志] 在朝者段', _incE); }
-  h += '</div>'; // tab3
-
-  // ═══ Tab 4: 仕途 ═══
-  h += '<div class="rwp-tab-panel">';
-  // 仕途履历（从 ch._scars milestone 或 ch.career 构建）
-  h += '<div class="rwp-sec"><div class="rwp-sec-title">仕 途 履 历</div>';
-  if (ch.career && Array.isArray(ch.career) && ch.career.length > 0) {
-    h += '<div class="rwp-timeline">';
-    ch.career.forEach(function(c) {
-      var ms = c.milestone ? ' milestone' : '';
-      h += '<div class="rwp-timeline-item'+ms+'"><div class="rwp-timeline-date">'+escHtml(c.date||c.time||'')+'</div>';
-      h += '<div class="rwp-timeline-title">'+escHtml(c.title||c.event||'')+'</div>';
-      if (c.desc) h += '<div class="rwp-timeline-desc">'+escHtml(c.desc)+'</div>';
-      h += '</div>';
-    });
-    h += '</div>';
-  } else {
-    h += '<div style="padding:12px;text-align:center;color:#d4be7a;font-style:italic;">仕 途 尚 浅 · 事 迹 未 录</div>';
-  }
-  h += '</div>';
-  // 经历·大事纪·从 ch._scars milestone 或 ch._experience 构建
-  try {
-    var _bigEvents = [];
-    if (Array.isArray(ch._scars)) {
-      ch._scars.forEach(function(s) {
-        if (s && (s.milestone || s.bigEvent || s.emotion === '敬' || s.emotion === '恨')) {
-          _bigEvents.push({ date: s.turn?('T'+s.turn):'', title: s.event||'', desc: s.who?('与 '+s.who):'', milestone: !!s.milestone });
-        }
-      });
-    }
-    if (Array.isArray(ch._chronicle)) {
-      ch._chronicle.slice(-8).forEach(function(c) {
-        _bigEvents.push({ date: c.turn?('T'+c.turn):'', title: c.title||c.event||'', desc: c.desc||'', milestone: !!c.milestone });
-      });
-    }
-    if (_bigEvents.length > 0) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">经 历 · 大 事 纪<small>近 8 条</small></div>';
-      h += '<div class="rwp-timeline">';
-      _bigEvents.slice(-8).forEach(function(e) {
-        var ms = e.milestone ? ' milestone' : '';
-        h += '<div class="rwp-timeline-item'+ms+'"><div class="rwp-timeline-date">'+escHtml(e.date)+'</div>';
-        h += '<div class="rwp-timeline-title">'+escHtml(e.title)+'</div>';
-        if (e.desc) h += '<div class="rwp-timeline-desc">'+escHtml(e.desc)+'</div>';
-        h += '</div>';
-      });
-      h += '</div></div>';
-    }
-  } catch(_beE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_beE, '人物志] 大事纪段') : console.warn('[人物志] 大事纪段', _beE); }
-  // 文事作品集·从 ch.works / ch.culturalWorks 读
-  try {
-    var _works = [];
-    if (Array.isArray(ch.works)) _works = _works.concat(ch.works);
-    if (Array.isArray(ch.culturalWorks)) _works = _works.concat(ch.culturalWorks);
-    // 也扫 GM.culturalWorks 中 author === ch.name
-    if (Array.isArray(GM.culturalWorks)) {
-      GM.culturalWorks.forEach(function(w) {
-        if (w && w.author === ch.name) _works.push(w);
-      });
-    }
-    if (_works.length > 0) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">文 事 作 品 集<small>近 '+Math.min(_works.length, 8)+' 件</small></div>';
-      _works.slice(-8).forEach(function(w) {
-        var title = w.title || w.name || '无题';
-        var meta = [];
-        if (w.date || w.turn) meta.push(w.date || ('T'+w.turn));
-        if (w.genre || w.type) meta.push(w.genre || w.type);
-        if (w.distribution || w.circulated) meta.push(w.distribution || '流传');
-        h += '<div class="rwp-work-card"><div class="rwp-work-title">《 '+escHtml(title)+' 》</div>';
-        if (meta.length) h += '<div class="rwp-work-meta">'+escHtml(meta.join(' · '))+'</div>';
-        if (w.extract || w.excerpt || w.content) {
-          var ext = (w.extract || w.excerpt || w.content).slice(0, 90);
-          h += '<div class="rwp-work-extract">"'+escHtml(ext)+(ext.length>=90?'……':'')+'"</div>';
-        }
-        h += '</div>';
-      });
-      h += '</div>';
-    }
-  } catch(_wkE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_wkE, '人物志] 作品集段') : console.warn('[人物志] 作品集段', _wkE); }
-  // 颜面+志向
-  h += '<div class="rwp-grid-2">';
-  if (typeof FaceSystem !== 'undefined' && ch._face !== undefined) {
-    var fv = Math.round(ch._face);
-    var fLabel = fv>=70?'颜 面 在':fv>=40?'有 分 量':'颜 面 失';
-    h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">颜 面</div>';
-    h += '<div class="rwp-face-card"><div class="rwp-face-value">'+fv+'</div>';
-    h += '<div><div class="rwp-face-label">'+fLabel+'</div>';
-    h += '<div class="rwp-face-desc">'+(typeof FaceSystem.getFaceText==='function'?FaceSystem.getFaceText(ch):'')+'</div></div></div></div>';
-  }
-  if (ch.personalGoal) {
-    var gsat2 = ch._goalSatisfaction !== undefined ? Math.round(ch._goalSatisfaction) : 0;
-    var gpc = gsat2>=60?'hi':gsat2>=30?'mid':'lo';
-    h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">个 人 志 向</div>';
-    h += '<div class="rwp-goal-card"><div class="rwp-goal-text" style="font-size:12px;">'+escHtml(ch.personalGoal)+'</div>';
-    h += '<div class="rwp-goal-progress"><span class="rwp-goal-label">满足</span>';
-    h += '<div class="rwp-goal-bar"><div class="rwp-goal-bar-fill" style="width:'+gsat2+'%;"></div></div>';
-    h += '<span class="rwp-goal-pct '+gpc+'">'+gsat2+'%</span></div></div></div>';
-  }
-  h += '</div>';
-  h += '</div>'; // tab4
-
-  // ═══ Tab 5: 心绪 ═══
-  h += '<div class="rwp-tab-panel">';
-  // 当前情绪
-  var moodMap = {'喜':{cls:'happy',txt:'心 境 欣 然'},'怒':{cls:'angry',txt:'怒 气 未 消'},'忧':{cls:'worry',txt:'心 事 深 重'},'惧':{cls:'fear',txt:'惶 恐 难 安'},'平':{cls:'peace',txt:'心 如 止 水'}};
-  var currentMood = '平';
-  if (ch._memory && ch._memory.length > 0) {
-    var recent = ch._memory.slice(-3);
-    var scoreMap = {'喜':0,'怒':0,'忧':0,'惧':0,'恨':0,'敬':0,'平':0};
-    recent.forEach(function(m) { if (scoreMap[m.emotion]!==undefined) scoreMap[m.emotion]++; });
-    var max = 0;
-    Object.keys(scoreMap).forEach(function(k) { if (scoreMap[k] > max) { max = scoreMap[k]; currentMood = k; } });
-  }
-  var md = moodMap[currentMood] || moodMap['平'];
-  h += '<div class="rwp-grid-2">';
-  h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">当 前 情 绪</div>';
-  h += '<div style="display:flex;gap:10px;align-items:center;"><span class="rwp-mood-chip '+md.cls+'">〔 '+currentMood+' 〕 '+md.txt+'</span></div></div>';
-  if (ch.innerThought) {
-    h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">近 期 心 声</div>';
-    h += '<div class="rwp-inner-thought">'+escHtml(ch.innerThought)+'</div></div>';
-  }
-  h += '</div>';
-  // 情节弧·若有(后台调用 CharArcs 生成)
-  try {
-    var _arc = (GM._charArcs && GM._charArcs[ch.name]) ? GM._charArcs[ch.name] : null;
-    if (_arc && (_arc.arcStage || _arc.motivation)) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">情 节 弧 <span style="font-size:0.7rem;color:var(--txt-d);font-weight:400;letter-spacing:0;">T'+(_arc.turn||'?')+' 起</span></div>';
-      h += '<div style="padding:10px 14px;background:rgba(142,106,168,0.06);border:1px solid rgba(142,106,168,0.2);border-radius:5px;">';
-      if (_arc.arcStage) h += '<div style="font-size:12px;color:var(--purple-300,#b89ec8);letter-spacing:0.2em;margin-bottom:6px;">当 前 境 · '+escHtml(_arc.arcStage)+'</div>';
-      if (_arc.emotionalState) h += '<div style="font-size:12px;color:var(--txt-s);margin-bottom:4px;">情绪：'+escHtml(_arc.emotionalState)+'</div>';
-      if (_arc.motivation) h += '<div style="font-size:12px;color:var(--txt-s);margin-bottom:4px;line-height:1.6;">动机：'+escHtml(_arc.motivation)+'</div>';
-      if (_arc.nextCue) h += '<div style="font-size:12px;color:var(--gold-d,#8c7030);line-height:1.6;">潜动向：'+escHtml(_arc.nextCue)+'</div>';
-      if (typeof _arc.arcProgress === 'number') {
-        var _ap = Math.max(0, Math.min(100, _arc.arcProgress));
-        h += '<div style="margin-top:6px;height:4px;background:rgba(0,0,0,0.2);border-radius:2px;overflow:hidden;"><div style="height:100%;width:'+_ap+'%;background:var(--purple-400,#8e6aa8);"></div></div>';
-        h += '<div style="font-size:11px;color:var(--txt-d);margin-top:2px;letter-spacing:0.1em;">弧线进度 '+_ap+'%</div>';
-      }
-      h += '</div></div>';
-    }
-  } catch(_arcUiE) {}
-  // 压力详情
-  if (stress > 30) {
-    var sL = stress>=80?'将 崩':stress>=60?'负 重':'承 重';
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">压 力 详 情</div>';
-    h += '<div style="padding:12px 14px;background:rgba(192,64,48,0.06);border:1px solid rgba(192,64,48,0.2);border-radius:5px;">';
-    h += '<div style="color:var(--vermillion-300);font-size:12px;margin-bottom:6px;letter-spacing:0.2em;">压 力 值 · '+stress+'/100 · '+sL+'</div>';
-    if (ch.stressSources && ch.stressSources.length) {
-      h += '<div style="font-size:11px;color:var(--vermillion-400);letter-spacing:0.15em;margin-bottom:4px;">当 下 压 源</div>';
-      ch.stressSources.forEach(function(s) { h += '<div style="font-size:12px;padding:2px 0 2px 10px;border-left:1px dashed rgba(255,255,255,0.1);">· '+escHtml(s)+'</div>'; });
-    }
-    // 释压之法·从 hobbies/stressOff/stressRelief 读
-    var _reliefs = [];
-    if (Array.isArray(ch.stressRelief)) _reliefs = ch.stressRelief.slice(0, 4);
-    else if (Array.isArray(ch.stressOff)) _reliefs = ch.stressOff.slice(0, 4);
-    else if (ch.hobbies) _reliefs = (Array.isArray(ch.hobbies) ? ch.hobbies : String(ch.hobbies).split(/[·、，,\/]/)).filter(Boolean).slice(0, 4);
-    if (_reliefs.length > 0) {
-      h += '<div style="font-size:11px;color:var(--celadon-400);letter-spacing:0.15em;margin:8px 0 4px;">释 压 之 法</div>';
-      _reliefs.forEach(function(s) { h += '<div style="font-size:12px;padding:2px 0 2px 10px;border-left:1px dashed rgba(126,184,167,0.2);color:var(--celadon-300);">· '+escHtml(s)+'</div>'; });
-    }
-    h += '</div></div>';
-  }
-  // 人生历练·分域累计·从 ch._experience 或 ch.exp 读
-  try {
-    var _exp = ch._experience || ch.exp || null;
-    if (_exp && typeof _exp === 'object') {
-      var _domains = [
-        { k: '治理', lbs: ['governance','administration','治理','rule'] },
-        { k: '民生', lbs: ['livelihood','民生','people'] },
-        { k: '文事', lbs: ['literary','文事','culture'] },
-        { k: '党议', lbs: ['faction','党议','politics'] },
-        { k: '军机', lbs: ['military','军事','军机','war'] },
-        { k: '刑名', lbs: ['justice','刑名','law'] }
-      ];
-      var _domainStats = [];
-      _domains.forEach(function(d) {
-        var cnt = 0;
-        d.lbs.forEach(function(l) { if (typeof _exp[l] === 'number') cnt += _exp[l]; });
-        if (cnt > 0) _domainStats.push({ k: d.k, cnt: cnt });
-      });
-      var _recentExp = Array.isArray(ch._experienceLog) ? ch._experienceLog.slice(-4) :
-        Array.isArray(_exp.recent) ? _exp.recent.slice(-4) : [];
-      if (_domainStats.length > 0 || _recentExp.length > 0) {
-        h += '<div class="rwp-sec"><div class="rwp-sec-title">人 生 历 练<small>分域累计</small></div>';
-        if (_domainStats.length > 0) {
-          h += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:10px 14px;background:rgba(0,0,0,0.22);border-radius:5px;">';
-          _domainStats.forEach(function(d) {
-            h += '<div style="flex:1;min-width:80px;text-align:center;padding:6px;background:rgba(184,154,83,0.06);border:1px solid rgba(184,154,83,0.18);border-radius:3px;">'
-              + '<div style="font-size:12px;color:var(--gold-400);letter-spacing:0.2em;">'+d.k+'</div>'
-              + '<div style="font-size:18px;color:var(--gold-300);font-weight:600;margin-top:2px;">'+d.cnt+'</div></div>';
-          });
-          h += '</div>';
-        }
-        if (_recentExp.length > 0) {
-          h += '<div style="font-size:12px;color:var(--ink-300);letter-spacing:0.1em;margin-bottom:4px;">近 期</div>';
-          _recentExp.forEach(function(e) {
-            var txt = typeof e === 'string' ? e : (e.text || e.desc || ('〔'+(e.domain||'?')+'〕'+(e.event||'')));
-            h += '<div style="font-size:12px;padding:3px 0 3px 10px;color:var(--ink-200);line-height:1.6;">· '+escHtml(txt)+'</div>';
-          });
-        }
-        h += '</div>';
-      }
-    }
-  } catch(_expE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_expE, '人物志] 历练段') : console.warn('[人物志] 历练段', _expE); }
-  // 记忆：完整人物志显示全量；近五条直接显示，旧记忆折叠展开。
-  var _rwpFullMem = [];
-  if (GM && Array.isArray(GM._memoryArchiveFull)) {
-    _rwpFullMem = GM._memoryArchiveFull.filter(function(m) { return m && m.char === ch.name; });
-  }
-  if (_rwpFullMem.length === 0 && Array.isArray(ch._memory)) _rwpFullMem = ch._memory.slice();
-  if (_rwpFullMem.length > 0) {
-    var _rwpRecentMem = _rwpFullMem.slice(-5).reverse();
-    var _rwpOlderMem = _rwpFullMem.slice(0, Math.max(0, _rwpFullMem.length - 5)).reverse();
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">此 人 记 忆<small>共 '+_rwpFullMem.length+' 条</small></div><div>';
-    _rwpRecentMem.forEach(function(m) {
-      var mc = _rwpMoodCls(m.emotion);
-      h += '<div class="rwp-mem '+mc+'"><span class="rwp-mem-mood '+mc+'">〔'+m.emotion+'〕</span>'+escHtml(m.event);
-      if (m.who) h += '<span class="rwp-mem-who">('+escHtml(m.who)+')</span>';
-      h += '</div>';
-    });
-    if (_rwpOlderMem.length > 0) {
-      var _rwpLazyMemId = 'rwp_mem_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,8);
-      window._rwpLazyTabStore = window._rwpLazyTabStore || {};
-      window._rwpLazyTabStore[_rwpLazyMemId] = _rwpOlderMem;
-      h += '<div class="rwp-mem" style="cursor:pointer;color:var(--gold-300);font-size:12px;" onclick="_rwpLoadLazyTab(\''+_rwpLazyMemId+'\',this.nextElementSibling);this.nextElementSibling.style.display=this.nextElementSibling.style.display===\'none\'?\'block\':\'none\';">展开全部旧记忆（'+_rwpOlderMem.length+' 条）▸</div>';
-      h += '<div data-rwp-lazy-tab="memory" data-rwp-lazy-id="'+_rwpLazyMemId+'" style="display:none;">';
-      h += '</div>';
-    }
-    h += '</div></div>';
-  }
-  // 印象
-  if (ch._impressions) {
-    var impParts = [];
-    for (var _pn in ch._impressions) {
-      var _imp = ch._impressions[_pn];
-      if (Math.abs(_imp.favor) >= 3) {
-        var _rel = _imp.favor >= 15 ? '感恩' : _imp.favor >= 5 ? '好感' : _imp.favor <= -15 ? '深恨' : _imp.favor <= -5 ? '不满' : '寻常';
-        impParts.push('<b>'+escHtml(_pn)+'：</b>'+_rel+'('+(_imp.favor>0?'+':'')+_imp.favor+')');
-      }
-    }
-    if (impParts.length > 0) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">对 他 人 印 象</div>';
-      h += '<div class="rwp-impressions"><div>'+impParts.join('　')+'</div></div></div>';
-    }
-  }
-  // 刻骨铭心
-  if (ch._scars && ch._scars.length > 0) {
-    h += '<div class="rwp-sec"><div class="rwp-scar-box"><div class="rwp-scar-label">刻 骨 铭 心 · 不 忘</div>';
-    ch._scars.forEach(function(s) {
-      var mc = _rwpMoodCls(s.emotion);
-      h += '<div class="rwp-mem '+mc+'"><span class="rwp-mem-mood '+mc+'">〔'+s.emotion+'〕</span>'+escHtml(s.event);
-      if (s.who) h += '<span class="rwp-mem-who">('+escHtml(s.who)+')</span>';
-      h += '</div>';
-    });
-    h += '</div></div>';
-  }
-  h += '</div>'; // tab5
-
-  // ═══ Tab 6: 关系 ═══
-  h += '<div class="rwp-tab-panel">';
-  // 玩家好感
-  if (ch._impressions && ch._impressions['玩家']) {
-    var fv = ch._impressions['玩家'].favor || 0;
-    h += '<div class="rwp-sec"><div class="rwp-sec-title">对 玩 家 好 感</div>';
-    h += '<div class="rwp-opinion-breakdown">';
-    h += '<div class="rwp-opinion-total"><span class="rwp-opinion-total-lb">合 计 好 感</span>';
-    h += '<span class="rwp-opinion-total-v'+(fv<0?' neg':'')+'">'+(fv>=0?'+':'')+fv+'</span></div>';
-    h += '<div class="rwp-opinion-bar"><div class="rwp-opinion-fill '+(fv>=0?'pos':'neg')+'" style="width:'+Math.min(50,Math.abs(fv)/2)+'%;"></div></div>';
-    h += '</div></div>';
-  }
-  // 恩怨
-  if (typeof EnYuanSystem !== 'undefined') {
-    var eyt = EnYuanSystem.getTextForChar(ch.name);
-    if (eyt) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">恩 怨 · 因 果</div><div class="rwp-prose">'+escHtml(eyt)+'</div></div>';
-    }
-  }
-  // 关系网（从 impressions）
-  if (ch._impressions) {
-    var relList = [];
-    for (var pn in ch._impressions) {
-      if (pn === '玩家') continue;
-      var imp = ch._impressions[pn];
-      if (Math.abs(imp.favor||0) >= 3) relList.push({ name: pn, favor: imp.favor });
-    }
-    relList.sort(function(a,b){ return Math.abs(b.favor)-Math.abs(a.favor); });
-    if (relList.length > 0) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">人 际 关 系 网</div><div class="rwp-aff-list">';
-      relList.slice(0, 10).forEach(function(r) {
-        var cls = r.favor>=5?'pos':r.favor<=-5?'neg':'neu';
-        var rel = r.favor>=15?'感恩深厚':r.favor>=5?'有好感':r.favor<=-15?'深怀恨意':r.favor<=-5?'心存不满':'寻常';
-        h += '<div class="rwp-aff-item '+cls+'"><span class="rwp-aff-name">'+escHtml(r.name)+'</span>';
-        h += '<span class="rwp-aff-rel">'+rel+'</span>';
-        h += '<span class="rwp-aff-value">'+(r.favor>0?'+':'')+r.favor+'</span></div>';
-      });
-      h += '</div></div>';
-    }
-  }
-  // 血缘关系 + 门生故吏 · 2 列并排
-  try {
-    var _bloods = [];
-    if (Array.isArray(ch.familyMembers)) {
-      ch.familyMembers.forEach(function(m) {
-        if (!m || !m.name) return;
-        var rel = m.relation || m.role || '';
-        var isInLaw = m.inLaw === true || /妻|嫂|媳|岳|丈人|舅/.test(rel);
-        if (isInLaw && !/妻/.test(rel)) return;  // 姻亲不算血缘(妻子特殊·列入)
-        var close = m.dead ? '已故' : (m.name === ch.name ? '本人' : '亲');
-        _bloods.push({ name: m.name, rel: rel, close: close, dead: !!m.dead });
-      });
-    }
-    var _students = [];
-    if (Array.isArray(ch.studentsIds)) {
-      ch.studentsIds.slice(0, 10).forEach(function(sn) {
-        var sc = GM.chars && GM.chars.find(function(cc){ return cc.name === sn; });
-        _students.push({ name: sn, rel: sc ? (sc.officialTitle||sc.title||'') : '门生', tag: '门生' });
-      });
-    }
-    // 亦扫 GM.chars 中 mentor 含本人
-    if (Array.isArray(GM.chars)) {
-      GM.chars.forEach(function(cc) {
-        if (!cc || !cc.mentor) return;
-        if (String(cc.mentor).indexOf(ch.name) < 0) return;
-        if (_students.some(function(s){ return s.name === cc.name; })) return;
-        _students.push({ name: cc.name, rel: cc.officialTitle||cc.title||'门生', tag: '门生' });
-      });
-    }
-    // 故吏·从 ch._formerSubordinates 或扫 GM.chars 曾为下属者
-    if (Array.isArray(ch._formerSubordinates)) {
-      ch._formerSubordinates.slice(0, 8).forEach(function(sub) {
-        _students.push({ name: typeof sub === 'string' ? sub : sub.name, rel: (typeof sub === 'object' ? sub.post||'故吏' : '故吏'), tag: '故吏' });
-      });
-    }
-    if (_bloods.length > 0 || _students.length > 0) {
-      h += '<div class="rwp-grid-2">';
-      if (_bloods.length > 0) {
-        h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">血 缘 关 系</div><div class="rwp-aff-list">';
-        _bloods.slice(0, 10).forEach(function(b) {
-          var cls = b.dead ? 'neu' : 'pos';
-          h += '<div class="rwp-aff-item '+cls+'"><span class="rwp-aff-name">'+escHtml(b.name)+'</span>';
-          h += '<span class="rwp-aff-rel">'+escHtml(b.rel||'—')+'</span>';
-          h += '<span class="rwp-aff-value">'+b.close+'</span></div>';
-        });
-        h += '</div></div>';
-      }
-      if (_students.length > 0) {
-        h += '<div class="rwp-sec" style="margin-bottom:0;"><div class="rwp-sec-title">门 生 故 吏</div><div class="rwp-aff-list">';
-        _students.slice(0, 10).forEach(function(s) {
-          h += '<div class="rwp-aff-item pos"><span class="rwp-aff-name">'+escHtml(s.name)+'</span>';
-          h += '<span class="rwp-aff-rel">'+escHtml(s.rel)+'</span>';
-          h += '<span class="rwp-aff-value">'+s.tag+'</span></div>';
-        });
-        h += '</div></div>';
-      }
-      h += '</div>';
-    }
-  } catch(_relE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_relE, '人物志] 血缘/门生段') : console.warn('[人物志] 血缘/门生段', _relE); }
-  // 降级文本·PatronNetwork(若存在·作为补充)
-  if (typeof PatronNetwork !== 'undefined') {
-    var pnt = PatronNetwork.getTextForChar(ch.name);
-    if (pnt) {
-      h += '<div class="rwp-sec"><div class="rwp-sec-title">恩 怨 · 因 果</div><div class="rwp-prose" style="font-size:12px;">'+escHtml(pnt)+'</div></div>';
-    }
-  }
-  h += '</div>'; // tab6
-
-  h += '</div>'; // tab-panels
-
-  panel.innerHTML = h;
-  ov.classList.add('open');
-}
-
 function _rwpLoadLazyTab(id, target) {
   try {
     var root = (typeof window !== 'undefined') ? window : {};
@@ -3363,27 +2591,6 @@ function _rwpLoadLazyTab(id, target) {
   }
 }
 
-/** 切换 tab */
-function _rwpSwitchTab(btn, idx) {
-  var panel = btn.closest('.renwu-page-container') || btn.closest('.char-detail-panel');
-  if (!panel) return;
-  var tabs = panel.querySelectorAll('.rwp-tab');
-  var panels = panel.querySelectorAll('.rwp-tab-panel');
-  tabs.forEach(function(t, i) { t.classList.toggle('active', i === idx); });
-  panels.forEach(function(p, i) { p.classList.toggle('active', i === idx); });
-}
-
-/** 渲染资源单元 */
-function _rwpResItem(val, unit, type) {
-  var svg = '';
-  if (type === 'coin') svg = '<svg class="rwp-res-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="8"/><rect x="9.5" y="9.5" width="5" height="5" stroke-width="1.3"/></svg>';
-  else if (type === 'grain') svg = '<svg class="rwp-res-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 21V6"/><path d="M12 10C8.5 10 6 8.5 5 6"/><path d="M12 10C15.5 10 18 8.5 19 6"/><path d="M12 14C8.5 14 6 12.5 5 10"/><path d="M12 14C15.5 14 18 12.5 19 10"/></svg>';
-  else if (type === 'cloth') svg = '<svg class="rwp-res-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M4 7Q12 4 20 7L20 9Q12 6 4 9Z"/><path d="M4 11Q12 8 20 11L20 13Q12 10 4 13Z"/></svg>';
-  var neg = val < 0;
-  var v = Math.abs(val);
-  var display = v >= 10000 ? (v/10000).toFixed(1)+'万' : v >= 1000 ? v.toLocaleString() : Math.round(v);
-  return '<div class="rwp-res-item">'+svg+'<span><span class="rwp-res-val'+(neg?' neg':'')+'">'+display+'</span><span class="rwp-res-unit">'+unit+'</span></span></div>';
-}
 // 自动升迁概率(每次铨选检查)·接功名系统 tm-promotion。
 //   读真源 resources.virtueMerit + resolveRankLevel(officeTree 权威品级)·按 TMPromotion 阈值表。
 //   政治区(从三品及以上)返 0=不自动(归玩家诏令/廷推/AI)。皇权高/皇威低/忠诚低各调。返每次检查概率(自动引擎里再按 monthRatio 缩放)。
@@ -3399,14 +2606,14 @@ function calcPromotionChance(char) {
   if (TP.isPoliticalZone(nextLv)) return 0;        // 从三品及上=政治擢升·不自动
   var needed = TP.meritFloor(nextLv);
   if (merit < needed) return 0;                     // 功名未达下一阶门槛
-  var hq = (G && G.huangquan && G.huangquan.index) || 55;
-  var hw = (G && G.huangwei && G.huangwei.index) || 50;
+  var hq = finiteNumberOr(G && G.huangquan && G.huangquan.index, 55);
+  var hw = finiteNumberOr(G && G.huangwei && G.huangwei.index, 50);
   var span = Math.max(1, needed - TP.meritFloor(lv));
   var over = (merit - needed) / span;               // 超出门槛程度(相对本阶跨度)
   var base = 0.10 + Math.min(0.30, over * 0.30);
   if (hq > 70) base *= 1.3; else if (hq < 40) base *= 0.6;
   if (hw < 30) base *= 0.5;
-  if ((char.loyalty || 50) < 40) base *= 0.4;
+  if (finiteNumberOr(char.loyalty, 50) < 40) base *= 0.4;
   return Math.max(0, Math.min(0.6, base));
 }
 

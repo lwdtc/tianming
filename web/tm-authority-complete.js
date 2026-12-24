@@ -155,17 +155,20 @@
     var G = global.GM;
     if (!G.huangquan || !G.chars) return null;
     // 已有权臣？
-    if (G.huangquan.powerMinister && G.huangquan.powerMinister.name) {
-      var existing = G.chars.find(function(c) { return c.name === G.huangquan.powerMinister.name && c.alive !== false; });
-      if (existing) return G.huangquan.powerMinister;
-      // 已故：清除
+    if (G.huangquan.powerMinister) {
+      var prior=G.huangquan.powerMinister,reader=global.AuthorityEngines&&global.AuthorityEngines.readPowerMinisterStatus;
+      var state=reader?reader(prior,G):{active:G.chars.some(function(c){return c&&(prior.characterId?c.id===prior.characterId:c.name===prior.name)&&c.alive!==false&&c.officialTitle&&!_OFF_TENURE_RETIRE_RE.test(c.officialTitle);})};
+      if(state.pending)return prior;
+      if(state.active){if(!prior.mode&&global.AuthorityEngines&&global.AuthorityEngines.powerMinisterMode&&global.AuthorityEngines.powerMinisterMode(G)==='institutional')prior.mode='institutional';if(state.characterId)prior.characterId=state.characterId;if(state.character)prior.name=state.character.name;return prior;}
       G.huangquan.powerMinister = null;
     }
+    if(global.AuthorityEngines&&global.AuthorityEngines.powerMinisterMode&&global.AuthorityEngines.powerMinisterMode(G)==='institutional')return null;
     // 候选：长期在宰相/首辅位，野心高；
     // 宦官专权(2026-07-02)：内廷近侍(role==='eunuch'·引擎通用字段)居高品要职(三四品以上·品级经 TMPromotion 解析·
     //   掌印/秉笔等专名归剧本数据)亦可坐大——与外朝权臣同闸(powerMinisterEnabled)同弧(截留/自拟/篡位)·事件文案区分内竖。
     var candidates = G.chars.filter(function(c) {
       if (c.alive === false) return false;
+      if(global.AuthorityEngines&&global.AuthorityEngines.readPowerMinisterEligibility){var eligibility=global.AuthorityEngines.readPowerMinisterEligibility(c,G);if(!eligibility.eligible||(c._tenureMonths||0)<24||(c.ambition||50)<65)return false;c._pmInnerCourt=eligibility.innerCourt;return true;}
       var title = c.officialTitle || '';
       var outer = /宰相|丞相|首辅|摄政|大将军|太师/.test(title);
       var inner = false;
@@ -188,6 +191,7 @@
     var pm = candidates[0];
     G.huangquan.powerMinister = {
       name: pm.name,
+      characterId: pm.id,
       activatedTurn: ctx.turn,
       controlLevel: 0.3,
       faction: [],
@@ -204,8 +208,11 @@
     if (!G.huangquan) return;
     var pm = G.huangquan.powerMinister;
     if (!pm) return;
-    var ch = G.chars && G.chars.find(function(c) { return c.name === pm.name; });
-    if (!ch || ch.alive === false) { G.huangquan.powerMinister = null; return; }
+    var status=global.AuthorityEngines&&global.AuthorityEngines.readPowerMinisterStatus?global.AuthorityEngines.readPowerMinisterStatus(pm,G):null;
+    if(status&&status.pending)return;
+    var ch = status?status.character:G.chars&&G.chars.find(function(c){return pm.characterId?c.id===pm.characterId:c.name===pm.name;});
+    if (!ch || ch.alive === false || (status&&!status.active)) { G.huangquan.powerMinister = null; return; }
+    if(pm.mode==='institutional'||(global.AuthorityEngines&&global.AuthorityEngines.powerMinisterMode&&global.AuthorityEngines.powerMinisterMode(G)==='institutional'))return;
     // controlLevel 随时间上升（若皇权弱）
     // ③·D2 余级联：缙绅离心（clout 加权合法性崩·权贵弃君）→ 权贵倒向强人·权臣坐大加速（+50%·默认 1 回归安全·纯读 _legitimacy·不碰皇权）
     var _pmLegBoost = (G._legitimacy && G._legitimacy.flag === '缙绅离心') ? 1.5 : 1;
@@ -269,6 +276,7 @@
 
   function _powerMinisterEndgame(pm, mode, ctx) {
     var G = global.GM;
+    if((pm&&pm.mode==='institutional')||(G&&G.huangquan&&G.huangquan.powerMinister&&G.huangquan.powerMinister.mode==='institutional')||(global.AuthorityEngines&&global.AuthorityEngines.powerMinisterMode&&global.AuthorityEngines.powerMinisterMode(G)==='institutional'))return {ok:false,requiresResolution:true,reason:'职掌交接须据实际处分与承办回报核定'};
     if (mode === 'usurpation') {
       // ★宦官专权 S2c·劫主废立（2026-07-06）：内竖与外朝篡位分流·innerCourt 具名。
       // 鼎革R1d（2026-07-07·owner 铁律「禅代不死则游戏未终」）：篡位/劫主废立不再是终局阈值弹屏——
@@ -283,8 +291,9 @@
       } else if (typeof G.huangquan === 'object') G.huangquan.index = 5;
       if (typeof G.huangwei === 'object') G.huangwei.index = 10;
       if (typeof G.minxin === 'object') G.minxin.trueIndex = Math.max(0, G.minxin.trueIndex - 30);
-      var _pdName = (typeof global.P !== 'undefined' && global.P && global.P.playerInfo && global.P.playerInfo.characterName) || '';
-      var _pdSov = (G.chars || []).find(function (c) { return c && (c.isPlayer || (_pdName && c.name === _pdName)); });
+      var _pdSov = (global.TM && global.TM.Player && typeof global.TM.Player.getCharacter === 'function')
+        ? global.TM.Player.getCharacter(G)
+        : (G.chars || []).find(function(c) { return c && c.isPlayer === true; });
       if (_pdSov) {
         if (_pmInner) _pdSov._puppet = true;
         else { _pdSov._deposed = true; _pdSov._deposedTurn = ctx.turn; }
@@ -314,120 +323,11 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════
-  //  P0-2 · 民变 5 级升级链
+  //  P0-2 · 民变 5 级升级链——11-21 删旧整段删了（同志「按你推荐来」）
+  //  五级梯 11-08 冻住；民变重做后起事、落地、了结、成势都在 tm-revolt-cases / rising / band 三个模块里：
+  //  「民心回升 5% 自散」不留（这股了结只认推演判的和军打没了），「民变表只留最近 30 条已了结的」挪到 tm-revolt-band.js，
+  //  第 5 级的兵临京师早换成谁攻下京城都算的破京（tm-capital-fall.js）。
   // ═══════════════════════════════════════════════════════════════════
-
-  var REVOLT_LEVELS = [
-    { id:1, name:'流言', scale:500,     threshold:35, threat:'low',     description:'茶馆酒肆议论纷纷' },
-    { id:2, name:'聚啸', scale:5000,    threshold:25, threat:'medium',  description:'山寨草寇，官军可平' },
-    { id:3, name:'暴动', scale:30000,   threshold:18, threat:'high',    description:'占据城镇，威胁州府' },
-    { id:4, name:'起义', scale:200000,  threshold:12, threat:'critical',description:'旗号响亮，建政授官' },
-    { id:5, name:'改朝', scale:1000000, threshold:5,  threat:'doom',    description:'问鼎中原，王朝终结' }
-  ];
-
-  // 区引用 → 该省 div.minxin 真值（A·并账地基）。r.region 可能是行政区名("陕西")或 div.id，
-  //   复用 PathUtils.findDivisionByNameOrId(按 name|id 深度匹配) 落到 adminHierarchy 叶子取真值源 div.minxin；
-  //   解析不到（旧民变挂的 G.regions id 对不上 / 无 adminHierarchy）→ 回退全国 fallback，不致崩。
-  function _localMinxinForRegion(G, regionRef, fallback) {
-    try {
-      var PU = global.TM && global.TM.AIChange && global.TM.AIChange.PathUtils;
-      if (PU && regionRef != null && regionRef !== '') {
-        var _fn = (typeof PU.findDivisionByNameFuzzy === 'function') ? PU.findDivisionByNameFuzzy : ((typeof PU.findDivisionByNameOrId === 'function') ? PU.findDivisionByNameOrId : null); // fuzzy 优先(认"陕西↔陕西布政使司")·OrId 兜底
-        var d = _fn ? _fn(G, regionRef) : null;
-        if (d && typeof d.minxin === 'number') return d.minxin;
-      }
-    } catch (_e) {}
-    return fallback;
-  }
-
-  function _tickRevoltUpgrade(ctx, mr) {
-    var mx = global.GM.minxin;
-    if (!mx || !mx.revolts) return;
-    mx.revolts.forEach(function(r) {
-      if (r.status !== 'ongoing') return;
-      // C·民变判级读「该省」真值 div.minxin（解析不到回退全国 trueIndex）——每个民变按自己所在省的民心定级，不再被全国均值掩盖
-      var localMx = _localMinxinForRegion(global.GM, r.region, mx.trueIndex);
-      // 初次：按阈值确定起始级别
-      if (!r.level) {
-        var idx = localMx;
-        r.level = 1;
-        for (var i = 0; i < REVOLT_LEVELS.length; i++) {
-          if (idx <= REVOLT_LEVELS[i].threshold) r.level = REVOLT_LEVELS[i].id;
-        }
-        r.scale = REVOLT_LEVELS[r.level - 1].scale;
-      }
-      // 升级条件：民心仍低 + 官军未剿 + 时间够长
-      var currentDef = REVOLT_LEVELS[r.level - 1];
-      if (r.level < 5) {
-        var upgradeReady = (ctx.turn - r.turn) > _turnsForMonthsLocal(6) && localMx < currentDef.threshold && !r._suppressed;
-        if (upgradeReady && Math.random() < 0.15 * mr) {
-          r.level++;
-          r.scale = REVOLT_LEVELS[r.level - 1].scale;
-          if (global.addEB) global.addEB('民变', (r.region || '某地') + ' 升级为 ' + REVOLT_LEVELS[r.level - 1].name);
-          // 高级别民变影响更大
-          if (r.level >= 4) {
-            if (typeof global.AuthorityEngines !== 'undefined' && global.AuthorityEngines.adjustHuangquan) {
-              global.AuthorityEngines.adjustHuangquan('factionConsuming', -5, '\u9ad8\u7ea7\u6c11\u53d8\u5347\u7ea7');
-            } else if (typeof global.GM.huangquan === 'object') global.GM.huangquan.index = Math.max(0, global.GM.huangquan.index - 5);
-            if (typeof global.AuthorityEngines !== 'undefined' && global.AuthorityEngines.adjustHuangwei) {
-              global.AuthorityEngines.adjustHuangwei('lostVirtueRumor', -8, '\u9ad8\u7ea7\u6c11\u53d8\u5347\u7ea7');
-            } else if (typeof global.GM.huangwei === 'object') global.GM.huangwei.index = Math.max(0, global.GM.huangwei.index - 8);
-          }
-          if (r.level === 5) {
-            // R2破京链(2026-07-21·owner铁律「终局=玩家角色被杀」)：实体链开启时不再瞬时 _gameOver——
-            // 改为兵临京师三拍(进军→破京→裁决器定命·tm-revolt-entity 接力·有储君=继统续玩残局)。
-            // flag 关=下方旧轨字节级不动。
-            var _r2On = !(global.P && global.P.conf && global.P.conf.revoltEntityEnabled === false);
-            if (_r2On) {
-              r._breachMarch = { started: ctx.turn };
-              if (global.addEB) global.addEB('民变', (r.region || '') + '义军号称百万·旌旗蔽野·剑指京师');
-            } else {
-            // 真亡因随信号走(第七轮·2026-07-07)：此前只带 type/revolt-id/turn·消费端(_consumeDynastyEndSignal)
-            // 拿不到亡在何省何级·终局屏与太史公评语只能写套话。region/level/levelName 皆 revolt 真数据。
-            global.GM._gameOver = {
-              type: 'dynasty_change', revolt: r.id, turn: ctx.turn,
-              region: r.region || '', level: r.level,
-              levelName: (REVOLT_LEVELS[r.level - 1] || {}).name || '',
-              leader: r.leader || r.leaderName || ''
-            };
-            if (global.addEB) global.addEB('民变', '改朝换代！天命已移');
-            }
-          }
-        }
-      }
-      // 镇压尝试：官军作战
-      if (r._suppressionOrder && !r._suppressed) {
-        var suppressionStrength = r._suppressionOrder.strength || 0;
-        if (suppressionStrength > r.scale * 2) {
-          r.status = 'suppressed';
-          r._suppressed = true;
-          if (global.addEB) global.addEB('民变', (r.region || '某地') + ' ' + REVOLT_LEVELS[r.level - 1].name + ' 已平');
-          // P-5TK·平乱接皇威：官军确定性镇压民变成功 → 加皇威（按民变等级定量·封顶·防重复）
-          if (!r._hwAwarded && typeof global.AuthorityEngines !== 'undefined' && typeof global.AuthorityEngines.adjustHuangwei === 'function') {
-            var _P5TK_SUP_PER = 2, _P5TK_SUP_MIN = 2, _P5TK_SUP_CAP = 8;
-            var _supGain = Math.max(_P5TK_SUP_MIN, Math.min(_P5TK_SUP_CAP, (r.level || 1) * _P5TK_SUP_PER));
-            global.AuthorityEngines.adjustHuangwei('suppressRevolt', _supGain, (r.region || '某地') + ' 平乱');
-            r._hwAwarded = true;
-          }
-        }
-      }
-      // 自然瓦解：若「该省」民心回升（解析不到回退全国）
-      if (localMx > currentDef.threshold + 15 && Math.random() < 0.05) {
-        r.status = 'dispersed';
-      }
-    });
-    // 清理已结束的 (保留最近 30)
-    mx.revolts = mx.revolts.slice(-30);
-  }
-
-  function suppressRevolt(revoltId, troops) {
-    var mx = global.GM.minxin;
-    if (!mx || !mx.revolts) return { ok: false };
-    var r = mx.revolts.find(function(x) { return x.id === revoltId; });
-    if (!r) return { ok: false };
-    r._suppressionOrder = { strength: troops, turn: global.GM.turn };
-    return { ok: true };
-  }
 
   // ═══════════════════════════════════════════════════════════════════
   //  P0-3 · 暴君综合症深化
@@ -492,6 +392,7 @@
     var pm = hq && hq.powerMinister;
     var targetName = req.targetName || req.name || (pm && pm.name);
     if (!targetName) return { ok: false, reason: 'missing power minister target' };
+    if(pm&&pm.mode==='institutional'){if(!global.AuthorityEngines||!global.AuthorityEngines.draftPowerMinisterInstruction)return {ok:false,applied:false,requiresResolution:true,reason:'请拟诏查议，俟承办回报再定'};return global.AuthorityEngines.draftPowerMinisterInstruction({action:action,targetName:targetName,content:req.instruction||req.text});}
     if (action === 'purge' || action === 'execute' || action === 'exile') {
       var ch = (G.chars || []).find(function(c) { return c && c.name === targetName; });
       if (ch) {
@@ -564,23 +465,6 @@
     return { ok: false, reason: 'unsupported lost authority action' };
   }
 
-  function _handleRevoltAction(action, req) {
-    if (action === 'suppress' || action === 'dispatch_troops') {
-      var revoltId = req.revoltId || req.id;
-      var troops = req.troops || req.strength || 0;
-      var ordered = suppressRevolt(revoltId, troops);
-      var mx = global.GM && global.GM.minxin;
-      var r = mx && Array.isArray(mx.revolts) ? mx.revolts.find(function(x) { return x && x.id === revoltId; }) : null;
-      if (ordered && ordered.ok && r && troops > (r.scale || 0) * 2) {
-        r.status = 'suppressed';
-        r._suppressed = true;
-        r.suppressedTurn = global.GM.turn || 0;
-        r._suppressionOrder = { strength: troops, turn: global.GM.turn || 0, immediate: true };
-      }
-      return ordered;
-    }
-    return { ok: false, reason: 'unsupported revolt action' };
-  }
 
   function _handleCorruptionCaseAction(action, req) {
     if (action === 'handle_case' || action === 'resolve') {
@@ -621,11 +505,6 @@
       return m && (m.intercepted || m.status === 'intercepted');
     });
     return memo && memo.id;
-  }
-
-  function _firstOngoingRevolt() {
-    var mx = global.GM && global.GM.minxin;
-    return mx && Array.isArray(mx.revolts) ? mx.revolts.find(function(r) { return r && r.status === 'ongoing'; }) : null;
   }
 
   function _firstActiveCorruptionCaseId() {
@@ -702,16 +581,8 @@
       };
     }
 
-    if (_crisisHasAny(text, ['\u6c11\u53d8', '\u5e73\u4e71', '\u53d1\u5175', '\u9547\u538b', '\u8ba8\u8d3c', '\u8fdb\u527f', 'revolt', 'suppress', 'dispatch troops'])) {
-      var revolt = _firstOngoingRevolt();
-      return {
-        type: 'revolt',
-        action: 'suppress',
-        revoltId: payload.revoltId || payload.id || (revolt && revolt.id),
-        troops: payload.troops || payload.strength || (revolt ? (revolt.scale || 10000) * 3 : 0),
-        text: text
-      };
-    }
+    // \u6c11\u53d8\u4e0d\u518d\u4ece\u8fd9\u91cc\u8ba4\uff08\u540c\u5fd7 11-15\u300c\u6c11\u53d8\u662f\u6cbb\u7406\u7684\u4e00\u90e8\u5206\u300d\uff09\uff1a\u539f\u5148\u6587\u5b57\u91cc\u6709\u300c\u6c11\u53d8\u300d\u300c\u5e73\u4e71\u300d\u300c\u53d1\u5175\u300d\u300c\u9547\u538b\u300d\u5c31\u6309\u4e09\u500d\u5175\u6570\u76f4\u5224\u5e73\u6389\u7b2c\u4e00\u80a1\u2014\u2014
+    //   \u527f\u3001\u629a\u3001\u8d48\u90fd\u8d70\u8bcf\u4ee4\uff0c\u7531\u63a8\u6f14\u5224\uff08tm-revolt-band.js\uff09
 
     if (_crisisHasAny(text, ['\u8150\u8d25', '\u8d2a\u58a8', '\u8d2a\u6c61', '\u8ffd\u8d43', '\u4e25\u529e', '\u67e5\u529e', 'corruption'])) {
       return {
@@ -737,8 +608,9 @@
     else if (type === 'power_minister') result = _handlePowerMinisterAction(action, req);
     else if (type === 'tyrant_syndrome') result = _handleTyrantSyndromeAction(action, req);
     else if (type === 'lost_authority') result = _handleLostAuthorityAction(action, req);
-    else if (type === 'revolt') result = _handleRevoltAction(action, req);
     else if (type === 'corruption_case') result = _handleCorruptionCaseAction(action, req);
+    // type 'revolt' 不再有专用处置（同志 11-15）：剿、抚、赈走诏令，由推演判
+    if(result&&result.applied===false)return result;
     _recordCrisisPlayerAction(type, action, !!(result && result.ok), {
       target: req.targetName || req.memoId || req.revoltId || req.caseId || '',
       source: meta.source || req.source || 'player',
@@ -770,7 +642,6 @@
       else if (req.type === 'power_minister') req.action = 'purge';
       else if (req.type === 'tyrant_syndrome') req.action = 'self_blame_reform';
       else if (req.type === 'lost_authority') req.action = 'grand_audience_restore';
-      else if (req.type === 'revolt') req.action = 'suppress';
       else if (req.type === 'corruption_case') req.action = 'handle_case';
     }
     var channel = data.channel || meta.channel || 'player';
@@ -778,6 +649,7 @@
       source: meta.source || ('surface-' + channel),
       channel: channel
     }));
+    if(result&&result.applied===false)return Object.assign({channel:channel,request:req},result);
     var ledger = _ensureCrisisSurfaceLedger();
     if (ledger) {
       ledger.push({
@@ -855,7 +727,7 @@
     var la = hw.lostAuthorityCrisis;
     // D2·缙绅离心加速失威危机：clout 加权合法性远低于人口加权民心（缙绅/权贵离心）时，
     //   地方督抚本即缙绅、外邦窥伺者亦观士心——合规流失/外邦蠢动/抗疏皆提速。
-    //   纯读 §三D 已建的 GM._legitimacy（clout 加权读模型）·不碰刻意自由写的皇威·与人口加权民变线(_tickRevoltUpgrade)不双计。
+    //   纯读 §三D 已建的 GM._legitimacy（clout 加权读模型）·不碰刻意自由写的皇威·与人口加权的民变线（民变案，tm-revolt-cases.js）不双计。
     var _escMult = 1;
     var _leg = G._legitimacy;
     if (_leg && _leg.flag === '缙绅离心') {
@@ -981,24 +853,56 @@
     return true;
   }
 
+  // 一仗里玩家这方是胜是败（民2d-1 修）：战报本没有「我方胜」一栏（b.win 从没有哪里写），原先本回合每一仗——
+  //   不分胜负、连不关玩家的——都当军败扣皇威（每仗 -10，扣分累计封顶 18）。
+  //   引擎结的仗按 verdict（攻方视角：大胜、小胜＝攻方胜，败北＝守方胜，僵持无胜负）与攻守两方的势力认；
+  //   结构化战果（AI 报的、亲征结的，verdict 'structured'）按胜败两方的势力认。认不出玩家在哪一边的不算。
+  function _battlePlayerOutcome(b, G) {
+    var MS = global.MilitarySystems;
+    if (!b || !MS || typeof MS.battlePlayerFaction !== 'function' || typeof MS.battleFactionName !== 'function') return '';
+    var pf = String(MS.battlePlayerFaction(G) || '');
+    if (!pf || b.verdict === '僵持') return '';
+    function fac(ref) { return ref == null || ref === '' ? '' : String(MS.battleFactionName(ref, G) || ''); }
+    var win, lose;
+    if (b.verdict === '大胜' || b.verdict === '小胜') { win = fac(b.attackerFaction); lose = fac(b.defenderFaction); }
+    else if (b.verdict === '败北') { win = fac(b.defenderFaction); lose = fac(b.attackerFaction); }
+    else { win = fac(b.winnerFactionId || b.winnerFaction || b.winner); lose = fac(b.loserFactionId || b.loserFaction || b.loser); }
+    if (win === pf && lose !== pf) return 'won';
+    if (lose === pf && win !== pf) return 'lost';
+    return '';
+  }
+
   function _autoDetectHuangweiEvents(ctx, mr) {
     var G = global.GM;
     var hw = G.huangwei;
     if (!hw) return;
     // ── 客观事实反馈（已发生的实事，系统确实记录了）──
-    // 军事胜负（有具体战报才反馈）
+    // 军事胜负（有具体战报才反馈；只算玩家这方的胜负，见 _battlePlayerOutcome）
     if (G._turnBattleResults) {
       G._turnBattleResults.forEach(function(b) {
-        if (b._hwChecked) return;
+        if (!b || b._hwChecked) return;
         b._hwChecked = true;
-        if (b.win) triggerHuangweiEvent('militaryVictory', { personallyLed: b.personallyLed, foreign: b.enemyType === 'foreign', reason: '\u519b\u4e8b\u6377\u62a5' });
-        else triggerHuangweiEvent('militaryDefeat', { reason: '\u519b\u4e8b\u5931\u5229' });
+        var outcome = _battlePlayerOutcome(b, G);
+        if (outcome === 'lost') triggerHuangweiEvent('militaryDefeat', { reason: '军事失利' });
+        else if (outcome === 'won' && !b._applierAftermathDone) {
+          // 胜仗：AI 报的战果在写回时已按 P-5TK 加过（_applierAftermathDone），不再记。剿民变的胜仗与推演报的一样照军胜记
+          //   （11-15 收口：剿的仗跟别的仗一样），那一股了结时另记平乱。
+          //   引擎结的胜仗没有 AI 给的量，按战果取 P-5TK 提示词分档的上沿：大胜（击溃 3～5）+5、小胜（1～2）+2〔初值，同志 11-15「大胜的话皇威可以更多」〕；
+          //   引擎的「败北」是攻方败、守方守住，按小胜论。战报带了 huangweiDelta 的取它，单场封顶 8（同 P-5TK）。
+          var gain = Number(b.huangweiDelta);
+          gain = isFinite(gain) && gain > 0 ? Math.min(gain, 8) : (b.verdict === '大胜' ? 5 : 2);
+          if (global.AuthorityEngines && typeof global.AuthorityEngines.adjustHuangwei === 'function') {
+            global.AuthorityEngines.adjustHuangwei('militaryVictory', gain, '军事捷报');
+          }
+        }
       });
     }
-    // 都城沦陷（具体事实）
+    // 都城沦陷（具体事实）；京城收复了（tm-capital-fall.js recover）就复位，再陷再扣（11-22）
     if (G._capitalFallen && !hw._capitalFallSignaled) {
       hw._capitalFallSignaled = true;
       triggerHuangweiEvent('capitalFall', { reason: '\u90fd\u57ce\u6ca6\u9677' });
+    } else if (!G._capitalFallen && hw._capitalFallSignaled) {
+      hw._capitalFallSignaled = false;
     }
     // 抗疏（已发生的抗疏数量，客观数据）
     var recentAbductions = (G._abductions || []).filter(function(a) { return (G.turn - a.turn) < _turnsForMonthsLocal(3); });
@@ -1082,10 +986,13 @@
     var player = (G.chars || []).find(function(c){return c.isPlayer;});
     if (player) {
       var playerKey = player.id || player.name || 'player';
-      if ((player.age || 30) < 12 && _autoAuthorityEventDue('huangquan', 'young:' + playerKey, _turnsForMonthsLocal(12))) {
+      var _authorityAge = typeof getValidAge === 'function' ? getValidAge(player, 30) : (Number.isFinite(player.age) && player.age >= 0 ? Math.floor(player.age) : 30);
+      var _authorityHealth = Number(player.health);
+      if (!Number.isFinite(_authorityHealth)) _authorityHealth = 80;
+      if (_authorityAge < 12 && _autoAuthorityEventDue('huangquan', 'young:' + playerKey, _turnsForMonthsLocal(12))) {
         triggerHuangquanEvent('youngOrIllness', { reason: '\u5e7c\u4e3b\u4e34\u671d' });
       }
-      if ((player.health || 80) < 40 && _autoAuthorityEventDue('huangquan', 'ill:' + playerKey, _turnsForMonthsLocal(6))) {
+      if (_authorityHealth < 40 && _autoAuthorityEventDue('huangquan', 'ill:' + playerKey, _turnsForMonthsLocal(6))) {
         triggerHuangquanEvent('youngOrIllness', { reason: '\u541b\u4e3b\u4f53\u5f31' });
       }
     }
@@ -1105,7 +1012,7 @@
       G._turnBattleResults.forEach(function(b) {
         if (b._hqChecked) return;
         b._hqChecked = true;
-        if (!b.win && b.scale === 'decisive') triggerHuangquanEvent('militaryDefeat', { reason: '\u51b3\u5b9a\u6027\u6218\u8d25' });
+        if (b.scale === 'decisive' && _battlePlayerOutcome(b, G) === 'lost') triggerHuangquanEvent('militaryDefeat', { reason: '\u51b3\u5b9a\u6027\u6218\u8d25' });
       });
     }
   }
@@ -1114,21 +1021,85 @@
   //  P1-8 · 民心 7 源补完
   // ═══════════════════════════════════════════════════════════════════
 
+  // 民变不宁只扰本省：每股民变给它所在省（顶级区划）的各州逐一记一笔 −0.15×月数，每州吃的量与旧写法相同。
+  // 旧写法不给地点，账本便按全国扣：每股民变全国每州 −0.15，民变越多全国越跌、跌破线的州又起新民变，越滚越大
+  // （天启开局一回合十七股，这一条全国 −2.55；绍宋修承载前一百七十股，这一条每回合二十多点，直到撞上来源累计额度）。
+  // 账本「来源累计」记折成全国的量（本省人口占全国的比重 × 这一笔），与环境过载同一规矩。
+  // 认不出所在省的民变（地名对不上任何州省，或重名分属两省）把原地名交给账本照旧去配；配不上时账本按它的既有规矩全国兜底。
+  // 根本没有地方的（空地名或 unknown）不扣。
+  function _revoltSecurityMinxin(G, revolts, mr, adj) {
+    var ledger = global.TM && global.TM.MinxinLedger;
+    var IB = global.IntegrationBridge;
+    var tops = (IB && typeof IB.getTopLevelDivisions === 'function' && G.adminHierarchy) ? (IB.getTopLevelDivisions(G.adminHierarchy, 'player') || []) : [];
+    if (!ledger || typeof ledger.recordAndApply !== 'function' || !tops.length) {
+      adj('security', -0.15 * mr * revolts.length, '民变不宁'); // 账本或区划不在（裸跑）：照旧
+      return;
+    }
+    function key(v) { return String(v == null ? '' : v).replace(/\s+/g, '').toLowerCase(); }
+    function mouthsOf(div) { // 与账本聚合全国民心时的人口权重同一口径
+      var p = div && div.population;
+      var m = Number(p && typeof p === 'object' ? (p.mouths != null ? p.mouths : p.count) : p);
+      if (!(m > 0)) m = Number(div && div.populationDetail && div.populationDetail.mouths);
+      return m > 0 ? m : 1;
+    }
+    var provinces = tops.map(function(top) {
+      var nodes = [], leaves = [], keys = {};
+      (function walk(node) {
+        if (!node || typeof node !== 'object') return;
+        nodes.push(node);
+        [node.id, node.name, node.regionId, node.mapRegionId].forEach(function(v) { if (key(v)) keys[key(v)] = true; });
+        var kids = Array.isArray(node.children) ? node.children : [];
+        if (kids.length) kids.forEach(walk); else leaves.push(node);
+      })(top);
+      return { top: top, nodes: nodes, leaves: leaves, keys: keys, count: 0, mouths: leaves.reduce(function(s, d) { return s + mouthsOf(d); }, 0) };
+    });
+    var PU = global.TM && global.TM.AIChange && global.TM.AIChange.PathUtils;
+    var fuzzy = PU && (typeof PU.findDivisionByNameFuzzy === 'function' ? PU.findDivisionByNameFuzzy : PU.findDivisionByNameOrId);
+    var unresolved = {};
+    revolts.forEach(function(r) {
+      var k = key(r.region);
+      if (!k || k === 'unknown') return; // 没有地方的民变（旧档里阶层压力生的 unknown）：无处可扰，不扣全国
+      var hits = k ? provinces.filter(function(p) { return p.keys[k]; }) : [];
+      if (!hits.length && k && typeof fuzzy === 'function') { // 「陕西」认「陕西布政使司」
+        var div = null;
+        try { div = fuzzy(G, r.region); } catch (_) {}
+        hits = div ? provinces.filter(function(p) { return p.nodes.indexOf(div) >= 0; }) : [];
+      }
+      if (hits.length === 1) hits[0].count++;
+      else unresolved[r.region || ''] = (unresolved[r.region || ''] || 0) + 1;
+    });
+    var total = provinces.reduce(function(s, p) { return s + p.mouths; }, 0);
+    var wrote = false;
+    provinces.forEach(function(p) {
+      var perLeaf = Math.round(-0.15 * mr * p.count * 100) / 100;
+      if (!perLeaf || !p.leaves.length) return;
+      var equivalent = Math.round(perLeaf * (total > 0 ? p.mouths / total : 1) * 100) / 100 || -0.01; // 账本按两位小数记，再小就被抹成零、整笔不落
+      ledger.recordAndApply(G, {
+        sourceSystem: 'authority-engines', kind: 'security', deltaTrue: equivalent,
+        targetRegions: p.leaves.map(function(d) { return { region: d.id || d.name || d.regionId || d.mapRegionId, weight: 1, deltaTrue: perLeaf, exact: true }; }),
+        intensity: Math.min(1, Math.abs(perLeaf) / 20), confidence: 0.8,
+        reason: (p.top.name || p.top.id || '') + '民变不宁（' + p.count + '股）'
+      }, { source: 'authority-engines', turn: G.turn, deferFinalize: true });
+      wrote = true;
+    });
+    if (wrote && typeof ledger.finalizeBatch === 'function') ledger.finalizeBatch(G, { source: 'authority-engines' });
+    Object.keys(unresolved).forEach(function(region) {
+      adj('security', -0.15 * mr * unresolved[region], '民变不宁', region ? { targetRegions: [{ region: region, weight: 1 }] } : undefined);
+    });
+  }
+
   function _tickMinxinAdditionalSources(ctx, mr) {
     var G = global.GM;
     var mx = G.minxin;
     if (!mx) return;
     var adj = typeof global.AuthorityEngines !== 'undefined' ? global.AuthorityEngines.adjustMinxin : null;
     if (!adj) return;
-    // judicialFairness（冤案率）
-    var corruptOfficials = (G.chars || []).filter(function(c) {
-      return c.alive !== false && c.officialTitle && (c.integrity || 60) < 35;
-    }).length;
-    if (corruptOfficials > 5) adj('judicialFairness', -0.1 * mr * corruptOfficials / 5, '冤案多');
-    else if (corruptOfficials === 0 && (G.chars || []).filter(function(c){return c.alive!==false && c.officialTitle;}).length > 10) adj('judicialFairness', 0.05 * mr, '刑政清明');
-    // security（治安）
-    var activeRevolts = (mx.revolts || []).filter(function(r){return r.status === 'ongoing';}).length;
-    if (activeRevolts > 0) adj('security', -0.15 * mr * activeRevolts, '民变不宁');
+    // judicialFairness（冤案率）不在这里算了（11-08）：腐败引擎已按刑部腐败度每月扣「司法不公·民有冤抑」，
+    // 这里再按「操守低于 35 的官员人数」扣一次，是同一件事（官吏贪墨所以冤狱多）扣两遍——天启两处各约 −1/月、
+    // 合计约 −2/月全国扣，十个月撞满来源封顶 −20。只留腐败引擎那一处：它有反制措施和贪腐案可落手。
+    // security（治安）：民变不宁只扰本省
+    var activeRevolts = (mx.revolts || []).filter(function(r){return r.status === 'ongoing';});
+    if (activeRevolts.length > 0) _revoltSecurityMinxin(G, activeRevolts, mr, adj);
     // socialMobility（阶层流动）
     if (G.population && G.population.classMobility) {
       var recentTrans = (G.population.classMobility.yearlyTransitions || []).filter(function(t){return (G.turn - t.turn) < _turnsForMonthsLocal(12);});
@@ -1142,11 +1113,7 @@
       adj('heavenSign', -0.2 * mr, '天象异常');
       G._recentHeavenSign = false;
     }
-    // auspicious（祥瑞）
-    if (Math.random() < 0.005 * mr) {
-      adj('auspicious', 0.3, '祥瑞现');
-      if (global.addEB) global.addEB('祥瑞', '祥瑞现世，民心归附');
-    }
+    // 祥瑞：原先每月千分之五掷一次「祥瑞现世，民心归附」，没地方、没来由，拿掉（见下 P1-13 祥瑞一节）
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -1265,40 +1232,34 @@
   //  P1-13 · 天象/祥瑞/天人感应库
   // ═══════════════════════════════════════════════════════════════════
 
+  // 天象只留天上的（同志 11-09 定）：
+  //  - 地震、大水、大旱、蝗灾是实灾，原先在这里只扣全国民心皇威、没地点没伤亡不进灾害系统，算假事件，拿掉。
+  //    实灾走环境引擎的灾变表（tm-economy-engine CRISIS_EVENTS，落到省、有死伤毁田）和推演报的灾
+  //    （GM.activeDisasters，有地方、伤亡、历时，国库按灾种拨赈）。
+  //  - 日食、月食、彗星照天时出，不随民心多少（原先民心越低凶兆越多，是玄幻因果）；扣分调小，
+  //    主要落在皇威（朝野借天象议君德），民心只略动。
   var HEAVEN_SIGNS = [
-    { id:'solar_eclipse',  name:'日食',     type:'bad',  severity:'major',  minxinDelta:-5, hwDelta:-3 },
-    { id:'lunar_eclipse',  name:'月食',     type:'bad',  severity:'minor',  minxinDelta:-2, hwDelta:-1 },
-    { id:'comet',          name:'彗星',     type:'bad',  severity:'major',  minxinDelta:-6, hwDelta:-4 },
-    { id:'earthquake',     name:'地震',     type:'bad',  severity:'major',  minxinDelta:-8, hwDelta:-5 },
-    { id:'flood_major',    name:'大水',     type:'bad',  severity:'major',  minxinDelta:-6, hwDelta:-3 },
-    { id:'drought_major',  name:'大旱',     type:'bad',  severity:'major',  minxinDelta:-7, hwDelta:-3 },
-    { id:'locust',         name:'蝗灾',     type:'bad',  severity:'major',  minxinDelta:-8, hwDelta:-4 }
+    { id:'solar_eclipse',  name:'日食',     type:'bad',  severity:'major',  minxinDelta:-2, hwDelta:-2 },
+    { id:'lunar_eclipse',  name:'月食',     type:'bad',  severity:'minor',  minxinDelta:-1, hwDelta:-1 },
+    { id:'comet',          name:'彗星',     type:'bad',  severity:'major',  minxinDelta:-2, hwDelta:-2 }
   ];
+  // 每月出一次天象的机会：定值，等于旧算式在民心 50 时的概率
+  var HEAVEN_SIGN_MONTHLY_PROB = 0.01;
 
-  var AUSPICIOUS_SIGNS = [
-    { id:'qilin',     name:'麒麟现',    type:'good', severity:'major',  minxinDelta:8,  hwDelta:5 },
-    { id:'phoenix',   name:'凤凰现',    type:'good', severity:'major',  minxinDelta:8,  hwDelta:5 },
-    { id:'sweet_dew', name:'甘露降',    type:'good', severity:'minor',  minxinDelta:3,  hwDelta:2 },
-    { id:'white_deer',name:'白鹿见',    type:'good', severity:'moderate',minxinDelta:5, hwDelta:3 },
-    { id:'twin_rice', name:'嘉禾',     type:'good', severity:'moderate',minxinDelta:5, hwDelta:3 },
-    { id:'yellow_dragon',name:'黄龙见',type:'good', severity:'major',  minxinDelta:10, hwDelta:6 }
-  ];
+  // 祥瑞不由代码掷（同志 11-09 定）：祥瑞是人报上来的——地方官、近臣献瑞，报不报、报什么看朝局与君主好恶，
+  //   不是天按民心降的。原先民心过 60 就按民心掷骰出麒麟、凤凰、黄龙，全国加民心皇威，民心越高出得越多，是玄幻因果。
+  //   现由推演按局面与人物写：地块上的「丰年祥瑞」状态（有地方、有时限）、佞臣献瑞；日后并进过回合重做的奏报流转。
 
   function _tickHeavenSigns(ctx, mr) {
-    // 天象/祥瑞随机触发（天人感应：民心低 → 天象多；民心高 → 祥瑞多）
+    // 天象按定值概率出，不看民心
     var G = global.GM;
     var mx = G.minxin;
     if (!mx) return;
-    var badProb = Math.max(0, (60 - mx.trueIndex) / 1000) * mr;
-    var goodProb = Math.max(0, (mx.trueIndex - 60) / 1500) * mr;
+    var badProb = HEAVEN_SIGN_MONTHLY_PROB * mr;
     if (Math.random() < badProb) {
       var sign = HEAVEN_SIGNS[Math.floor(Math.random() * HEAVEN_SIGNS.length)];
       _applyHeavenSign(sign);
       G._recentHeavenSign = true;
-    }
-    if (Math.random() < goodProb) {
-      var asig = AUSPICIOUS_SIGNS[Math.floor(Math.random() * AUSPICIOUS_SIGNS.length)];
-      _applyHeavenSign(asig);
     }
   }
 
@@ -1336,6 +1297,9 @@
     var G = global.GM;
     var hq = G.huangquan;
     if (!hq || !hq.subDims) return;
+    // Explicit dimensions are independent state. Authorized authority events and
+    // dimension writers change them; missing fiscal data cannot manufacture control.
+    if (global.AuthorityEngines && global.AuthorityEngines.isIndependentAuthorityLedger && global.AuthorityEngines.isIndependentAuthorityLedger()) return;
     // central：朝廷百官敬畏度
     hq.subDims.central.value = Math.max(0, Math.min(100, hq.index * 0.9 + (hq.ministers && hq.ministers.ironGrip ? 10 : 0)));
     // provincial：地方听令度
@@ -1371,7 +1335,8 @@
       led = container.ledgers.money = { stock: Number(container.money) || Number(container.balance) || 0, sources: {}, sinks: {}, thisTurnIn: 0, thisTurnOut: 0, history: [] };
     }
     var before = Number(led.stock) || 0;
-    var after = Math.max(0, before + delta);
+    // 支不过库：库里没有就不扣。库已是亏空（负数）时原先 max(0, …) 会把库拉回 0，亏空一笔勾销、还记成一笔收入
+    var after = Math.max(Math.min(0, before), before + delta);
     var applied = after - before;
     led.stock = after;
     if (applied >= 0) {
@@ -1383,19 +1348,53 @@
       if (!led.sinks) led.sinks = {};
       led.sinks[tag] = (Number(led.sinks[tag]) || 0) - applied;
     }
+    // 帑廪册里逐条列名（原先只进 sinks/sources，度支册「其他」里只见「其余其他凭据」）
+    if (applied && global.GM && container === global.GM.guoku && global.FiscalStatement && global.FiscalStatement.recordFlow) global.FiscalStatement.recordFlow(led, 'central', applied > 0 ? 'in' : 'out', tag, 'linkage:' + tag, tag, Math.abs(applied));
     container.balance = led.stock;
     container.money = led.stock;
     return applied;
   }
 
+  function _populationForFullLinkage(G) {
+    var schema = global.TM && global.TM.PopulationSchema;
+    var validation;
+    if (schema && typeof schema.validate === 'function') {
+      validation = schema.validate(G);
+    } else {
+      var population = G && G.population;
+      var national = population && population.national;
+      var fields = [
+        population && population.hiddenCount,
+        population && population.fugitives,
+        national && national.mouths,
+        national && national.households
+      ];
+      var ok = !!(population && typeof population === 'object' && national && typeof national === 'object' &&
+        population.byCategory && typeof population.byCategory === 'object' &&
+        fields.every(function(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0; }));
+      validation = ok ? { ok: true, population: population, failures: [] } : {
+        ok: false,
+        failures: [{ code: 'population-schema-invalid', field: 'population.national' }]
+      };
+    }
+    if (!validation.ok) {
+      if (schema && typeof schema.reportRuntimeFailure === 'function') {
+        schema.reportRuntimeFailure(G, 'authority-linkage', validation);
+      }
+      return null;
+    }
+    return validation.population;
+  }
+
   function _tickFullLinkage(ctx, mr) {
     var G = global.GM;
+    var population = _populationForFullLinkage(G);
 
     // 内帑 → 户口（内帑充盈可赐廪，户增）
-    if (G.neitang && G.neitang.money > 3000000 && G.population && G.population.national) {
+    if (G.neitang && G.neitang.money > 3000000 && population) {
       var benefit = G.neitang.money * 0.001 * mr / 12;
       _linkageFiscalFlow(G.neitang, -benefit, '赐廪养民');
-      G.population.national.mouths = Math.min(500000000, G.population.national.mouths + benefit * 0.1);
+      population.national.mouths = Math.min(500000000, Math.floor(population.national.mouths + benefit * 0.1));
     }
     // 内帑 → 皇权（丰厚时内帑支持宦官）
     if (G.neitang && G.neitang.money > 5000000 && G.huangquan) {
@@ -1406,18 +1405,15 @@
       if (typeof global.AuthorityEngines !== 'undefined') global.AuthorityEngines.adjustMinxin('imperialVirtue', -0.1 * mr, '内帑奢靡');
     }
 
-    // 户口 → 内帑（皇庄进项）
-    if (G.population && G.population.byCategory && G.population.byCategory.huangzhuang && G.neitang) {
-      var huangzhuangMouths = G.population.byCategory.huangzhuang.mouths || 0;
-      _linkageFiscalFlow(G.neitang, huangzhuangMouths * 0.3 * mr / 12, '皇庄进项');
-    }
+    // 户口 → 内帑（皇庄进项）撤了：皇庄租入由 NeitangEngine.Sources.huangzhuang 按剧本写明的亩数、租率记账，
+    // 这里再按皇庄户口每口三钱记一份是同一笔租记两次（晚唐、绍宋本无皇庄，也照记）
     // 户口 → 腐败（冗员多则腐败增）
-    if (G.population && G.population.byCategory && G.population.byCategory.ruhu && G.corruption && typeof G.corruption === 'object') {
-      var ruhu = G.population.byCategory.ruhu.mouths || 0;
+    if (population && population.byCategory.ruhu && G.corruption && typeof G.corruption === 'object') {
+      var ruhu = population.byCategory.ruhu.mouths;
       if (ruhu > 1000000) _addCorrIndex(G, 0.03 * mr);
     }
     // 户口 → 皇权（大人口需强管制）
-    if (G.population && G.population.national && G.population.national.mouths > 200000000) {
+    if (population && population.national.mouths > 200000000) {
       if (typeof global.AuthorityEngines !== 'undefined') global.AuthorityEngines.adjustHuangquan('idleGovern', -0.05 * mr, '人口繁巨');
     }
 
@@ -1428,25 +1424,23 @@
     }
 
     // 民心 → 户口（高民心 → 户口繁盛）
-    if (G.minxin && G.minxin.trueIndex > 70 && G.population && G.population.national) {
-      G.population.national.households = Math.round(G.population.national.households * (1 + 0.0003 * mr / 12));
+    if (G.minxin && G.minxin.trueIndex > 70 && population) {
+      population.national.households = Math.round(population.national.households * (1 + 0.0003 * mr / 12));
     }
     // 民心 → 腐败（高民心 → 举报多 → 腐败曝光）
     if (G.minxin && G.minxin.trueIndex > 80 && G.corruption && typeof G.corruption === 'object') {
       _addCorrIndex(G, -0.05 * mr);
     }
 
-    // 皇权 → 帑廪（强皇权 → 税收效率高）
-    if (G.huangquan && G.huangquan.index > 70 && G.guoku) {
-      _linkageFiscalFlow(G.guoku, Math.max(0, (G.huangquan.index - 70)) * 100 * mr / 12, '皇权·征收效率');
-    }
+    // 皇权 → 帑廪（征收效率）撤了：AuthorityEngines._tickVarLinkage 已按皇权指数把效率乘在本期实征正税上，记同一名目，
+    // 这里再按指数记一笔是同一效应算两次
     // 皇权 → 内帑（强皇权 → 内帑富实）
     if (G.huangquan && G.huangquan.index > 70 && G.neitang) {
       _linkageFiscalFlow(G.neitang, Math.max(0, (G.huangquan.index - 70)) * 50 * mr / 12, '皇权·内帑充实');
     }
     // 皇权 → 户口（弱皇权 → 户口失控）
-    if (G.huangquan && G.huangquan.index < 40 && G.population) {
-      G.population.hiddenCount = (G.population.hiddenCount || 0) + Math.round(G.population.national.households * 0.0002 * mr);
+    if (G.huangquan && G.huangquan.index < 40 && population) {
+      population.hiddenCount += Math.round(population.national.households * 0.0002 * mr);
     }
 
     // 皇威 → 帑廪（威远 → 朝贡增）
@@ -1458,8 +1452,8 @@
       _linkageFiscalFlow(G.neitang, -(10000 * mr), '暴君挥霍');
     }
     // 皇威 → 户口（威严 → 民附）
-    if (G.huangwei && G.huangwei.index > 80 && G.population) {
-      G.population.fugitives = Math.max(0, (G.population.fugitives || 0) - Math.round(G.population.national.mouths * 0.00002 * mr));
+    if (G.huangwei && G.huangwei.index > 80 && population) {
+      population.fugitives = Math.max(0, population.fugitives - Math.round(population.national.mouths * 0.00002 * mr));
     }
     // 皇威 → 腐败（失威段 → 腐败公开化）
     if (G.huangwei && G.huangwei.phase === 'lost' && G.corruption && typeof G.corruption === 'object') {
@@ -1501,7 +1495,6 @@
     try { _tickMinxinMatrix(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'auth-c] matrix:') : console.error('[auth-c] matrix:', e); }
     try { _tickOfficeTenure(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'auth-c] tenure:') : console.error('[auth-c] tenure:', e); }
     try { _detectPowerMinister(ctx); _tickPowerMinister(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'auth-c] pm:') : console.error('[auth-c] pm:', e); }
-    try { _tickRevoltUpgrade(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'auth-c] revolt:') : console.error('[auth-c] revolt:', e); }
     try { _tickTyrantSyndrome(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'auth-c] tyrant:') : console.error('[auth-c] tyrant:', e); }
     try { _tickLostAuthorityCrisis(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'auth-c] lost:') : console.error('[auth-c] lost:', e); }
     try { _autoDetectHuangweiEvents(ctx, mr); } catch(e) { if(window.TM&&TM.errors) TM.errors.capture(e,'authority.autoDetectHuangwei'); }
@@ -1518,6 +1511,7 @@
   function init() {
     _initMinxinMatrix();
     _ensureHuangquanSubDims();
+    if(global.GM&&global.GM.huangquan&&global.GM.huangquan.powerMinister)_detectPowerMinister({turn:global.GM.turn||0});
   }
 
   // AI 上下文扩展
@@ -1530,15 +1524,16 @@
     if (q && q.id !== 'normal') lines.push('【君主原型】' + q.name + '（' + q.description + '）');
     // 权臣
     if (G.huangquan && G.huangquan.powerMinister) {
-      lines.push('【权臣】' + G.huangquan.powerMinister.name + ' 控制度 ' + (G.huangquan.powerMinister.controlLevel * 100).toFixed(0) + '%');
+      var pm=G.huangquan.powerMinister;
+      lines.push(pm.mode==='institutional'?'【职掌与交接】'+pm.name+'：'+(pm.description||'所掌职事依在任官署与实际传令关系核定，处分须经承办与交割。'):'【权臣】'+pm.name+' 控制度 '+(pm.controlLevel*100).toFixed(0)+'%');
     }
-    // 民变分级
+    // 民变：各股在哪、多少人（五级名号 11-21 随五级梯删了；各股实情在主推演【各地民变】，tm-revolt-band.js promptBlock）
     var mx = G.minxin;
     if (mx && mx.revolts) {
-      var ongoing = mx.revolts.filter(function(r){return r.status==='ongoing';});
+      var ongoing = mx.revolts.filter(function(r){return r && r.status==='ongoing';});
       if (ongoing.length > 0) {
-        var levels = ongoing.map(function(r){ return REVOLT_LEVELS[(r.level||1)-1].name; }).join('、');
-        lines.push('【民变】进行中：' + levels);
+        var bands = ongoing.slice(0, 6).map(function(r){ return (r.region || '某地') + (r.followers || r.scale ? '众约' + Math.round(Number(r.followers || r.scale) || 0) : ''); }).join('、');
+        lines.push('【民变】进行中 ' + ongoing.length + ' 股：' + bands + (ongoing.length > 6 ? '等' : ''));
       }
     }
     // 天象
@@ -1561,18 +1556,21 @@
     handleCrisisAction: handleCrisisAction,
     handleCrisisSurfaceResponse: handleCrisisSurfaceResponse,
     inferCrisisActionFromSurface: inferCrisisActionFromSurface,
-    suppressRevolt: suppressRevolt,
     getAuthorityQuadrant: getAuthorityQuadrant,
     computeEdictExecutionRate: computeEdictExecutionRate,
     getExtendedAIContext: getExtendedAIContext,
     tickOfficeTenure: _tickOfficeTenure,
+    tickMinxinSources: _tickMinxinAdditionalSources,   // 民心七源单跑（smoke 核「民变不宁只扰本省」）
+    tickHeavenSigns: _tickHeavenSigns,                 // 天象单跑（smoke 核「只留天上的、不随民心」）
+    autoDetectHuangwei: _autoDetectHuangweiEvents,     // 战报接皇威单跑（smoke 核「只算玩家这方的胜负」）
+    refreshHuangquanDimensions: _tickHuangquanSubDims,
     detectPowerMinister: _detectPowerMinister,
+    tickPowerMinister: _tickPowerMinister,
+    reconcilePowerMinister: function(){return _detectPowerMinister({turn:(global.GM&&global.GM.turn)||0});},
     isPowerMinisterEnabled: _powerMinisterEnabled,
     powerMinisterEndgame: _powerMinisterEndgame,   // 刀丁4·供 ConspiracyEngine palace_coup 复用 R1d 废帝(usurpation)·勿另起终局路
 
-    REVOLT_LEVELS: REVOLT_LEVELS,
     HEAVEN_SIGNS: HEAVEN_SIGNS,
-    AUSPICIOUS_SIGNS: AUSPICIOUS_SIGNS,
     QUADRANT_PROTOTYPES: QUADRANT_PROTOTYPES,
     HUANGWEI_DELTAS: HUANGWEI_DELTAS,
     HUANGQUAN_DELTAS: HUANGQUAN_DELTAS,

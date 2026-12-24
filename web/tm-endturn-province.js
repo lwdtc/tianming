@@ -9,7 +9,7 @@
 // Exports: top-level functions·initProvinceEconomy·updateProvinceEconomy·appointGovernor·省级政策 + 省级面板
 // Used by: tm-game-loop·tm-endturn-core·tm-endturn-render·index/editor.html
 // Side effects: GM.provinceStats mutation·UI panel
-// Test: official-scenario-smoke·verify-all (35 checks)
+// Test: official-scenario-smoke
 // Notes: R7 (2026-05-04·Claude)·从本文件 L2230-2479 carve out 侨置 (3 fns: openQiaozhiPanel·doQiaozhi·restoreQiaozhiDivision) → tm-endturn-qiaozhi.js·**侨置作为独立 feature 模块**·本文件 2488 → 2229·-259 行
 //        姊妹·tm-endturn-qiaozhi.js (R7 新建)·tm-endturn-core.js·tm-endturn-helpers.js·tm-endturn-render.js·tm-endturn-edict.js·tm-endturn-ai-context.js (R7 Codex 新建·AI prompt context)·tm-endturn-ai-infer.js·tm-endturn-systems.js
 // ============================================================
@@ -20,7 +20,7 @@
 // ============================================================
 
 /**
- * 初始化省级经济数据 — 优先从行政区划(P.adminHierarchy)创建，回退到territories
+ * 初始化省级经济数据 — 优先从游戏里那份行政区划(GM.adminHierarchy)创建，回退到territories
  */
 function initProvinceEconomy() {
   if (!GM.provinceStats) GM.provinceStats = {};
@@ -97,10 +97,10 @@ function initProvinceEconomy() {
 
   // 尝试从行政区划加载
   var _adminUsed = false;
-  if (P.adminHierarchy) {
-    var _adminKeys = Object.keys(P.adminHierarchy);
+  if (GM.adminHierarchy) {   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+    var _adminKeys = Object.keys(GM.adminHierarchy);
     _adminKeys.forEach(function(fk) {
-      var ah = P.adminHierarchy[fk];
+      var ah = GM.adminHierarchy[fk];
       if (!ah || !ah.divisions || ah.divisions.length === 0) return;
 
       // 推断势力名称
@@ -129,11 +129,9 @@ function initProvinceEconomy() {
     });
   }
 
-  // 回退：从势力territories创建
+  // 回退：仅对已显式声明领土清单的势力补齐缺账；不再给无领土势力凭空造地、造随机人口账（见 docs/faction-activity-areas-plan-20261201.md）
   GM.facs.forEach(function(faction) {
-    if (!faction.territories || faction.territories.length === 0) {
-      faction.territories = [faction.capital || faction.name];
-    }
+    if (!Array.isArray(faction.territories) || faction.territories.length === 0) return;
 
     faction.territories.forEach(function(territory) {
       if (GM.provinceStats[territory]) return;
@@ -182,6 +180,39 @@ function updateProvinceEconomy() {
   var _ms = (typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30) / 30; // 月比例
   GM._resourceProvinces = {}; // 5.3: 每回合重置特产资源记录
 
+  // 批前建一次索引：省去每省重扫整棵 adminHierarchy 建筑与 P.map.regions（晚唐 575 省 O(N²) → O(N)）
+  var _regionLookup = Object.create(null);
+  var _mapRegs = (P.map && P.map.regions) || [];
+  for (var _ri = 0; _ri < _mapRegs.length; _ri++) {
+    var _mr = _mapRegs[_ri];
+    if (!_mr) continue;
+    var _rk1 = _mr.id || _mr.name;
+    if (_rk1 && !Object.prototype.hasOwnProperty.call(_regionLookup, _rk1)) _regionLookup[_rk1] = _mr;
+    if (_mr.name && !Object.prototype.hasOwnProperty.call(_regionLookup, _mr.name)) _regionLookup[_mr.name] = _mr;
+  }
+  var _topDivRecruits = [];
+  try {
+    var _ahpPre = GM.adminHierarchy && GM.adminHierarchy.player;
+    if (_ahpPre && _ahpPre.divisions) {
+      _ahpPre.divisions.forEach(function (top) {
+        var tn = String((top && (top.name || top.id)) || '');
+        if (!tn) return;
+        var sum = 0;
+        (function walk(d) {
+          if (!d) return;
+          var kids = d.children || d.divisions;
+          if (kids && kids.length) { kids.forEach(walk); return; }
+          var n = Number(d.militaryRecruits);
+          if (isFinite(n) && n > 0) sum += Math.round(n);
+        })(top);
+        if (sum > 0) _topDivRecruits.push({ tn: tn, sum: sum });
+      });
+    }
+  } catch (_ePre) { /* 无玩家区划树时跳过营建募兵汇总 */ }
+
+  var _useBldCache = typeof _tmBeginBuildingCache === 'function' && typeof _tmEndBuildingCache === 'function';
+  if (_useBldCache) _tmBeginBuildingCache();
+  try {
   Object.keys(GM.provinceStats).forEach(function(provinceName) {
     var province = GM.provinceStats[provinceName];
 
@@ -286,22 +317,10 @@ function updateProvinceEconomy() {
     // 营建募兵入主池(2026-07-03·死账接活)：BuildingWorks 白名单写叶 div.militaryRecruits(卫所/校场·剧本零预置=纯营建增量)，
     // 旧只有 _bldLevy(旧式建筑账)入池·自拟营建的募兵上限从未进主募兵池。按省名宽松匹配叶归属累加。
     var _builtRecruits = 0;
-    try {
-      var _ahp = GM.adminHierarchy && GM.adminHierarchy.player;
-      if (_ahp && _ahp.divisions) {
-        _ahp.divisions.forEach(function (top) {
-          var tn = String((top && (top.name || top.id)) || '');
-          if (!tn || (tn.indexOf(provinceName) < 0 && provinceName.indexOf(tn) < 0)) return;
-          (function walk(d) {
-            if (!d) return;
-            var kids = d.children || d.divisions;
-            if (kids && kids.length) { kids.forEach(walk); return; }
-            var n = Number(d.militaryRecruits);
-            if (isFinite(n) && n > 0) _builtRecruits += Math.round(n);
-          })(top);
-        });
-      }
-    } catch (_e) {}
+    for (var _ti = 0; _ti < _topDivRecruits.length; _ti++) {
+      var _tn = _topDivRecruits[_ti].tn;
+      if (_tn.indexOf(provinceName) >= 0 || provinceName.indexOf(_tn) >= 0) _builtRecruits += _topDivRecruits[_ti].sum;
+    }
     province.militaryRecruits = Math.floor(baseRecruits * stabilityMultiplier) + _bldLevy + _builtRecruits;
 
     // 民变自然衰减
@@ -347,7 +366,7 @@ function updateProvinceEconomy() {
     province.militaryDetail.recruitmentBase = province.militaryRecruits;
 
     // ═══ M10: 钱粮双轨——产出拆分（如果区域有moneyRatio/grainRatio）═══
-    var _matchRegion = (P.map && P.map.regions || []).find(function(r) { return (r.id||r.name) === provinceName || r.name === provinceName; });
+    var _matchRegion = _regionLookup[provinceName];
     if (_matchRegion && _matchRegion.moneyRatio !== undefined && _matchRegion.grainRatio !== undefined) {
       var _totalOutput = province.taxRevenue;
       var _mRatio = _matchRegion.moneyRatio || 3;
@@ -361,18 +380,43 @@ function updateProvinceEconomy() {
       province.grainOutput = _toC3 - province.moneyOutput;
     }
   });
+  } finally {
+    if (_useBldCache) _tmEndBuildingCache();
+  }
 
   // 更新势力的总收入和兵力
+  var _fmBatch = typeof TM !== 'undefined' && TM && TM.FactionMembership && typeof TM.FactionMembership._beginProvinceAccountCache === 'function' ? TM.FactionMembership : null;
+  if (_fmBatch) _fmBatch._beginProvinceAccountCache();
+  try {
   GM.facs.forEach(function(faction) {
-    if (!faction.territories) return;
+    if (!faction.territories && !Array.isArray(faction.activityAreas)) return;
 
     var totalTax = 0;
     var totalRecruits = 0;
 
-    faction.territories.forEach(function(territory) {
+    // 按它地上每一格底下记着的账加（TM.FactionMembership.getProvinceAccounts）：拿格子名直接找账会漏掉记在子区划上的账，
+    //   原先天启七年科尔沁、土默特、喀尔喀、瓦剌、哈萨克、野人女真、葡萄牙·澳门七家每回合税入、兵源都算成 0
+    var _fm = typeof TM !== 'undefined' && TM && TM.FactionMembership;
+    var _accounts = _fm && typeof _fm.getProvinceAccounts === 'function' ? _fm.getProvinceAccounts(faction.name) : (faction.territories || []);
+    var _counted = new Set();
+    _accounts.forEach(function(territory) {
+      _counted.add(territory);
       var province = GM.provinceStats[territory];
       if (province && province.owner === faction.name) {
         totalTax += province.taxRevenue;
+        totalRecruits += province.militaryRecruits;
+      }
+    });
+
+    // 活动范围口径（2026-12-02 拍板）：保留同地另记，活动势力只取兵源不取正税（正税归格子主人）。
+    //   「归格子主人」不是把这几笔账的税再记给谁：活动范围的地本在别家格子里（米脂、绥德在明朝廷的延安府那一格），
+    //   那片地的正税格子主人已照它自己格子底下的账收了；这几笔是同一片地另记的一份，税再记给任何一家都是一地两收。
+    var _actAccounts = _fm && typeof _fm.getActivityAccounts === 'function' ? _fm.getActivityAccounts(faction.name) : [];
+    _actAccounts.forEach(function(acctName) {
+      if (_counted.has(acctName)) return;
+      _counted.add(acctName);
+      var province = GM.provinceStats[acctName];
+      if (province && province.owner === faction.name) {
         totalRecruits += province.militaryRecruits;
       }
     });
@@ -384,7 +428,10 @@ function updateProvinceEconomy() {
       faction.money += totalTax; // 省份税收汇入势力
     }
     // 同时更新对应的GM.vars资源（如果有"国库"类变量且属于该势力）
-    if (faction.isPlayer || (P.playerInfo && P.playerInfo.factionName === faction.name)) {
+    var _runtimePlayerInfo = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getInfo === 'function')
+      ? TM.Player.getInfo()
+      : ((GM.playerInfo && typeof GM.playerInfo === 'object') ? GM.playerInfo : {});
+    if (faction.isPlayer || (_runtimePlayerInfo.factionName && _runtimePlayerInfo.factionName === faction.name)) {
       // 玩家势力的税收更新到变量
       var _treasuryVar = GM.vars['\u56FD\u5E93'] || GM.vars['\u8D22\u653F'] || GM.vars['\u91D1\u94B1'];
       if (_treasuryVar) {
@@ -395,56 +442,9 @@ function updateProvinceEconomy() {
     if (!faction.militaryForce) faction.militaryForce = 0;
     faction.militaryForce = totalRecruits;
   });
-}
-
-function doAppointGovernor(provinceName, charName) {
-  var province = GM.provinceStats ? GM.provinceStats[provinceName] : null;
-  if (!province) return;
-
-  var oldGov = province.governor || '';
-  province.governor = charName;
-  addEB('\u4EFB\u547D', charName + '\u88AB\u4EFB\u547D\u4E3A' + provinceName + '\u4E3B\u5B98');
-
-  var ch = findCharByName(charName);
-  if (ch) {
-    if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(ch, 3, '\u4EFB\u547D\u4E3A' + provinceName + '\u4E3B\u5B98', { source:'province-governor-appointment' });
-    else ch.loyalty = Math.min(100, ((typeof ch.loyalty === 'number' && isFinite(ch.loyalty)) ? ch.loyalty : 50) + 3);
+  } finally {
+    if (_fmBatch) _fmBatch._endProvinceAccountCache();
   }
-
-  // 同步到行政区划
-  if (P.adminHierarchy) {
-    var _aks = Object.keys(P.adminHierarchy);
-    _aks.forEach(function(k) {
-      var ah = P.adminHierarchy[k];
-      if (!ah || !ah.divisions) return;
-      (function _syncGov(divs) {
-        divs.forEach(function(d) {
-          if (d.name === provinceName) {
-            d.governor = charName;
-            // 同步到officeTree
-            if (d.officialPosition && GM.officeTree) {
-              (function _syncOff(nodes) {
-                nodes.forEach(function(nd) {
-                  if (nd.positions) nd.positions.forEach(function(p) {
-                    if (p.name === d.officialPosition && (!p.holder || p.holder === oldGov)) p.holder = charName;
-                  });
-                  if (nd.subs) _syncOff(nd.subs);
-                });
-              })(GM.officeTree);
-            }
-          }
-          if (d.children) _syncGov(d.children);
-        });
-      })(ah.divisions);
-    });
-  }
-
-  // 记录决策
-  if (typeof recordPlayerDecision === 'function') recordPlayerDecision('appointment', '\u4EFB\u547D' + charName + '\u4E3A' + provinceName + '\u4E3B\u5B98');
-
-  closeGenericModal();
-  _peRefreshContent();
-  toast(charName + '\u5DF2\u4EFB\u547D\u4E3A' + provinceName + '\u4E3B\u5B98');
 }
 
 /**
@@ -682,7 +682,7 @@ function _renderDivisionNode(div, depth) {
     html += '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px;padding:6px 10px;background:rgba(0,0,0,0.15);border-radius:4px;">';
     if (_minxin != null) html += _peGauge(_minxin, 100, _mxClr, '\u6C11\u5FC3');
     else html += '<div></div>';
-    if (_corr != null) html += _peGauge(_corr, 100, _crClr, '\u5426\u8150');
+    if (_corr != null) html += _peGauge(_corr, 100, _crClr, '贪腐');
     else html += '<div></div>';
     html += _peGauge(_auto * 100, 100, 'var(--indigo-400,#7986cb)', '\u81EA\u6CBB');
     html += '</div>';
@@ -871,7 +871,7 @@ function _renderDivisionNode(div, depth) {
       }
       if (exp.illicit && exp.illicit.length) {
         _ab += '<div style="padding:4px 8px;background:rgba(192,64,48,0.08);border-left:2px solid var(--vermillion-400);border-radius:2px;font-size:0.7rem;color:var(--vermillion-400);">';
-        _ab += '\u2716 \u79C1\u5F0A ' + exp.illicit.length + ' \u8D77 \u00B7 \u6324\u6D3E\u4E2D\u98FD ' + _peN(exp.illicit.reduce(function(s,x){return s+(x.amount||0);},0)) + _U.money;
+        _ab += '\u2716 私弊 ' + exp.illicit.length + ' 起 · 摊派中饱 ' + _peN(exp.illicit.reduce(function(s,x){return s+(x.amount||0);},0)) + _U.money;
         _ab += '</div>';
       }
       if (exp.fixed && exp.fixed.length) {
@@ -1220,8 +1220,20 @@ function _peRenderQuickStats(div) {
   var eb = div.economyBase || {};
   var fis = div.fiscal || {};
   var pop = div.population || {};
-  var mouths = (typeof div.population === 'number') ? div.population : (pop.mouths || 0);
-  var households = pop.households || 0;
+  var detail = div.populationDetail || {};
+  function knownCount(values) {
+    for (var i = 0; i < values.length; i++) {
+      var v = values[i];
+      if ((typeof v === 'number' || (typeof v === 'string' && /^\s*\d+(?:\.\d+)?\s*$/.test(v))) && isFinite(Number(v)) && Number(v) >= 0) return Number(v);
+    }
+    return null; // 缺少户数不能冒充“0户”，也不能按总人口猜一个户数。
+  }
+  function registeredCount(unit) {
+    var m = String(div.registeredHouseholds || '').match(new RegExp('(\\d[\\d,，]*(?:\\.\\d+)?)\\s*(万|亿)?\\s*' + unit));
+    return m ? Number(m[1].replace(/[,，]/g, '')) * (m[2] === '亿' ? 1e8 : m[2] === '万' ? 1e4 : 1) : null;
+  }
+  var mouths = knownCount([typeof div.population === 'object' ? pop.mouths : div.population, detail.mouths, registeredCount('口')]);
+  var households = knownCount([pop.households, div.households, detail.households, registeredCount('户')]);
   var farmland = eb.farmland || 0;
   var commerce = eb.commerceVolume || 0;
   var coef = eb.commerceCoefficient != null ? eb.commerceCoefficient : 1.0;
@@ -1233,8 +1245,8 @@ function _peRenderQuickStats(div) {
 
   var html = '<div class="tm-div-quickstats">';
   html += '<div class="tm-div-qs"><div class="tm-div-qs-label">在编户口</div>'
-       + '<div class="tm-div-qs-val" style="color:var(--celadon-400);">' + _peN(mouths) + '</div>'
-       + '<div class="tm-div-qs-sub">' + _peN(households) + '户</div></div>';
+       + '<div class="tm-div-qs-val" style="color:var(--celadon-400);">' + (mouths == null ? '—' : _peN(mouths)) + '</div>'
+       + '<div class="tm-div-qs-sub">' + (households == null ? '户数未载' : _peN(households) + '户') + '</div></div>';
   html += '<div class="tm-div-qs"><div class="tm-div-qs-label">在编田亩</div>'
        + '<div class="tm-div-qs-val" style="color:#9bc28e;">' + _peN(farmland) + '</div>'
        + '<div class="tm-div-qs-sub">亩</div></div>';
@@ -1266,6 +1278,24 @@ function _peLineItem(name, formula, amount, unit, color) {
 
 /** 应输上解·赋税核算细目（按 division.economyBase 实时算 7-9 项） */
 function _peRenderRevenueBreakdown(div) {
+  if (typeof CascadeTax !== 'undefined' && CascadeTax.previewRevenue && typeof GM !== 'undefined' && GM.fiscalConfig && GM.fiscalConfig.productionTaxVersion) {
+    var forecast = CascadeTax.previewRevenue({game:GM, division:div}), units = _peU();
+    if (forecast) {
+      var byTax = {}, markup = '<div class="tm-div-line-list">';
+      forecast.regions.forEach(function(region) { region.taxes.forEach(function(row) {
+        var item = byTax[row.id];
+        if (!item) item = byTax[row.id] = {name:row.name,resource:row.resource,nominal:0,central:0,local:0,baseValue:0,quantityUnit:row.productionTax && row.productionTax.quantityUnit,assessment:row.taxBasePolicy === 'retained-assessment'};
+        item.nominal += row.nominal; item.central += row.central; item.local += row.local; item.baseValue += row.baseValue || 0;
+      }); });
+      Object.keys(byTax).forEach(function(id) {
+        var row = byTax[id]; if (!(row.nominal > 0 || row.central > 0 || row.local > 0)) return;
+        var baseUnit = row.quantityUnit === '本位钱' ? units.money : row.quantityUnit;
+        var basis = baseUnit ? '税基 ' + _peN(row.baseValue) + ' ' + baseUnit + ' · ' : row.assessment ? '账额 ' + _peN(row.baseValue) + ' ' + units[row.resource] + ' · ' : '';
+        markup += _peLineItem(row.name, basis + '名义 ' + _peN(row.nominal) + ' · 地方留用 ' + _peN(row.local), row.central, units[row.resource]);
+      });
+      return markup + '</div><div class="tm-div-compare">年度上解预计 · 按现行税表与征收损耗计算，钱粮布分别计量</div>';
+    }
+  }
   var eb = div.economyBase || {};
   var tags = div.tags || {};
   var pop = div.population || {};
@@ -1993,8 +2023,8 @@ function _peBuiltContent() {
     if (_pf) playerFacName = _pf.name;
   }
 
-  // 优先读 GM.adminHierarchy（运行时 live 数据，CascadeTax/aggregate 写入处），回退到 P.adminHierarchy
-  var _adminSrc = (GM.adminHierarchy && Object.keys(GM.adminHierarchy).length > 0) ? GM.adminHierarchy : P.adminHierarchy;
+  // 读 GM.adminHierarchy（运行时 live 数据，CascadeTax/aggregate 写入处）
+  var _adminSrc = (GM.adminHierarchy && Object.keys(GM.adminHierarchy).length > 0) ? GM.adminHierarchy : null;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
   var adminTree = null;
   if (_adminSrc) {
     adminTree = _adminSrc.player || null;

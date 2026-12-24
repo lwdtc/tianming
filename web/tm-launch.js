@@ -83,22 +83,39 @@
 //
 // ══════════════════════════════════════════════════════════════
 // N4: 主角精力消耗——各操作消耗不同精力
+function _renderEnergyBar() {
+  var _enBar = document.getElementById('_energyBar');
+  if (!_enBar || GM._energy === undefined) return;
+  var _pct = Math.round((GM._energy / (GM._energyMax || 100)) * 100);
+  var _col = _pct > 60 ? 'var(--celadon-400)' : _pct > 30 ? 'var(--gold-400)' : 'var(--vermillion-400)';
+  _enBar.innerHTML = '<div style="font-size:0.72rem;color:var(--txt-d);margin-bottom:2px;">\u7CBE\u529B ' + Math.round(GM._energy) + '/' + (GM._energyMax || 100) + '</div>'
+    + '<div style="height:4px;background:var(--bg-4);border-radius:2px;overflow:hidden;"><div style="height:100%;width:' + _pct + '%;background:' + _col + ';border-radius:2px;transition:width 0.3s;"></div></div>';
+}
+
+function _captureEnergySnapshot() {
+  return {
+    hadEnergy: Object.prototype.hasOwnProperty.call(GM, '_energy'),
+    energy: GM._energy
+  };
+}
+
+function _restoreEnergySnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.hadEnergy !== 'boolean') {
+    throw new Error('invalid energy snapshot');
+  }
+  if (snapshot.hadEnergy) GM._energy = snapshot.energy; else delete GM._energy;
+  _renderEnergyBar();
+  return true;
+}
+
 function _spendEnergy(cost, actionName) {
   if (GM._energy === undefined) return true; // 系统未初始化则不限制
   if (GM._energy < cost) {
     toast('\u7CBE\u529B\u4E0D\u8DB3\uFF08\u9700' + cost + '\uFF0C\u5F53\u524D' + Math.round(GM._energy) + '\uFF09\uFF0C\u8BF7\u7ED3\u675F\u56DE\u5408\u4F11\u606F');
     return false;
   }
-  GM._energy -= cost;
+  _restoreEnergySnapshot({ hadEnergy: true, energy: GM._energy - cost });
   _dbg('[Energy] ' + actionName + ' -' + cost + ' 剩余' + GM._energy);
-  // 轻量更新精力条（避免重建整个左面板）
-  var _enBar = document.getElementById('_energyBar');
-  if (_enBar) {
-    var _pct = Math.round((GM._energy / (GM._energyMax || 100)) * 100);
-    var _col = _pct > 60 ? 'var(--celadon-400)' : _pct > 30 ? 'var(--gold-400)' : 'var(--vermillion-400)';
-    _enBar.innerHTML = '<div style="font-size:0.72rem;color:var(--txt-d);margin-bottom:2px;">\u7CBE\u529B ' + Math.round(GM._energy) + '/' + (GM._energyMax || 100) + '</div>'
-      + '<div style="height:4px;background:var(--bg-4);border-radius:2px;overflow:hidden;"><div style="height:100%;width:' + _pct + '%;background:' + _col + ';border-radius:2px;transition:width 0.3s;"></div></div>';
-  }
   return true;
 }
 
@@ -135,12 +152,16 @@ function doEditor(){_dbg('[doEditor] 执行开始');_cleanupOverlays();_$("launc
 
 function showScnSelect(){
   var page=_$("scn-page");
+  page.dataset.launchView="select";
+  var selectionEpoch=Number(window._tmStartRequestEpoch || 0);
+  function selectionCurrent(){return selectionEpoch===Number(window._tmStartRequestEpoch || 0) && page.classList.contains("show") && page.dataset.launchView==="select";}
   var _officialLoader = window.TMOfficialScenarioLoader;
   if (_officialLoader && typeof _officialLoader.reconcile === 'function') _officialLoader.reconcile();
   if (_officialLoader && !_officialLoader.isMetadataReady()) {
     page.classList.add("show");
     page.innerHTML='<div class="scn-page-title">选 择 剧 本</div><div style="text-align:center;padding:3rem;color:var(--ink-400);">正在读取剧本目录…</div>';
-    _officialLoader.ready().then(function(){ showScnSelect(); }).catch(function(e){
+    _officialLoader.ready().then(function(){ if(selectionCurrent())showScnSelect(); }).catch(function(e){
+      if(!selectionCurrent())return;
       page.innerHTML='<button class="bt bs" onclick="backToLaunch()">返回</button><div style="text-align:center;padding:3rem;color:var(--vermillion-400);">官方剧本目录加载失败：'+escHtml(e && e.message || String(e))+'</div>';
     });
     return;
@@ -152,7 +173,7 @@ function showScnSelect(){
     "<div class=\"scn-grid\">"+
     P.scenarios.map(function(s){
       var srcBadge = s._workshopPackId ? "<div style=\"position:absolute;right:0.55rem;top:0.55rem;border:1px solid var(--gold-d);color:var(--gold);background:rgba(0,0,0,0.35);font-size:0.7rem;padding:0.08rem 0.35rem;letter-spacing:0.08em;\">工坊</div>" : "";
-      return "<div class=\"scn-card\" style=\"position:relative;\" onclick=\"previewScenario('"+escHtml(s.id)+"')\">"+
+      return "<div class=\"scn-card\" style=\"position:relative;\" data-scenario-id=\""+escHtml(s.id)+"\">"+
         srcBadge+
         "<div class=\"scn-era\">"+escHtml(s.era)+"</div>"+
         "<div class=\"scn-name\">"+escHtml(s.name)+"</div>"+
@@ -161,6 +182,9 @@ function showScnSelect(){
     }).join("")+
     (P.scenarios.length===0?"<div style=\"color:var(--ink-400);text-align:center;padding:2rem;grid-column:1/-1;font-style:italic;font-family:'STKaiti','KaiTi','楷体',serif;letter-spacing:0.2em;\">\u6682\u65E0\u5267\u672C\uFF0C\u8BF7\u5148\u521B\u4F5C</div>":"")+
     "</div>";
+  page.querySelectorAll('.scn-card[data-scenario-id]').forEach(function(card) {
+    card.addEventListener('click', function() { previewScenario(card.getAttribute('data-scenario-id') || ''); });
+  });
 }
 
 // 剧本预览模态框
@@ -189,16 +213,16 @@ function previewScenario(sid) {
 
   // 标题
   h += '<div style="text-align:center;margin-bottom:var(--space-4);">';
-  h += '<div style="font-size:var(--text-xs);color:var(--gold-400);letter-spacing:0.15em;">' + (sc.era||'') + '</div>';
-  h += '<div style="font-size:var(--text-2xl);font-weight:var(--weight-bold);color:var(--color-primary);letter-spacing:0.2em;margin:var(--space-1) 0;">〔' + (sc.name||'') + '〕</div>';
-  if (sc.role) h += '<div style="font-size:var(--text-sm);color:var(--color-foreground-secondary);margin-top:var(--space-1);">' + sc.role + '</div>';
+  h += '<div style="font-size:var(--text-xs);color:var(--gold-400);letter-spacing:0.15em;">' + escHtml(sc.era||'') + '</div>';
+  h += '<div style="font-size:var(--text-2xl);font-weight:var(--weight-bold);color:var(--color-primary);letter-spacing:0.2em;margin:var(--space-1) 0;">〔' + escHtml(sc.name||'') + '〕</div>';
+  if (sc.role) h += '<div style="font-size:var(--text-sm);color:var(--color-foreground-secondary);margin-top:var(--space-1);">' + escHtml(sc.role) + '</div>';
   if (sc._workshopPackId) h += '<div style="font-size:var(--text-xs);color:var(--gold-400);margin-top:var(--space-1);">工坊包：' + escHtml(sc._workshopTitle || sc._workshopPackId) + '</div>';
   h += '</div>';
 
   // 剧本概述
   if (sc.overview || sc.background) {
     h += '<div class="narrative-text" style="margin-bottom:var(--space-4);font-size:var(--text-sm);padding:var(--space-3);background:var(--color-sunken);border-radius:var(--radius-md);border-left:3px solid var(--gold-400);">';
-    h += (sc.overview || sc.background || '').substring(0, 300);
+    h += escHtml((sc.overview || sc.background || '').substring(0, 300));
     if ((sc.overview||sc.background||'').length > 300) h += '……';
     h += '</div>';
   }
@@ -217,8 +241,8 @@ function previewScenario(sid) {
   if (pi.characterName || pi.factionName) {
     h += '<div style="padding:var(--space-3);background:rgba(120,81,169,0.1);border:1px solid rgba(120,81,169,0.2);border-radius:var(--radius-md);margin-bottom:var(--space-3);">';
     h += '<div style="font-size:var(--text-xs);color:var(--indigo-400);font-weight:var(--weight-bold);margin-bottom:var(--space-1);letter-spacing:0.08em;">'+tmIcon('person',12)+' \u73A9\u5BB6\u8EAB\u4EFD</div>';
-    if (pi.characterName) h += '<div style="font-size:var(--text-sm);color:var(--color-foreground);">\u89D2\u8272\uFF1A' + pi.characterName + (pi.characterTitle ? ' \u300C' + pi.characterTitle + '\u300D' : '') + '</div>';
-    if (pi.factionName) h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);">\u52BF\u529B\uFF1A' + pi.factionName + '</div>';
+    if (pi.characterName) h += '<div style="font-size:var(--text-sm);color:var(--color-foreground);">\u89D2\u8272\uFF1A' + escHtml(pi.characterName) + (pi.characterTitle ? ' \u300C' + escHtml(pi.characterTitle) + '\u300D' : '') + '</div>';
+    if (pi.factionName) h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);">\u52BF\u529B\uFF1A' + escHtml(pi.factionName) + '</div>';
     h += '</div>';
   }
 
@@ -228,7 +252,7 @@ function previewScenario(sid) {
     h += '<div style="font-size:var(--text-xs);color:var(--vermillion-400);font-weight:var(--weight-bold);margin-bottom:var(--space-2);letter-spacing:0.08em;">'+tmIcon('strife',12)+' \u663E\u8457\u77DB\u76FE</div>';
     var dimC = {political:'var(--indigo-400)',economic:'var(--gold-400)',military:'var(--vermillion-400)',social:'var(--celadon-400)'};
     contradictions.slice(0, 4).forEach(function(c) {
-      h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);padding:2px 0;border-left:3px solid ' + (dimC[c.dimension]||'var(--color-foreground-muted)') + ';padding-left:var(--space-2);margin-bottom:3px;">' + (c.title||'') + '</div>';
+      h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);padding:2px 0;border-left:3px solid ' + (dimC[c.dimension]||'var(--color-foreground-muted)') + ';padding-left:var(--space-2);margin-bottom:3px;">' + escHtml(c.title||'') + '</div>';
     });
     h += '</div>';
   }
@@ -249,7 +273,7 @@ function previewScenario(sid) {
 
   // 按钮
   h += '<div class="tm-setup-actions" style="display:flex;gap:var(--space-3);">';
-  h += '<button class="bt bp" style="flex:2;padding:var(--space-3);font-size:var(--text-base);font-weight:var(--weight-bold);letter-spacing:0.1em;" onclick="document.getElementById(\'_scnPreview\').remove();_startWithDifficulty(\'' + sid + '\')">'+tmIcon('scroll',16)+' \u5F00\u59CB\u6E38\u620F</button>';
+  h += '<button id="_scnStartButton" class="bt bp" style="flex:2;padding:var(--space-3);font-size:var(--text-base);font-weight:var(--weight-bold);letter-spacing:0.1em;">'+tmIcon('scroll',16)+' \u5F00\u59CB\u6E38\u620F</button>';
   h += '<button class="bt bs" style="flex:1;padding:var(--space-3);" onclick="document.getElementById(\'_scnPreview\').remove();">\u6401\u7F6E</button>';
   h += '</div>';
 
@@ -258,6 +282,12 @@ function previewScenario(sid) {
 
   h += '</div></div>';
   document.body.insertAdjacentHTML('beforeend', h);
+  var startButton = document.getElementById('_scnStartButton');
+  if (startButton) startButton.addEventListener('click', function() {
+    var preview = document.getElementById('_scnPreview');
+    if (preview) preview.remove();
+    _startWithDifficulty(sid);
+  });
 }
 
 var _selectedDifficulty = 'standard';
@@ -303,7 +333,7 @@ function _showMapModeChoice(sid, hasMapData) {
   if (!mapDisabled) {
     h += 'onmouseover="this.style.borderColor=\'var(--gold-500)\';this.style.boxShadow=\'var(--shadow-sm)\'" ';
     h += 'onmouseout="this.style.borderColor=\'var(--color-border-subtle)\';this.style.boxShadow=\'none\'" ';
-    h += 'onclick="_confirmMapMode(\'' + sid + '\',true)">';
+    h += 'id="_mapModeUseScenario">';
   } else {
     h += '>';
   }
@@ -321,7 +351,7 @@ function _showMapModeChoice(sid, hasMapData) {
   h += '<div style="flex:1;background:var(--color-surface);border:1px solid var(--color-border-subtle);border-radius:var(--radius-md);padding:var(--space-3);cursor:pointer;transition:all 0.2s;" ';
   h += 'onmouseover="this.style.borderColor=\'var(--gold-500)\';this.style.boxShadow=\'var(--shadow-sm)\'" ';
   h += 'onmouseout="this.style.borderColor=\'var(--color-border-subtle)\';this.style.boxShadow=\'none\'" ';
-  h += 'onclick="_confirmMapMode(\'' + sid + '\',false)">';
+  h += 'id="_mapModeUseAi">';
   h += '<div style="font-size:2rem;margin-bottom:var(--space-2);">' + tmIcon('scroll', 28) + '</div>';
   h += '<div style="font-size:var(--text-base);font-weight:var(--weight-bold);color:var(--gold-400);margin-bottom:var(--space-1);">AI 地理志</div>';
   h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-muted);line-height:var(--leading-normal);">';
@@ -333,6 +363,10 @@ function _showMapModeChoice(sid, hasMapData) {
   h += '<div style="height:1px;background:linear-gradient(90deg,transparent,var(--gold-500),transparent);"></div>';
   h += '</div></div>';
   document.body.insertAdjacentHTML('beforeend', h);
+  var scenarioMapButton = document.getElementById('_mapModeUseScenario');
+  if (scenarioMapButton) scenarioMapButton.addEventListener('click', function() { _confirmMapMode(sid, true); });
+  var aiMapButton = document.getElementById('_mapModeUseAi');
+  if (aiMapButton) aiMapButton.addEventListener('click', function() { _confirmMapMode(sid, false); });
 }
 
 function _confirmMapMode(sid, useMap) {
@@ -354,6 +388,9 @@ function _confirmMapMode(sid, useMap) {
 var _pendingGameMode = 'yanyi';
 function _showGameSetupModal(sid) {
   var sc = findScenarioById(sid);
+  // historical-agency-v21
+  var _startAgency = (typeof TM !== 'undefined') && TM.HistoricalAgency;
+  var _openHistory = !!(_startAgency && _startAgency.isPlayerDriven(sc));
   var defaultName = sc ? (sc.name || '新纪元') : '新纪元';
   // 加日期戳以区分多次开局
   var d = new Date();
@@ -393,7 +430,7 @@ function _showGameSetupModal(sid) {
   h += '<span style="color:var(--gold-400);font-weight:var(--weight-bold);font-size:var(--text-base);">演义</span>';
   h += '<span style="font-size:var(--text-xs);color:var(--color-foreground-muted);margin-left:auto;">小说化 · 戏剧性</span>';
   h += '</div>';
-  h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">AI 可自由发挥，允许架空情节。历史名臣全时段可现，戏剧张力最大。</div>';
+  h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">' + (_openHistory ? _startAgency.modeDescription('yanyi',sc) : 'AI 可自由发挥，允许架空情节。历史名臣全时段可现，戏剧张力最大。') + '</div>';
   h += '</div>';
 
   // 轻度史实
@@ -401,9 +438,9 @@ function _showGameSetupModal(sid) {
   h += '<div style="display:flex;align-items:center;gap:var(--space-2);margin-bottom:4px;">';
   h += '<span>'+tmIcon('policy',16)+'</span>';
   h += '<span style="color:var(--celadon-400);font-weight:var(--weight-bold);font-size:var(--text-base);">轻度史实</span>';
-  h += '<span style="font-size:var(--text-xs);color:var(--color-foreground-muted);margin-left:auto;">大事遵史 · 细节可演</span>';
+  h += '<span style="font-size:var(--text-xs);color:var(--color-foreground-muted);margin-left:auto;">' + (_openHistory ? '史据为本 · 未来可变' : '大事遵史 · 细节可演') + '</span>';
   h += '</div>';
-  h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">大事件（战争/朝代更替/重大改革）沿史脉发展，细节可因干预而变。名臣限开局前后二百年内。</div>';
+  h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">' + (_openHistory ? _startAgency.modeDescription('light_hist',sc) : '大事件（战争/朝代更替/重大改革）沿史脉发展，细节可因干预而变。名臣限开局前后二百年内。') + '</div>';
   h += '</div>';
 
   // 严格史实
@@ -413,7 +450,7 @@ function _showGameSetupModal(sid) {
   h += '<span style="color:var(--vermillion-400);font-weight:var(--weight-bold);font-size:var(--text-base);">严格史实</span>';
   h += '<span style="font-size:var(--text-xs);color:var(--color-foreground-muted);margin-left:auto;">资治通鉴级 · 客观克制</span>';
   h += '</div>';
-  h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">严格遵守史实，AI 参照史料与学术研究。数值渐变、信息不对称、政策延迟。名臣限开局前后百年。</div>';
+  h += '<div style="font-size:var(--text-xs);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">' + (_openHistory ? _startAgency.modeDescription('strict_hist',sc) : '严格遵守史实，AI 参照史料与学术研究。数值渐变、信息不对称、政策延迟。名臣限开局前后百年。') + '</div>';
   h += '</div>';
 
   // 严格史实参考文本
@@ -429,14 +466,23 @@ function _showGameSetupModal(sid) {
 
   // 按钮
   h += '<div class="tm-setup-actions" style="display:flex;gap:var(--space-3);">';
-  h += '<button class="bt bp" style="flex:2;padding:var(--space-3);font-size:var(--text-base);font-weight:var(--weight-bold);letter-spacing:0.1em;" onclick="_finalizeStartGame(\''+sid+'\')">'+tmIcon('scroll',16)+' 开卷推演</button>';
-  h += '<button class="bt bs" style="flex:1;padding:var(--space-3);" onclick="document.getElementById(\'_gameSetupModal\').remove();_startWithDifficulty(\''+sid+'\');">返回</button>';
+  h += '<button id="_gameSetupStart" class="bt bp" style="flex:2;padding:var(--space-3);font-size:var(--text-base);font-weight:var(--weight-bold);letter-spacing:0.1em;">'+tmIcon('scroll',16)+' 开卷推演</button>';
+  h += '<button id="_gameSetupBack" class="bt bs" style="flex:1;padding:var(--space-3);">返回</button>';
   h += '</div>';
 
   h += '<div style="height:1px;background:linear-gradient(90deg,transparent,var(--gold-500),transparent);margin-top:var(--space-4);"></div>';
 
   h += '</div></div>';
   document.body.insertAdjacentHTML('beforeend', h);
+
+  var setupStart = document.getElementById('_gameSetupStart');
+  if (setupStart) setupStart.addEventListener('click', function() { _finalizeStartGame(sid); });
+  var setupBack = document.getElementById('_gameSetupBack');
+  if (setupBack) setupBack.addEventListener('click', function() {
+    var modal = document.getElementById('_gameSetupModal');
+    if (modal) modal.remove();
+    _startWithDifficulty(sid);
+  });
 
   // 聚焦存档名
   setTimeout(function(){var inp=document.getElementById('_gs_saveName');if(inp){inp.focus();inp.select();}},100);
@@ -495,6 +541,7 @@ function _finalizeStartGame(sid) {
 
 function showScnManage(){
   var page=_$("scn-page");
+  page.dataset.launchView="manage";
   page.classList.add("show");
   page.innerHTML="<button class=\"bt bs\" onclick=\"backToLaunch()\" style=\"position:fixed;top:1rem;left:1rem;z-index:1000;font-family:'STKaiti','KaiTi','楷体',serif;letter-spacing:0.15em;\">\u25C1 \u8FD4 \u56DE \u542F \u5E55</button>"+
     "<div class=\"scn-page-title edit-title-purple\">\u8457 \u5377 \u00B7 \u7F16 \u8F91 \u5668</div>"+
@@ -506,16 +553,46 @@ function showScnManage(){
     "<div class=\"scn-card scn-card-new\" onclick=\"createNewScn()\">\uFF0B \u65B0 \u5EFA \u7A7A \u5377</div>"+
     "<div class=\"scn-card scn-card-new\" onclick=\"importScnFromFile()\">\u21EA \u5BFC \u5165 \u5267 \u672C</div>"+
     P.scenarios.map(function(s,i){
-      return "<div class=\"scn-card\" onclick=\"(window.openScenarioResetEditor||openEditorHtml)('"+s.id+"')\">"+
-        "<div class=\"scn-era\">"+s.era+"</div>"+
-        "<div class=\"scn-name\">"+s.name+"</div>"+
-        "<div class=\"scn-role\">"+s.role+"</div>"+
-        "<div style=\"display:flex;gap:0.4rem;justify-content:flex-end;margin-top:0.5rem;flex-wrap:wrap;\"><button class=\"bd bsm\" onclick=\"event.stopPropagation();(window.openScenarioResetEditor||openEditorHtml)('"+s.id+"')\">\u65B0\u5DE5\u574A</button><button class=\"bd bsm\" onclick=\"event.stopPropagation();openEditorHtml('"+s.id+"')\">\u65E7\u7F16\u8F91</button><button class=\"bd bsm\" onclick=\"event.stopPropagation();if(confirm('\u5220\u9664?')){P.scenarios.splice("+i+",1);saveP();showScnManage();}\">\u5220\u9664</button></div></div>";
+      return "<div class=\"scn-card tm-managed-scenario\" data-scenario-id=\""+escHtml(s.id)+"\">"+
+        "<div class=\"scn-era\">"+escHtml(s.era)+"</div>"+
+        "<div class=\"scn-name\">"+escHtml(s.name)+"</div>"+
+        "<div class=\"scn-role\">"+escHtml(s.role)+"</div>"+
+        "<div style=\"display:flex;gap:0.4rem;justify-content:flex-end;margin-top:0.5rem;flex-wrap:wrap;\"><button class=\"bd bsm tm-open-reset\">\u65B0\u5DE5\u574A</button><button class=\"bd bsm tm-open-legacy\">\u65E7\u7F16\u8F91</button><button class=\"bd bsm tm-delete-scenario\" data-scenario-index=\""+i+"\">\u5220\u9664</button></div></div>";
     }).join("")+
     "</div>";
+  page.querySelectorAll('.tm-managed-scenario').forEach(function(card) {
+    var scenarioId = card.getAttribute('data-scenario-id') || '';
+    card.addEventListener('click', function() { (window.openScenarioResetEditor||openEditorHtml)(scenarioId); });
+    var resetButton = card.querySelector('.tm-open-reset');
+    if (resetButton) resetButton.addEventListener('click', function(event) {
+      event.stopPropagation();
+      (window.openScenarioResetEditor||openEditorHtml)(scenarioId);
+    });
+    var legacyButton = card.querySelector('.tm-open-legacy');
+    if (legacyButton) legacyButton.addEventListener('click', function(event) {
+      event.stopPropagation();
+      openEditorHtml(scenarioId);
+    });
+    var deleteButton = card.querySelector('.tm-delete-scenario');
+    if (deleteButton) deleteButton.addEventListener('click', function(event) {
+      event.stopPropagation();
+      var index = Number(deleteButton.getAttribute('data-scenario-index'));
+      if (Number.isInteger(index) && index >= 0 && index < P.scenarios.length && confirm('\u5220\u9664?')) {
+        P.scenarios.splice(index, 1);
+        saveP();
+        showScnManage();
+      }
+    });
+  });
 }
 
-function backToLaunch(){_cleanupOverlays();resetLaunchRuntimeShell();_$("scn-page").classList.remove("show");_$("scn-page").innerHTML="";_$("bar").style.display="none";_$("E").style.display="none";_$("G").style.display="none";_$("launch").style.display="flex";
+function backToLaunch(){
+  if(window.TM && TM.NativeStart && typeof TM.NativeStart.busy==='function' && TM.NativeStart.busy()){toast('新局正在提交，请稍候再返回');return false;}
+  if(typeof window._tmCancelPendingStartRequest==='function')window._tmCancelPendingStartRequest();
+  if(typeof window._tmStartOpeningCleanup==='function')window._tmStartOpeningCleanup();
+  if(window.TM && TM.NativeStart && typeof TM.NativeStart.cancel==='function')TM.NativeStart.cancel(false);
+  if(typeof window._tmClearDesktopStartPayload==='function')window._tmClearDesktopStartPayload();
+  _cleanupOverlays();resetLaunchRuntimeShell();_$("scn-page").classList.remove("show");_$("scn-page").innerHTML="";_$("bar").style.display="none";_$("E").style.display="none";_$("G").style.display="none";_$("launch").style.display="flex";
   // 还原启动页 hero：桌面端 showPanel（剧本选择/开始/模式面板）会把 .home-stage 设 display:none 并显示 #main-view；
   // 退回启动页若不撤销，则 .home-stage 一直隐藏、只剩 position:fixed 的 .home-foot 可见 → 黑屏（仅余底栏）。
   // 网页端 .home-stage 从不被 showPanel 隐藏、#main-view 恒为 none，这两步均为 no-op，故对网页零影响。
@@ -601,7 +678,7 @@ function enterEditor(sid){
   var sc=findScenarioById(sid);
 
   // 顶部栏按钮
-  _$("bar-btns").innerHTML="<span style=\"font-size:0.78rem;color:var(--gold);background:rgba(201,168,76,0.1);padding:0.2rem 0.6rem;border-radius:8px;border:1px solid var(--gold-d);\">\u7F16\u8F91: "+(sc?sc.name:"")+"</span>"+
+  _$("bar-btns").innerHTML="<span style=\"font-size:0.78rem;color:var(--gold);background:rgba(201,168,76,0.1);padding:0.2rem 0.6rem;border-radius:8px;border:1px solid var(--gold-d);\">\u7F16\u8F91: "+escHtml(sc?sc.name:"")+"</span>"+
     "<button class=\"bt bp\" onclick=\"saveAndBack()\">\uD83D\uDCBE \u4FDD\u5B58\u5E76\u8FD4\u56DE</button>"+
     "<button class=\"tb\" onclick=\"if(confirm('\u8FD4\u56DE?'))backToLaunch()\">\u2190 \u8FD4\u56DE</button>";
 
@@ -678,53 +755,9 @@ function renderChrTab(em,sid){
   var list=P.characters.filter(function(c){return c.sid===sid;});
   em.innerHTML="<h4 style=\"color:var(--gold);\">\uD83D\uDC64 \u89D2\u8272 ("+list.length+")</h4>"+
     "<div style=\"display:flex;gap:0.3rem;margin-bottom:0.8rem;\"><button class=\"bt bp\" onclick=\"addChr()\">\uFF0B \u65B0\u589E</button><button class=\"bai\" onclick=\"aiGenChr()\">\uD83E\uDD16 AI\u751F\u6210</button></div>"+
-    list.map(function(ch){var i=P.characters.indexOf(ch);return "<div class=\"cd\"><div style=\"display:flex;justify-content:space-between;\"><div><strong style=\"color:var(--gold-l);\">"+ch.name+"</strong> <span style=\"color:var(--txt-d);font-size:0.8rem;\">"+ch.title+"</span></div><div><button class=\"bs bsm\" onclick=\"editChr("+i+")\">\u7F16\u8F91</button> <button class=\"bd bsm\" onclick=\"P.characters.splice("+i+",1);renderEdTab('t-chr');\">\u2715</button></div></div><div style=\"font-size:0.78rem;color:var(--txt-s);\">"+ch.desc+"</div></div>";}).join("")||"<div style=\"color:var(--txt-d);\">\u6682\u65E0</div>";
+    list.map(function(ch){var i=P.characters.indexOf(ch);return "<div class=\"cd\"><div style=\"display:flex;justify-content:space-between;\"><div><strong style=\"color:var(--gold-l);\">"+escHtml(ch.name)+"</strong> <span style=\"color:var(--txt-d);font-size:0.8rem;\">"+escHtml(ch.title)+"</span></div><div><button class=\"bs bsm\" onclick=\"editChr("+i+")\">\u7F16\u8F91</button> <button class=\"bd bsm\" onclick=\"P.characters.splice("+i+",1);renderEdTab('t-chr');\">\u2715</button></div></div><div style=\"font-size:0.78rem;color:var(--txt-s);\">"+escHtml(ch.desc)+"</div></div>";}).join("")||"<div style=\"color:var(--txt-d);\">\u6682\u65E0</div>";
 }
 function addChr(){P.characters.push({sid:editingScenarioId,name:"\u65B0\u89D2\u8272",title:"",desc:"",stats:{},stance:"",playable:false,personality:"",appearance:"",skills:[],loyalty:70,morale:70,ambition:50,benevolence:50,intelligence:50,valor:50,dialogues:[],secret:"",faction:"",aiPersonaText:"",behaviorMode:"",valueSystem:"",speechStyle:"",rels:[],isHistorical:false,age:30,gender:"\u7537"});renderEdTab("t-chr");}
-function editChr(i){
-  var ch=P.characters[i];
-  function sl(field,label,val,idx){
-    return '<div class="sl-g"><label style="width:60px;font-size:12px;">'+label+'</label>'+
-      '<input type="range" min="0" max="100" value="'+val+'" style="flex:1;" '+
-      'oninput="P.characters['+idx+'].'+field+'=+this.value;this.nextElementSibling.textContent=this.value">'+
-      '<span class="sl-v">'+val+'</span></div>';
-  }
-  var loyalty = ch.loyalty!=null?ch.loyalty:70;
-  var ambition = ch.ambition!=null?ch.ambition:50;
-  var benevolence = ch.benevolence!=null?ch.benevolence:50;
-  var intelligence = ch.intelligence!=null?ch.intelligence:50;
-  var valor = ch.valor!=null?ch.valor:50;
-  var morale = ch.morale!=null?ch.morale:70;
-  _$("em").innerHTML="<div class=\"cd\"><h4>\u7F16\u8F91\u89D2\u8272</h4>"+
-    "<div class=\"rw\"><div class=\"fd\"><label>\u540D\u79F0</label><input value=\""+ch.name+"\" onchange=\"P.characters["+i+"].name=this.value\"></div><div class=\"fd\"><label>\u5934\u8854</label><input value=\""+ch.title+"\" onchange=\"P.characters["+i+"].title=this.value\"></div></div>"+
-    "<div class=\"rw\"><div class=\"fd\"><label>\u7ACB\u573A</label><input value=\""+(ch.stance||"")+"\" onchange=\"P.characters["+i+"].stance=this.value\"></div><div class=\"fd\"><label>\u6D3E\u7CFB</label><input value=\""+(ch.faction||"")+"\" onchange=\"P.characters["+i+"].faction=this.value\"></div></div>"+
-    "<div class=\"fd full\"><label>\u63CF\u8FF0</label><textarea rows=\"2\" onchange=\"P.characters["+i+"].desc=this.value\">"+(ch.desc||"")+"</textarea></div>"+
-    "<div class=\"fd full\" style=\"margin-top:0.3rem;\"><label>\u6027\u683C</label><input value=\""+(ch.personality||"")+"\" onchange=\"P.characters["+i+"].personality=this.value\"></div>"+
-    "<div class=\"fd full\" style=\"margin-top:0.5rem;\"><label style=\"margin-bottom:4px;display:block;\">\u4E94\u7EF4\u5C5E\u6027</label>"+
-    sl('loyalty','\u5FE0\u8BDA',loyalty,i)+
-    sl('ambition','\u91CE\u5FC3',ambition,i)+
-    sl('benevolence','\u4EC1\u5FB7',benevolence,i)+
-    sl('intelligence','\u667A\u8C0B',intelligence,i)+
-    sl('valor','\u6B66\u52C7',valor,i)+
-    sl('morale','\u58EB\u6C14',morale,i)+
-    "</div>"+
-    "<div class=\"fd full\" style=\"margin-top:0.3rem;\"><label>AI\u4EBA\u8BBE\u6587\u672C</label><textarea rows=\"3\" onchange=\"P.characters["+i+"].aiPersonaText=this.value\" placeholder=\"\u8BE6\u7EC6\u63CF\u8FF0\u4F9BAI\u5224\u65AD\u89D2\u8272\u884C\u4E3A\">"+(ch.aiPersonaText||"")+"</textarea></div>"+
-    "<button class=\"bt bp\" onclick=\"renderEdTab('t-chr');toast('\u5DF2\u4FDD\u5B58')\" style=\"margin-top:0.5rem;\">\u5B8C\u6210</button></div>";
-}
-
-async function aiGenChr(){
-  showLoading("\u751F\u6210\u89D2\u8272\u4E2D...",20);
-  try{var ctx=findScenarioById(editingScenarioId);
-    var era=ctx?ctx.era:"";var scnName=ctx?ctx.name:"";
-    var histReq="\u3010\u8981\u6C42\u3011\u4EBA\u7269\u5FC5\u987B\u662F"+era+"\u65F6\u671F\u5B9E\u9645\u5B58\u5728\u7684\u5386\u53F2\u4EBA\u7269\uff0c\u4E0D\u5F97\u865A\u6784\u3002";
-    var existChr=P.characters.filter(function(x){return x.sid===editingScenarioId;}).map(function(x){return x.name;});var existNote1=existChr.length?"已有人物（不得重复）："+existChr.join("、")+"\n":"";var content=await callAISmart("\u4F60\u662F\u4E2D\u56FD\u5386\u53F2\u4E13\u5BB6\u3002"+histReq+existNote1+"\u8BF7\u4E3A\u5267\u672C\u300A"+scnName+"\u300B("+era+")\u751F\u62125\u4E2A\u65B0\u5386\u53F2\u4EBA\u7269\uff0c\u4E25\u683C\u6309\u6B63\u53F2\u8FD8\u539F\u3002\u8FD4\u56DEJSON:\n[{\"name\":\"\",\"title\":\"\",\"desc\":\"\",\"personality\":\"\",\"stats\":{},\"loyalty\":70,\"ambition\":50,\"benevolence\":50,\"intelligence\":70,\"valor\":60,\"morale\":75,\"stance\":\"\",\"faction\":\"\",\"isHistorical\":true}]",2500,{minLength:200,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=5;}catch(e){return false;}}});
-    var jm=content.match(/\[[\s\S]*\]/);if(jm){JSON.parse(jm[0]).forEach(function(c){P.characters.push({sid:editingScenarioId,name:c.name||"",title:c.title||"",desc:c.desc||"",stats:c.stats||{},stance:c.stance||"",playable:false,personality:c.personality||"",appearance:"",skills:[],loyalty:c.loyalty!=null?c.loyalty:70,morale:c.morale!=null?c.morale:75,ambition:c.ambition!=null?c.ambition:50,benevolence:c.benevolence!=null?c.benevolence:50,intelligence:c.intelligence!=null?c.intelligence:70,valor:c.valor!=null?c.valor:60,dialogues:[],secret:"",faction:c.faction||"",aiPersonaText:"",behaviorMode:"",valueSystem:"",speechStyle:"",rels:[],isHistorical:c.isHistorical||true,age:30,gender:"\u7537"});});renderEdTab("t-chr");toast("\u2705 \u5DF2\u751F\u6210");}
-  }catch(err){toast("\u5931\u8D25: "+err.message);}
-  finally{hideLoading();}
-}
-
-// renderFacTab 已在后面（约22128行）定义增强版本，此处不再重复
-async function aiGenFac(){showLoading("生成党派中...",20);try{var ctx=P.scenarios.find(function(s){return s.id===editingScenarioId;});var era=ctx?ctx.era:"";var scnName=ctx?ctx.name:"";var histReq="《要求》派系必须是"+era+"时期真实存在的历史派系、震营或政治集团，领袖人物必须是该时期实有其人，不得虚构。";var existFac=P.factions.filter(function(x){return x.sid===editingScenarioId;}).map(function(x){return x.name;});var existNote2=existFac.length?"已有势力（不得重复）："+existFac.join("、")+"\n":"";var c=await callAISmart("你是中国历史专家。"+histReq+existNote2+"请为剧本《"+scnName+"》("+era+")生成3-5个历史上实际存在的派系或政治集团，严格按正史还原。返回JSON:[{\"name\":\"\",\"leader\":\"\",\"desc\":\"\",\"strength\":50,\"ideology\":\"\",\"territory\":\"\",\"traits\":[]}]",2000,{minLength:150,maxRetries:3,validator:function(c){try{var jm=c.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});var jm=c.match(/\[[\s\S]*\]/);if(jm){JSON.parse(jm[0]).forEach(function(f){P.factions.push({sid:editingScenarioId,name:f.name||"",leader:f.leader||"",desc:f.desc||"",color:"#"+Math.floor(random()*16777215).toString(16).padStart(6,"0"),traits:f.traits||[],strength:f.strength||50,territory:f.territory||"",ideology:f.ideology||""});});renderEdTab("t-fac");toast("历史派系已生成");}}catch(e){toast("失败: "+e.message);}finally{hideLoading();}}
 
 // --- 阶层 ---
 // --- 外部势力 ---
@@ -735,44 +768,12 @@ function renderVarTab(em,sid){
   var rels=P.relations.filter(function(r){return r.sid===sid;});
   em.innerHTML="<h4 style=\"color:var(--gold);\">\uD83D\uDCCA \u53D8\u91CF ("+vars.length+") \u00B7 \u5173\u7CFB ("+rels.length+")</h4>"+
     "<div style=\"display:flex;gap:0.3rem;margin-bottom:0.8rem;\"><button class=\"bt bp bsm\" onclick=\"P.variables.push({sid:editingScenarioId,name:'\u65B0\u53D8\u91CF',value:50,min:0,max:100,color:'#c9a84c',icon:'',cat:'',visible:true,desc:''});renderEdTab('t-var');\">\uFF0B\u53D8\u91CF</button><button class=\"bt bp bsm\" onclick=\"P.relations.push({sid:editingScenarioId,name:'\u65B0\u5173\u7CFB',value:0,desc:''});renderEdTab('t-var');\">\uFF0B\u5173\u7CFB</button><button class=\'bt bg bsm\' onclick=\'aiGenVar()\'>AI\u751f\u6210</button></div>"+
-    vars.map(function(v){var i=P.variables.indexOf(v);return "<div class=\"cd\" style=\"padding:0.5rem;display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap;\"><input value=\""+v.name+"\" style=\"width:90px;font-weight:700;\" onchange=\"P.variables["+i+"].name=this.value\"><input type=\"number\" value=\""+v.value+"\" style=\"width:42px;\" onchange=\"P.variables["+i+"].value=+this.value\"><input type=\"color\" value=\""+(v.color||"#c9a84c")+"\" style=\"width:22px;height:20px;padding:0;border:none;\" onchange=\"P.variables["+i+"].color=this.value\"><button class=\"bd bsm\" onclick=\"P.variables.splice("+i+",1);renderEdTab('t-var');\">\u2715</button></div>";}).join("")+
+    vars.map(function(v){var i=P.variables.indexOf(v);return "<div class=\"cd\" style=\"padding:0.5rem;display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap;\"><input value=\""+escHtml(v.name)+"\" style=\"width:90px;font-weight:700;\" onchange=\"P.variables["+i+"].name=this.value\"><input type=\"number\" value=\""+escHtml(v.value)+"\" style=\"width:42px;\" onchange=\"P.variables["+i+"].value=+this.value\"><input type=\"color\" value=\""+escHtml(v.color||"#c9a84c")+"\" style=\"width:22px;height:20px;padding:0;border:none;\" onchange=\"P.variables["+i+"].color=this.value\"><button class=\"bd bsm\" onclick=\"P.variables.splice("+i+",1);renderEdTab('t-var');\">\u2715</button></div>";}).join("")+
     "<hr class=\"dv\"><div style=\"font-weight:700;color:var(--gold);margin-bottom:0.5rem;\">\u5173\u7CFB</div>"+
-    rels.map(function(r){var i=P.relations.indexOf(r);return "<div class=\"cd\" style=\"display:flex;gap:0.4rem;align-items:center;padding:0.5rem;\"><input value=\""+r.name+"\" style=\"flex:1;\" onchange=\"P.relations["+i+"].name=this.value\"><input type=\"number\" value=\""+r.value+"\" style=\"width:50px;\" onchange=\"P.relations["+i+"].value=+this.value\"><button class=\"bd bsm\" onclick=\"P.relations.splice("+i+",1);renderEdTab('t-var');\">\u2715</button></div>";}).join("");
+    rels.map(function(r){var i=P.relations.indexOf(r);return "<div class=\"cd\" style=\"display:flex;gap:0.4rem;align-items:center;padding:0.5rem;\"><input value=\""+escHtml(r.name)+"\" style=\"flex:1;\" onchange=\"P.relations["+i+"].name=this.value\"><input type=\"number\" value=\""+escHtml(r.value)+"\" style=\"width:50px;\" onchange=\"P.relations["+i+"].value=+this.value\"><button class=\"bd bsm\" onclick=\"P.relations.splice("+i+",1);renderEdTab('t-var');\">\u2715</button></div>";}).join("");
 }
 
 // --- 规则/事件/军事/科技/市政/时间/地图/世界/官制 ---
-// 简化版渲染（功能完整但精简）
-async function aiGenVar(){
-  var sid=editingScenarioId;
-  if(!sid){toast("\u8bf7\u5148\u9009\u62e9\u5267\u672c");return;}
-  var scn=findScenarioById(sid)||{};
-  var ctx=(scn.name||"")+(scn.era?","+scn.era:"")+(scn.background?","+scn.background:"");
-  var vc=6,rc=5;
-  var prompt="\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002"+
-    "\u5267\u672c\u80cc\u666f\uff1a"+ctx+
-    "\n\u8bf7\u751f\u6210"+vc+"\u4e2a\u5168\u5c40\u53d8\u91cf\u548c"+rc+"\u4e2a\u4eba\u7269\u5173\u7cfb\u3002"+
-    "\u53d8\u91cf\u5e94\u53cd\u6620\u8be5\u65f6\u671f\u771f\u5b9e\u653f\u6cbb\u3001\u519b\u4e8b\u3001\u7ecf\u6d4e\u3001\u6c11\u5fc3\u72b6\u51b5\u3002"+
-    "\n\u8fd4\u56deJSON: {\"variables\":[{\"name\":\"...\",\"value\":50,\"min\":0,\"max\":100,\"desc\":\"...\"},...],"+
-    "\"relations\":[{\"name\":\"...\",\"from\":\"...\",\"to\":\"...\",\"type\":\"...\",\"value\":50},...]}";
-  showLoading("\u751f\u6210\u53d8\u91cf\u4e0e\u5173\u7cfb...");
-  try{
-    var existVar=P.variables.filter(function(x){return x.sid===editingScenarioId;}).map(function(x){return x.name;});var existNoteV=existVar.length?"\u5df2\u6709\u53d8\u91cf\uff08\u4e0d\u5f97\u91cd\u590d\uff09\uff1a"+existVar.join("\u3001")+"\n":"";var raw=await callAISmart(prompt+existNoteV,2000,{minLength:100,maxRetries:3,validator:function(c){try{var j=JSON.parse(_stripJsonFence(c));return j.variables&&Array.isArray(j.variables)&&j.variables.length>=Math.min(vc,2);}catch(e){return false;}}});
-    var j=JSON.parse(_stripJsonFence(raw));
-    var added=0;
-    if(j.variables&&Array.isArray(j.variables))j.variables.forEach(function(v){
-      P.variables.push({id:uid(),sid:sid,name:v.name||"",value:v.value!=null?v.value:50,min:v.min!=null?v.min:0,max:v.max!=null?v.max:100,color:"#c9a84c",icon:"",cat:"",visible:true,desc:v.desc||""});
-      added++;
-    });
-    if(j.relations&&Array.isArray(j.relations))j.relations.forEach(function(r){
-      P.relations.push({id:uid(),sid:sid,name:r.name||(r.from+"\u2192"+r.to),from:r.from||"",to:r.to||"",type:r.type||"",value:r.value!=null?r.value:50,desc:""});
-      added++;
-    });
-    saveP();
-    renderEdTab("t-var");
-    toast("\u5df2\u751f\u6210\u53d8\u91cf/\u5173\u7cfb "+added+"\u4e2a");
-  }catch(e){toast("\u751f\u6210\u5931\u8d25:"+e.message);}
-  finally{hideLoading();}
-}
 
 function addMilItem(k){
   openGenericModal('\u6DFB\u52A0'+({'troops':'\u5175\u79CD','facilities':'\u8BBE\u65BD','organization':'\u7F16\u5236','campaigns':'\u6218\u5F79'}[k]||k),
@@ -791,7 +792,7 @@ function editMilItem(k,i){
   openGenericModal('\u7F16\u8F91'+({'troops':'\u5175\u79CD','facilities':'\u8BBE\u65BD','organization':'\u7F16\u5236','campaigns':'\u6218\u5F79'}[k]||k),
     '<div class="form-group"><label>\u540D\u79F0</label><input id="gmf-name" value="'+escHtml(u.name||'')+'"></div>'+
     '<div class="form-group"><label>\u7C7B\u578B</label><input id="gmf-type" value="'+escHtml(u.type||'')+'"></div>'+
-    '<div class="form-group"><label>\u63CF\u8FF0</label><textarea id="gmf-desc" rows="2">'+(u.desc||'')+'</textarea></div>',
+    '<div class="form-group"><label>\u63CF\u8FF0</label><textarea id="gmf-desc" rows="2">'+escHtml(u.desc||'')+'</textarea></div>',
     function(){
       P.military[k][i].name=gv('gmf-name');
       P.military[k][i].type=gv('gmf-type');
@@ -811,7 +812,7 @@ function editCivic(i){
   var c=P.civicTree[i];
   openGenericModal('编辑市政',
     '<div class="form-group"><label>名称</label><input id="gmf-name" value="'+escHtml(c.name||'')+'"></div>'+
-    '<div class="form-group"><label>描述</label><textarea id="gmf-desc" rows="2">'+(c.desc||'')+'</textarea></div>'+
+    '<div class="form-group"><label>描述</label><textarea id="gmf-desc" rows="2">'+escHtml(c.desc||'')+'</textarea></div>'+
     '<div class="form-group"><label>时代</label><input id="gmf-era" value="'+escHtml(c.era||'')+'"></div>'+
     '<div class="form-group"><label>前置条件(逗号分隔)</label><input id="gmf-prereqs" value="'+escHtml((c.prereqs||[]).join(','))+'"></div>'+
     '<div class="form-group"><label>效果(JSON)</label><input id="gmf-effect" value="'+escHtml(JSON.stringify(c.effect||{}))+'"></div>',
@@ -827,42 +828,36 @@ function editCivic(i){
     }
   );
 }
-async function aiGenCivic(){
-  showLoading('生成市政中...',20);
-  try{
-    var ctx=findScenarioById(editingScenarioId);
-    var era=ctx?ctx.era:"";var scnName=ctx?ctx.name:"";
-    var existCiv=(P.civicTree&&P.civicTree.policies?P.civicTree.policies:[]).filter(function(x){return !x.sid||x.sid===editingScenarioId;}).map(function(x){return x.name;});var existNoteC=existCiv.length?"已有政策（不得重复）："+existCiv.join("、")+"\n":"";var c=await callAISmart('你是中国历史专家。请为剧本《'+scnName+'》('+era+')生成3-5个市政正策或制度，必须是该时期历史上实际存在的。'+existNoteC+'返回JSON:[{"name":"","desc":"","era":"","prereqs":[],"effect":{},"costs":[]}]',2000,{minLength:100,maxRetries:3,validator:function(content){try{var jm=content.match(/\[[\s\S]*\]/);if(!jm)return false;var arr=JSON.parse(jm[0]);return Array.isArray(arr)&&arr.length>=3;}catch(e){return false;}}});
-    var jm=c.match(/\[[\s\S]*\]/);
-    if(jm){JSON.parse(jm[0]).forEach(function(v){
-      P.civicTree.push({sid:editingScenarioId,name:v.name||'',desc:v.desc||'',era:v.era||era,prereqs:v.prereqs||[],costs:v.costs||[],effect:v.effect||{},adopted:false});
-    });renderEdTab('t-civic');toast('市政已生成');}
-  }catch(e){toast('失败: '+e.message);}
-  finally{hideLoading();}
-}
 
-function renderTimTab(em){var t=P.time;var eraList=(t.eraNames||[]);var eraRows=eraList.map(function(e,i){return "<div style=\"display:flex;gap:6px;align-items:center;margin-bottom:3px;\">"+"<input id=\"t-era-n-"+i+"\" value=\""+e.name+"\" placeholder=\"\u5E74\u53F7\u540D\" style=\"width:80px\">"+"<input type=\"number\" id=\"t-era-y-"+i+"\" value=\""+e.startYear+"\" placeholder=\"\u5E74\" style=\"width:60px\">"+"<input type=\"number\" id=\"t-era-m-"+i+"\" value=\""+e.startMonth+"\" placeholder=\"\u6708\" style=\"width:44px\">"+"<button class=\"bd bsm\" onclick=\"_eraUpd("+i+")\">\u4FDD</button>"+"<button class=\"bd bsm\" onclick=\"_eraDel("+i+")\">\u5220</button>"+"</div>";}).join("");em.innerHTML="<h4 style=\"color:var(--gold);\">\u65F6\u95F4</h4>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u8D77\u59CB\u5E74</label>"+"<input type=\"number\" id=\"t-year\" value=\""+t.year+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u524D\u7F00</label>"+"<input id=\"t-prefix\" value=\""+( t.prefix||"")+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u540E\u7F00</label>"+"<input id=\"t-suffix\" value=\""+( t.suffix||"")+"\" onchange=\"saveT()\"></div>"+"</div>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u6BCF\u56DE\u5408</label>"+"<select id=\"t-per-turn\" onchange=\"saveT()\">"+"<option value=\"1s\" "+(t.perTurn==="1s"?"selected":"")+">\u5B63</option>"+"<option value=\"1m\" "+(t.perTurn==="1m"?"selected":"")+">\u6708</option>"+"<option value=\"1y\" "+(t.perTurn==="1y"?"selected":"")+">\u5E74</option>"+"</select></div>"+"<div class=\"fd\"><label>\u5B63\u8282(\u9017\u53F7)</label>"+"<input id=\"t-seasons\" value=\""+( t.seasons||[]).join(",")+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u8D77\u59CB\u5B63\u8282</label>"+"<input type=\"number\" id=\"t-start-s\" value=\""+( t.startS||0)+"\" onchange=\"saveT()\"></div>"+"</div>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u5E74\u53F7</label>"+"<input id=\"t-reign\" value=\""+( t.reign||"")+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u5E74\u53F7\u8D77\u59CB</label>"+"<input type=\"number\" id=\"t-reign-y\" value=\""+( t.reignY||1)+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u663E\u793A</label>"+"<select id=\"t-display\" onchange=\"saveT()\">"+"<option value=\"year_season\" "+(t.display==="year_season"?"selected":"")+">\u5E74+\u5B63</option>"+"<option value=\"reign\" "+(t.display==="reign"?"selected":"")+">\u5E74\u53F7</option>"+"</select></div>"+"</div>"+"<hr style=\"border-color:var(--bg-4);margin:8px 0;\">"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u8D77\u59CB\u6708</label>"+"<input type=\"number\" id=\"t-start-month\" min=\"1\" max=\"12\" value=\""+( t.startMonth||1)+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u8D77\u59CB\u65E5</label>"+"<input type=\"number\" id=\"t-start-day\" min=\"1\" max=\"30\" value=\""+( t.startDay||1)+"\" onchange=\"saveT()\"></div>"+"</div>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>"+"<input type=\"checkbox\" id=\"t-enable-ganzhi\" "+(t.enableGanzhi?"checked":"")+" onchange=\"saveT()\">"+" \u5E72\u652F\u5E74\u4EFD</label></div>"+"<div class=\"fd\"><label>"+"<input type=\"checkbox\" id=\"t-enable-ganzhi-day\" "+(t.enableGanzhiDay?"checked":"")+" onchange=\"saveT()\">"+" \u5E72\u652F\u65E5\u671F</label></div>"+"<div class=\"fd\"><label>"+"<input type=\"checkbox\" id=\"t-enable-era-name\" "+(t.enableEraName?"checked":"")+" onchange=\"saveT()\">"+" \u6539\u5143\u5E74\u53F7</label></div>"+"</div>"+"<div style=\"margin-top:8px;\">"+"<strong style=\"color:var(--gold-dim);\">\u5E74\u53F7\u5217\u8868</strong>"+" <button class=\"bt bsm\" onclick=\"_eraAdd()\">+\u6DFB\u52A0</button>"+"<div id=\"t-era-list\" style=\"margin-top:6px;\">"+eraRows+"</div></div>";window._eraAdd=function(){if(!P.time.eraNames)P.time.eraNames=[];P.time.eraNames.push({name:"",startYear:P.time.year,startMonth:1,startDay:1});renderTimTab(document.getElementById("t-era-list").closest(".tab-panel")||document.getElementById("t-era-list").parentNode.parentNode);};window._eraDel=function(i){if(!P.time.eraNames)return;P.time.eraNames.splice(i,1);renderTimTab(document.getElementById("t-era-list").closest(".tab-panel")||document.getElementById("t-era-list").parentNode.parentNode);};window._eraUpd=function(i){var e=P.time.eraNames[i];if(!e)return;var n=document.getElementById("t-era-n-"+i);if(n)e.name=n.value;var y=document.getElementById("t-era-y-"+i);if(y)e.startYear=+y.value||P.time.year;var m=document.getElementById("t-era-m-"+i);if(m)e.startMonth=+m.value||1;saveT();};}
+function renderTimTab(em,timeView){var t=timeView||P.time;var eraList=(t.eraNames||[]);var eraRows=eraList.map(function(e,i){return "<div style=\"display:flex;gap:6px;align-items:center;margin-bottom:3px;\">"+"<input id=\"t-era-n-"+i+"\" value=\""+e.name+"\" placeholder=\"\u5E74\u53F7\u540D\" style=\"width:80px\">"+"<input type=\"number\" id=\"t-era-y-"+i+"\" value=\""+e.startYear+"\" placeholder=\"\u5E74\" style=\"width:60px\">"+"<input type=\"number\" id=\"t-era-m-"+i+"\" value=\""+e.startMonth+"\" placeholder=\"\u6708\" style=\"width:44px\">"+"<button class=\"bd bsm\" onclick=\"_eraUpd("+i+")\">\u4FDD</button>"+"<button class=\"bd bsm\" onclick=\"_eraDel("+i+")\">\u5220</button>"+"</div>";}).join("");em.innerHTML="<h4 style=\"color:var(--gold);\">\u65F6\u95F4</h4>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u8D77\u59CB\u5E74</label>"+"<input type=\"number\" id=\"t-year\" value=\""+t.year+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u524D\u7F00</label>"+"<input id=\"t-prefix\" value=\""+( t.prefix||"")+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u540E\u7F00</label>"+"<input id=\"t-suffix\" value=\""+( t.suffix||"")+"\" onchange=\"saveT()\"></div>"+"</div>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u6BCF\u56DE\u5408</label>"+"<select id=\"t-per-turn\" onchange=\"saveT()\">"+"<option value=\"1s\" "+(t.perTurn==="1s"?"selected":"")+">\u5B63</option>"+"<option value=\"1m\" "+(t.perTurn==="1m"?"selected":"")+">\u6708</option>"+"<option value=\"1y\" "+(t.perTurn==="1y"?"selected":"")+">\u5E74</option>"+"</select></div>"+"<div class=\"fd\"><label>\u5B63\u8282(\u9017\u53F7)</label>"+"<input id=\"t-seasons\" value=\""+( t.seasons||[]).join(",")+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u8D77\u59CB\u5B63\u8282</label>"+"<input type=\"number\" id=\"t-start-s\" value=\""+( t.startS||0)+"\" onchange=\"saveT()\"></div>"+"</div>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u5E74\u53F7</label>"+"<input id=\"t-reign\" value=\""+( t.reign||"")+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u5E74\u53F7\u8D77\u59CB</label>"+"<input type=\"number\" id=\"t-reign-y\" value=\""+( t.reignY||1)+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u663E\u793A</label>"+"<select id=\"t-display\" onchange=\"saveT()\">"+"<option value=\"year_season\" "+(t.display==="year_season"?"selected":"")+">\u5E74+\u5B63</option>"+"<option value=\"reign\" "+(t.display==="reign"?"selected":"")+">\u5E74\u53F7</option>"+"</select></div>"+"</div>"+"<hr style=\"border-color:var(--bg-4);margin:8px 0;\">"+"<div class=\"rw\">"+"<div class=\"fd\"><label>\u8D77\u59CB\u6708</label>"+"<input type=\"number\" id=\"t-start-month\" min=\"1\" max=\"12\" value=\""+( t.startMonth||1)+"\" onchange=\"saveT()\"></div>"+"<div class=\"fd\"><label>\u8D77\u59CB\u65E5</label>"+"<input type=\"number\" id=\"t-start-day\" min=\"1\" max=\"30\" value=\""+( t.startDay||1)+"\" onchange=\"saveT()\"></div>"+"</div>"+"<div class=\"rw\">"+"<div class=\"fd\"><label>"+"<input type=\"checkbox\" id=\"t-enable-ganzhi\" "+(t.enableGanzhi?"checked":"")+" onchange=\"saveT()\">"+" \u5E72\u652F\u5E74\u4EFD</label></div>"+"<div class=\"fd\"><label>"+"<input type=\"checkbox\" id=\"t-enable-ganzhi-day\" "+(t.enableGanzhiDay?"checked":"")+" onchange=\"saveT()\">"+" \u5E72\u652F\u65E5\u671F</label></div>"+"<div class=\"fd\"><label>"+"<input type=\"checkbox\" id=\"t-enable-era-name\" "+(t.enableEraName?"checked":"")+" onchange=\"saveT()\">"+" \u6539\u5143\u5E74\u53F7</label></div>"+"</div>"+"<div style=\"margin-top:8px;\">"+"<strong style=\"color:var(--gold-dim);\">\u5E74\u53F7\u5217\u8868</strong>"+" <button class=\"bt bsm\" onclick=\"_eraAdd()\">+\u6DFB\u52A0</button>"+"<div id=\"t-era-list\" style=\"margin-top:6px;\">"+eraRows+"</div></div>";window._eraAdd=function(){if(!P.time.eraNames)P.time.eraNames=[];P.time.eraNames.push({name:"",startYear:P.time.year,startMonth:1,startDay:1});renderTimTab(document.getElementById("t-era-list").closest(".tab-panel")||document.getElementById("t-era-list").parentNode.parentNode);};window._eraDel=function(i){if(!P.time.eraNames)return;P.time.eraNames.splice(i,1);renderTimTab(document.getElementById("t-era-list").closest(".tab-panel")||document.getElementById("t-era-list").parentNode.parentNode);};window._eraUpd=function(i){var e=P.time.eraNames[i];if(!e)return;var n=document.getElementById("t-era-n-"+i);if(n)e.name=n.value;var y=document.getElementById("t-era-y-"+i);if(y)e.startYear=+y.value||P.time.year;var m=document.getElementById("t-era-m-"+i);if(m)e.startMonth=+m.value||1;saveT();};}
+// 历史单行模板保留兼容结构；调用前只给它临时的已转义视图，绝不改写 P.time 真值。
+var _renderTimTabTemplate = renderTimTab;
+renderTimTab = function(em) {
+  var source = P.time || {};
+  var safeTime = Object.assign({}, source);
+  safeTime.prefix = escHtml(source.prefix || '');
+  safeTime.suffix = escHtml(source.suffix || '');
+  safeTime.reign = escHtml(source.reign || '');
+  safeTime.seasons = (source.seasons || []).map(function(value) { return escHtml(value); });
+  safeTime.year = finiteNumberOr(source.year, 1);
+  safeTime.startS = finiteNumberOr(source.startS, 0);
+  safeTime.reignY = finiteNumberOr(source.reignY, 1);
+  safeTime.startMonth = finiteNumberOr(source.startMonth, 1);
+  safeTime.startDay = finiteNumberOr(source.startDay, 1);
+  safeTime.eraNames = (source.eraNames || []).map(function(era) {
+    return Object.assign({}, era, {
+      name: escHtml(era && era.name || ''),
+      startYear: finiteNumberOr(era && era.startYear, safeTime.year),
+      startMonth: finiteNumberOr(era && era.startMonth, 1)
+    });
+  });
+  _renderTimTabTemplate(em, safeTime);
+};
 // renderOfficeTab 已在后面（约22464行）定义SVG树形版本，此处不再重复
 
 // ============================================================
 //  AI整体生成剧本
 // ============================================================
-function aiGenFullScenario(){
-  var panel=_$("ai-full-gen-panel");if(!panel)return;
-  if(panel.style.display==="block"){panel.style.display="none";return;}
-  panel.style.display="block";
-  panel.innerHTML='<div class="cd"><h4 style="color:var(--gold);">\uD83E\uDD16 AI\u751F\u6210\u5386\u53F2\u5267\u672C</h4>'+
-    '<div class="rw"><div class="fd full"><label>\u671D\u4EE3 / \u7687\u5E1D <span style="color:var(--txt-d);font-size:0.8rem;">\uff08\u5FC5\u586B\uff09</span></label>'+
-    '<input id="fg-dynasty" placeholder="\u5982\uff1A\u660E\u671D\u5D07\u797A\u7687\u5E1D / \u5510\u671D\u674E\u4E16\u6C11" style="width:100%;"></div></div>'+
-    '<div class="rw"><div class="fd full"><label>\u8865\u5145\u63CF\u8FF0 <span style="color:var(--txt-d);font-size:0.8rem;">\uff08\u53EF\u9009\uff0C\u6307\u5B9A\u80CC\u666F\u3001\u4E8B\u4EF6\uff09</span></label>'+
-    '<textarea id="fg-desc" rows="2" placeholder="\u5982\uff1A\u5D07\u797A\u5341\u4E03\u5E74\uff0C\u674E\u81EA\u6210\u5175\u4E34\u57CE\u4E0B\uff0C\u671D\u5C40\u52A8\u8361\u2026"></textarea></div></div>'+
-    '<div class="rw"><div class="fd"><label>\u751F\u6210\u8BE6\u7EC6\u7A0B\u5EA6</label>'+
-    '<select id="fg-words"><option value="brief">\u7B80\u7565\uff08\u5FEB\u901F\uff09</option><option value="normal" selected>\u6807\u51C6\uff08\u63A8\u8350\uff09</option><option value="detailed">\u8BE6\u7EC6\uff08\u5185\u5BB9\u4E30\u5BCC\uff09</option><option value="full">\u5B8C\u6574\uff08\u6700\u8BE6\u5C3D\uff09</option></select></div>'+
-    '<div class="fd"><label>\u4E16\u754C\u7C7B\u578B</label>'+
-    '<select id="fg-worldkind"><option value="historical" selected>\u53F2\u5B9E\uff08\u6309\u6B63\u53F2\u8003\u636E\uff09</option><option value="fictional">\u865A\u6784\uff08\u67B6\u7A7A/\u5947\u5E7B/\u6B66\u4FA0/\u672A\u6765\u00B7\u539F\u521B\u4E16\u754C\u89C2\uff09</option></select></div></div>'+
-    '<button class="bai" onclick="execFullGen()" style="margin-top:0.8rem;width:100%;">\uD83D\uDE80 \u5F00\u59CB\u751F\u6210\u5267\u672C</button>'+
-    '<div id="fg-status" style="font-size:0.82rem;color:var(--txt-d);margin-top:0.3rem;"></div></div>';
-}
 var _fgAbortCtrl=null;
 function _fgShowProgress(step,total,stepName,done){
   var ov=_$("fg-progress-overlay");
@@ -932,7 +927,7 @@ async function execFullGen(){
       "\u8bf7\u4e3a\u300a"+context+"\u300b\u521b\u4f5c\u4e00\u4e2a\u5386\u53f2\u7b56\u7565\u6e38\u620f\u5267\u672c\u57fa\u7840\u8bbe\u5b9a\u3002"+
       "\u8981\u6c42:\n1. era\u5fc5\u987b\u662f\u771f\u5b9e\u5386\u53f2\u5e74\u4ee3\u3002\n2. background\u8be6\u7ec6\u63cf\u5199\u653f\u6cbb\u683c\u5c40\u3001\u7ecf\u6d4e\u72b6\u51b5\u3001\u793e\u4f1a\u77db\u76fe\uff0c\u7ea6"+bgLen+"\u3002\n3. opening\u5f00\u573a\u767d\u5c55\u793a\u5c40\u52bf\u7d27\u8feb\u611f\uff0c\u7ea6"+openLen+"\u3002"+
       "\n4. role\u662f\u73a9\u5bb6\u626e\u6f14\u7684\u771f\u5b9e\u5386\u53f2\u4eba\u7269\u3002\n5. name\u662f\u5267\u672c\u6807\u9898\u3002\n6. suggestions\u662f3\u4e2a\u5267\u60c5\u5efa\u8bae\u6570\u7ec4\u3002"+
-      "\n\u8fd4\u56de\u7eefJSON\uff1a{\"era\":\"...\",\"name\":\"...\",\"role\":\"...\",\"background\":\"...\",\"opening\":\"...\",\"suggestions\":[\"...\",\"...\",\"...\"]}";
+      "\n返回纯JSON：{\"era\":\"...\",\"name\":\"...\",\"role\":\"...\",\"background\":\"...\",\"opening\":\"...\",\"suggestions\":[\"...\",\"...\",\"...\"]}";
     var r1=await _fgFire(prompt1,2000,{signal:_fgAbortCtrl.signal,minLength:300,maxRetries:3});   // 3a · API/网络错误降级为''(走下面 JSON 兜底)·不再让单次 AI 故障整体失败
     var ctxScn="";
     try{
@@ -947,7 +942,7 @@ async function execFullGen(){
     var prompt2="\u4f60\u662f\u4e2d\u56fd\u5386\u53f2\u4e13\u5bb6\u3002"+histNote+
       "\u80cc\u666f\uff1a"+ctxScn+
       "\n\u8bf7\u751f\u6210"+chrCount+"\u4e2a\u771f\u5b9e\u5386\u53f2\u4eba\u7269\u3002\u6bcf\u4e2a\u5305\u542b: name(\u771f\u5b9e\u59d3\u540d), role(\u5b98\u804c), faction(\u9635\u8425), personality(\u6027\u683c\u63cf\u8ff0), loyalty(0-100), ambition(0-100), benevolence(0-100), intelligence(0-100), valor(0-100), morale(0-100)\u3002"+
-      "\n\u8fd4\u56de\u7eefJSON\u6570\u7ec4: [{\"name\":\"...\",\"role\":\"...\",\"faction\":\"...\",\"personality\":\"...\",\"loyalty\":70,\"ambition\":60,\"benevolence\":50,\"intelligence\":80,\"valor\":65,\"morale\":75},...]";
+      "\n返回纯JSON数组: [{\"name\":\"...\",\"role\":\"...\",\"faction\":\"...\",\"personality\":\"...\",\"loyalty\":70,\"ambition\":60,\"benevolence\":50,\"intelligence\":80,\"valor\":65,\"morale\":75},...]";
     var r2=await _fgFire(prompt2,3000,{signal:_fgAbortCtrl.signal,minLength:500,maxRetries:3,validator:function(c){try{var j=JSON.parse(_stripJsonFence(c));return Array.isArray(j)&&j.length>=Math.min(chrCount,3);}catch(e){return false;}}});   // 3a · 降级为''·不整体失败
     var chrs=[];var ctxChrs="";
     try{

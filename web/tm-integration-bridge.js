@@ -53,9 +53,37 @@
   // 顶级区划（第一层，如"江南省/河北省"）
   function getTopLevelDivisions(adminHierarchy, factionId) {
     if (!adminHierarchy) return [];
-    var fac = adminHierarchy[factionId || 'player'] || Object.values(adminHierarchy)[0];
-    if (!fac || !fac.divisions) return [];
+    if (Array.isArray(adminHierarchy.divisions)) return adminHierarchy.divisions;
+    var requested = factionId || 'player';
+    var fac = adminHierarchy[requested] || null;
+    if (fac && !Array.isArray(fac) && !Array.isArray(fac.divisions)) fac = null;
+    if (!fac && requested === 'player' && typeof _tmResolvePlayerAdminKey === 'function') {
+      var resolved = _tmResolvePlayerAdminKey(adminHierarchy, null, { allowSoleBranchFallback:false });
+      if (resolved) fac = adminHierarchy[resolved];
+    }
+    if (Array.isArray(fac)) return fac;
+    if (!fac || !Array.isArray(fac.divisions)) return [];
     return fac.divisions;
+  }
+
+  function _bridgeFiniteNumber(value, fallback) {
+    if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) return fallback;
+    var n = Number(value);
+    return isFinite(n) ? n : fallback;
+  }
+
+  function _hasAuthoritativePopulationDetail(detail) {
+    return !!(detail && typeof detail === 'object' && [detail.mouths, detail.households, detail.ding]
+      .some(function(value) { return _bridgeFiniteNumber(value, null) !== null; }));
+  }
+
+  function _divisionPopulationWeight(div) {
+    var pd = div && div.populationDetail;
+    if (_hasAuthoritativePopulationDetail(pd)) return _bridgeFiniteNumber(pd.mouths, 0);
+    var pop = div && div.population;
+    if (pop && typeof pop === 'object') return Number(pop.mouths) || 0;
+    if (typeof pop === 'number') return pop;
+    return 1;
   }
 
   // 所有叶子区划（递归 —— 无 children 或 children 空）
@@ -145,6 +173,9 @@
     }
     if (div.fiscalDetail && !div.fiscal) {
       div.fiscal = Object.assign({}, div.fiscalDetail);
+      ['compliance','skimmingRate','autonomyLevel'].forEach(function(key,i) {
+        div.fiscal[key] = Math.max(0, Math.min(1, _bridgeFiniteNumber(div.fiscalDetail[key], [0.7,0.1,0.3][i])));
+      });
       if (!div.fiscal.peasantBurden) div.fiscal.peasantBurden = { claimed: 0, actual: 0 };
       if (div.fiscal.annualTax === undefined) div.fiscal.annualTax = div.fiscalDetail.actualRevenue || 0;
     }
@@ -170,8 +201,10 @@
         carryingRegime: div.carryingCapacity.carryingRegime || 'balanced'
       };
     }
-    if (div.minxinLocal !== undefined && div.minxin === undefined) div.minxin = div.minxinLocal;
-    if (div.corruptionLocal !== undefined && div.corruption === undefined) div.corruption = div.corruptionLocal;
+    var localMx = _bridgeFiniteNumber(div.minxinLocal, null);
+    var localCorr = _bridgeFiniteNumber(div.corruptionLocal, null);
+    if (_bridgeFiniteNumber(div.minxin, null) === null && localMx !== null) div.minxin = localMx;
+    if (_bridgeFiniteNumber(div.corruption, null) === null && localCorr !== null) div.corruption = localCorr;
     // 户口
     if (!div.population) {
       div.population = {
@@ -184,12 +217,12 @@
       };
     }
     // 民心
-    if (div.minxin === undefined) {
-      div.minxin = (defaultsFromParent && defaultsFromParent.mx) || 60;
+    if (_bridgeFiniteNumber(div.minxin, null) === null) {
+      div.minxin = _bridgeFiniteNumber(defaultsFromParent && defaultsFromParent.mx, 60);
     }
     if (!div.minxinDetails) div.minxinDetails = { trueIndex: div.minxin, perceivedIndex: div.minxin, trend: 'stable' };
     // 腐败（地方吏治）
-    if (div.corruption === undefined) div.corruption = 30;
+    if (_bridgeFiniteNumber(div.corruption, null) === null) div.corruption = 30;
     // 财政（公库）
     if (!div.publicTreasury) {
       div.publicTreasury = {
@@ -298,8 +331,8 @@
 
     // 为每个顶级区划确保数据字段
     var topLevel = getTopLevelDivisions(adminHierarchy, 'player');
-    var nationalMouths = G.population && G.population.national && G.population.national.mouths || 50000000;
-    var nationalHouseholds = G.population && G.population.national && G.population.national.households || 10000000;
+    var nationalMouths = _bridgeFiniteNumber(G.population && G.population.national && G.population.national.mouths, 50000000);
+    var nationalHouseholds = _bridgeFiniteNumber(G.population && G.population.national && G.population.national.households, 10000000);
     var avgMx = G.minxin && typeof G.minxin.trueIndex === 'number' ? G.minxin.trueIndex : 60;
     var avgCorrRaw = G.corruption && (typeof G.corruption === 'object'
       ? (typeof G.corruption.trueIndex === 'number' ? G.corruption.trueIndex : G.corruption.overall)
@@ -316,17 +349,19 @@
         dd: Math.floor(nationalMouths / divCount * 0.25),
         mx: avgMx
       });
-      // 尝试从旧 GM.population.byRegion[div.id 或 div.name] 迁移
-      var legacyPop = G.population && G.population.byRegion && (G.population.byRegion[div.id] || G.population.byRegion[div.name]);
-      if (legacyPop && legacyPop.mouths && !div._migrated) {
-        div.population.mouths = legacyPop.mouths;
-        div.population.households = legacyPop.households || Math.floor(legacyPop.mouths / 5);
-        div.population.ding = legacyPop.ding || Math.floor(legacyPop.mouths * 0.25);
+      // 顶级人口代理已从叶级 byRegion 拆到 byProvince；旧档仍兼容读取 byRegion。
+      var provincePopulation = G.population && (G.population.byProvince || G.population.byRegion);
+      var legacyPop = provincePopulation && (provincePopulation[div.id] || provincePopulation[div.name]);
+      if (legacyPop && _bridgeFiniteNumber(legacyPop.mouths, null) !== null && !div._migrated) {
+        div.population.mouths = _bridgeFiniteNumber(legacyPop.mouths, 0);
+        div.population.households = _bridgeFiniteNumber(legacyPop.households, Math.floor(div.population.mouths / 5));
+        div.population.ding = _bridgeFiniteNumber(legacyPop.ding, Math.floor(div.population.mouths * 0.25));
         div._migrated = true;
       }
       // 旧 GM.minxin.byRegion
       var legacyMx = G.minxin && G.minxin.byRegion && (G.minxin.byRegion[div.id] || G.minxin.byRegion[div.name]);
-      if (legacyMx && legacyMx.index !== undefined) {
+      var explicitAuthority = global.AuthorityEngines && global.AuthorityEngines.isIndependentAuthorityLedger && global.AuthorityEngines.isIndependentAuthorityLedger();
+      if (legacyMx && legacyMx.index !== undefined && !explicitAuthority) {
         div.minxin = legacyMx.index;
         div.minxinDetails = legacyMx;
       }
@@ -369,84 +404,74 @@
   }
 
   function _updateLegacyProxies(G) {
-    // 为旧代码兼容，把 byRegion 对象定义为 division 的代理
+    // population.byRegion 永久保持叶级粒度并与 populationDetail 同一引用；
+    // 顶级省/路代理独立放在 byProvince，不能再让一个字段在两种形状间切换。
+    // 必须每次构造新表并原子替换；在旧对象上增量写会让已删除、合并或改 ID
+    // 的区划继续作为“幽灵地区”参与后续户籍与财政结算。
     var topLevel = getTopLevelDivisions(G.adminHierarchy, 'player');
+    var leaves = getLeafDivisions(G.adminHierarchy, 'player');
     if (!G.population) G.population = {};
-    if (!G.population.byRegion) G.population.byRegion = {};
     if (!G.minxin) G.minxin = {};
-    if (!G.minxin.byRegion) G.minxin.byRegion = {};
     if (!G.fiscal) G.fiscal = {};
-    if (!G.fiscal.regions) G.fiscal.regions = {};
     if (!G.environment) G.environment = {};
-    if (!G.environment.byRegion) G.environment.byRegion = {};
+    var nextLeafPopulation = {};
+    var nextProvincePopulation = {};
+    var nextMinxin = {};
+    var nextFiscal = {};
+    var nextEnvironment = {};
+    var nextRegionMap = {};
 
     topLevel.forEach(function(div) {
-      // byRegion.<id> 指向 division
-      G.population.byRegion[div.id] = div.population;
+      var id = String(div.id);
+      nextProvincePopulation[id] = div.population;
       // minxin byRegion 必须包含 .index（热力图读此字段）
       if (div.minxinDetails) {
         if (div.minxinDetails.index === undefined) {
-          div.minxinDetails.index = div.minxinDetails.trueIndex !== undefined ? div.minxinDetails.trueIndex : (div.minxin || 60);
+          div.minxinDetails.index = _bridgeFiniteNumber(div.minxinDetails.trueIndex, _bridgeFiniteNumber(div.minxin, 60));
         }
       } else {
-        div.minxinDetails = { index: div.minxin || 60, trueIndex: div.minxin || 60, perceivedIndex: div.minxin || 60, trend: 'stable' };
+        var initialMx = _bridgeFiniteNumber(div.minxin, _bridgeFiniteNumber(div.minxinLocal, 60));
+        div.minxinDetails = { index: initialMx, trueIndex: initialMx, perceivedIndex: initialMx, trend: 'stable' };
       }
-      G.minxin.byRegion[div.id] = div.minxinDetails;
-      G.fiscal.regions[div.id] = div.fiscal;
-      G.environment.byRegion[div.id] = div.environment;
+      nextMinxin[id] = div.minxinDetails;
+      nextFiscal[id] = div.fiscal;
+      nextEnvironment[id] = div.environment;
+      nextRegionMap[id] = div;
     });
 
-    // regionMap（公库绑定解析用）
-    if (!G.regionMap) G.regionMap = {};
-    topLevel.forEach(function(div) { G.regionMap[div.id] = div; });
+    leaves.forEach(function(div, index) {
+      var id = String(div.id || div.name || ('region-' + index));
+      var detail = div.populationDetail && typeof div.populationDetail === 'object'
+        ? div.populationDetail
+        : (div.population && typeof div.population === 'object' ? div.population : {});
+      if (!detail || typeof detail !== 'object') detail = {};
+      if (!isFinite(Number(detail.mouths))) {
+        detail.mouths = typeof div.population === 'number' ? Number(div.population) || 0 : Number(div.mouths) || 0;
+      }
+      if (!isFinite(Number(detail.households))) detail.households = Math.round((Number(detail.mouths) || 0) / 5);
+      if (!isFinite(Number(detail.ding))) detail.ding = Math.round((Number(detail.mouths) || 0) * 0.25);
+      detail.id = id;
+      detail.name = div.name || id;
+      detail.regionType = div.regionType || div.type || div.kind || detail.regionType || '';
+      detail.hiddenCount = Math.max(0, Math.round(Number(detail.hiddenCount != null ? detail.hiddenCount : detail.hidden) || 0));
+      detail.hidden = detail.hiddenCount;
+      detail.fugitives = Math.max(0, Math.round(Number(detail.fugitives) || 0));
+      div.populationDetail = detail;
+      nextLeafPopulation[id] = detail;
+    });
+
+    G.population.byLeafRegion = nextLeafPopulation;
+    G.population.byRegion = nextLeafPopulation;
+    G.population.byProvince = nextProvincePopulation;
+    G.minxin.byRegion = nextMinxin;
+    G.fiscal.regions = nextFiscal;
+    G.environment.byRegion = nextEnvironment;
+    G.regionMap = nextRegionMap; // 公库绑定解析用
   }
 
   // ═══════════════════════════════════════════════════════════════════
   //  聚合：各区划 → 七变量
   // ═══════════════════════════════════════════════════════════════════
-
-  // NPC 腐败传导：按职位归部门，按私产/integrity 反推
-  function _accumulateCorruptionFromNpcs(G) {
-    if (!Array.isArray(G.chars)) return;
-    var buckets = { central:[], provincial:[], county:[], military:[], palace:[], technical:[] };
-    G.chars.forEach(function(c) {
-      if (!c || c.alive === false || !c.officialTitle) return;
-      var title = c.officialTitle;
-      var dept;
-      if (/节度|布政|巡抚|总督|观察/.test(title)) dept = 'provincial';
-      else if (/知府|知州|通判/.test(title)) dept = 'provincial';
-      else if (/知县|县令|县丞|主簿/.test(title)) dept = 'county';
-      else if (/将军|都督|提督|总兵|副将|参将|游击|守备/.test(title)) dept = 'military';
-      else if (/内.*(监|府|侍)|大内|奉宸|御前|掌印/.test(title)) dept = 'palace';
-      else if (/翰林|钦天|太医|司天|太史|学士/.test(title)) dept = 'technical';
-      else dept = 'central';
-      if (buckets[dept]) buckets[dept].push(c);
-    });
-    // 每部门根据成员 integrity 反推：低 integrity + 高私产 = 腐败 +
-    Object.keys(buckets).forEach(function(d) {
-      var arr = buckets[d];
-      if (arr.length === 0) return;
-      var sumDelta = 0;
-      arr.forEach(function(c) {
-        var integ = c.integrity != null ? c.integrity : 50;
-        var wealthScore = c.resources && c.resources.private ? ((c.resources.private.money||0) / 100000) : 0;
-        // integrity 50 为中位，+1 偏离 → +1 腐败
-        sumDelta += (50 - integ) * 0.02 + Math.min(5, wealthScore) * 0.4;
-      });
-      var avgDelta = sumDelta / arr.length;
-      var current = G.corruption.byDept[d];
-      current = typeof current === 'object'
-        ? (typeof current.true === 'number' ? current.true : (typeof current.overall === 'number' ? current.overall : 30))
-        : (typeof current === 'number' ? current : 30);
-      // 缓慢朝目标靠拢（0.05/tick）
-      var next = Math.max(0, Math.min(100, current + avgDelta * 0.05));
-      G.corruption.byDept[d] = next;
-      if (!G.corruption.subDepts) G.corruption.subDepts = {};
-      var subDept = { palace: 'imperial' }[d] || d;
-      if (!G.corruption.subDepts[subDept]) G.corruption.subDepts[subDept] = {};
-      G.corruption.subDepts[subDept].true = next;
-    });
-  }
 
   // 父节点数据 = 子叶之和（递归）——"父 >= 子之和"约束在实践中退化为等号
   function _reconcileParentToChildren(nodes) {
@@ -460,7 +485,13 @@
       var claimed=0, actual=0, remit=0, retain=0;
       var pubM=0, pubG=0, pubC=0;
       n.children.forEach(function(c) {
-        if (c.population && typeof c.population === 'object') {
+        if (_hasAuthoritativePopulationDetail(c.populationDetail)) {
+          hh += _bridgeFiniteNumber(c.populationDetail.households, 0);
+          mo += _bridgeFiniteNumber(c.populationDetail.mouths, 0);
+          ding += _bridgeFiniteNumber(c.populationDetail.ding, 0);
+          fug += _bridgeFiniteNumber(c.populationDetail.fugitives, 0);
+          hid += _bridgeFiniteNumber(c.populationDetail.hiddenCount, 0);
+        } else if (c.population && typeof c.population === 'object') {
           hh += c.population.households || 0;
           mo += c.population.mouths || 0;
           ding += c.population.ding || 0;
@@ -471,9 +502,9 @@
           hh += Math.floor(c.population / 5);
           ding += Math.floor(c.population * 0.25);
         }
-        var w = (c.population && c.population.mouths) || (typeof c.population === 'number' ? c.population : 1);
-        mxW += (typeof c.minxin === 'number' ? c.minxin : 60) * w;
-        cxW += (typeof c.corruption === 'number' ? c.corruption : 30) * w;
+        var w = _divisionPopulationWeight(c);
+        mxW += _bridgeFiniteNumber(c.minxin, _bridgeFiniteNumber(c.minxinLocal, 60)) * w;
+        cxW += _bridgeFiniteNumber(c.corruption, _bridgeFiniteNumber(c.corruptionLocal, 30)) * w;
         wSum += w;
         if (c.fiscal) {
           claimed += c.fiscal.claimedRevenue || 0;
@@ -511,64 +542,20 @@
     });
   }
 
-  // 人口自然增长（每回合月度漂移；战争/瘟疫/灾荒由 AI 叠加）
-  // 2026-07-03 三重错位根治：旧版①只扫顶层一层不递归——嵌套树增的是省父节点，
-  // 随后 _reconcileParentToChildren 把父=Σ子(未增长)覆盖回去→增长被抹平；
-  // ②只写 div.population 而 aggregate 优先读 div.populationDetail→全国总数不动；
-  // ③households/ding 按 5/0.25 硬比率重算·抹掉剧本自设户丁结构。
-  // 修：递归到叶(无 children 才施增)·population 与 populationDetail 双账同写·
-  // 户/丁按本叶既有数等比缩放；顺带按人口/承载重算 environment.currentLoad(活承载·旧版恒静)。
-  function _naturalPopulationGrowth() {
-    var G = global.GM;
-    if (!G || !G.adminHierarchy) return;
-    function growLeaf(div) {
-      if (!div) return;
-      var kids = div.children || div.divisions;
-      if (kids && kids.length) { kids.forEach(growLeaf); return; }
-      var pop = (div.population && typeof div.population === 'object') ? div.population : null;
-      var pd = (div.populationDetail && typeof div.populationDetail === 'object') ? div.populationDetail : null;
-      var mouths = (pd && pd.mouths > 0) ? pd.mouths : (pop && pop.mouths > 0 ? pop.mouths : 0);
-      if (!(mouths > 0)) return;
-      var base = 0.0008;  // 0.08% / 月（年 ~1%）
-      var mx = (typeof div.minxin === 'number') ? div.minxin : 60;
-      var cr = (typeof div.corruption === 'number') ? div.corruption : 30;
-      var load = div.environment && typeof div.environment.currentLoad === 'number' ? div.environment.currentLoad : 0.5;
-      // 民心高 +0.0004，腐败高 -0.0003，负载 >0.9 -0.0005
-      var adj = (mx - 50) / 100 * 0.0004 - (cr - 30) / 100 * 0.0003 - (load > 0.9 ? 0.0005 : 0);
-      var rate = Math.max(-0.003, Math.min(0.003, base + adj));
-      [pop, pd].forEach(function (acc) {
-        if (!acc || !(acc.mouths > 0)) return;
-        acc.mouths = Math.max(0, acc.mouths + Math.round(acc.mouths * rate));
-        if (acc.households > 0) acc.households = Math.max(0, acc.households + Math.round(acc.households * rate));
-        if (acc.ding > 0) acc.ding = Math.max(0, acc.ding + Math.round(acc.ding * rate));
-      });
-      // 活承载：负载随人口重算·容量以 environment.carrying / 历史上限为准·无账不动
-      var cc = (div.carryingCapacity && typeof div.carryingCapacity === 'object') ? div.carryingCapacity : null;
-      var cap = Number(div.environment && div.environment.carrying) || Number(cc && cc.historicalCap) || 0;
-      if (cap > 0 && div.environment && typeof div.environment === 'object') {
-        var mNow = (pd && pd.mouths > 0) ? pd.mouths : (pop ? pop.mouths : 0);
-        div.environment.currentLoad = Math.max(0, Math.min(1.5, mNow / cap));
-      }
-    }
-    Object.keys(G.adminHierarchy).forEach(function(fk) {
-      var divs = G.adminHierarchy[fk] && G.adminHierarchy[fk].divisions || [];
-      divs.forEach(growLeaf);
-    });
-  }
-
-  function aggregateRegionsToVariables() {
+  function aggregateRegionsToVariables(options) {
+    options = options || {};
+    var strict = options.strict === true;
+    // 融合桥只做幂等 schema/代理/派生汇总。人口时间推进唯一归 HujiEngine，
+    // 腐败时间推进唯一归 CorruptionEngine；否则同一回合会出现双生产者，且
+    // 融合桥旧固定步长还会无视 daysPerTurn。
     var G = global.GM;
     if (!G) return;
-
-    // 0. 人口自然漂移（在汇总之前）
-    try { _naturalPopulationGrowth(); } catch(_e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_e, 'bridge] natPopGrowth') : console.warn('[bridge] natPopGrowth', _e); }
 
     var topLevel = getTopLevelDivisions(G.adminHierarchy, 'player');
     if (topLevel.length === 0) return;
     // 改用叶子聚合（修父子不对齐问题）——若无子则顶层即叶子
     var leaves = getLeafDivisions(G.adminHierarchy, 'player');
     if (leaves.length === 0) leaves = topLevel;
-
     // 同时把顶层节点的 population 同步为其叶子之和（"父 = 子之和"约束）
     _reconcileParentToChildren(topLevel);
 
@@ -578,12 +565,12 @@
     leaves.forEach(function(div) {
       // 优先读 populationDetail（剧本规范字段）
       var pd = div.populationDetail;
-      if (pd && typeof pd === 'object' && (pd.mouths || pd.households)) {
-        totalHH += pd.households || 0;
-        totalMouths += pd.mouths || 0;
-        totalDing += pd.ding || 0;
-        totalFug += pd.fugitives || 0;
-        totalHidden += pd.hiddenCount || 0;
+      if (_hasAuthoritativePopulationDetail(pd)) {
+        totalHH += _bridgeFiniteNumber(pd.households, 0);
+        totalMouths += _bridgeFiniteNumber(pd.mouths, 0);
+        totalDing += _bridgeFiniteNumber(pd.ding, 0);
+        totalFug += _bridgeFiniteNumber(pd.fugitives, 0);
+        totalHidden += _bridgeFiniteNumber(pd.hiddenCount, 0);
         return;
       }
       if (div.population && typeof div.population === 'object') {
@@ -624,8 +611,9 @@
     // 2. 民心 = 叶子按人口加权平均
     var weightedMx = 0;
     leaves.forEach(function(div) {
-      var w = (div.population && div.population.mouths) || (typeof div.population === 'number' ? div.population : 1);
-      weightedMx += (div.minxin || 60) * w;
+      var w = _divisionPopulationWeight(div);
+      var localMx = _bridgeFiniteNumber(div.minxin, _bridgeFiniteNumber(div.minxinLocal, 60));
+      weightedMx += localMx * w;
     });
     if (totalMouths > 0) {
       var avgMx = weightedMx / totalMouths;
@@ -645,11 +633,17 @@
       }
     }
 
+    // Explicit six-department accounts are aggregated by their existing owner.
+    // This bridge must not create another set of default departments or overwrite saves.
+    var declaredCorruption = global.CorruptionEngine && global.CorruptionEngine.isDeclaredLedger && global.CorruptionEngine.isDeclaredLedger();
+    if (declaredCorruption) {
+      global.CorruptionEngine.syncIndexFromSubDepts('', { record:false, preserveTrend:true });
+    } else {
     // 3. 吏治 = 叶子按人口加权平均地方腐败 + 中央/县/军/内廷/技术五部门（6 部门融合）
     var weightedCorr = 0;
     leaves.forEach(function(div) {
-      var w = (div.population && div.population.mouths) || (typeof div.population === 'number' ? div.population : 1);
-      weightedCorr += (div.corruption || 30) * w;
+      var w = _divisionPopulationWeight(div);
+      weightedCorr += _bridgeFiniteNumber(div.corruption, _bridgeFiniteNumber(div.corruptionLocal, 30)) * w;
     });
     if (totalMouths > 0) {
       var avgProvCorr = weightedCorr / totalMouths;
@@ -666,8 +660,6 @@
         if (G.corruption.byDept.military === undefined)  G.corruption.byDept.military  = Math.round(avgProvCorr * 0.95);
         if (G.corruption.byDept.palace === undefined)    G.corruption.byDept.palace    = Math.round(avgProvCorr * 1.10);
         if (G.corruption.byDept.technical === undefined) G.corruption.byDept.technical = Math.round(avgProvCorr * 0.55);
-        // 按 NPC 派系/私产向上推高技术官外各部门（每周期）
-        try { _accumulateCorruptionFromNpcs(G); } catch(_e) {}
         // overall = 6 部门平均
         var deptSum = 0, deptCnt = 0;
         Object.keys(G.corruption.byDept || {}).forEach(function(d) {
@@ -680,6 +672,8 @@
         G.corruption.trueIndex = deptCnt > 0 ? deptSum / deptCnt : avgProvCorr;
         G.corruption.overall = G.corruption.trueIndex;
       }
+    }
+
     }
 
     // 4. 帑廪岁入摘要 = 叶子聚合（展示用；若 CascadeTax 已结算就不再覆写 guoku.monthlyIncome）
@@ -720,32 +714,39 @@
     // P-UIMX·回合末把各省 minxinDetails.index（UI「天下民情图」热力图读此字段·var-drawers r.index）刷成该省叶子的人口加权 div.minxin。
     //   治本 adjustMinxin 摊的是叶子 div.minxin、聚合 trueIndex 也读叶子(本函数上方)，但 byRegion 上挂的顶层省 minxinDetails.index
     //   只在 init/_updateLegacyProxies 当 .index===undefined 时写过一次、之后从不刷新 → 滞留开局值（玩家看到各省四五十、实际已治到八九十）。
-    //   与段位 phase 滞留同病同治：真值变了、UI 读的派生缓存得跟上。flat（省即叶子）与嵌套（省下府县）都走加权 walk；|| 60 与上方 trueIndex 同语义。
+    //   与段位 phase 滞留同病同治：真值变了、UI 读的派生缓存得跟上。flat（省即叶子）与嵌套（省下府县）都走加权 walk。
     try {
       topLevel.forEach(function(prov) {
         var _num = 0, _den = 0;
         (function walk(node) {
           if (!node) return;
           if (!node.children || node.children.length === 0) {
-            var w = (node.population && node.population.mouths) || (typeof node.population === 'number' ? node.population : 1);
-            _num += (node.minxin || 60) * w; _den += w;
+            var w = _divisionPopulationWeight(node);
+            _num += _bridgeFiniteNumber(node.minxin, _bridgeFiniteNumber(node.minxinLocal, 60)) * w; _den += w;
           } else { node.children.forEach(walk); }
         })(prov);
-        var _v = _den > 0 ? _num / _den : (prov.minxin || 60);
+        var _v = _den > 0 ? _num / _den : _bridgeFiniteNumber(prov.minxin, _bridgeFiniteNumber(prov.minxinLocal, 60));
         if (!prov.minxinDetails) prov.minxinDetails = {};
         prov.minxinDetails.index = _v;
         prov.minxinDetails.trueIndex = _v;
       });
-    } catch (_uiMxSyncE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_uiMxSyncE, 'bridge] uiMinxinSync') : console.error('[bridge] uiMinxinSync', _uiMxSyncE); }
+    } catch (_uiMxSyncE) {
+      (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_uiMxSyncE, 'bridge] uiMinxinSync') : console.error('[bridge] uiMinxinSync', _uiMxSyncE);
+      if (strict) throw _uiMxSyncE;
+    }
 
     // P-DZ·回合末数值定型后，统一把 minxin/huangwei/huangquan 的 phase 段位 + 皇威 tyrant/失威状态
     //   重算对齐当前数值（minxin.trueIndex 此处刚由聚合写定、huangwei.index 由 _tickHuangwei 衰减写定）——
     //   修「数值变了但段位/暴君标记滞留」：面板段位错位 + authority-complete 等按 phase 触发的后果被带偏。
-    try { if (global.AuthorityEngines && typeof global.AuthorityEngines.syncAuthorityPhases === 'function') global.AuthorityEngines.syncAuthorityPhases(); } catch (_syncPhaseE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_syncPhaseE, 'bridge] syncAuthorityPhases') : console.error('[bridge] syncAuthorityPhases', _syncPhaseE); }
+    try { if (global.AuthorityEngines && typeof global.AuthorityEngines.syncAuthorityPhases === 'function') global.AuthorityEngines.syncAuthorityPhases(); } catch (_syncPhaseE) {
+      (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_syncPhaseE, 'bridge] syncAuthorityPhases') : console.error('[bridge] syncAuthorityPhases', _syncPhaseE);
+      if (strict) throw _syncPhaseE;
+    }
+    _updateLegacyProxies(G);
   }
 
   // ═══════════════════════════════════════════════════════════════════
-  //  反向：AI 改 byRegion → 同步到 division
+  //  反向：AI 改区域代理 → 同步到 division
   // ═══════════════════════════════════════════════════════════════════
 
   function syncDivisionFromByRegion(rid) {
@@ -754,8 +755,8 @@
     var topLevel = getTopLevelDivisions(G.adminHierarchy, 'player');
     var div = topLevel.find(function(d) { return d.id === rid || d.name === rid; });
     if (!div) return;
-    if (G.population && G.population.byRegion && G.population.byRegion[rid] && div.population !== G.population.byRegion[rid]) {
-      // 已经是同一引用（代理），无需复制
+    if (G.population && G.population.byProvince && G.population.byProvince[rid] && div.population !== G.population.byProvince[rid]) {
+      div.population = G.population.byProvince[rid];
     }
     if (G.minxin && G.minxin.byRegion && G.minxin.byRegion[rid]) {
       div.minxinDetails = G.minxin.byRegion[rid];
@@ -773,18 +774,40 @@
   //  tick + init
   // ═══════════════════════════════════════════════════════════════════
 
-  function tick(ctx) {
-    try { aggregateRegionsToVariables(); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'bridge] aggregate:') : console.error('[bridge] aggregate:', e); }
+  function tick(options) {
+    options = options || {};
+    // tick 是关键账本步骤：默认向事务边界传播异常。只有显式 strict:false
+    // 的兼容调用才允许记录后降级。
+    var strict = options.strict !== false;
+    try {
+      return aggregateRegionsToVariables({ strict: strict });
+    } catch(e) {
+      (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'bridge] aggregate:') : console.error('[bridge] aggregate:', e);
+      if (strict) throw e;
+      return null;
+    }
   }
 
-  function init() {
+  function migrateAndRebind(options) {
+    options = options || {};
+    if (options.strict === true) {
+      initializeFromLegacy();
+      aggregateRegionsToVariables({ strict: true });
+      return true;
+    }
     try { initializeFromLegacy(); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'bridge] init:') : console.error('[bridge] init:', e); }
-    // 首次聚合
-    try { aggregateRegionsToVariables(); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-integration-bridge');}catch(_){}}
+    // 首次聚合/读档重绑定只对齐 schema、代理与派生汇总，不推进玩法时间。
+    try { aggregateRegionsToVariables({ strict: false }); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-integration-bridge');}catch(_){}}
+    return true;
+  }
+
+  function init(options) {
+    return migrateAndRebind(options);
   }
 
   global.IntegrationBridge = {
     init: init,
+    migrateAndRebind: migrateAndRebind,
     tick: tick,
     flattenDivisions: flattenDivisions,
     getTopLevelDivisions: getTopLevelDivisions,

@@ -42,7 +42,7 @@ var HelpSystem = {
       title: '🔑 如何配置 AI 密钥',
       content: `
         <h4>为什么需要密钥</h4>
-        <p>天命以 AI 为引擎推演整个世界——臣子的回应、派系的博弈、史局的走向都由大语言模型当场演绎。<b>没有 API 密钥，过回合就只是空转：回合数变了，世界却毫无反应。这不是故障，而是缺了引擎的燃料。</b></p>
+        <p>全局过回合、重大事项和自由输入的推演需要配置 AI 密钥。<b>鸿雁传书中的「日常往来」可在当前日期内本地办理通问、引见和少量材料整理，无需密钥；多日工作仍须等待正式日期推进。</b></p>
 
         <h4>需要什么样的密钥</h4>
         <p>任意一个 <b>OpenAI 兼容</b>的对话（Chat Completions）接口即可。你需要四样东西：</p>
@@ -75,6 +75,10 @@ var HelpSystem = {
           <li><strong>记录行录</strong>：记录本回合的重要活动和决策</li>
           <li><strong>结束回合</strong>：AI推演事件，更新游戏状态</li>
         </ol>
+
+        <h4>世界与朝廷</h4>
+        <p>各势力会维护长期目标，处理外交与战争，并以真实决策改变局势。达到规模的民变会形成义军、渠帅和势力；廷议采用八阶段流程；异常或缺失的战斗伤亡由引擎核算。党派与阶层会结合局势校准，模型调用受渠道可用性和预算限制。</p>
+        <p>军令移防、灾异模拟、密探常侦、官制活化、科场弊案默认开启，可在设置中调整。官制改制须经过裁定。严格史实模式默认启用奏报失真，标有“据奏”的数字可能经过粉饰，真实账本独立核算。</p>
 
         <h4>政令系统</h4>
         <p>你可以在五个领域发布政令：</p>
@@ -420,56 +424,32 @@ function _buildClassicsHelpContent() {
 // 打开帮助界面
 function openHelp(topic) {
   var currentTopic = topic || HelpSystem.currentTopic;
-
+  if (!Object.prototype.hasOwnProperty.call(HelpSystem.topics, currentTopic)) currentTopic = 'overview';
+  var existing = document.getElementById('help-overlay');
+  if (existing && existing.querySelector('[data-help-body]')) { switchHelpTopic(currentTopic); return; }
+  closeHelp();
   var ov = document.createElement('div');
   ov.className = 'generic-modal-overlay';
   ov.id = 'help-overlay';
-
-  var html = '<div class="generic-modal" style="max-width:800px;max-height:85vh;display:flex;flex-direction:row;">';
-
-  // 左侧导航
-  html += '<div style="width:200px;border-right:1px solid var(--bg-3);padding:1rem;overflow-y:auto;">';
-  html += '<h3 style="color:var(--gold);margin-bottom:1rem;">帮助主题</h3>';
-
+  ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true'); ov.setAttribute('aria-label', '游戏帮助');
+  ov.innerHTML = '<div class="generic-modal" style="width:92vw;max-width:800px;height:85vh;max-height:680px;display:flex;flex-direction:row;overflow:hidden;">' +
+    '<nav data-help-nav aria-label="帮助主题" style="flex:0 0 clamp(130px,24vw,200px);min-width:0;box-sizing:border-box;border-right:1px solid var(--bg-3);padding:1rem;overflow-y:auto;overscroll-behavior:contain;">' +
+    '<h3 style="color:var(--gold);margin-bottom:1rem;">帮助主题</h3></nav>' +
+    '<div style="flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;">' +
+    '<div class="generic-modal-header"><h3 data-help-title></h3><button type="button" class="bt bs bsm" aria-label="关闭帮助" onclick="closeHelp()">✕</button></div>' +
+    '<div class="generic-modal-body" data-help-body style="flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;line-height:1.8;font-size:0.9rem;overflow-wrap:anywhere;"></div></div></div>';
+  var nav = ov.querySelector('[data-help-nav]');
   Object.keys(HelpSystem.topics).forEach(function(key) {
-    var t = HelpSystem.topics[key];
-    var isActive = key === currentTopic;
-    html += '<div onclick="switchHelpTopic(\'' + key + '\')" style="';
-    html += 'padding:0.6rem;margin-bottom:0.3rem;cursor:pointer;border-radius:4px;';
-    html += 'background:' + (isActive ? 'var(--bg-3)' : 'transparent') + ';';
-    html += 'color:' + (isActive ? 'var(--gold)' : 'var(--txt)') + ';';
-    html += 'font-size:0.9rem;';
-    html += '">';
-    html += t.title;
-    html += '</div>';
+    var button = document.createElement('button');
+    button.type = 'button'; button.dataset.helpTopic = key; button.textContent = HelpSystem.topics[key].title;
+    button.style.cssText = 'display:block;width:100%;box-sizing:border-box;border:0;text-align:left;padding:0.6rem;margin:0 0 0.3rem;cursor:pointer;border-radius:4px;font:inherit;font-size:0.9rem;white-space:normal;';
+    button.addEventListener('click', function() { switchHelpTopic(key); });
+    nav.appendChild(button);
   });
-
-  html += '</div>';
-
-  // 右侧内容
-  html += '<div style="flex:1;display:flex;flex-direction:column;">';
-  html += '<div class="generic-modal-header">';
-  html += '<h3>' + HelpSystem.topics[currentTopic].title + '</h3>';
-  html += '<button onclick="closeHelp()">✕</button>';
-  html += '</div>';
-  html += '<div class="generic-modal-body" style="flex:1;overflow-y:auto;">';
-  html += '<div style="line-height:1.8;font-size:0.9rem;">';
-  var _topicEntry = HelpSystem.topics[currentTopic];
-  if (_topicEntry && _topicEntry.dynamicRender && currentTopic === 'classics' && typeof _buildClassicsHelpContent === 'function') {
-    html += _buildClassicsHelpContent();
-  } else {
-    html += _topicEntry ? _topicEntry.content : '';
-  }
-  html += '</div>';
-  html += '</div>';
-  html += '</div>';
-
-  html += '</div>';
-
-  ov.innerHTML = html;
+  ov.addEventListener('click', function(e) { if (e.target === ov) closeHelp(); });
+  ov.addEventListener('keydown', function(e) { if (e.key === 'Escape') { e.stopPropagation(); closeHelp(); } });
   document.body.appendChild(ov);
-
-  HelpSystem.currentTopic = currentTopic;
+  switchHelpTopic(currentTopic);
 }
 
 function closeHelp() {
@@ -478,8 +458,22 @@ function closeHelp() {
 }
 
 function switchHelpTopic(topic) {
-  closeHelp();
-  openHelp(topic);
+  if (!Object.prototype.hasOwnProperty.call(HelpSystem.topics, topic)) return;
+  var ov = document.getElementById('help-overlay');
+  if (!ov || !ov.querySelector('[data-help-body]')) { openHelp(topic); return; }
+  if (ov.dataset.helpTopic === topic) return;
+  var entry = HelpSystem.topics[topic], body = ov.querySelector('[data-help-body]');
+  ov.querySelector('[data-help-title]').textContent = entry.title;
+  body.innerHTML = entry.dynamicRender && topic === 'classics' && typeof _buildClassicsHelpContent === 'function' ? _buildClassicsHelpContent() : (entry.content || '');
+  body.scrollTop = 0;
+  ov.querySelectorAll('button[data-help-topic]').forEach(function(button) {
+    var active = button.dataset.helpTopic === topic;
+    button.style.background = active ? 'var(--bg-3)' : 'transparent';
+    button.style.color = active ? 'var(--gold)' : 'var(--txt)';
+    button.setAttribute('aria-pressed', String(active));
+  });
+  ov.dataset.helpTopic = topic;
+  HelpSystem.currentTopic = topic;
 }
 
 // ─── 新手帮助入口 ───
@@ -510,6 +504,7 @@ if (typeof document !== 'undefined' && document.addEventListener) {
 // 天命以 AI 为引擎(P.ai.key)·没 key 过回合只空转(世界无反应·非故障)·但开局完全不提示→新手误以为游戏坏了。
 // 开局(enterGame:after)若未配 key·弹一条可关提示条·一键直达「如何配置」帮助。配了 key 即不打扰。
 function _tmCheckApiKeyOnStart() {
+  if(globalThis.TM?.RefereeRehearsalStorage?.name)return;
   try {
     var _P = (typeof window !== 'undefined' && window.P) || (typeof P !== 'undefined' ? P : null);
     if (_P && _P.ai && _P.ai.key) return;                 // 已配置→不打扰
@@ -520,7 +515,7 @@ function _tmCheckApiKeyOnStart() {
     bar.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:2147483600;max-width:min(680px,92vw);background:linear-gradient(#3a2412,#2a1a0c);border:1px solid #c08a3a;border-radius:8px;padding:12px 16px;color:#f0dcc0;font-family:serif;font-size:0.85rem;box-shadow:0 8px 30px rgba(0,0,0,.55);display:flex;align-items:center;gap:12px;flex-wrap:wrap;';
     var msg = document.createElement('span');
     msg.style.cssText = 'flex:1;min-width:220px;line-height:1.55;';
-    msg.innerHTML = '⚠ <b style="color:#e8c87a;">尚未配置 AI 密钥</b>——天命以 AI 为引擎，没有密钥过回合只会空转、世界毫无反应（这不是故障，是缺了引擎的燃料）。';
+    msg.innerHTML = '⚠ <b style="color:#e8c87a;">尚未配置 AI 密钥</b>——全局过回合与自由推演需要密钥。可先在鸿雁传书的「日常往来」中办理当前日期内的普通交互。';
     bar.appendChild(msg);
     var help = document.createElement('button');
     help.className = 'bt bp'; help.textContent = '如何配置';
@@ -543,6 +538,7 @@ if (typeof GameHooks !== 'undefined' && GameHooks && GameHooks.on) {
 // 新手落地后面对 ~21 栏按钮+6 FAB·无"从这开始"·开场白纯氛围不讲机制。开局首回合弹一次"临朝第一日"四步引导
 // (时政→拟诏→朝议→诏付有司)·一次性(localStorage 记忆·看过不再扰)·一键直达完整玩法帮助。
 function _tmFirstTurnGuide() {
+  if(globalThis.TM?.RefereeRehearsalStorage?.name)return;
   try {
     var _GM = (typeof window !== 'undefined' && window.GM) || (typeof GM !== 'undefined' ? GM : null);
     if (!_GM || (_GM.turn || 1) !== 1) return;            // 仅开局首回合
@@ -1007,7 +1003,10 @@ var OpinionSystem = {
     // 上下级关系 +5
     if (charA.superior === charB.name || charB.superior === charA.name) score += 5;
     // 忠诚度影响（对君主/上级，不硬编码头衔）
-    if (charB.isPlayer || charB.isRuler || (charB.rankLevel && charB.rankLevel >= 28)) {
+    var highOfficial = typeof isHighOfficial === 'function'
+      ? isHighOfficial(charB.rankLevel)
+      : (Number.isFinite(charB.rankLevel) && charB.rankLevel >= 1 && charB.rankLevel <= 6);
+    if (charB.isPlayer || charB.isRuler || highOfficial) {
       score += Math.round((charA.loyalty - 50) * 0.3);
     }
     // 特质匹配（CK3式：同特质加分，对立特质减分）
@@ -1050,11 +1049,16 @@ var OpinionSystem = {
    * @param {number} value - 好感变化（正/负）
    * @param {string} reason - 原因描述
    */
-  addEventOpinion: function(charName, fromName, value, reason) {
-    var char = findCharByName(charName);
+  addEventOpinion: function(charName, fromName, value, reason, meta) {
+    var char = charName && typeof charName === 'object' ? charName : (typeof TM !== 'undefined' && TM.NPC && TM.NPC.ActionLedger ? TM.NPC.ActionLedger.findChar(charName, GM) : findCharByName(charName));
+    var sourceId = meta && meta.sourceId;
+    var fromId = fromName && typeof fromName === 'object' ? fromName.id : null;
+    fromName = fromName && typeof fromName === 'object' ? fromName.name : fromName;
     if (!char) return;
     if (!char._eventOpinions) char._eventOpinions = [];
+    if (sourceId && char._eventOpinions.some(function(o){return o.sourceId===sourceId;})) return;
     char._eventOpinions.push({
+      sourceId: sourceId || '', fromId: fromId,
       from: fromName,
       value: value,
       reason: reason || '',
@@ -1073,7 +1077,7 @@ var OpinionSystem = {
     var eventSum = 0;
     if (charA._eventOpinions) {
       charA._eventOpinions.forEach(function(op) {
-        if (op.from === charB.name) eventSum += op.value;
+        if (op.fromId ? String(op.fromId) === String(charB.id) : op.from === charB.name) eventSum += op.value;
       });
     }
     // 加入亲疏关系网数据

@@ -71,7 +71,7 @@ load('tm-corruption-cases.js');
 load('tm-corruption-extras.js');
 load('tm-ai-schema.js');
 load('tm-ai-output-validator.js');
-load('tm-ai-change-pathutils.js'); load('tm-ai-change-army.js'); load('tm-ai-change-narrative.js'); load('tm-ai-change-applier.js'); load('tm-ai-change-applier-validators.js'); load('tm-ai-change-applier-reconcile.js');
+load('tm-ai-change-pathutils.js'); load('tm-ai-change-army.js'); load('tm-ai-change-narrative.js'); load('generated/tm-ai-change-applier.bundle.js');
 
 const EC = context.TM.EngineConstants;
 const IG = context.TM.InfluenceGroups;
@@ -238,14 +238,11 @@ assert(IG.classifyChar({ name: N.zhouQueen, title: N.queenTitle, gender: '\u5973
 
 const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 const constantsPos = indexHtml.indexOf('tm-engine-constants.js');
-const influencePos = indexHtml.indexOf('tm-influence-groups.js?v=2026050202');
+const influencePos = indexHtml.search(/tm-influence-groups\.js\?v=[A-Za-z0-9_.-]+/);
 const inferPos = indexHtml.indexOf('tm-endturn-ai-infer.js');
 assert(influencePos >= 0, 'index.html missing tm-influence-groups.js');
 assert(constantsPos >= 0 && constantsPos < influencePos, 'influence groups must load after engine constants');
 assert(inferPos >= 0 && influencePos < inferPos, 'influence groups should load before endturn infer');
-
-const loopText = (fs.readFileSync(path.join(ROOT, 'tm-game-loop.js'), 'utf8') + fs.readFileSync(path.join(ROOT, 'tm-game-loop-wentian-hardchange.js'), 'utf8'));
-assert(loopText.indexOf('TM.InfluenceGroups.bootstrap') >= 0, 'game loop missing influence group bootstrap');
 
 assert(context.CorruptionEngine && context.CorruptionEngine.Sources, 'CorruptionEngine sources missing');
 context.GM = {

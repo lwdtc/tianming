@@ -96,60 +96,7 @@ function analyzeBattleStrategy(attacker, defender, context) {
  * @returns {number}
  */
 function calculateArmyStrength(army, context) {
-  if (!army || army.destroyed) return 0;
-  var ctx = context || {};
-
-  var baseStrength = army.soldiers || army.strength || 1000;
-  var moraleMod = 0.5 + _armyMorale(army) / 200;       // 0.5-1.0
-  var trainingMod = 0.5 + (army.training || 50) / 200;    // 0.5-1.0
-  var _qmStr = String(army.quality || ''); var qualityMod = /精锐|精兵|百战|劲旅/.test(_qmStr) ? 1.3 : /新兵|新募|老弱|疲|羸|乌合/.test(_qmStr) ? 0.7 : 1.0;
-
-  // 将领加成（军事能力+智力综合）
-  var commanderMod = 1.0;
-  if (army.commander) {
-    var commander = typeof findCharByName === 'function' ? findCharByName(army.commander) : null;
-    if (commander) {
-      var military = commander.military || commander.valor || 50;
-      var intel = commander.intelligence || 50;
-      commanderMod = 1 + (military * 0.7 + intel * 0.3) / 200; // 1.0-1.5
-    }
-  }
-
-  // 补给加成（0.5无补给~1.2满补给）
-  var supplyMod = 1.0;
-  if (army.supplyRatio !== undefined) {
-    supplyMod = 0.5 + (army.supplyRatio || 0) * 0.7; // 0.5-1.2
-  } else if (army.supply != null) {
-    // 字段分裂修：supplyRatio(0-1) 仅补给/行军系统启用时填；日常维护/UI/AI 用的是 supply(0-100)。
-    // 无 supplyRatio 时按 supply 折算同一曲线，断粮军真正减战力（原先恒满补给=补给纯摆设）。
-    supplyMod = 0.5 + (Math.max(0, Math.min(100, Number(army.supply) || 0)) / 100) * 0.7; // 0.5-1.2
-  }
-
-  // 地形加成（从P.battleConfig读取，防守方额外+10%）
-  var terrainMod = 1.0;
-  if (ctx.terrain && P.battleConfig && P.battleConfig.terrainModifiers) {
-    var tMod = P.battleConfig.terrainModifiers[ctx.terrain];
-    if (tMod) terrainMod = ctx.isDefender ? (tMod.defender || 1.0) : (tMod.attacker || 1.0);
-  } else if (ctx.isDefender) {
-    terrainMod = 1.1; // 默认防守方+10%
-  }
-
-  // 兵种克制（简化：从unitTypes配置读取）
-  var unitMod = 1.0;
-  if (army.type && ctx.enemyType && P.battleConfig && P.battleConfig.unitTypes) {
-    var unitDef = P.battleConfig.unitTypes.find(function(u) { return u.id === army.type; });
-    if (unitDef && unitDef.strong_against && unitDef.strong_against.indexOf(ctx.enemyType) >= 0) unitMod = 1.25;
-    if (unitDef && unitDef.weak_against && unitDef.weak_against.indexOf(ctx.enemyType) >= 0) unitMod = 0.75;
-  }
-
-  var fortMod = 1.0;
-  if (ctx.isDefender && army.fortification) fortMod = 1 + Math.min(0.3, (Number(army.fortification) || 0) / 100 * 0.3); // fortify accumulates; rewards defending
-
-  // 装备加成（武库供械·军备简陋则战力降·接军工供应链 S6·equipmentCondition 由募兵从武库支取时定）
-  var _eqc = String(army.equipmentCondition || army.equipmentStatus || army.equipmentLevel || '');
-  var equipMod = /精良|优良|齐整|精整/.test(_eqc) ? 1.06 : /严重不足|匮乏|奇缺/.test(_eqc) ? 0.68 : /简陋|破败|朽钝/.test(_eqc) ? 0.82 : /不足|短缺/.test(_eqc) ? 0.9 : 1.0;
-
-  return baseStrength * moraleMod * trainingMod * qualityMod * commanderMod * supplyMod * terrainMod * unitMod * fortMod * equipMod;
+  return (typeof window !== 'undefined' ? window : globalThis).TM.__militaryParts.calculateArmyStrength(army, context);
 }
 
 // 推荐战术
@@ -417,23 +364,28 @@ var MilitarySystems = (function(global) {
 
   function getMilitarySystemForArmy(army, root) {
     army = army || {};
-    var systems = getMilitarySystems(root);
-    var keys = [
-      army.militarySystemId, army.systemId, army.militarySystem,
-      army.armyType, army.type, army.branch, army.paymentModel
-    ].filter(Boolean).map(function(v) { return String(v).toLowerCase(); });
+    var systems = getMilitarySystems(root), explicit = army.militarySystemId || army.systemId || army.militarySystem;
+    if (explicit) {
+      var declared = systems.filter(function(s) { return s.id === String(explicit) || s.name === String(explicit); });
+      return declared.length === 1 ? declared[0] : _normalizeSystem({ id: 'unclassified', name: '未定兵制' }, 0);
+    }
+    var keys = [army.armyType, army.type, army.branch, army.paymentModel].filter(Boolean).map(function(v) { return String(v).toLowerCase(); });
     for (var i = 0; i < systems.length; i++) {
       var s = systems[i];
       var hay = [s.id, s.name, s.recruitmentType, s.salaryType].map(function(v) { return String(v).toLowerCase(); });
       if (keys.some(function(k) { return hay.indexOf(k) >= 0; })) return s;
     }
+    // Unbound legacy campaigns retain their historical fallback until migrated.
     return systems[0] || _normalizeSystem(null, 0);
   }
 
   function payArrearsBaseline(army, root) {
     army = army || {};
     var cfg = _readConstant('militaryPayArrearsBaseline', root) || {};
-    var months = Math.max(0, Math.round(Number(army.payArrearsMonths || 0)));
+    var MA = global.TM && global.TM.MilitaryArrears, ledgerView = MA && MA.view({game:_root(root),army:army});
+    var rv = MA && MA.routeView ? MA.routeView({game:_root(root),army:army}) : null, route = rv && rv.known ? rv : null; // 写明承付之路的军（11-14）：太仓账＋本路账，不看军上取整数
+    var centralMonths = ledgerView && ledgerView.known ? ledgerView.months : (route ? 0 : Math.max(0, Math.round(Number(army.payArrearsMonths || 0))));
+    var months = centralMonths + (route ? route.months : 0);
     var moralePerMonth = Number(cfg.moralePerMonth);
     var loyaltyPerMonth = Number(cfg.loyaltyPerMonth);
     var routeMoraleBelow = Number(cfg.routeMoraleBelow);
@@ -441,7 +393,7 @@ var MilitarySystems = (function(global) {
     if (!isFinite(loyaltyPerMonth)) loyaltyPerMonth = -5;
     if (!isFinite(routeMoraleBelow)) routeMoraleBelow = 10;
     return {
-      months: months,
+      months: months, centralMonths: centralMonths, route: route, moralePerMonth: moralePerMonth, loyaltyPerMonth: loyaltyPerMonth,
       moraleDelta: months > 0 ? moralePerMonth * months : 0,
       loyaltyDelta: months > 0 ? loyaltyPerMonth * months : 0,
       routeMoraleBelow: routeMoraleBelow
@@ -514,38 +466,64 @@ var MilitarySystems = (function(global) {
     }
   }
 
+  // 开局各军所欠是剧本底子：作者给的士气已按它定，记作已扣过，开局不再整笔扣一回（11-11）。只补没记过的军。本路账记作已看过（11-14）。
+  function _countOpeningPayArrears(G) {
+    (G && Array.isArray(G.armies) ? G.armies : []).forEach(function(army) {
+      if (!army || army._payArrearsAppliedMonths != null) return;
+      if (global.TM && global.TM.MilitaryArrears) global.TM.MilitaryArrears.syncArmy({game:G,army:army});
+      army._payArrearsAppliedMonths = payArrearsBaseline(army, G).centralMonths;
+      if (global.TM && global.TM.MilitaryArrears && global.TM.MilitaryArrears.routeDelta) global.TM.MilitaryArrears.routeDelta({game:G,army:army});
+    });
+  }
+  // 补了饷、本路还了旧欠：按补掉的月数回军心（每月士气四、上限十五；忠诚二、上限十；兵变险十）
+  function _relieveArrears(army, m) { army.morale = _clamp100(_armyMorale(army) + Math.min(15, 4 * m)); army.loyalty = _clamp100((army.loyalty == null ? 60 : Number(army.loyalty)) + Math.min(10, 2 * m)); army.mutinyRisk = Math.max(0, (Number(army.mutinyRisk) || 0) - 10 * m); }
+
   function applyPayArrearsPressure(army, options, root) {
     if (!army) return { ok: false, reason: 'missing-army' };
     options = options || {};
     var G = _root(root);
     var turn = Number(G.turn || global.GM && global.GM.turn || 0) || 0;
+    if (global.TM && global.TM.MilitaryArrears) global.TM.MilitaryArrears.syncArmy({game:G,army:army});
     var base = payArrearsBaseline(army, G);
-    if (base.months <= 0) return { ok: true, skipped: true, reason: 'no-arrears', baseline: base };
-    if (!options.force && army._payArrearsAppliedTurn === turn && army._payArrearsAppliedMonths === base.months) {
-      return { ok: true, skipped: true, reason: 'already-applied', baseline: base };
+    // 欠饷扣军心，每欠一个月扣一次（11-11）：原先每回合按积欠总月数整笔重扣，欠五个月的军每回合扣五十士气，
+    // 天启开局三个月内关宁、东江、诸镇与「全国卫所军·总览」相继跌破哗变线、七成溃散。
+    // 已扣过的月数记在 _payArrearsAppliedMonths：欠的月数涨了只扣涨出的那几个月；补过饷降下来就按降后的数记，日后再欠从那里算起。
+    // 开局所欠是剧本底子（作者给的士气已按它定），由 initializeArmyArrears 记作已扣。force＝整笔重扣（只供测试与显式调用）。
+    // 本路账（11-14）：_payArrearsAppliedMonths 只管太仓那本；本路那本按新欠下的月数扣、按本路余钱新还掉的月数回（TM.MilitaryArrears.routeDelta）。
+    var counted = options.force ? 0 : Number(army._payArrearsAppliedMonths);
+    if (!isFinite(counted) || counted < 0) counted = 0;
+    var rd = global.TM && global.TM.MilitaryArrears && global.TM.MilitaryArrears.routeDelta ? global.TM.MilitaryArrears.routeDelta({game:G,army:army,force:options.force}) : { fresh: 0, regained: 0 };
+    if (rd.regained > 1e-9) _relieveArrears(army, rd.regained);
+    var fresh = Math.max(0, base.centralMonths - counted) + rd.fresh;
+    if (!(fresh > 1e-9)) {
+      army._payArrearsAppliedMonths = Math.max(0, base.centralMonths);
+      return { ok: true, skipped: true, reason: base.months > 0 ? 'no-new-arrears' : 'no-arrears', baseline: base, regainedMonths: rd.regained };
     }
     var validated = validatePayArrearsAdjustment(army, options.adjustment || null, G);
     if (!validated.ok) return validated;
     var system = getMilitarySystemForArmy(army, G);
     var attribution = _normalizeAttribution(army.loyaltyAttribution || system.loyaltyAttribution);
-    army.morale = _clamp100(_armyMorale(army) + validated.adjusted.moraleDelta);
-    army.loyalty = _clamp100((army.loyalty === undefined ? 50 : army.loyalty) + validated.adjusted.loyaltyDelta);
+    var share = base.months > 0 ? fresh / base.months : 0, moraleDelta = share ? validated.adjusted.moraleDelta * share : base.moralePerMonth * fresh;
+    var loyaltyDelta = share ? validated.adjusted.loyaltyDelta * share : base.loyaltyPerMonth * fresh; // 按新欠月数扣；同回合本路又欠又还、现欠为零时按每月扣数算
+    army.morale = _clamp100(_armyMorale(army) + moraleDelta);
+    army.loyalty = _clamp100((army.loyalty === undefined ? 50 : army.loyalty) + loyaltyDelta);
     army.loyaltyAttribution = attribution;
     army._payArrearsAppliedTurn = turn;
-    army._payArrearsAppliedMonths = base.months;
+    army._payArrearsAppliedMonths = base.centralMonths;
     if (army.morale < base.routeMoraleBelow) _markRouted(army, attribution, turn);
     if (!G._militaryPayArrearsLog) G._militaryPayArrearsLog = [];
     G._militaryPayArrearsLog.push({
       turn: turn,
       army: army.name || army.id || '',
       months: base.months,
-      moraleDelta: validated.adjusted.moraleDelta,
-      loyaltyDelta: validated.adjusted.loyaltyDelta,
+      newMonths: fresh,
+      moraleDelta: moraleDelta,
+      loyaltyDelta: loyaltyDelta,
       loyaltyAttribution: attribution,
       routed: !!army.routed,
       source: options.source || 'military-systems'
     });
-    return { ok: true, army: army, baseline: base, adjusted: validated.adjusted, routed: !!army.routed, loyaltyAttribution: attribution };
+    return { ok: true, army: army, baseline: base, newMonths: fresh, adjusted: { moraleDelta: moraleDelta, loyaltyDelta: loyaltyDelta }, routed: !!army.routed, loyaltyAttribution: attribution };
   }
 
   // 玩家补饷·确定性结算：按 兵×月饷率×欠饷月数 算 back-pay → 走国库 spendFromGuoku 扣银/粮/布（落真账·不再免费清欠）。
@@ -554,6 +532,14 @@ var MilitarySystems = (function(global) {
   function settleArmyArrears(army, opts) {
     opts = opts || {};
     if (!army) return { ok: false, reason: 'missing-army' };
+    var arrears = global.TM && global.TM.MilitaryArrears;
+    if (arrears) {
+      var result = arrears.settle({game:opts.game || global.GM,army:army,months:opts.months,transactionId:opts.transactionId,_faultInjector:opts._faultInjector});
+      if (!result.ok || result.duplicate) return result;
+      if ((result.monthsCleared || 0) > 0) _relieveArrears(army, result.monthsCleared);
+      army._lastArrearsSettleTurn = Number((opts.game || global.GM || {}).turn || 0);
+      return result;
+    }
     var months = Math.max(0, Math.round(Number(army.payArrearsMonths || 0)));
     var want = (opts.months != null) ? Math.min(months, Math.max(0, Math.round(Number(opts.months)))) : months;
     if (want <= 0) return { ok: true, monthsCleared: 0, cost: { money: 0, grain: 0, cloth: 0 }, note: '无欠饷可补' };
@@ -566,9 +552,14 @@ var MilitarySystems = (function(global) {
       grain: Math.max(0, Math.round(soldiers * gPer * want)),
       cloth: Math.max(0, Math.round(soldiers * cPer * want))
     };
+    // Older isolated clients can still pay a whole debt; partial payment needs the
+    // liability owner to retain the exact unpaid remainder instead of losing it.
+    var fallbackRoot = opts.game || global.GM || {}, fallbackAccount = fallbackRoot.guoku || {};
+    if (['money','grain','cloth'].some(function(k) {var led=fallbackAccount.ledgers&&fallbackAccount.ledgers[k],have=led&&led.stock!=null?Number(led.stock):Number(fallbackAccount[k]!=null?fallbackAccount[k]:k==='money'?fallbackAccount.balance:0);return !isFinite(cost[k]) || (cost[k]>0 && (!isFinite(have)||have<cost[k]));})) return {ok:false,reason:'arrears-ledger-required-for-partial-payment',cost:cost,monthsCleared:0,remaining:months};
     var spend = (global.FiscalEngine && typeof global.FiscalEngine.spendFromGuoku === 'function')
       ? global.FiscalEngine.spendFromGuoku({ money: cost.money, grain: cost.grain, cloth: cost.cloth }, '补饷·' + (army.name || '军'))
       : null;
+    if (!spend || spend.ok === false) return {ok:false,reason:'arrears-payment-unavailable',cost:cost,monthsCleared:0,remaining:months};
     var ded = (spend && spend.deducted) || {};
     var frac = 1;
     if (spend) {
@@ -576,8 +567,7 @@ var MilitarySystems = (function(global) {
       if (cost.grain > 0 && ded.grain) frac = Math.min(frac, ded.grain.deducted / cost.grain);
       if (cost.cloth > 0 && ded.cloth) frac = Math.min(frac, ded.cloth.deducted / cost.cloth);
     }
-    var cleared = Math.max(0, Math.min(want, Math.round(want * frac)));
-    if (cleared <= 0 && frac > 0) cleared = 1;           // 付了点就认一月·不让钱白扣
+    var cleared = Math.max(0, Math.min(want, Math.floor(want * frac + 1e-9)));
     army.payArrearsMonths = Math.max(0, months - cleared);
     army.morale = _clamp100(_armyMorale(army) + Math.min(15, 4 * cleared));
     army.loyalty = _clamp100((army.loyalty == null ? 60 : Number(army.loyalty)) + Math.min(10, 2 * cleared));
@@ -597,6 +587,7 @@ var MilitarySystems = (function(global) {
   function _armyRefs(G) {
     return Array.isArray(G.armies) ? G.armies : [];
   }
+
 
   function _findArmy(ref, G) {
     if (!ref) return null;
@@ -627,9 +618,9 @@ var MilitarySystems = (function(global) {
     return true;
   }
 
-  function _findChar(name, G) {
-    if (!name || !Array.isArray(G.chars)) return null;
-    return G.chars.find(function(c) { return c && c.name === name; }) || null;
+  function _findChar(name, G, id) {
+    if (window.TMBattleAdapter) return window.TMBattleAdapter.resolveCommander(name, G, id).character;
+    var matches = (Array.isArray(G.chars) ? G.chars : []).filter(function(c) { return c && (id ? String(c.id || c.characterId || c.charId) === String(id) : c.name === name); }); return matches.length === 1 ? matches[0] : null;
   }
 
   // #26·战争闭环:一场战果按胜负推进对应战争 warScore·越 ±100 触发议和(调 CasusBelliSystem.endWar 上停战期)·原 warScore 恒 0 只读不写·endWar 零调用
@@ -650,7 +641,8 @@ var MilitarySystems = (function(global) {
     war.warScore = Math.max(-100, Math.min(100, (Number(war.warScore) || 0) + signed));
     if (typeof addEB === 'function') { try { addEB('战争', winner + '胜' + loser + '一阵·' + war.attacker + ' vs ' + war.defender + ' 战争积分 ' + war.warScore); } catch (_e) {} }
     if (Math.abs(war.warScore) >= 100 && typeof CasusBelliSystem !== 'undefined' && CasusBelliSystem.endWar) {
-      try { CasusBelliSystem.endWar(war.id); if (typeof addEB === 'function') addEB('战争', war.attacker + '与' + war.defender + '·胜负已分·议和罢兵'); } catch (_e2) {}
+      CasusBelliSystem.endWar(war);
+      if (typeof addEB === 'function') addEB('战争', war.attacker + '与' + war.defender + '·胜负已分·议和罢兵');
     }
   }
 
@@ -693,6 +685,13 @@ var MilitarySystems = (function(global) {
     return false;
   }
 
+  function entryLoss(entry, side) {
+    var n = Number(entry.loss);
+    if (!isFinite(n)) n = Number(entry.soldiersLost);
+    if (!isFinite(n) && entry.casualties && typeof entry.casualties === 'object' &&
+        (side === 'attacker' || side === 'defender')) n = Number(entry.casualties[side]);
+    return isFinite(n) ? n : null;
+  }
   function applyBattleResult(battleResult, root) {
     var G = _root(root);
     var br = battleResult || {};
@@ -818,11 +817,10 @@ var MilitarySystems = (function(global) {
       attacker: Math.max(0, Math.round(_toNum((br.casualties || {}).attacker, 0))),
       defender: Math.max(0, Math.round(_toNum((br.casualties || {}).defender, 0)))
     };
-    // 确定性战果 (2026-07-05 owner 定·翻默认 ON·P.conf/battleConfig.deterministicCasualties===false 才关)
+    // 确定性战果：正式伤亡校核规则。
     // AI 漏报(双方皆0)或离谱(超兵力)伤亡时·用 BattleEngine 按兵力/地形/城防/季节确定性核算·治「战果全凭 AI 自由裁量·机械可信度低」·正常合理伤亡不干预(仅在 AI 明显出错/地形强矛盾时接管)
     try {
-      var _detOn = (typeof P !== 'undefined' && P) && !((P.conf && P.conf.deterministicCasualties === false) || (P.battleConfig && P.battleConfig.deterministicCasualties === false));
-      if (_detOn && attackerArmy && defenderArmy && typeof BattleEngine !== 'undefined' && BattleEngine && typeof BattleEngine.resolve === 'function') {
+      if (attackerArmy && defenderArmy && typeof BattleEngine !== 'undefined' && BattleEngine && typeof BattleEngine.resolve === 'function') {
         var _aSz = _toNum(attackerArmy.soldiers != null ? attackerArmy.soldiers : attackerArmy.strength, 0);
         var _dSz = _toNum(defenderArmy.soldiers != null ? defenderArmy.soldiers : defenderArmy.strength, 0);
         var _absurd = function(loss, size) { return !isFinite(loss) || loss < 0 || (size > 0 && loss > size); };
@@ -880,23 +878,14 @@ var MilitarySystems = (function(global) {
       if (!army) return null;
       var side = String(entry.side || fallbackSide || '').toLowerCase();
       if (side !== 'attacker' && side !== 'defender') side = fallbackSide || '';
-      if (side === 'attacker' || side === 'defender') sawSideEntry[side] = true;
-      var loss = entry.loss;
-      if (!isFinite(Number(loss))) loss = entry.soldiersLost;
-      if (!isFinite(Number(loss)) && entry.casualties && typeof entry.casualties === 'object') {
-        if (side === 'attacker') loss = entry.casualties.attacker;
-        else if (side === 'defender') loss = entry.casualties.defender;
-      }
-      if (!isFinite(Number(loss))) {
-        loss = side === 'attacker' ? lossBySide.attacker : (side === 'defender' ? lossBySide.defender : 0);
-        if (side === 'attacker') lossBySide.attacker = 0;
-        else if (side === 'defender') lossBySide.defender = 0;
-      } else if (side === 'attacker' || side === 'defender') {
+      var loss = entryLoss(entry, side);
+      if (side === 'attacker' || side === 'defender') {
+        sawSideEntry[side] = true;
+        if (loss === null) loss = lossBySide[side];
         lossBySide[side] = 0;
       }
       loss = Math.max(0, Math.round(_toNum(loss, 0)));
-      if (side === 'attacker') appliedLossBySide.attacker += loss;
-      else if (side === 'defender') appliedLossBySide.defender += loss;
+      if (side === 'attacker' || side === 'defender') appliedLossBySide[side] += loss;
       var field = _armyFieldOf(army);
       var beforeState = army.state || '';
       army._battleResultStateBefore = beforeState;
@@ -921,7 +910,7 @@ var MilitarySystems = (function(global) {
       army._battleResultTurn = G.turn || 0;
       army._battleResultBattleId = result.battleId;
       var commanderName = String(entry.commander || army.commander || '').trim();
-      var commander = commanderName ? _findChar(commanderName, G) : null;
+      var commander = _findChar(commanderName, G, (entry.commanderFate && entry.commanderFate.characterId) || army.commanderId || army.commanderCharacterId || army.generalId || army.leaderId);
       var commanderFate = entry.commanderFate || null;
       if (!commanderFate && br.commanderFate && String(br.commanderFate.name || '') === commanderName) commanderFate = br.commanderFate;
       if (commander && commanderFate && commanderFate.name) {
@@ -947,6 +936,7 @@ var MilitarySystems = (function(global) {
         }
       }
       var summary = _buildArmySnapshot(army, side, loss, moraleDelta, loyaltyDelta, cohesionDelta, army.state || beforeState, commanderName, commanderFate);
+      if (typeof entry.effectId === 'string' && entry.effectId.trim()) summary.effectId = entry.effectId.trim();
       result.affectedArmies.push(summary);
       result.applied.affectedArmies.push(summary);
       if (loss > 0) result.applied.casualties.push({ side: side || 'unknown', army: summary.name || summary.armyId || '', loss: loss });
@@ -1030,7 +1020,7 @@ var MilitarySystems = (function(global) {
     result.defenderLoss = sawSideEntry.defender ? appliedLossBySide.defender : defenderLoss;
     var fate = br.commanderFate || null;
     if (fate && fate.name) {
-      var ch = _findChar(fate.name, G);
+      var ch = _findChar(fate.name, G, fate.characterId);
       var outcome = String(fate.outcome || 'survived');
       if (ch && !handledCommanders[fate.name]) {
         ch._battleFate = outcome;
@@ -1108,6 +1098,7 @@ var MilitarySystems = (function(global) {
         }
       });
     }
+    if (typeof br.effectId === 'string' && br.effectId.trim()) result.effectId = br.effectId.trim();
     result.report = 'structured battleResult: ' + winner + ' > ' + loser;
     if (!G.battleHistory) G.battleHistory = [];
     G.battleHistory.push(result);
@@ -1122,7 +1113,9 @@ var MilitarySystems = (function(global) {
     validatePayArrearsAdjustment: validatePayArrearsAdjustment,
     applyPayArrearsPressure: applyPayArrearsPressure,
     settleArmyArrears: settleArmyArrears,
-    applyBattleResult: applyBattleResult,
+    initializeArmyArrears: function(o) {var r=global.TM && global.TM.MilitaryArrears ? global.TM.MilitaryArrears.initialize(o) : {ok:false,missing:['military-arrears-module']};_countOpeningPayArrears(o&&o.game||global.GM);return r;},
+    getArmyArrearsView: function(army,root) {return global.TM && global.TM.MilitaryArrears ? global.TM.MilitaryArrears.view({game:root||global.GM,army:army}) : {known:false,months:null,amounts:null};},
+    applyBattleResult: applyBattleResult, findBattleArmy: _findArmy, entryLoss: entryLoss,
     _readConstant: _readConstant
   };
 
@@ -1201,7 +1194,7 @@ var BattleEngine = (function() {
     context = context || {};
     if (context.battleResult || context.structuredVerdict) {
       var structured = MilitarySystems.applyBattleResult(context.battleResult || context.structuredVerdict, context.root || (typeof GM !== 'undefined' ? GM : null));
-      if (structured && structured.ok) return structured.result;
+      if (structured && (structured.deferred || structured.ok)) return structured.deferred ? structured : structured.result;
     }
     var cfg = _getConfig();
     if (!cfg.enabled && !(context && context.forceCompute)) return null; // 未启用战斗引擎，回退AI自由裁量(forceCompute=确定性战果 opt-in 旁路·只算战损不需全引擎)
@@ -1299,8 +1292,8 @@ var BattleEngine = (function() {
       turn: GM.turn,
       attacker: attackerArmy.name || attackerArmy.faction,
       defender: defenderArmy.name || defenderArmy.faction,
-      attackerFaction: attackerArmy.faction,
-      defenderFaction: defenderArmy.faction,
+      attackerFaction: attackerArmy.faction, attackerArmyId: attackerArmy.id || '',   // 民2d-1 续：带军编号，胜仗记功认得出是哪支军、谁领兵
+      defenderFaction: defenderArmy.faction, defenderArmyId: defenderArmy.id || '',
       attackerSoldiers: attackerSoldiers,
       defenderSoldiers: defenderSoldiers,
       terrain: terrain,
@@ -1324,8 +1317,8 @@ var BattleEngine = (function() {
          '比值' + result.adjustedRatio, '→', result.verdict,
          '损' + result.attackerLoss + '/' + result.defenderLoss);
 
-    // 兵燹·R3.5：战损定位到前线地域 → 人力/农政毁地（丁损/地力/水利损·仅已种子地域·全 no-op 安全）
-    try { if (typeof window !== 'undefined' && window.TM && TM.Renli && typeof TM.Renli.warScarFromBattle === 'function') TM.Renli.warScarFromBattle(G, null, br, result); } catch (_wsE) { (typeof window !== 'undefined' && window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_wsE, 'battle] renli warScar') : void 0; }
+    // 兵燹·R3.5：战损定位到前线地域 → 人力/农政毁地（丁损/地力/水利损·仅已种子地域·全 no-op 安全）。民2d-1 改：原先传未定义的 G、br，每结算一仗抛一次错进错误日志；本战果没有逐军伤亡细目，兵燹在这条路上仍不落（要接另定）
+    try { if (typeof window !== 'undefined' && window.TM && TM.Renli && typeof TM.Renli.warScarFromBattle === 'function') TM.Renli.warScarFromBattle(GM, null, { location: context.location || '' }, result); } catch (_wsE) { (typeof window !== 'undefined' && window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_wsE, 'battle] renli warScar') : void 0; }
 
     return result;
   }
@@ -1354,6 +1347,10 @@ var BattleEngine = (function() {
     return s;
   }
 
+  function _battleArmy(id, name, faction) {   // resolveAllBattles 认军（民2d-1）
+    var list = GM.armies || [], by = function(k, v) { return v != null && v !== '' ? list.find(function(a) { return a && a[k] === v; }) : null; };
+    return by('id', id) || by('name', name) || by('faction', faction) || null;
+  }
   /**
    * 批量结算本回合所有进行中的战斗
    * 从 GM.activeBattles 读取，结果写入 GM._turnBattleResults
@@ -1367,27 +1364,24 @@ var BattleEngine = (function() {
     if (!cfg.enabled) return;
 
     GM.activeBattles.forEach(function(battle) {
-      if (battle.phase === 'resolved') return; // 已结算
+      if (battle.phase === 'resolved' || battle.phase === 'awaiting-command') return; // 已结算/会战持有，不重复产出
       if (battle.phase === 'march') return;    // 行军中，未接战
 
       var structuredVerdict = battle.battleResult || battle.structuredVerdict || battle.structuredResult;
       if (structuredVerdict) {
         var structured = MilitarySystems.applyBattleResult(structuredVerdict, GM);
-        if (structured && structured.ok) {
+        if (structured && structured.deferred) battle.phase = 'awaiting-command'; else if (structured && structured.ok) {
           battle.phase = 'resolved';
           battle.result = structured.result;
+          window.TMBattleAdapter.stampResultContext(structured.result, battle, GM);
           GM._turnBattleResults.push(structured.result);
         }
         return;
       }
 
-      // 查找对应军队
-      var attackerArmy = (GM.armies || []).find(function(a) {
-        return a.name === battle.attackerArmy || a.faction === battle.attackerFaction;
-      });
-      var defenderArmy = (GM.armies || []).find(function(a) {
-        return a.name === battle.defenderArmy || a.faction === battle.defenderFaction;
-      });
+      // 查找对应军队：先认编号、再认军名，都没有才按势力取一支（民2d-1：原先「军名或势力」一把抓，同势力排前头的别的军会被当成这一仗的军）
+      var attackerArmy = _battleArmy(battle.attackerArmyId, battle.attackerArmy, battle.attackerFaction);
+      var defenderArmy = _battleArmy(battle.defenderArmyId, battle.defenderArmy, battle.defenderFaction);
 
       if (!attackerArmy || !defenderArmy) return;
 
@@ -1403,6 +1397,8 @@ var BattleEngine = (function() {
       });
 
       if (result) {
+        window.TMBattleAdapter.stampResultContext(result, battle, GM);
+        if (MilitarySystems.dispatchComputedBattle && MilitarySystems.dispatchComputedBattle(battle, result, attackerArmy, defenderArmy, GM)) return;
         // 应用伤亡到军队
         attackerArmy.soldiers = Math.max(0, (attackerArmy.soldiers || 0) - result.attackerLoss);
         defenderArmy.soldiers = Math.max(0, (defenderArmy.soldiers || 0) - result.defenderLoss);
@@ -1470,8 +1466,8 @@ var MarchSystem = (function() {
     var mc = (P && P.battleConfig && P.battleConfig.marchConfig) || {};
     return {
       // ★Wave2·军令移防(2026-07-07)：设置面板「玩法机制·深化」开关(P.conf.marchSystemEnabled)可开行军系统·
-      //   与剧本 battleConfig.marchConfig.enabled 任一为真即开(默认双关=零回归)
-      enabled: mc.enabled === true || !!(typeof P !== 'undefined' && P && P.conf && P.conf.marchSystemEnabled),
+      //   默认开启；玩家显式设置优先，未设置时尊重剧本限制。
+      enabled: P && P.conf && typeof P.conf.marchSystemEnabled === 'boolean' ? P.conf.marchSystemEnabled : mc.enabled !== false,
       baseSpeeds: mc.baseSpeeds || { infantry: 1, cavalry: 2, siege: 0.5 },
       postRoadBonus: mc.postRoadBonus || 0.5,
       winterPenalty: mc.winterPenalty || 0.7,
@@ -1486,18 +1482,17 @@ var MarchSystem = (function() {
     };
   }
 
-  /**
-   * 创建行军命令
-   * @param {Object} army - 军队对象
-   * @param {string} from - 出发地
-   * @param {string} to - 目的地
-   * @param {Object} [aiGeoData] - AI地理推演数据(无地图模式) {routeKm, terrainDifficulty, hasOfficialRoad, estimatedDaysBase}
+  /** 创建 army 从 from 到 to 的行军命令。
+   * aiGeoData 提供无图地理参数与 commandReceipt；获准后仍按道路与天数推进。
    * @returns {Object|null} marchOrder
    */
   function createMarchOrder(army, from, to, aiGeoData) {
+    var ticket = typeof TM !== 'undefined' && TM.CommandAuthority && TM.CommandAuthority.prepareMarch(army,to,aiGeoData);
+    if ((army.commandChain && army.commandChain.mode === 'receipt' && !ticket) || (ticket && !ticket.allowed)) return null;
     var cfg = _getConfig();
     if (!cfg.enabled) return null;
-
+    var regionMarch = typeof TM !== 'undefined' && TM.ArmyMarch && TM.ArmyMarch.usable(GM) ? TM.ArmyMarch.start(army, to, { source: 'march-order' }) : null; // 有地块的剧本逐块行军（11-23 同志定乙·tm-army-march.js），令仍记在 GM.marchOrders
+    if (regionMarch) { if (regionMarch.ok && ticket) TM.CommandAuthority.commit(army, ticket); return regionMarch.ok ? regionMarch.order : null; }
     var mapEnabled = P && P.map && P.map.enabled && GM.mapData && GM.mapData.adjacencyGraph;
     var marchDays = 0;
     var routeDesc = '';
@@ -1506,6 +1501,7 @@ var MarchSystem = (function() {
     if (mapEnabled && typeof findPath === 'function') {
       // ═══ 地图模式：A*寻路 ═══
       var pathResult = findPath(from, to, { avoidEnemy: true, faction: army.faction });
+      if (!pathResult || !Array.isArray(pathResult.path) || pathResult.path.length < 2) return null;
       if (pathResult) {
         path = pathResult.path || [];
         var distance = path.length;
@@ -1569,6 +1565,7 @@ var MarchSystem = (function() {
 
     army.destination = to;
     army.state = 'marching';
+    if (ticket) TM.CommandAuthority.commit(army, ticket);
 
     addEB('行军', army.name + '从' + from + '出发前往' + to + '，预计' + marchDays + '天(' + marchTurns + '回合)到达。' + routeDesc);
     _dbg('[March]', army.name, from, '→', to, marchDays + '天/' + marchTurns + '回合');
@@ -1582,7 +1579,7 @@ var MarchSystem = (function() {
   function advanceAll() {
     if (!GM.marchOrders || !GM.marchOrders.length) return;
     GM.marchOrders.forEach(function(order) {
-      if (order.status !== 'marching') return;
+      if (order.status !== 'marching' || order.regionPath) return; // 逐块行军的令由 tm-army-march.js 推进
       order.progress++;
       if (order.progress >= order.totalTurns) {
         order.status = 'arrived';
@@ -1593,6 +1590,7 @@ var MarchSystem = (function() {
           _army2.garrison = order.to;
           _army2.destination = '';
           _army2.state = 'garrison';
+          if (window.TMMapLocations) window.TMMapLocations.sync(_army2, 'army', GM, order.to);
           _army2._arrivedTurn = GM.turn || 0;
           _army2.supplyRatio = Math.max(0.3, 1.0 - (order.totalDays / 1000) * 0.3);
         }
@@ -1656,9 +1654,7 @@ var MarchSystem = (function() {
     return 1.0;
   }
 
-  // ★Wave2·军令移防(2026-07-07·玩家侧军令动词)：玩家对自家驻防军队下移防令·复用整套行军机器
-  //   (A*寻路/无图估算·advanceAll 逐回合推进·抵达自动接防·抽屉/过回合报告/部队详情三面已可视)。
-  //   校验后拒单诚实给因：闸关/查无此军/非我军/驻地不明/已在途/同地/地图模式无路可达(勿造瞬移单)。
+  // 玩家移防：先核对驻防、道路与军中回报，再交由行军系统推进。
   function orderMarch(armyRef, to) {
     var cfg = _getConfig();
     if (!cfg.enabled) return { ok: false, reason: '行军系统未启用（设置→玩法机制·深化可开）' };
@@ -1667,9 +1663,17 @@ var MarchSystem = (function() {
     var army = null;
     (GM.armies || []).some(function (a) { if (a && (a.id === armyRef || a.name === armyRef)) { army = a; return true; } return false; });
     if (!army) return { ok: false, reason: '查无此军' };
-    var pf = '';
-    try { (GM.chars || []).some(function (c) { if (c && c.isPlayer) { pf = c.faction || ''; return true; } return false; }); } catch (_pfE) {}
-    if (pf && army.faction && army.faction !== pf) return { ok: false, reason: '非我王师·不受节制' };
+    var pi = (P && P.playerInfo) || GM.playerInfo || {};
+    var pf = (GM.startContext && GM.startContext.playerFactionId) || GM.playerFactionId || pi.factionId || pi.factionName || GM.playerFactionName || GM.playerFaction || '';
+    if (!pf) (GM.chars || []).some(function (c) { if (c && c.isPlayer) { pf = c.factionId || c.faction || ''; return true; } return false; });
+    function factionKey(ref) {
+      var key = String(ref || '');
+      var fac = (GM.facs || []).find(function (f) { return f && (f.id === key || f.name === key); });
+      return fac ? String(fac.id || fac.name) : key;
+    }
+    var af = army.factionId || army.faction;
+    if (!pf || !af) return { ok: false, reason: '军队归属尚未核实·暂不能移防' };
+    if (factionKey(af) !== factionKey(pf)) return { ok: false, reason: '非我王师·不受节制' };
     var from = army.garrison || army.location || '';
     if (!from) return { ok: false, reason: '此军驻地不明' };
     if (from === to) return { ok: false, reason: '此军已驻' + to };
@@ -1677,12 +1681,14 @@ var MarchSystem = (function() {
       return o && o.status === 'marching' && (o.armyId === army.id || o.armyName === army.name);
     });
     if (inTransit) return { ok: false, reason: '此军已在途中·未可再令' };
-    var mapEnabled = P && P.map && P.map.enabled && GM.mapData && GM.mapData.adjacencyGraph;
+    var regionPlan = typeof TM !== 'undefined' && TM.ArmyMarch && TM.ArmyMarch.usable(GM) ? TM.ArmyMarch.plan(army, to, GM) : null; if (regionPlan && !regionPlan.ok) return { ok: false, reason: regionPlan.reason };
+    var mapEnabled = !regionPlan && P && P.map && P.map.enabled && GM.mapData && GM.mapData.adjacencyGraph, pr = null;
     if (mapEnabled && typeof findPath === 'function') {
-      var pr = null;
       try { pr = findPath(from, to, { avoidEnemy: true, faction: army.faction }); } catch (_prE) { pr = null; }
       if (!pr || !pr.path || !pr.path.length) return { ok: false, reason: '无路可达' + to + '（道路不通或为敌境所阻）' };
     }
+    var pending = typeof TM !== 'undefined' && TM.CommandAuthority && TM.CommandAuthority.requestMarch(army,to);
+    if (pending) return pending;
     var order = createMarchOrder(army, from, to, null);
     if (!order) return { ok: false, reason: '军令未能成行' };
     return { ok: true, order: order };
@@ -2808,11 +2814,11 @@ function calculateSiegeProgress(siege) {
 // 行政区划更新（每回合）— governor能力影响省份
 // ============================================================
 function updateAdminHierarchy() {
-  if (!P.adminHierarchy || !GM.provinceStats) return;
+  if (!GM.adminHierarchy || !GM.provinceStats) return;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
 
-  var _adminKeys = Object.keys(P.adminHierarchy);
+  var _adminKeys = Object.keys(GM.adminHierarchy);
   _adminKeys.forEach(function(k) {
-    var ah = P.adminHierarchy[k];
+    var ah = GM.adminHierarchy[k];
     if (!ah || !ah.divisions) return;
 
     function _updateDiv(divs) {
@@ -2838,12 +2844,10 @@ function updateAdminHierarchy() {
             var _gms2 = (typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30) / 30;
             ps.corruption = Math.min(100, ps.corruption + 0.5 * _gms2);
           }
-          // 双向同步 prosperity ↔ wealth, population
-          d.prosperity = ps.wealth;
-          if (ps.population && d.population) {
-            // 省份人口变化回写到行政区划
-            d.population = ps.population;
-          }
+          // 2026-11-15 区划只留游戏里那份（GM）：繁荣、人口以区划为准——繁荣由地块状态缓变、算税读它，人口是户口账。
+          //   省份统计只是旁抄：改为从区划抄到省份统计，不再拿省份统计的旧数倒灌区划（旧倒灌的是剧本库那份，无害；
+          //   换到游戏那份再倒灌，会把缓变的繁荣每回合打回旧值、拿旧人口盖掉户口账）。
+          if (isFinite(Number(d.prosperity))) ps.wealth = Number(d.prosperity);
           // 行政区划地形/特产持续影响省份
           if (d.terrain && !ps.terrain) ps.terrain = d.terrain;
           if (d.specialResources && !ps.specialResources) ps.specialResources = d.specialResources;

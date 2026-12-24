@@ -14,7 +14,50 @@
 // 姊妹·tm-chaoyi.js·tm-chaoyi-changchao.js·tm-chaoyi-yuqian.js
 // ============================================================
 
+// 直达入口也必须有可见、完整的朝议宿主；不能把筹备窗当成议事界面。
+function _ty2_courtReady() {
+  var modal = document.getElementById('chaoyi-modal');
+  if (!modal || modal.isConnected === false || typeof CY === 'undefined' || !CY.open) return false;
+  var ids = ['cy-body', 'cy-footer', 'cy-topic', 'cy-input-row'];
+  for (var i = 0; i < ids.length; i++) {
+    var el = document.getElementById(ids[i]);
+    if (!el || !modal.contains(el)) return false;
+  }
+  var style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(modal) : modal.style;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+  return typeof modal.getClientRects !== 'function' || modal.getClientRects().length > 0;
+}
+
+function _ty2_setupError(error) {
+  try { window.TM && TM.errors && TM.errors.captureSilent(error, 'tinyi-startup'); } catch (_) {}
+  if (typeof toast === 'function') toast('廷议界面未能打开，未扣除精力；请重试。');
+  return false;
+}
+
+function _ty2_cancelSetup() {
+  var bg = document.getElementById('ty2-setup-bg');
+  if (bg && bg._ty2Starting) return;
+  window._ty2_pendingMeta = null;
+  if (bg && typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(bg);
+  else if (bg) bg.remove();
+}
+
 function _ty2_openSetup() {
+  try {
+  if (typeof _cy_isModeBlockedByFrequency === 'function' && _cy_isModeBlockedByFrequency('tinyi')) return false;
+  if (!_ty2_courtReady()) {
+    if (typeof CY !== 'undefined' && CY.open && CY.phase !== 'setup') return _ty2_setupError(new Error('court session already active'));
+    if (typeof openChaoyi !== 'function') return _ty2_setupError(new Error('court bootstrap unavailable'));
+    var stale = document.getElementById('chaoyi-modal'); if (stale) stale.remove();
+    openChaoyi();
+    if (!_ty2_courtReady()) return _ty2_setupError(new Error('court bootstrap incomplete'));
+  }
+  var court = document.getElementById('chaoyi-modal');
+  if (typeof _tmPresentModal === 'function' && !court.__tmModalLayer) _tmPresentModal(court, closeChaoyi);
+  if (document.getElementById('ty2-setup-bg')) return true;
+  CY.mode = 'tinyi';
+  window._ty2_pendingMeta = null;
+  var label = document.getElementById('cy-mode-label'); if (label) label.textContent = '🏛 廷议';
   var bg = document.createElement('div');
   bg.id = 'ty2-setup-bg';
   bg.style.cssText = 'position:fixed;inset:0;z-index:1300;background:rgba(0,0,0,0.75);display:flex;align-items:center;justify-content:center;';
@@ -108,10 +151,10 @@ function _ty2_openSetup() {
   }
   html += '<div style="text-align:center;display:flex;gap:var(--space-2);justify-content:center;">';
   html += '<button class="bt bp" onclick="_ty2_startSession()">开议</button>';
-  html += '<button class="bt" onclick="this.closest(\'div[style*=fixed]\').remove();">取消</button>';
+  html += '<button class="bt" onclick="_ty2_cancelSetup()">取消</button>';
   html += '</div></div>';
   bg.innerHTML = html;
-  document.body.appendChild(bg);
+  _cyMountHost(bg);
 
   // 类型选择联动显示自定义输入
   bg.querySelectorAll('input[name="ty2-type"]').forEach(function(r) {
@@ -120,6 +163,12 @@ function _ty2_openSetup() {
       if (cust) cust.style.display = this.value === 'other' ? 'block' : 'none';
     });
   });
+  if (typeof _tmPresentModal === 'function') _tmPresentModal(bg, _ty2_cancelSetup, '#ty2-topic');
+  return true;
+  } catch (error) {
+    var failedSetup = document.getElementById('ty2-setup-bg'); if (failedSetup) failedSetup.remove();
+    return _ty2_setupError(error);
+  }
 }
 
 function _ty2_pickPending(sel) {
@@ -138,11 +187,14 @@ function _ty2_pickPending(sel) {
 }
 
 async function _ty2_startSession() {
+  var bg = document.getElementById('ty2-setup-bg');
+  if (!bg || bg._ty2Starting || bg._ty2Started) return false;
+  if (!_ty2_courtReady()) return _ty2_setupError(new Error('court host missing or hidden'));
+  if (typeof _cy_isModeBlockedByFrequency === 'function' && _cy_isModeBlockedByFrequency('tinyi')) return false;
   var topic = (_$('ty2-topic')||{}).value || '';
   topic = topic.trim();
   if (!topic) { toast('请输入议题'); return; }
   var pendingMeta = window._ty2_pendingMeta || null;
-  window._ty2_pendingMeta = null;
   var typeR = document.querySelector('input[name="ty2-type"]:checked');
   var ttype = typeR ? typeR.value : 'other';
   var tcustom = (_$('ty2-type-custom')||{}).value || '';
@@ -151,11 +203,6 @@ async function _ty2_startSession() {
   document.querySelectorAll('.ty2-extra:checked').forEach(function(c){ selected.push(c.value); });
   if (selected.length < 2) { toast('至少召集 2 人议事'); return; }
 
-  // 能量消耗
-  if (typeof _spendEnergy === 'function' && !_spendEnergy(15, '廷议')) return;
-
-  var bg = _$('ty2-setup-bg'); if (bg) bg.remove();
-
   // 按品级排序与议者
   selected.sort(function(a,b) {
     var ra = typeof getRankLevel === 'function' ? getRankLevel(_cyGetRank(findCharByName(a)||{})) : 99;
@@ -163,6 +210,15 @@ async function _ty2_startSession() {
     return ra - rb;
   });
 
+  var court = document.getElementById('chaoyi-modal');
+  var oldMarkup = court.innerHTML, oldClass = court.className, previousCY = CY;
+  var remainingTopics = pendingMeta && Array.isArray(GM._pendingTinyiTopics)
+    ? GM._pendingTinyiTopics.filter(function(x) { return x !== pendingMeta; }) : null;
+  var energySnapshot = null, energyAttempted = false;
+  bg._ty2Starting = true;
+  try {
+  CY = Object.assign({}, previousCY);
+  CY.mode = 'tinyi';
   CY.phase = 'tinyi2';
   CY._ty2 = {
     topic: topic,
@@ -181,10 +237,6 @@ async function _ty2_startSession() {
     _reformType: pendingMeta && pendingMeta.reformType,
     _reformId: pendingMeta && pendingMeta.reformId
   };
-  // 从待议题目列表中移除
-  if (pendingMeta && GM._pendingTinyiTopics) {
-    GM._pendingTinyiTopics = GM._pendingTinyiTopics.filter(function(x) { return x !== pendingMeta; });
-  }
   selected.forEach(function(n) { CY._ty2.stances[n] = { current: '待定', initial: '待定', locked: false, confidence: 0 }; });
 
   var body = _$('cy-body');
@@ -201,9 +253,40 @@ async function _ty2_startSession() {
   // 渲染立场板 + footer
   _ty2_render();
   // 2026-06 faithful landing·重排为左立绘 + 右立场板版式（对齐预览）
-  try { _ty2_relayout(); } catch(_tyLayoutErr) { try { window.TM && TM.errors && TM.errors.captureSilent(_tyLayoutErr, 'tinyi-relayout'); } catch(_) {} }
-  // 进入初议
-  _ty2_phaseInitialRound();
+  if (typeof _ty2_relayout === 'function') _ty2_relayout();
+  if (!_ty2_courtReady() || typeof _ty2_phaseInitialRound !== 'function') throw new Error('court startup incomplete');
+  // 宿主、首屏与输入栏成功后才扣费；扣费写口异常也必须原样回滚。
+  if (typeof _spendEnergy === 'function') {
+    if (typeof _captureEnergySnapshot !== 'function' || typeof _restoreEnergySnapshot !== 'function') throw new Error('energy rollback unavailable');
+    energySnapshot = _captureEnergySnapshot();
+    energyAttempted = true;
+    if (!_spendEnergy(15, '廷议')) {
+      var insufficient = new Error('insufficient energy'); insufficient._ty2Insufficient = true; throw insufficient;
+    }
+  }
+  if (typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(bg); else bg.remove();
+  if (remainingTopics) GM._pendingTinyiTopics = remainingTopics;
+  window._ty2_pendingMeta = null;
+  bg._ty2Started = true;
+  } catch (error) {
+    CY = previousCY;
+    if (energyAttempted && energySnapshot) {
+      try { _restoreEnergySnapshot(energySnapshot); } catch (restoreError) { _ty2_setupError(restoreError); }
+    }
+    court.innerHTML = oldMarkup; court.className = oldClass;
+    if (bg.isConnected === false) document.body.appendChild(bg);
+    if (!error._ty2Insufficient) _ty2_setupError(error);
+    return false;
+  } finally {
+    bg._ty2Starting = false;
+  }
+  // 初议属于已开启的会话；异步失败显式提示，不再无声消失。
+  try { await _ty2_phaseInitialRound(); }
+  catch (error) {
+    try { window.TM && TM.errors && TM.errors.captureSilent(error, 'tinyi-initial-round'); } catch (_) {}
+    if (typeof toast === 'function') toast('廷议陈议中断，请退朝后重试。');
+  }
+  return true;
 }
 
 /** 渲染立场板（七档光谱·真立绘缩略·立场迁移↗↘·魂）—— 2026-06 faithful landing 对齐 preview/tingyi-preview.html */
@@ -391,7 +474,8 @@ function _ty2_pickCoreDebaters(attendees, stances, maxN) {
 }
 
 async function _ty2_phaseInitialRound() {
-  if (!CY._ty2) return;
+  var live = typeof _cyInterjectScope === 'function' ? _cyInterjectScope('tinyi') : function(){ return !!(CY && CY._ty2); };
+  if (!live() || !CY._ty2) return;
   CY._ty2.currentPhase = 'initial';
   _ty2_render();
 
@@ -420,6 +504,7 @@ async function _ty2_phaseInitialRound() {
         _cy_jishiAdd('tinyi', CY._ty2.topic, '皇帝', _pl, { round: _rd, playerInterject: true });
         CY._ty2._playerInterjects.push({ round: _rd, text: _pl });
         try { await _ty2_playerTriggeredResponse(_pl); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-chaoyi-keju');}catch(_){}}
+        if (!live()) return;
       }
       var nm = _roundList[i];
       var res = await _ty2_genOneSpeech(nm, _rd, _prevSpeeches);
@@ -509,17 +594,26 @@ async function _ty2_genOneSpeech(name, roundNum, prevSpeeches) {
   if (typeof _sovereignLanguagePromptLine === 'function') prompt += _sovereignLanguagePromptLine(typeof GM !== 'undefined' ? GM : null);
   prompt += '议题：' + CY._ty2.topic + '\n';
   if (CY._ty2.topicCustom) prompt += '说明：' + CY._ty2.topicCustom + '\n';
-  prompt += '你扮演' + name + '（' + (ch && ch.officialTitle || '') + '，' + (ch && _cyGetRank(ch) || '') + '）：\n';
-  // v2.6 Slice 4·Section A·复用 PromptComposer.buildAiPersonaText·若无 aiPersonaText 字段·fallback personality
+  // 人2：开关开着时，「他是谁」读人物统一底子（tm-person.js 精简档：人格核、人设长文、处境一行、按议题回想的记忆、承诺、野心），
+  //   人设长文不再截 200 字；关着时下面旧拼法逐字不变。皇威皇权、议题、党争、他官立场、返回格式这些场合规矩两路相同。
+  var _personOn = !!(ch && typeof TM !== 'undefined' && TM.Person && TM.Person.on());
   var _pcExists = (typeof window !== 'undefined' && window.TM && TM.PromptComposer);
-  if (_pcExists && ch && ch.aiPersonaText && typeof TM.PromptComposer.buildAiPersonaText === 'function') {
-    prompt += TM.PromptComposer.buildAiPersonaText(ch, { maxLen: 200 });  // 内省段
+  if (_personOn) {
+    var _rk = _cyGetRank(ch) || '';
+    prompt += '你扮演' + name + '，在廷议上发言。\n' + TM.Person.brief(ch, { occasion: 'tinyi', detail: 'brief', topic: CY._ty2.topic });
+    prompt += '【朝班】' + (_rk ? _rk + '｜' : '') + '名望' + (ch.prestige || 50) + '｜恩眷' + (ch.favor || 0) + '\n';
   } else {
-    prompt += '  性格：' + (ch && ch.personality || '') + '\n';
+    prompt += '你扮演' + name + '（' + (ch && ch.officialTitle || '') + '，' + (ch && _cyGetRank(ch) || '') + '）：\n';
+    // v2.6 Slice 4·Section A·复用 PromptComposer.buildAiPersonaText·若无 aiPersonaText 字段·fallback personality
+    if (_pcExists && ch && ch.aiPersonaText && typeof TM.PromptComposer.buildAiPersonaText === 'function') {
+      prompt += TM.PromptComposer.buildAiPersonaText(ch, { maxLen: 200 });  // 内省段
+    } else {
+      prompt += '  性格：' + (ch && ch.personality || '') + '\n';
+    }
+    prompt += '  党派：' + (ch && ch.party || '无') + '｜势力：' + (ch && ch.faction || '?') + '｜家族：' + (ch && ch.family || '?') + '\n';
+    prompt += '  数值：忠' + ((ch && ch.loyalty)||50) + '｜野' + ((ch && ch.ambition)||40) + '｜名望' + ((ch && ch.prestige)||50) + '｜恩眷' + ((ch && ch.favor)||0) + '\n';
   }
-  prompt += '  党派：' + (ch && ch.party || '无') + '｜势力：' + (ch && ch.faction || '?') + '｜家族：' + (ch && ch.family || '?') + '\n';
-  prompt += '  数值：忠' + ((ch && ch.loyalty)||50) + '｜野' + ((ch && ch.ambition)||40) + '｜名望' + ((ch && ch.prestige)||50) + '｜恩眷' + ((ch && ch.favor)||0) + '\n';
-  prompt += '  学识：' + (ch && ch.learning || '') + '\n';  // Section D learning·v2 已注入
+  if (!_personOn || ch.learning) prompt += '  学识：' + (ch && ch.learning || '') + '\n';  // Section D learning·v2 已注入
   // v2.6 Slice 4·Section C·新加·皇威 / 皇权·NPC 看见 hq<30 → confront/martyr 倾向
   if (typeof GM !== 'undefined') {
     var _hw = (GM.huangwei && typeof GM.huangwei.index === 'number') ? GM.huangwei.index : 50;
@@ -533,8 +627,8 @@ async function _ty2_genOneSpeech(name, roundNum, prevSpeeches) {
   if (ch && ch.background) prompt += '  生平：' + String(ch.background).slice(0, 120) + '\n';
   // 情节弧·若有当前 arc
   if (ch && ch.arc && ch.arc.title) prompt += '  当下处境：' + ch.arc.title + (ch.arc.stage ? '·阶段「' + ch.arc.stage + '」' : '') + '\n';
-  // v2.6 Slice 4·Section B·recognitionState·若有则用 PromptComposer.buildRecognitionState
-  if (_pcExists && ch && ch.recognitionState && typeof TM.PromptComposer.buildRecognitionState === 'function') {
+  // v2.6 Slice 4·Section B·recognitionState·若有则用 PromptComposer.buildRecognitionState（人2 开着时已在统一底子的人设长文里）
+  if (!_personOn && _pcExists && ch && ch.recognitionState && typeof TM.PromptComposer.buildRecognitionState === 'function') {
     prompt += TM.PromptComposer.buildRecognitionState(ch);
   }
   // v7.1·F4b·言官 attribution 注入·若 ch 是言官·补 mentor/cohort/strength prompt 块
@@ -546,20 +640,24 @@ async function _ty2_genOneSpeech(name, roundNum, prevSpeeches) {
   }
   // ★2026-07-01 S2治「跨界面人格分裂」:改用统一 getMemoryContext(与问对/奏疏同源·含心绪/人生底色/要事/印象/伤疤)·
   //   而非浅切片(_memory.slice(-5))——同一人在廷议/问对/奏疏读到同一份记忆与心性·人格一致。缓存·token 可控·无则回退。
-  var _unifiedMem = '';
-  try { if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.getMemoryContext) _unifiedMem = NpcMemorySystem.getMemoryContext(name) || ''; } catch (_umE) {}
-  if (_unifiedMem) {
-    prompt += '  【此人记忆与心性】' + _unifiedMem + '\n';
-  } else {
-    var _memList = (ch && ch._memory || []).slice(-5).map(function(m){return (m.event||'').slice(0,40);});
-    prompt += '  近期记忆：' + (_memList.join('；') || '无') + '\n';
+  //   人2 开着时记忆已在统一底子里（同一个 getMemoryContext，另按议题回想），这里不再重复。
+  if (!_personOn) {
+    var _unifiedMem = '';
+    try { if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.getMemoryContext) _unifiedMem = NpcMemorySystem.getMemoryContext(name) || ''; } catch (_umE) {}
+    if (_unifiedMem) {
+      prompt += '  【此人记忆与心性】' + _unifiedMem + '\n';
+    } else {
+      var _memList = (ch && ch._memory || []).slice(-5).map(function(m){return (m.event||'').slice(0,40);});
+      prompt += '  近期记忆：' + (_memList.join('；') || '无') + '\n';
+    }
   }
   // 党派立场+焦点争议·让 NPC 发言契合其党派纲领
   if (ch && ch.party) {
     var _partyObj = (typeof GM !== 'undefined' && Array.isArray(GM.parties))
       ? GM.parties.find(function(p){return p && p.name === ch.party;}) : null;
     if (_partyObj) {
-      var _ps = (_partyObj.policyStance || []).slice(0, 5).join('·');
+      // 有的剧本（晚唐）把 policyStance 写成一句话，字符串没有 join
+      var _ps = Array.isArray(_partyObj.policyStance) ? _partyObj.policyStance.slice(0, 5).join('·') : String(_partyObj.policyStance || '');
       if (_ps) prompt += '  本党(' + ch.party + ')立场：' + _ps + '\n';
       var _partyAgendaText = function(v) {
         if (!v) return '';
@@ -724,7 +822,7 @@ async function _ty2_genOneSpeech(name, roundNum, prevSpeeches) {
     try {
       var _tyTopicText = ((CY._ty2 && CY._ty2.topic) || '') + ' ' + ((CY._ty2 && CY._ty2.topicCustom) || '');
       var _tyMentioned = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_tyTopicText, [name], 10) : [name];
-      prompt += _buildTemporalConstraint(ch, { mentionedNames: _tyMentioned });
+      prompt += _buildTemporalConstraint(ch, { mentionedNames: _tyMentioned, topic: _tyTopicText });
     } catch (_tcTyE) {}
   }
   var _tyDiv = addCYBubble(name, '\u2026', false);
@@ -809,17 +907,20 @@ function _ty2_offerDebatePhase() {
 }
 
 async function _ty2_playerInterjectEarly() {
+  var live = typeof _cyInterjectScope === 'function' ? _cyInterjectScope('tinyi') : function(){ return !!(CY && CY._ty2); };
+  if (!live() || !CY._ty2) return;
   var q = prompt('陛下欲先言何事？（直接输入发言内容）');
   if (!q || !q.trim()) return;
   addCYBubble('皇帝', q.trim(), false);
   _cy_jishiAdd('tinyi', CY._ty2.topic, '皇帝', q.trim(), { round: CY._ty2.roundNum, playerInterject: true });
   // 让百官回应皇帝发言——触发一轮
   await _ty2_playerTriggeredResponse(q.trim());
-  _ty2_offerDebatePhase();
+  if (live()) _ty2_offerDebatePhase();
 }
 
 async function _ty2_playerTriggeredResponse(playerText) {
-  if (!CY._ty2) return;
+  var live = typeof _cyInterjectScope === 'function' ? _cyInterjectScope('tinyi') : function(){ return !!(CY && CY._ty2); };
+  if (!live() || !CY._ty2) return;
   // 智能选人回应(点名 > 代词指上一发言者 > 相关者)·走共享 _cyInterjectRespond·非随机挑人
   try {
     await _cyInterjectRespond(playerText, {
@@ -828,10 +929,12 @@ async function _ty2_playerTriggeredResponse(playerText) {
       lastSpeaker: CY._ty2._lastSpeaker, round: CY._ty2.roundNum
     });
   } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-chaoyi-keju');}catch(_){}}
-  _ty2_render();
+  if (live()) _ty2_render();
 }
 
 async function _ty2_startDebate() {
+  var live = typeof _cyInterjectScope === 'function' ? _cyInterjectScope('tinyi') : function(){ return !!(CY && CY._ty2); };
+  if (!live() || !CY._ty2) return;
   CY._ty2.currentPhase = 'debate';
   CY._ty2.roundNum++;
   _ty2_render();
@@ -856,6 +959,7 @@ async function _ty2_startDebate() {
       _cy_jishiAdd('tinyi', CY._ty2.topic, '皇帝', _pl, { round: CY._ty2.roundNum, playerInterject: true });
       if (Array.isArray(CY._ty2._playerInterjects)) CY._ty2._playerInterjects.push({ round: CY._ty2.roundNum, text: _pl });
       try { await _ty2_playerTriggeredResponse(_pl); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-chaoyi-keju');}catch(_){}}
+      if (!live()) return;
     }
     var r = await _ty2_genOneSpeech(speakers[i], CY._ty2.roundNum, prevSpeeches);
     if (r) prevSpeeches.push({ name: speakers[i], stance: r.stance, line: r.line });
@@ -883,11 +987,15 @@ async function _ty2_judgeStanceShifts(speechesThisRound) {
   prompt += '本轮发言：\n';
   speechesThisRound.forEach(function(s){ prompt += '  ' + s.name + '(' + s.stance + ')：' + s.line.slice(0, 80) + '\n'; });
   prompt += '\n当前全体立场：\n';
+  // 人2：开关开着时名单每人一行读统一底子（性情、特质、所求，tm-person.js 名单一行），关着时逐字不变
+  var _personOn = !!(typeof TM !== 'undefined' && TM.Person && TM.Person.on());
   Object.keys(CY._ty2.stances).forEach(function(n) {
     var st = CY._ty2.stances[n];
     prompt += '  ' + n + '：' + st.current + '（confidence ' + (st.confidence||0) + '）';
     var ch = findCharByName(n);
-    if (ch) prompt += ' 性:' + (ch.personality||'').slice(0,12) + ' 党:' + (ch.party||'无');
+    var _who = (ch && _personOn) ? TM.Person.line(ch, { noName: true, goalMax: 20 }) : '';
+    if (ch && _personOn) prompt += (_who ? '｜' + _who : '') + '｜党:' + (ch.party||'无');
+    else if (ch) prompt += ' 性:' + (ch.personality||'').slice(0,12) + ' 党:' + (ch.party||'无');
     prompt += '\n';
   });
   try {
@@ -898,7 +1006,7 @@ async function _ty2_judgeStanceShifts(speechesThisRound) {
         + '（同党难倒戈·敌党难转圜·倒戈须有过硬事由）\n';
     }
   } catch (_sjME) {}
-  prompt += '\n根据本轮发言的说服力、人物性格（顽固者难变；趋附者易变；deceitful 随风倒）、党派、利害，判断哪些人本轮立场发生变化。\n';
+  prompt += '\n根据本轮发言的说服力、人物性格（顽固者难变；趋附者易变；' + (_personOn ? '狡诈者' : 'deceitful ') + '随风倒）、党派、利害，判断哪些人本轮立场发生变化。\n';
   prompt += '只返回确实变化的。返回 JSON：[{"name":"","newStance":"","confidenceDelta":-20到+20,"reason":"简述"}]';
   try {
     var raw = await callAI(prompt, 700, null, (typeof _useSecondaryTier === 'function' && _useSecondaryTier()) ? 'secondary' : undefined);  // 廷议走次 API
@@ -934,6 +1042,10 @@ async function _ty2_offerMediation() {
   }
   if (!mediator) return _ty2_enterDecide();
   var prompt = '你扮演' + mediator + '，廷议议题：' + CY._ty2.topic + '\n';
+  // 人2：开关开着时，折中者也带上他自己的底子（原来只给名字）；关着时逐字不变
+  var _mdCh = findCharByName(mediator);
+  var _mdPerson = !!(_mdCh && typeof TM !== 'undefined' && TM.Person && TM.Person.on());
+  if (_mdPerson) prompt += TM.Person.brief(_mdCh, { occasion: 'tinyi', detail: 'brief', topic: CY._ty2.topic });
   prompt += '当前立场分布：\n';
   Object.keys(CY._ty2.stances).forEach(function(n){ prompt += '  ' + n + '：' + CY._ty2.stances[n].current + '\n'; });
   try {
@@ -950,7 +1062,7 @@ async function _ty2_offerMediation() {
       if (_mdBits.length) prompt += '局中利害：' + _mdBits.join('；') + '\n';
     }
   } catch (_mdME) {}
-  prompt += '请提出一个折中方案（文言/半文言）——兼顾各方、可操作。' + (typeof _aiDialogueWordHint === 'function' ? _aiDialogueWordHint() : '') + '\n返回纯文本。';
+  prompt += '请提出一个折中方案（文言/半文言' + (_mdPerson ? '，合乎上面所写你的性情与口吻' : '') + '）——兼顾各方、可操作。' + (typeof _aiDialogueWordHint === 'function' ? _aiDialogueWordHint() : '') + '\n返回纯文本。';
   try {
     var raw = await callAI(prompt, (typeof _aiDialogueTok==='function'?_aiDialogueTok("cy", 1):500), null, (typeof _useSecondaryTier === 'function' && _useSecondaryTier()) ? 'secondary' : undefined);  // 廷议走次 API
     addCYBubble(mediator, '〔折中〕' + escHtml(raw.trim()), false, true);
@@ -980,12 +1092,14 @@ function _ty2_enterDecide() {
 }
 
 async function _ty2_playerInterjectMidDecide() {
+  var live = typeof _cyInterjectScope === 'function' ? _cyInterjectScope('tinyi') : function(){ return !!(CY && CY._ty2); };
+  if (!live() || !CY._ty2) return;
   var q = prompt('陛下欲言何事？');
   if (!q || !q.trim()) return;
   addCYBubble('皇帝', q.trim(), false);
   _cy_jishiAdd('tinyi', CY._ty2.topic, '皇帝', q.trim(), { round: CY._ty2.roundNum, playerInterject: true });
   await _ty2_playerTriggeredResponse(q.trim());
-  _ty2_enterDecide();
+  if (live()) _ty2_enterDecide();
 }
 
 // 票权：人头为体·党势名望为衡（阶层党派⇄廷议关联·2026-07-03）——
@@ -1142,7 +1256,7 @@ async function _ty2_decide(mode) {
         GM._chaoyiMemory.push(_dm);
         if (GM._chaoyiMemory.length > 8) GM._chaoyiMemory = GM._chaoyiMemory.slice(-8);
       }
-    } catch (_dmE) {}
+    } catch (_dmE) { try { window.TM && TM.errors && TM.errors.captureSilent(_dmE, 'tinyi:debate-memory'); } catch (_) {} }
   }
 
   // 经济改革廷议回调——若题目是经济改革（EconomyGapFill 提交的），根据皇帝裁决应用
@@ -1288,9 +1402,12 @@ async function _ty2_afterOverride(groups, direction) {
   if (!P.ai || !P.ai.key) return;
   var prompt = '廷议结束。议题：' + CY._ty2.topic + '\n';
   prompt += '皇帝逆众议而行。少数派（被压制者）：\n';
+  // 人2：开关开着时每人行尾补上统一底子的名单一行（性情、特质、所求），谁请辞、谁密结同党要看性情；关着时逐字不变
+  var _personOn = !!(typeof TM !== 'undefined' && TM.Person && TM.Person.on());
   minority.forEach(function(m) {
     var ch = findCharByName(m.name);
-    prompt += '  ' + m.name + (ch&&ch.officialTitle?'('+ch.officialTitle+')':'') + ' 党:' + (ch&&ch.party||'无') + ' 忠' + ((ch&&ch.loyalty)||50) + ' 野' + ((ch&&ch.ambition)||40) + '\n';
+    var _who = (ch && _personOn) ? TM.Person.line(ch, { noName: true, goalMax: 20 }) : '';
+    prompt += '  ' + m.name + (ch&&ch.officialTitle?'('+ch.officialTitle+')':'') + ' 党:' + (ch&&ch.party||'无') + ' 忠' + ((ch&&ch.loyalty)||50) + ' 野' + ((ch&&ch.ambition)||40) + (_who ? '｜' + _who : '') + '\n';
   });
   prompt += '\n判定：哪些人会有后续反应？类型：\n';
   prompt += '· resign 请辞 · sick 称病不朝 · plot 密结同党 · leak 散布不满 · accept 勉强受命 · confront 持续抗诤\n';

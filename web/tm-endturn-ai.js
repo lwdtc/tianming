@@ -25,6 +25,31 @@
   if (typeof global.TM.Endturn.AI.subcalls === "undefined") global.TM.Endturn.AI.subcalls = {};
 
   var ns = global.TM.Endturn.AI.subcalls;
+  if (typeof ns.finalizeSc1RequestBody !== 'function' || typeof ns.createSc1ContextOverflowReducer !== 'function'
+      || typeof ns.sc1ProductionCallOptions !== 'function' || typeof ns.recordSc1FinalDiagnostics !== 'function')
+    throw new Error('SC1 final-budget provider missing: tm-endturn-ai-sc1-budget.js must load first');
+
+  var FACTION_PACT_OUTPUT_RULE = '条约结果字段 diplomaticOutcome：只在本期双方明确成约且已生效时填对象 {kind:"truce|alliance|trade|marriage",state:"effective"}，kind 从停战、同盟、互市、和亲中选一种；actor 与 target 必须是双方，result 明写已发生的结论。只讨论、提议、成约条件未定、被拒或尚待批准写 diplomaticOutcome:null，仍可照实记录，不落约；正式生效但有次要细节另议，照填 effective 并在 result 中区分。无关事件不填此字段。\n';
+
+  function _tmCharWritePrompt(chars) {
+    var rule = 'char_updates 人物编号 characterId：知道名册编号就照抄；有多位在世同名者必须附唯一编号。只有一位在世同名者且无编号时，可只写全名；无法确认身份时不要猜。\n';
+    var names = new Map(), ids = new Map();
+    (chars || []).forEach(function(ch) {
+      if (!ch || !ch.name) return;
+      var name = String(ch.name).trim(), id = String(ch.id == null ? '' : ch.id).trim();
+      if (id) ids.set(id, (ids.get(id) || 0) + 1);
+      if ((ch.alive === false || ch.dead === true) && ch._fakeDeath !== true) return;
+      if (!names.has(name)) names.set(name, []);
+      names.get(name).push({ id: id, role: [ch.faction, ch.officialTitle || ch.title].filter(Boolean).join('·').slice(0, 36) });
+    });
+    var hints = [];
+    names.forEach(function(rows, name) {
+      if (rows.length < 2 || hints.length >= 12) return;
+      var listed = rows.filter(function(row) { return row.id && row.id.length <= 80 && ids.get(row.id) === 1; }).slice(0, 6);
+      hints.push(name + '：' + (listed.map(function(row) { return (row.role || '身份未详') + '〔' + row.id + '〕'; }).join('／') || '暂无可用唯一编号'));
+    });
+    return rule + (hints.length ? '在世同名名册（仅列可用编号）：\n' + hints.join('\n') + '\n' : '');
+  }
 
   function ensureGroups(ctx) {
     ctx.input = ctx.input || {};
@@ -37,6 +62,28 @@
     ctx.meta = ctx.meta || { errors: [], warnings: [], timing: {}, retries: {} };
     ctx.meta.timing = ctx.meta.timing || {};
     return ctx;
+  }
+
+  // 【长期财政年例】读回（2026-11-17·行动结算稿 3.4 节）：常年还是一次性由 AI 判，标错了的 AI 在这里看得到、用 action:stop 停。
+  //   列到 40 条（原先列满 12 条就不提了），多的写明另有几条；每条写起于哪回合；不足一万的写原数（原先一律折万，小额显成 0 万）。
+  function _tmDescribeRecurringFiscal(fd) {
+    if (!fd || !Array.isArray(fd.active) || !fd.active.length) return '';
+    var resName = { money:'银', grain:'粮', cloth:'布' }, kindName = { income:'入', expense:'出' }, targetName = { guoku:'帑廪', neitang:'内帑' };
+    var MAX = 40, mr = Number(fd.monthRatio || 1);
+    var amt = function(v) { v = Number(v) || 0; return Math.abs(v) >= 10000 ? Math.round(v / 10000) + '万' : String(Math.round(v)); };
+    var out = '\n  【长期财政年例】（按本剧本 ' + Math.round(fd.turnDays || 30) + ' 日/回合折算，月比 ' + mr.toFixed(2) + '）：';
+    fd.active.slice(0, MAX).forEach(function(item) {
+      out += '\n    · ' + (targetName[item.target] || item.target || '?') + (kindName[item.kind] || item.kind || '') + (resName[item.resource] || item.resource || '银') +
+        '《' + (item.name || item.category || '未名条目') + '》岁额约' + amt(item.annualAmount || item.amount) + '，本回合约' + amt(item.turnAmount);
+      if (item.addedTurn) out += '，T' + item.addedTurn + '起';
+      if (item.stopAfterTurn) out += '，止于T' + item.stopAfterTurn;
+      if (item.reason) out += '；因：' + item.reason;
+      if (item.shortfall > 0) out += '；上次亏欠' + amt(item.shortfall);
+    });
+    if (fd.active.length > MAX) out += '\n    （另有 ' + (fd.active.length - MAX) + ' 条未列）';
+    out += '\n    ※ 以上条目已进入财政结算，AI 推演时必须把它们视为持续财政压力/收入来源，而不是一次性旧闻；若玩家本回合扩大、裁撤或替换这些项目，必须用 fiscal_adjustments 的 action:update/stop/remove 改账；新增多个来源时输出多条 action:add recurring:true。' +
+      '常年还是一次性由你判：标成常年、其实只发一回的（一次的赏赐、赈济、抄没之类），用 action:stop 按上面的名目停掉。';
+    return out;
   }
 
   function _turnsForMonthsLocal(months) {
@@ -52,8 +99,10 @@
 
     var _tokCp = (typeof getCompressionParams === "function") ? getCompressionParams() : { scale: 1.0, contextK: 32 };
     function _getEffectiveOutputLimit() {
-      if (P.conf.maxOutputTokens && P.conf.maxOutputTokens > 0) return P.conf.maxOutputTokens;
-      if (P.conf._detectedMaxOutput && P.conf._detectedMaxOutput > 0) return P.conf._detectedMaxOutput;
+      var manual = Number(P.conf.maxOutputTokens), detected = Number(P.conf._detectedMaxOutput);
+      if (Number.isFinite(manual) && manual > 0) return manual;
+      var currentKey = String(P.ai.model || '').trim() + '@' + String(P.ai.url || '');
+      if (P.conf._ctxCacheKey === currentKey && Number.isFinite(detected) && detected > 0) return detected;
       if (typeof _matchModelOutput === "function") {
         var wl = _matchModelOutput(P.ai.model || "");
         if (wl > 0) return wl * 1024;
@@ -106,7 +155,8 @@
         var c = text[i];
         if (esc) { esc = false; continue; }
         if (c === "\\") { esc = true; continue; }
-        if (c === '"') { inStr = !inStr; continue; }
+        // 字符串收尾的引号后面（跳过空白）只会是 , : } ] 或到头；别的字跟着的是没转义的引号，不算收尾（11-08 主推演写成 …-->"</tableEdit>"，旧判法当成截断直接拒收、中止回合）
+        if (c === '"') { if (!inStr || /^\s*(?:[,:}\]]|$)/.test(text.slice(i + 1, i + 41))) inStr = !inStr; continue; }
         if (inStr) continue;
         if (c === open) depth++;
         else if (c === close) depth--;
@@ -154,7 +204,6 @@
       // 事件/账本
       copy('events', ['event_list','eventLog','eventLogs','事件','事件列表','事件清单']);
       copy('resource_changes', ['resourceChanges','resources','stat_changes','资源变化','数值变化','国库变动']);
-      copy('variable_changes', ['variableChanges','七变','变量变化','七变变化']);
       copy('changes', ['delta','变化','本回合变化','变更']);
       copy('fiscal_adjustments', ['fiscalAdjustments','财政调整','财政变化']);
       copy('tax_reforms', ['taxReforms','税制改革','税制调整']);
@@ -171,7 +220,6 @@
       copy('personnel_changes', ['personnelChanges','人事变动','人事调动']);
       copy('office_changes', ['officeChanges','官职变动','官制变动']);
       copy('office_assignments', ['officeAssignments','appointments','任命','任职']);
-      copy('office_dismissals', ['officeDismissals','dismissals','罢免','革职']);
       copy('npc_actions', ['npcActions','npc_act','NPC行动','NPC动向']);
       copy('npc_interactions', ['npcInteractions','NPC互动','NPC往来']);
       copy('npc_letters', ['npcLetters','npc_mail','NPC来信','NPC书信']);
@@ -191,7 +239,7 @@
       copy('faction_succession', ['factionSuccession','势力传承','势力继承']);
       copy('party_changes', ['partyChanges','党派变化']);
       copy('party_updates', ['partyUpdates','党派更新']);
-      copy('party_create', ['partyCreate','党派创建','党派新建']);
+      copy('party_create', ['partyCreate','new_parties','party_creations','党派创建','党派新建']);
       copy('party_dissolve', ['partyDissolve','党派覆灭','党派解散']);
       copy('hidden_moves', ['hiddenMoves','暗中动向','暗流','幕后动向']);
       copy('scheme_actions', ['schemeActions','阴谋行动','谋划行动']);
@@ -209,7 +257,8 @@
       // 阶层/起义
       copy('class_changes', ['classChanges','阶层变化','阶级变化']);
       copy('class_updates', ['classUpdates','阶层更新','阶级更新']);
-      copy('revolt_update', ['revoltUpdate','起义更新','起义推进']);
+      copy('class_emerge', ['classEmerge','classCreate','class_create','new_classes','阶层兴起','新阶层']);
+      copy('class_dissolve', ['classDissolve','阶层消亡']);
       copy('regent_decisions', ['regentDecisions','摄政决断','辅政决断']);
       // 信息流·sc1c
       copy('fengwen_snippets', ['fengwenSnippets','风闻','风闻片段']);
@@ -266,6 +315,9 @@
       };
     }
     async function _parseOrRepairJsonResult(raw, data, label, opts) {
+      return global.TM && TM.RecoveryRuntime ? TM.RecoveryRuntime.parse(raw,data,label,opts,_parseOrRepairJsonResultNormal) : _parseOrRepairJsonResultNormal(raw,data,label,opts);
+    }
+    async function _parseOrRepairJsonResultNormal(raw, data, label, opts) {
       opts = opts || {};
       var expectedKeys = opts.expectedKeys || [];
       var parsed = (typeof extractJSON === "function") ? extractJSON(raw) : null;
@@ -318,13 +370,21 @@
           max_tokens: _tok(opts.repairTokens || 6000)
         };
         if (originalBody.response_format) repairBody.response_format = originalBody.response_format;
+        if (global.TM && global.TM.AIOptions) repairBody = global.TM.AIOptions.inheritForRepair(repairBody, originalBody);
         if (typeof _aiFetchWithRetry !== "function") throw new Error("AI queue unavailable for JSON repair");
-        var repairData = await _aiFetchWithRetry(opts.url, repairBody, opts.signal || null, {
+        var repairOpts = Object.assign({}, opts, {
           apiKey: opts.key,
           priority: opts.repairPriority || opts.priority || "normal",
           timeoutMs: opts.repairTimeoutMs || 45000,
-          maxRetries: opts.repairMaxRetries != null ? opts.repairMaxRetries : 1
+          maxRetries: opts.repairMaxRetries != null ? opts.repairMaxRetries : 1,
+          retryBudget: opts.retryBudget, id: (opts.id || "json") + ":repair"
         });
+        if (opts._recoveryValidationRetry || opts._emergency) repairOpts.maxRetries = 0;
+        else {
+          delete repairOpts._turnRetriesResolved; delete repairOpts._configuredRetries;
+          delete repairOpts._turnRetryCount; delete repairOpts._secondaryRetryCount;
+        }
+        var repairData = await _aiFetchWithRetry(opts.url, repairBody, opts.signal || null, repairOpts);
         _checkTruncated(repairData, (label || "JSON") + " repair");
         if (repairData.usage && typeof TokenUsageTracker !== "undefined") TokenUsageTracker.record(repairData.usage, ((opts && opts.id) || (label && (label + ':repair'))) || 'repair');
         var repairRaw = "";
@@ -369,9 +429,10 @@
     }
 
     async function _callEndturnAI(body, opts) {
-      opts = _mergeCallPolicy(opts && opts.id, opts || {});
+      opts = Object.assign({}, opts || {});
       var callUrl = opts.url || url;
       var key = opts.key || (P.ai && P.ai.key);
+      var _thinkingCfg = P.ai;
       // 速度批一2026-07-21·机械/格式化子调用分流次要快模型(玩家配了才生效·未配零变化)：
       // 实录sc1d/丰化sc19/快照sc28/审查sc27_review+sc27/记忆落写memwrite/收编consolidate/压缩×3——
       // 高判断的 sc0/sc1/sc2_prose/sc15 一律不动仍走主模型
@@ -383,21 +444,34 @@
         if (_secCfg && _secCfg.tier === 'secondary') {
           callUrl = _buildAIUrlForTier('secondary');
           key = _secCfg.key;
+          _thinkingCfg = _secCfg;
+          opts.tier = 'secondary';
           if (body && body.model) body.model = _secCfg.model;
         }
       }
+      opts.tier = opts.tier || (_thinkingCfg && _thinkingCfg.tier) || 'primary';
+      opts = _mergeCallPolicy(opts.id, opts);
+      // SC1 is already finalized with its thinking settings; never alter audited bytes here.
+      if (opts.id !== 'sc1' && global.TM && global.TM.AIOptions) body = global.TM.AIOptions.apply(body, _thinkingCfg, 'openai');
+      if (!opts.retryBudget && typeof _aiCreateRetryBudget === 'function') opts.retryBudget = _aiCreateRetryBudget({
+        maxAttempts: opts._configuredRetries ? 4 + 2 * (Number(opts.maxRetries) || 0) + (Number(opts.repairMaxRetries) || 0) : Math.min(8, 4 + (Number(opts.maxRetries) || 0) + (Number(opts.repairMaxRetries) || 0)),
+        configuredRetries: opts._configuredRetries === true,
+        totalTimeoutMs: typeof _aiTotalResponseTimeout === "function" ? _aiTotalResponseTimeout(opts) : 0
+      });
       var label = opts.label || 'endturn';
       var started = Date.now();
       var data = null;
       var raw = '';
       try {
         if (typeof _aiFetchWithRetry === 'function') {
-          data = await _aiFetchWithRetry(callUrl, body, opts.signal || null, {
-            apiKey: key,
+          data = await _aiFetchWithRetry(callUrl, body, opts.signal || null, Object.assign({}, opts, {
+            apiKey: key, tier: opts.tier,
             priority: opts.priority || 'normal',
             timeoutMs: opts.timeoutMs,
-            maxRetries: opts.maxRetries
-          });
+            maxRetries: opts.maxRetries,
+            contextOverflowReducer: opts.contextOverflowReducer,
+            retryBudget: opts.retryBudget, id: opts.id
+          }));
         } else {
           var resp = await fetch(callUrl, {
             method: 'POST',
@@ -428,6 +502,8 @@
           }
         } catch(_dStatsE) {}
         if (data && data.choices && data.choices[0] && data.choices[0].message) raw = data.choices[0].message.content || '';
+        // 2026-11-08·断处续（tm-ai-continuation.js·docs/llm-duanchu-xu-20261108.md）：JSON 回答没收尾就接着写，拼全了才就地写回 data，拼不出照旧往下走
+        if (!opts._noContinuation && raw && global.TM && TM.AIContinuation) raw = await TM.AIContinuation.continueIfCut(body, data, raw, { id: opts.id, label: label, url: callUrl, key: key, tier: opts.tier, priority: opts.priority, timeoutMs: opts.timeoutMs, signal: opts.signal, deadlineAt: opts.retryBudget && opts.retryBudget.deadlineAt });
         // 2026-06-07·超大响应源头封顶(防御纵深·配合 robustParseJSON 护栏)。
         // 第三方中转/模型复读可吐回数 MB~数十 MB 的垃圾响应;回合「深度推演」阶段众多子调用拿它去解析/入账,
         // 内存峰值叠加可把 Electron 渲染进程撑爆 → 深推时突然黑屏、必须重启。合法子调用 ≤8000 tokens(数十 KB)。
@@ -458,7 +534,7 @@
           recordAIDiagnostic('call', { id: opts.id || '', label: label, ok: true, ms: Date.now() - started });
         }
         if (opts.expectedKeys) {
-          var parsed = await _parseOrRepairJsonResult(raw, data, label, {
+          var parsed = await _parseOrRepairJsonResult(raw, data, label, Object.assign({}, opts, {
             url: callUrl,
             key: key,
             body: body,
@@ -468,8 +544,9 @@
             priority: opts.priority || 'normal',
             repairPriority: opts.repairPriority,
             repairTimeoutMs: opts.repairTimeoutMs,
-            repairMaxRetries: opts.repairMaxRetries
-          });
+            repairMaxRetries: opts.repairMaxRetries,
+            retryBudget: opts.retryBudget, signal: opts.signal, id: opts.id, tier:opts.tier, maxRetries:opts.maxRetries
+          }));
           if (parsed && parsed.repaired && typeof recordAIDiagnostic === 'function') {
             recordAIDiagnostic('json_repair', { id: opts.id || '', label: label, raw_len: String(raw || '').length });
           }
@@ -560,199 +637,10 @@
 
   // Phase 6 Q1·OpenAI strict json_schema builder·sc1 / sc1b / sc1c / sc1q 各一份·宽松字段长度·nullable 可选·enum 列全
   // 开关·P.ai.openaiStrict===true 才走 strict·失败 fallback to json_object (见 Q1-3)
-  function _buildSc1JsonSchema() {
-    return {
-      name: 'sc1_main',
-      strict: true,
-      schema: {
-        type: 'object',
-        additionalProperties: true,
-        properties: {
-          turn_summary: { type: 'string' },
-          shizhengji_basis: { type: 'string' },
-          shilu_text: { type: 'string' },
-          szj_title: { type: 'string' },
-          shizhengji: { type: 'string' },
-          szj_summary: { type: 'string' },
-          player_status: { type: 'string' },
-          player_inner: { type: 'string' },
-          events: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          resource_changes: { type: 'object', additionalProperties: true },
-          variable_changes: { type: 'object', additionalProperties: true },
-          char_updates: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          character_deaths: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          npc_actions: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          character_memory_updates: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          edict_feedback: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          dialogue_commitment_feedback: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          court_resolution_feedback: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          fiscal_adjustments: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          currency_adjustments: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          population_adjustments: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          central_local_actions: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          environment_actions: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          institution_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          personnel_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          office_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_ai_outcomes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_relation_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_relation_shift: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          party_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          army_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          armory_procurement: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          province_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          economic_advice: { type: 'string' },
-          table_updates: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          suggestions: { type: 'array', items: { type: 'string' } }
-        },
-        required: ['turn_summary']
-      }
-    };
-  }
-  function _buildSc1bJsonSchema() {
-    return {
-      name: 'sc1b_letters',
-      strict: true,
-      schema: {
-        type: 'object',
-        additionalProperties: true,
-        properties: {
-          cultural_works: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          npc_letters: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          npc_correspondence: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          npc_interactions: { type: 'array', items: { type: 'object', additionalProperties: true } }
-        },
-        required: []
-      }
-    };
-  }
-  function _buildSc1cJsonSchema() {
-    return {
-      name: 'sc1c_factions',
-      strict: true,
-      schema: {
-        type: 'object',
-        additionalProperties: true,
-        properties: {
-          faction_events: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_ai_outcomes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_interactions_advanced: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_relation_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          faction_succession: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          npc_schemes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          hidden_moves: { type: 'array', items: { type: 'string' } },
-          scheme_actions: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          fengwen_snippets: { type: 'array', items: { type: 'object', additionalProperties: true } }
-        },
-        required: []
-      }
-    };
-  }
-  function _buildSc1qJsonSchema() {
-    return {
-      name: 'sc1q_dialogue',
-      strict: true,
-      schema: {
-        type: 'object',
-        additionalProperties: true,
-        properties: {
-          dialogue_commitments: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          collective_resolutions: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          npc_dialogue_intent: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          required_sc1_actions: { type: 'array', items: { type: 'string' } }
-        },
-        required: []
-      }
-    };
-  }
-  // Phase 6 Q1-4·扩 11 个子调用 schema·sc1d/sc15/sc15n/sc16/sc17/sc18/sc2/sc25/sc25c/sc27/sc28
-  function _buildGenericArrayObjectSchema(name, fieldNames) {
-    var props = {};
-    fieldNames.forEach(function(f) { props[f] = { type: 'array', items: { type: 'object', additionalProperties: true } }; });
-    return { name: name, strict: true, schema: { type: 'object', additionalProperties: true, properties: props, required: [] } };
-  }
-  function _buildSc1dJsonSchema() {
-    return { name: 'sc1d_record', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      shilu_text: { type: 'string' }, szj_title: { type: 'string' }, shizhengji: { type: 'string' }, szj_summary: { type: 'string' },
-      basis_refs: { type: 'array', items: { type: 'object', additionalProperties: true } }
-    }, required: [] } };
-  }
-  function _buildSc15JsonSchema() {
-    return { name: 'sc15_npc_deep', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      hidden_moves: { type: 'array', items: { type: 'string' } },
-      mood_shifts: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      relationship_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      faction_undercurrents: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      npc_schemes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      rumors: { type: 'string' }, contradiction_shift: { type: 'string' }
-    }, required: [] } };
-  }
-  function _buildSc15nJsonSchema() {
-    return { name: 'sc15n_3tier', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      mood_shifts: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      relationship_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      hidden_moves: { type: 'array', items: { type: 'string' } },
-      faction_undercurrents: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      npc_schemes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      rumors: { type: 'string' },
-      npc_cognition: { type: 'array', items: { type: 'object', additionalProperties: true } }
-    }, required: [] } };
-  }
-  function _buildSc16JsonSchema() {
-    return _buildGenericArrayObjectSchema('sc16_faction', ['faction_priorities', 'faction_actions', 'faction_directives', 'diplomatic_shifts']);
-  }
-  function _buildSc17JsonSchema() {
-    return { name: 'sc17_fiscal', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      fiscal_analysis: { type: 'string' }, trade_dynamics: { type: 'string' }, inflation_pressure: { type: 'string' },
-      resource_forecast: { type: 'string' }, economic_advice: { type: 'string' },
-      supplementary_resource_changes: { type: 'object', additionalProperties: true }
-    }, required: [] } };
-  }
-  function _buildSc18JsonSchema() {
-    return { name: 'sc18_military', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      military_situation: { type: 'string' }, war_probability: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      supplementary_army_changes: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      faction_military_actions: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      battleResult: { type: 'object', additionalProperties: true }, power_balance_shift: { type: 'string' }
-    }, required: [] } };
-  }
-  function _buildSc2JsonSchema() {
-    return { name: 'sc2_narrative', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      zhengwen: { type: 'string' }, houren_xishuo: { type: 'string' }
-    }, required: [] } };
-  }
-  function _buildSc25JsonSchema() {
-    return _buildGenericArrayObjectSchema('sc25_foreshadow', ['immediate_foreshadow', 'turn_memory', 'imperial_candidates']);
-  }
-  function _buildSc25cJsonSchema() {
-    return { name: 'sc25c_synth', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      immediate_foreshadow: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      turn_memory: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      state_board: { type: 'object', additionalProperties: true },
-      consolidated: { type: 'string' },
-      key_threads: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      npc_trajectories: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      faction_vectors: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      unresolved_tensions: { type: 'array', items: { type: 'string' } },
-      player_reputation_drift: { type: 'array', items: { type: 'object', additionalProperties: true } },
-      next_turn_focus: { type: 'array', items: { type: 'string' } }
-    }, required: [] } };
-  }
-  function _buildSc27JsonSchema() {
-    return { name: 'sc27_review', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      anachronisms: { type: 'array', items: { type: 'string' } },
-      name_errors: { type: 'array', items: { type: 'string' } },
-      missing_beats: { type: 'array', items: { type: 'string' } },
-      tone_guidance: { type: 'string' },
-      rewritten_passages: { type: 'string' },
-      added_details: { type: 'string' }
-    }, required: [] } };
-  }
-  function _buildSc28JsonSchema() {
-    return { name: 'sc28_world', strict: true, schema: { type: 'object', additionalProperties: true, properties: {
-      world_snapshot: { type: 'string' }, next_turn_seeds: { type: 'string' }, tension_level: { type: 'string' }
-    }, required: [] } };
-  }
+  var _buildSc1JsonSchema = ns._buildSc1JsonSchema;
+  var _buildSc1bJsonSchema = ns._buildSc1bJsonSchema;
+  var _buildSc1cJsonSchema = ns._buildSc1cJsonSchema;
+  var _buildSc1qJsonSchema = ns._buildSc1qJsonSchema;
 
   ns.runMain = async function(ctx, afterSc1) {
     ensureGroups(ctx);
@@ -785,6 +673,10 @@
     var _effectiveOutCap = ctx.subcalls._effectiveOutCap;
     var _modelTemp = ctx.subcalls._modelTemp;
     var _modelFamily = ctx.subcalls._modelFamily;
+
+    // 必需系统前缀都装不下时，不先花多轮 SC0/记忆调用再等最终预算失败。
+    // 这里只预检不可删的下界；后面的完整 schema/正文预算仍原样执行。
+    ns.assertSc1MandatoryPrefix(sysPFor('sc1'), Math.min(_effectiveOutCap || 16384, 16384));
 
     // §2 Sub-call 注册化基础设施（_runSubcall + 共享变量声明）
     // ═══════════════════════════════════════════════════════════
@@ -854,10 +746,12 @@
         return { type: 'json_object' };
       }
 
-      function _maybeCacheSys(sysContent) {
+      function _maybeCacheSys(sysContent, tier) {
         try {
-          var _provider = (typeof _detectAIProvider === 'function') ? _detectAIProvider() : '';
-          var _native = (P.ai && P.ai.url && /api\.anthropic\.com/i.test(P.ai.url));
+          var _tierCfg = null;
+          if (tier && typeof _getAITier === 'function') { try { _tierCfg = _getAITier(tier); } catch(_) {} }
+          var _provider = (typeof _detectAIProvider === 'function') ? _detectAIProvider(_tierCfg) : '';
+          var _effUrl = (_tierCfg && _tierCfg.url) || (P.ai && P.ai.url) || '';
           var _len = (typeof sysContent === 'string') ? sysContent.length : 0;
           // Phase 0 P2·双路缓存策略·
           //   Anthropic（含走中转的 Claude·_detectAIProvider 按 model 名也判 anthropic）·显式 cache_control: ephemeral 标记 (sys ≥1500 字)
@@ -866,7 +760,7 @@
           //   个别代理不认 cache_control 会回 400 → _aiFetchWithRetryInner 脱字段重试并置 _aiCacheCtrlDisabled 本会话停用（自愈）。
           var _ccDisabled = (typeof _aiCacheCtrlDisabled !== 'undefined' && _aiCacheCtrlDisabled);
           var _useAnthropicCache = (_provider === 'anthropic' && _len > 1500 && !_ccDisabled);
-          var _openaiNative = (P.ai && P.ai.url && /api\.openai\.com/i.test(P.ai.url));
+          var _openaiNative = !!(_effUrl && /api\.openai\.com/i.test(_effUrl));
           var _openaiAuto = (_provider === 'openai' && _openaiNative && _len > 1500);
           // diagnostic·让 Phase 7 cost panel 能区分 cache_provider
           if (GM && (_useAnthropicCache || _openaiAuto)) {
@@ -894,7 +788,10 @@
       GM._aiDispatchStats.totalTokens = Number(GM._aiDispatchStats.totalTokens) || 0;
       GM._aiDispatchStats.errors = Number(GM._aiDispatchStats.errors) || 0;
       async function _runSubcall(id, name, minDepth, fn) {
+        var assertMain = id === 'sc1' && TM.Endturn.Validity && TM.Endturn.Validity.assertMainOwner;
+        if (assertMain) assertMain(ctx);
         var _depthOrder = {lite:0, standard:1, full:2};
+        if (id === 'sc18' && window.TMBattleTurn && window.TMBattleTurn.enabled(GM)) minDepth = 'lite'; // 亲征事件不可被分析深度开关裁掉
         if (_depthOrder[_aiDepth] < _depthOrder[minDepth]) {
           _dbg('[' + id + '] 跳过(depth=' + _aiDepth + '<' + minDepth + ')');
           if (typeof setAIBranchDiagnostic === 'function') setAIBranchDiagnostic(id, 'skipped', 'depth=' + _aiDepth + '<' + minDepth);
@@ -912,7 +809,7 @@
         // so one slow optional pass cannot hold the whole end-turn flow for 10+ minutes.
         // Contract note: policy table now controls all wrapper retry counts.
         var _policy = ns.getCallPolicy(id);
-        var _retries = (_policy && _policy.subcallRetries != null) ? _policy.subcallRetries : 1;
+        var _retries = (_policy && _policy.subcallRetries != null) ? _policy.subcallRetries : 0;
         var _stats = GM._aiDispatchStats;
         if (!_stats.byId[id]) _stats.byId[id] = { name:name, calls:0, totalTime:0, errors:0 };
         _stats.totalCalls++;
@@ -920,6 +817,7 @@
         for (var _attempt = 0; _attempt <= _retries; _attempt++) {
           try {
             await fn();
+            if (assertMain) assertMain(ctx);
             var _elapsed = Date.now() - _start;
             GM._subcallTimings[id] = _elapsed;
             _stats.totalTime += _elapsed;
@@ -939,9 +837,12 @@
             } catch(_diagOkErr) { try { console.warn('[AIDiagnostic] branch ok failed:', _diagOkErr); } catch(_) {} }
             return;
           } catch(_scErr) {
+            // 旧请求连失败通知也不得写到新世界，尤其不能在回滚后重建错误记录。
+            if (assertMain) assertMain(ctx);
             var _errInfo = _formatAIError(_scErr);
             _dbg('[' + name + '] 第' + (_attempt+1) + '次执行失败:', _scErr.message);
-            if (_attempt >= _retries) {
+            var _terminalError = typeof _aiErrorIsTerminal === 'function' && _aiErrorIsTerminal(_scErr);
+            if (_attempt >= _retries || _terminalError) {
               var _elapsed = Date.now() - _start;
               GM._subcallTimings[id] = _elapsed;
               _stats.totalTime += _elapsed;
@@ -964,7 +865,7 @@
                     error: _errInfo.message,
                     status: _errInfo.status,
                     snippet: _errInfo.snippet,
-                    attempts: _retries + 1,
+                    attempts: _attempt + 1,
                     ms: _elapsed
                   });
                 }
@@ -972,12 +873,14 @@
               console.warn('[EndturnSubcall] failed after retries:', id, name, _errInfo.message, _errInfo.status || '');
               if (typeof toast === 'function') {
                 var _brief = _errInfo.status ? ('HTTP ' + _errInfo.status + ' ' + _errInfo.message) : _errInfo.message;
-                toast('\u26A0 ' + name + '失败：' + String(_brief || '').slice(0, 80) + '；本回合会继续，详见AI诊断');
+                toast('\u26A0 ' + name + '失败：' + String(_brief || '').slice(0, 80) + (id === 'sc1' || (typeof _isCriticalPostTurnJob === 'function' && _isCriticalPostTurnJob({ id:id })) ? '；必要任务未完成，本回合不会直接提交，详见AI诊断' : '；此阶段失败已记录，详见AI诊断'));
               }
-              console.warn('[' + name + '] 重试' + _retries + '次后仍失败');
+              console.warn('[' + name + '] 重试' + _attempt + '次后仍失败');
               try {
                 if (typeof setAIBranchDiagnostic === 'function') setAIBranchDiagnostic(id, 'failed', _errInfo.message);
               } catch(_branchFailErr) { try { console.warn('[AIDiagnostic] branch failed failed:', _branchFailErr); } catch(_) {} }
+              if (id === 'sc1' || (globalThis.TM && globalThis.TM.AIResultContract && globalThis.TM.AIResultContract.mainFailure(_scErr)) || (typeof _isCriticalPostTurnJob === 'function' && _isCriticalPostTurnJob({ id: id }))) throw _scErr;
+              return;
             }
           }
         }
@@ -1014,7 +917,7 @@
         var _why = reason && (reason.message || String(reason)) || 'SC1 returned no usable structured JSON';
         var _brief = (_dateText ? (_dateText + '，') : '') + '朝廷诸务照常，所颁诏令俱已分发有司奉行，一时未有大变上闻，余事俟后报。';
         var _p = { shizhengji:_brief, zhengwen:_brief, shilu_text:_brief, szj_title:'时移事去', szj_summary:'主推演结构化结果暂缺，系统采用保守降级账本。', turn_summary:'SC1 emergency fallback: no synthetic gameplay deltas applied.', player_status:'朝局暂按既有状态延续。', player_inner:'', events:[{ type:'AI降级', title:'主推演结构化结果暂缺', text:_brief, turn:_turn }], _g2Fallback:true, _emergencyFallback:true, _fallbackReason:String(_why).slice(0, 200) };
-        ['changes','resource_changes','variable_changes','char_updates','character_deaths','npc_actions','npc_interactions','npc_letters','npc_correspondence','cultural_works','faction_changes','faction_updates','faction_events','faction_ai_outcomes','faction_relation_changes','faction_interactions','fiscal_adjustments','tax_reforms','currency_adjustments','population_adjustments','central_local_actions','environment_actions','institution_changes','office_assignments','office_dismissals','personnel_changes','army_changes','province_changes','region_updates','class_updates','project_updates','anyPathChanges','table_updates','suggestions'].forEach(function(k){ _p[k] = []; });
+        ['changes','resource_changes','char_updates','character_deaths','npc_actions','npc_interactions','npc_letters','npc_correspondence','cultural_works','faction_changes','faction_updates','faction_events','faction_ai_outcomes','faction_relation_changes','faction_interactions','fiscal_adjustments','tax_reforms','currency_adjustments','population_adjustments','central_local_actions','environment_actions','institution_changes','office_assignments','personnel_changes','army_changes','province_changes','region_updates','class_updates','project_updates','anyPathChanges','table_updates','suggestions'].forEach(function(k){ _p[k] = []; });
         try {
           if (!GM._turnAiResults) GM._turnAiResults = {};
           if (!Array.isArray(GM._turnAiResults._fallbacks)) GM._turnAiResults._fallbacks = [];
@@ -1024,12 +927,18 @@
         return _p;
       }
 
+      // 2026-09-18·叙事字段类型守门：模型偶尔把 shizhengji/szj_title 等写成对象/数组（分段结构）。
+      // 下游 (followup sc16/sc2·apply-stages) 一律按 string 调 .substring()，对象直接 TypeError 连环炸。
+      // 非字符串一律压成 ''，让既有 || fallback 链自然接管（G2 合成/应急账本/兜底文案）。
+      function _sc1Txt(v) { return (typeof v === 'string') ? v : ''; }
+
       function _hasSc1StructuredResult(obj) {
         // Phase 1 C-2 + 2026-06 hardcore fix: require >=3 fields AND at least one "heavy" field
         // (one carrying real entity references / deltas), so a partial JSON of only shallow text
         // summaries (turn_summary / player_status) can no longer masquerade as a usable result.
         if (!obj || typeof obj !== 'object') return false;
-        var heavyKeys = ['events','resource_changes','variable_changes','char_updates','fiscal_adjustments','changes','personnel_changes','office_assignments','office_dismissals','army_changes','province_changes'];
+        // office_dismissals、variable_changes 不算：没有提示词要、也没人落（12-07 退掉），主推演只在它俩里写了东西等于什么都没落
+        var heavyKeys = ['events','resource_changes','char_updates','fiscal_adjustments','changes','personnel_changes','office_assignments','army_changes','province_changes'];
         var lightKeys = ['edict_feedback','table_updates','turn_summary','shizhengji_basis','player_status','playerStatus'];
         function _nonEmpty(v) {
           if (Array.isArray(v)) return v.length > 0;
@@ -1059,24 +968,9 @@
         });
         return missing;
       }
-      // Phase 0 D-3 (doc 字面)·SC1 重试用 simpler schema·与增量 retry 互补
-      // 调用时机·SC1 第一次完全失败·走 _trySc1Rescue 之前
-      // 区别·_trySc1Rescue 走 sc1_rescue subcall 用极简硬编码 schema·此函数 retry SC1 主调用但用 core tier
-      async function _trySc1RetryWithSimplerSchema(reason) {
-        if (GM && GM._turnAiResults && GM._turnAiResults._sc1SimpleRetried) return null;
-        if (GM && GM._turnAiResults) GM._turnAiResults._sc1SimpleRetried = true;
-        try {
-          var tier = _buildSc1Schema('core');  // Phase 2 A1·core tier
-          _dbg('[SC1 D-3] retry with simpler core schema·' + tier.fields.length + ' fields');
-          if (typeof recordSubcallError === 'function') recordSubcallError('sc1', 'simpler_schema_retry', new Error('retry with core schema'));
-          // 重用 _trySc1Rescue·它内部用极简 schema (字段集是 core 的超集)·达到 D-3 效果
-          var rescue = await _trySc1Rescue(reason);
-          return rescue;
-        } catch(_d3Err) { _dbg('[SC1 D-3] simpler schema retry fail:', _d3Err); return null; }
-      }
-      async function _runIncrementalSc1Retry(p1, missingFields) {
+      async function _runIncrementalSc1Retry(p1, missingFields, buildingBatch) {
         // Phase 7 Q4·应对 R-B 误判循环·只在 missing >3 才 retry·一次性
-        if (!Array.isArray(missingFields) || missingFields.length <= 3) {
+        if (!Array.isArray(missingFields) || (missingFields.length <= 3 && !buildingBatch)) {
           _dbg('[SC1 Inc Retry] missing<=3·skip retry·count=' + (missingFields||[]).length);
           return null;
         }
@@ -1093,11 +987,13 @@
             + '上次推演只返回部分字段·缺少·' + missingFields.join(', ') + '\n'
             + '已有上下文 (R-A·应对语义矛盾·不要与此冲突)·' + _knownContext + '\n'
             + '请只返回 JSON·只含 缺失字段·**与上文逻辑一致**·不可重写已有字段。'
-            + '\nJSON 结构·{' + missingFields.map(function(k){ return '"' + k + '":' + (k === 'events' || /changes$|feedback$|adjustments$/.test(k) ? '[]' : '""'); }).join(',') + '}';
+            + '\nJSON 结构·{' + missingFields.map(function(k){ return '"' + k + '":' + (k === 'events' || /changes$|feedback$|adjustments$|decisions$/.test(k) ? '[]' : '""'); }).join(',') + '}';
+          if (buildingBatch && TM.BuildingOrders) prompt += TM.BuildingOrders.prompt(GM, buildingBatch, false);
           var body = { model: P.ai.model || 'gpt-4o', messages: [{role:'system',content:'Return strict JSON·only missing fields·conservative.'},{role:'user',content:prompt}], temperature: 0.25, max_tokens: _tok(2500) };
           if (_modelFamily === 'openai') body.response_format = { type: 'json_object' };
           var call = await _callEndturnAI(body, { id: 'sc1_inc_retry', label: 'SC1 增量补齐', expectedKeys: missingFields.slice(0, 3), priority: 'critical', timeoutMs: 45000, maxRetries: 0, repairTimeoutMs: 20000 });
           var parsed = (call && call.parse) ? call.parse.parsed : null;
+          if (buildingBatch && !TM.BuildingOrders.current(GM, P, buildingBatch, false)) return null;
           if (parsed && typeof parsed === 'object') {
             missingFields.forEach(function(k) {
               if (parsed[k] != null) p1[k] = parsed[k];
@@ -1126,6 +1022,7 @@
             + '失败原因:' + _clip(reason && (reason.message || reason), 500) + '\n'
             + '规则: 不确定就留空；不得编造死亡、大战、巨额资源变化；每个实际数值变化必须写reason；所有数组可为空。\n'
             + 'JSON字段: {"turn_summary":"","shizhengji_basis":"","events":[],"edict_feedback":[],"resource_changes":{},"char_updates":[],"fiscal_adjustments":[],"changes":[],"player_status":"","player_inner":""}';
+          prompt += ns.sc1WritebackContractHint();
           var body = { model:P.ai.model || 'gpt-4o', messages:[{role:'system', content:'Return strict JSON only. You are a conservative structured ledger rescue pass.'},{role:'user', content:prompt}], temperature:0.25, max_tokens:_tok(Math.min(_effectiveOutCap || 3500, 3500)) };
           if (_modelFamily === 'openai') body.response_format = { type:'json_object' };
           var call = await _callEndturnAI(body, { id:'sc1_rescue', label:'结构化数据救援', expectedKeys:['turn_summary','shizhengji_basis','events','resource_changes','char_updates','edict_feedback','fiscal_adjustments','changes'], priority:'critical', timeoutMs:60000, maxRetries:0, repairTimeoutMs:30000, repairMaxRetries:0, repairTokens:3000 });
@@ -1151,19 +1048,6 @@
           GM._subcallTimings.sc1_rescue = ms;
           try { if (window.TM && TM.Endturn && TM.Endturn.Timing && typeof TM.Endturn.Timing.mark === 'function') TM.Endturn.Timing.mark(ctx, 'subcall', { id:'sc1_rescue', label:'结构化数据救援', ok:ok, attempts:1, ms:ms }); } catch(_) {}
         }
-      }
-
-      function _seedRecordFromP1ForApplyFailure(targetCtx, src) {
-        if (!targetCtx || !src || typeof src !== 'object') return;
-        targetCtx.record = targetCtx.record || {};
-        targetCtx.record.shizhengji = targetCtx.record.shizhengji || src.shizhengji || src.shizhengji_basis || src.turn_summary || '';
-        targetCtx.record.zhengwen = targetCtx.record.zhengwen || src.zhengwen || src.shizhengji || src.shizhengji_basis || '';
-        targetCtx.record.turnSummary = targetCtx.record.turnSummary || src.turn_summary || src.shizhengji_basis || '';
-        targetCtx.record.shiluText = targetCtx.record.shiluText || src.shilu_text || '';
-        targetCtx.record.szjTitle = targetCtx.record.szjTitle || src.szj_title || '';
-        targetCtx.record.szjSummary = targetCtx.record.szjSummary || src.szj_summary || '';
-        targetCtx.record.playerStatus = targetCtx.record.playerStatus || src.player_status || src.playerStatus || '';
-        targetCtx.record.playerInner = targetCtx.record.playerInner || src.player_inner || src.playerInner || '';
       }
 
       function _attachSc1RecordFallback(base, reason) {
@@ -1218,7 +1102,12 @@
       }
       function _enqueueLocalPostTurnJob(id, fn) {
         if (!GM._postTurnJobs || !Array.isArray(GM._postTurnJobs.pending)) GM._postTurnJobs = { pending: [], launchedAt: Date.now(), results: {} };
-        var p = Promise.resolve().then(fn).catch(function(e){ _dbg('[PostTurn]' + id + ' failed:', e); });
+        var p = Promise.resolve().then(fn).then(function(value) {
+          return { ok: true, value: value };
+        }, function(e) {
+          _dbg('[PostTurn]' + id + ' failed:', e);
+          return { ok: false, error: e };
+        });
         GM._postTurnJobs.pending.push({ id: id, promise: p });
         return p;
       }
@@ -1232,7 +1121,11 @@
         var waiting = GM._postTurnJobs.pending.filter(function(job) {
           return job && ids.indexOf(job.id) >= 0 && job.promise;
         });
-        if (waiting.length) await Promise.all(waiting.map(function(job) { return job.promise; }));
+        if (waiting.length) {
+          var results = await Promise.all(waiting.map(function(job) { return job.promise; }));
+          var failed = results.filter(function(result) { return result && result.ok === false; });
+          if (failed.length) throw failed[0].error || new Error('关键后台任务失败');
+        }
       }
 
       // --- 预处理：等待上回合 post-turn 任务 + 同步本地记忆保鲜 ---
@@ -1240,7 +1133,7 @@
         if (typeof _awaitPostTurnJobs === 'function') await _awaitPostTurnJobs();
         if (typeof _ensureMemoryFreshness === 'function') _ensureMemoryFreshness(GM);
         if (typeof recordMemoryDiagnostic === 'function') recordMemoryDiagnostic('turn_start', { stage: 'after_post_turn_jobs', snapshot: (typeof buildMemoryDiagnosticSnapshot === 'function' ? buildMemoryDiagnosticSnapshot(GM) : null) });
-      } catch(_emfE) { _dbg('[MemoryFresh] 预处理失败:', _emfE); }
+      } catch(_emfE) { if(_emfE&&(_emfE.name==='AbortError'||/AI_STALE|AI_ABORTED/.test(_emfE.code||'')))throw _emfE;_dbg('[MemoryFresh] 辅助记忆待补正，继续主推演:', _emfE); }
 
       // ═══════════════════════════════════════════════════════════
       // §3 Sub-calls sc0/sc05/sc1/sc1b/sc1c（深度思考·记忆·主推演·文事·势力）
@@ -1261,7 +1154,7 @@
       showLoading("AI\u6DF1\u5EA6\u601D\u8003",42);
       var tp0 = tp + '\n\u8BF7\u6781\u5176\u6DF1\u5165\u5730\u5206\u6790\u5F53\u524D\u5C40\u52BF\uFF0C\u8FD4\u56DEJSON\uFF1A\n' +
         '{"tensions":"\u5F53\u524D5\u4E2A\u6700\u5927\u77DB\u76FE/\u5371\u673A\u53CA\u5176\u4E25\u91CD\u7A0B\u5EA6(150\u5B57)","consequences":"\u73A9\u5BB6\u672C\u56DE\u5408\u6BCF\u4E2A\u884C\u52A8\u7684\u8BE6\u7EC6\u540E\u679C\u5206\u6790(150\u5B57)","npc_spotlight":"\u672C\u56DE\u5408\u6700\u53EF\u80FD\u6709\u52A8\u4F5C\u76845\u4E2ANPC\u53CA\u5176\u52A8\u673A\u548C\u884C\u52A8\u65B9\u5F0F(200\u5B57)","faction_dynamics":"\u975E\u73A9\u5BB6\u52BF\u529B\u672C\u56DE\u5408\u7684\u81EA\u4E3B\u884C\u52A8\u8BE6\u7EC6\u63A8\u6F14(200\u5B57)","family_dynamics":"\u5BB6\u65CF/\u540E\u5BAB/\u5A5A\u59FB\u5C42\u9762\u7684\u6F5C\u5728\u53D8\u5316(100\u5B57)","class_unrest":"\u5404\u9636\u5C42\u7684\u4E0D\u6EE1\u60C5\u7EEA\u548C\u53EF\u80FD\u7684\u6C11\u53D8(100\u5B57)","economic_pressure":"\u8D22\u653F\u538B\u529B\u548C\u7ECF\u6D4E\u8D70\u5411(80\u5B57)","foreshadow":"\u5E94\u57CB\u4E0B\u76843\u4E2A\u4F0F\u7B14\u53CA\u5176\u5C06\u5728\u4F55\u65F6\u5F15\u7206(100\u5B57)","mood":"\u672C\u56DE\u5408\u53D9\u4E8B\u5E94\u8425\u9020\u7684\u60C5\u611F\u57FA\u8C03(50\u5B57)","memoryQueries":[{"keywords":["关键词1","关键词2"],"turnRange":[起始回合,结束回合],"participant":"相关人物名(可空)","minImportance":5,"purpose":"为何要检索"}]}\n' +
-        '\u8FD9\u662F\u4F60\u7684\u6DF1\u5EA6\u601D\u8003\u8FC7\u7A0B\uFF0C\u4E0D\u663E\u793A\u7ED9\u73A9\u5BB6\u3002\u8BF7\u5145\u5206\u601D\u8003\uFF0C\u4E0D\u8981\u5401\u60DC\u5B57\u6570\u3002\n' +
+        '这是你的深度思考过程，不显示给玩家。请充分思考，不要吝惜字数。\n' +
         '【memoryQueries】如需要回忆更早的具体事件·在此列出 1-4 条检索查询·系统将从四源永久档案中检索并注入后续推演·否则留空数组。\n' +
         '  · 四个检索源：(1) NPC 个人记忆 (2) 长期事势(ChronicleTracker) (3) 史记本传(shijiHistory) (4) 已埋伏笔(_foreshadows)\n' +
         '  · 适合查询的场景：「此人是否真在那回合背叛过」「某改革当年具体推进到哪里」「玩家曾埋下何种伏笔」「某事件距今多少回合」\n' +
@@ -1280,7 +1173,7 @@
         _checkTruncated(data0, '局势分析');
         if (_sc0Call.raw) {
           aiThinking = _sc0Call.raw;
-          var _sc0Parsed = await _parseOrRepairJsonResult(aiThinking, data0, '局势分析', { url: url, key: P.ai.key, body: _sc0Body, expectedKeys: ['tensions', 'consequences', 'memoryQueries'], priority: 'normal' });
+          var _sc0Parsed = await _parseOrRepairJsonResult(aiThinking, data0, '局势分析', { id:'sc0', url: url, key: P.ai.key, body: _sc0Body, expectedKeys: ['tensions', 'consequences', 'memoryQueries'], priority: 'normal' });
           if (_sc0Parsed && _sc0Parsed.repaired) aiThinking = _sc0Parsed.raw;
           GM._turnAiResults.thinking = aiThinking;
           // ①-S1 读 anomaly 信号·存 GM._turnAiResults.anomaly 供后续响应（开关控制·S2 消费）
@@ -1323,7 +1216,8 @@
           }
           _flatCommits = _flatCommits.slice(0, 30);
           // 鸿雁出 (玩家发出私信·本回合)
-          var _outLetters = Array.isArray(GM.letters) ? GM.letters.filter(function(l){ return l && l.from === '玩家' && l.sentTurn === _curTurn; }).slice(0, 10) : [];
+          var _mailRoute = typeof _ltPlayerRoute === 'function' && _ltPlayerRoute(GM);
+          var _outLetters = Array.isArray(GM.letters) && _mailRoute ? GM.letters.filter(function(l){ return _mailRoute.action(l) && l.sentTurn === _curTurn; }).slice(0, 10) : [];
           // 奏疏朱批中的命令
           var _approvedReplies = Array.isArray(GM._approvedMemorials) ? GM._approvedMemorials.filter(function(m){ return m && m.turn === _curTurn && m.reply && String(m.reply).length > 3; }).slice(0, 10) : [];
 
@@ -1360,7 +1254,9 @@
             + '【输出严格 JSON·只包含 4 字段】\n'
             + '{\n'
             + '  "dialogue_commitments":[{"npc":"承诺NPC名","task":"具体动作 (40字内·必须有动词+对象·禁泛泛表态)","category":"query/finance/intel/dispatch/diplomacy/write/other 之一 (查办肃贪=query·财赋征税=finance·侦查密探=intel·出兵调度=dispatch·外交邦交=diplomacy·撰拟文书=write·其余=other·据 task 性质定·决定履成后的结构化后果)","deadline":"3回合内/秋季前等","source_type":"问对/朝议/常朝/廷议/御前/鸿雁/朱批 之一","source_conv_id":"jishiRecords[i] 的 turn-char-mode 联合标识·或 courtRecords[i].turn","willingness":0.5,"player_emphasis":"明命/暗示/试探","required_npc_action":"NPC 在 SC1 npc_actions 中必须出现的行动 (30字内)"}],\n'
-            + '  "collective_resolutions":[{"topic":"议题","forum":"朝议/常朝/廷议","decision":"决议内容","adopted_by_emperor":true,"required_actions":["承办者必做的 1-3 项"],"source_court_id":"courtRecords[i].turn"}],\n'
+            + (_court.some(function(r){return r.id && r.mode==='changchao' && r._secret===false;}) ?
+               '  "collective_resolutions":[{"topic":"议题","forum":"朝议/常朝/廷议","decision":"决议内容","adopted_by_emperor":true,"required_actions":["承办者必做的 1-3 项"],"source_court_id":"常朝单项准奏有 source_court_id 时照抄该号；topic 用原题，decision 与 required_actions 唯一一项照录采纳正文，不含标题；其余沿用 courtRecords[i].turn"}],\n' :
+               '  "collective_resolutions":[{"topic":"议题","forum":"朝议/常朝/廷议","decision":"决议内容","adopted_by_emperor":true,"required_actions":["承办者必做的 1-3 项"],"source_court_id":"courtRecords[i].turn"}],\n')
             + '  "npc_dialogue_intent":[{"npc":"NPC名","mood":"unenthused/eager/resentful/sincere/sycophant","subtext":"潜台词 (40字)","next_likely_move":"下一步可能动作 (40字)"}],\n'
             + '  "required_sc1_actions":["SC1 必须在 npc_actions/edict_feedback/char_updates 中出现的硬性条目 (每条 40字内·≤5 条)"]\n'
             + '}\n\n'
@@ -1376,7 +1272,7 @@
           if (_sc1qRf) _sc1qBody.response_format = _sc1qRf;
           var _sc1qCall = await _callEndturnAI(_sc1qBody, { id: 'sc1q', label: '对话承诺推演', priority: 'normal' });
           if (_sc1qCall && _sc1qCall.data) _checkTruncated(_sc1qCall.data, '对话承诺推演');
-          var _sc1qParse = (_sc1qCall && _sc1qCall.parse) || await _parseOrRepairJsonResult((_sc1qCall && _sc1qCall.raw) || '', _sc1qCall && _sc1qCall.data, '对话承诺推演', { url: url, key: P.ai.key, body: _sc1qBody, expectedKeys: ['dialogue_commitments', 'collective_resolutions', 'npc_dialogue_intent', 'required_sc1_actions'], priority: 'normal' });
+          var _sc1qParse = (_sc1qCall && _sc1qCall.parse) || await _parseOrRepairJsonResult((_sc1qCall && _sc1qCall.raw) || '', _sc1qCall && _sc1qCall.data, '对话承诺推演', { id:'sc1q', url: url, key: P.ai.key, body: _sc1qBody, expectedKeys: ['dialogue_commitments', 'collective_resolutions', 'npc_dialogue_intent', 'required_sc1_actions'], priority: 'normal' });
           var pq = (_sc1qParse && _sc1qParse.parsed) || null;
           if (pq) {
             ctx.results = ctx.results || {};
@@ -1597,6 +1493,10 @@
               if (global.TM && global.TM.MemoryRetrieval && typeof global.TM.MemoryRetrieval.applyFocusRelevance === 'function' && typeof global.TM.MemoryRetrieval.turnFocusTerms === 'function') {
                 try { global.TM.MemoryRetrieval.applyFocusRelevance(allHits, global.TM.MemoryRetrieval.turnFocusTerms(GM, {})); } catch (_focusRecallE) {}
               }
+              if (global.TM && global.TM.MemoryHybrid) {
+                var _hybridTerm = String(q.query || (Array.isArray(q.keywords) ? q.keywords.join(' ') : q.participant || '')).slice(0, 512);
+                if (_hybridTerm) { var _hybridRecall = await global.TM.MemoryHybrid.search(GM, _hybridTerm, { vector: false, limit: 12 }); allHits = allHits.concat(_hybridRecall.hits || []); }
+              }
               if (global.TM && global.TM.MemoryRetrieval && typeof global.TM.MemoryRetrieval.rankHitsDetailed === 'function') {
                 var _rankedRecall = global.TM.MemoryRetrieval.rankHitsDetailed(allHits, { turn: _curT, GM: GM });
                 allHits = _rankedRecall.ranked || [];
@@ -1622,9 +1522,10 @@
             var _recallBudget = null;
             try {
               if (global.TM && global.TM.MemoryRetrieval && typeof global.TM.MemoryRetrieval.packForInjection === 'function') {
-                var _maxRecallTokens = (P && P.conf && P.conf.memoryRecallTokenBudget) || 1200;
+                var _maxRecallTokens = P && P.conf && P.conf.memoryRecallTokenBudget != null ? P.conf.memoryRecallTokenBudget : (global.TM.MemoryAdaptive ? global.TM.MemoryAdaptive.budget("memoryRecallTokenBudget", 1200) : 1200);
                 var _packedRecall = global.TM.MemoryRetrieval.packForInjection(_recallResults, {
                   maxTokens: _maxRecallTokens,
+                  GM: GM, turn: GM && GM.turn, audience: 'system',
                   perHitMaxChars: 100
                 });
                 _recallResults = _packedRecall.recallResults || _recallResults;
@@ -1753,7 +1654,7 @@
           if (_briefSlice.length > 0) {
             _recentHistory += '=== ' + (_fullN+1) + '-' + (_fullN+_briefSlice.length) + ' 回合前·摘要回顾 ===\n';
             _briefSlice.forEach(function(sh) {
-              _recentHistory += 'T' + sh.turn + ' [时政] ' + (sh.shizhengji || '').substring(0, 400) + '\n';
+              _recentHistory += 'T' + sh.turn + ' [时政] ' + (TM.AIResultContract ? TM.AIResultContract.historyText(sh.shizhengji) : String(sh.shizhengji || '')).substring(0, 400) + '\n';
               if (sh.shilu) _recentHistory += '       [实录] ' + (sh.shilu || '').substring(0, 150) + '\n';
               if (sh.edicts && typeof sh.edicts === 'object') {
                 var _eSum = [];
@@ -1839,13 +1740,17 @@
             if (global.TM && global.TM.MemoryContextCompiler && typeof global.TM.MemoryContextCompiler.compileRecall === 'function') {
               _compiledRecall = global.TM.MemoryContextCompiler.compileRecall(_recallResults, {
                 turn: GM && GM.turn,
-                maxTokens: (P && P.conf && (P.conf.memoryRecallZoneTokenBudget || P.conf.memoryRecallTokenBudget)) || 1200,
-                perHitMaxChars: 100,
+                GM: GM, audience: 'system', intent: 'historical_evidence',
+                maxTokens: P && P.conf && P.conf.memoryRecallZoneTokenBudget != null ? P.conf.memoryRecallZoneTokenBudget : (P && P.conf && P.conf.memoryRecallTokenBudget != null ? P.conf.memoryRecallTokenBudget : (global.TM.MemoryAdaptive ? global.TM.MemoryAdaptive.budget("memoryRecallTokenBudget", 1200) : 1200)),
+                perHitMaxChars: global.TM.MemoryAdaptive ? global.TM.MemoryAdaptive.plan().perHitChars : 100,
                 suppressed: _traceSuppressed
               });
+              if (typeof global.TM.MemoryContextCompiler.requireCompiled === 'function') global.TM.MemoryContextCompiler.requireCompiled(_compiledRecall, 'SC_RECALL');
             }
           } catch(_compileRecallE) {
-            _compiledRecall = null;
+            if (_compileRecallE && _compileRecallE.code === 'mandatory_context_overflow') throw _compileRecallE;
+            _compiledRecall = { text: '', injectedHits: [], suppressed: [{ reason: 'compiler_error' }] };
+            _dbg('[SC_RECALL] memory compiler failed; unsafe fallback skipped:', _compileRecallE);
           }
           if (_compiledRecall && _compiledRecall.text) {
             var _compiledRecallStart = _recentHistory.length;
@@ -1857,7 +1762,7 @@
                   lane: 'memory_context_compiler',
                   stage: 'sc05-recall-compiler',
                   text: _recentHistory.slice(_compiledRecallStart),
-                  items: (_compiledRecall.hits || []).map(function(hit) {
+                  items: (_compiledRecall.injectedHits || _compiledRecall.hits || []).map(function(hit) {
                     return {
                       id: hit.id || '',
                       source: hit.source || '',
@@ -1876,7 +1781,7 @@
                 });
               }
             } catch(_) {}
-          } else {
+          } else if (!_compiledRecall) {
           var _recallTraceStart = _recentHistory.length;
           var _recallTraceItems = [];
           var _recallZones = [];
@@ -1968,6 +1873,7 @@
             ].concat(_recallZones).concat([
               { id:'recall-footer', lane:'L6_retrieved_evidence', text:_recallFooterText, mustKeep:true, order:999999, source:'SC_RECALL', reason:'recall footer' }
             ]), { maxTokens:_recallZoneBudget });
+            if (typeof global.TM.ContextZones.requirePacked === 'function') global.TM.ContextZones.requirePacked(_recallPackedZones, 'SC_RECALL fallback');
             _recentHistory = _recentHistory.slice(0, _recallTraceStart) + (_recallPackedZones.text || '');
           }
           try {
@@ -2283,6 +2189,7 @@
       var _sc1Prefix = _sc28Inject + _stateBoard + _consolidated + _timeRef + _futureC + _wsSnap + _memTblInj;
       try {
         if (window.TM && TM.ContextZones && typeof TM.ContextZones.packZones === 'function') {
+          var _sc1PrefixBudgetRaw = (P && P.conf && Object.prototype.hasOwnProperty.call(P.conf, 'sc1PrefixTokenBudget')) ? P.conf.sc1PrefixTokenBudget : 0;
           var _sc1ZonePacked = TM.ContextZones.packZones([
             { id:'sc28_snapshot', lane:'L3_long_term_affair', text:_sc28Inject, mustKeep:true, order:10, source:'sc28', reason:'last turn world snapshot' },
             { id:'state_board', lane:'L3_long_term_affair', text:_stateBoard, mustKeep:true, order:20, source:'state_board', reason:'last turn state board' },
@@ -2292,17 +2199,18 @@
             { id:'world_snapshot', lane:'L1_world_truth', text:_wsSnap, mustKeep:true, order:60, source:'world_snapshot', reason:'current world truth' },
             { id:'memory_tables', lane:'L2_active_law_commitment', text:_memTblInj, mustKeep:true, order:70, source:'mem_tables', reason:'structured memory tables' }
           ], {
-            maxTokens: (P && P.conf && P.conf.sc1PrefixTokenBudget) || 0,
+            maxTokens: _sc1PrefixBudgetRaw,
             defaultMaxTokens: 0
           });
-          _sc1Prefix = _sc1ZonePacked.text || _sc1Prefix;
+          if (typeof TM.ContextZones.requirePacked === 'function') TM.ContextZones.requirePacked(_sc1ZonePacked, 'SC1 prefix');
+          _sc1Prefix = _sc1ZonePacked.text;
           if (TM.ContextZones.recordZoneInjection) TM.ContextZones.recordZoneInjection(GM, _sc1ZonePacked, { stage:'sc1-prefix' });
         }
-      } catch(_czE) { _dbg('[ContextZones sc1-prefix] fail:', _czE); }
+      } catch(_czE) { _dbg('[ContextZones sc1-prefix] fail:', _czE); if (_czE && _czE.code === 'mandatory_context_overflow') throw _czE; }
       // DA-Q2·史记创作字段(总括/实录/时政记副标题正文总结/玩家状态)提示词改由共享 recordSpecs(ctx) 出·
       // 与 agent deepen_narrative 同源零 drift·输出须字节级不变(见 scripts/verify-recordspecs-byte-identical.js)
       var _rsSpec = TM.Endturn.AI.prompt.recordSpecs(ctx);
-      var tp1 = _sc1Prefix + tp + _preAnalysis + _hardConstraints + "\n请仅返回绝JSON，包含:\n"+
+      var tp1 = _sc1Prefix + tp + _preAnalysis + _hardConstraints + "\n" + _tmCharWritePrompt(GM.chars) + FACTION_PACT_OUTPUT_RULE + "\n请仅返回绝JSON，包含:\n"+
         "{\"turn_summary\":\""+_rsSpec.turnSummary+"\","+
         // 实录：纯文言史官体，仿资治通鉴/历代实录
         "\"shilu_text\":\""+_rsSpec.shilu+"\","+
@@ -2318,11 +2226,11 @@
         "\"event\":{\"title\":\"...\",\"type\":\"...\"}\u6216null,"+
         "\"npc_actions\":[{\"name\":\"\u89D2\u8272\u540D\",\"action\":\"\u505A\u4E86\u4EC0\u4E48(30\u5B57)\",\"target\":\"\u5BF9\u8C01\",\"result\":\"\u7ED3\u679C\",\"behaviorType\":\"\u884C\u4E3A\u7C7B\u578B\",\"publicReason\":\"\u5BF9\u5916\u8BF4\u8F9E\",\"privateMotiv\":\"\u771F\u5B9E\u52A8\u673A\",\"new_location\":\"\u56E0\u884C\u52A8\u8F6C\u79FB\u5230\u4F55\u5904(\u53EF\u9009)\"}],"+
         "\"affinity_changes\":[{\"a\":\"\u89D2\u8272A\",\"b\":\"\u89D2\u8272B\",\"delta\":\u53D8\u5316\u91CF,\"reason\":\"\u539F\u56E0\",\"relType\":\"blood/marriage/mentor/sworn/rival/benefactor/enemy(\u53EF\u9009\uFF0C\u65B0\u589E\u6216\u5F3A\u5316\u5173\u7CFB\u7C7B\u578B)\"}],"+
-        "\"goal_updates\":[{\"name\":\"\u89D2\u8272\u540D\",\"goalId\":\"goal_1\",\"action\":\"update/add/complete/replace\",\"longTerm\":\"\u957F\u671F\u76EE\u6807(add/replace\u65F6\u5FC5\u586B)\",\"shortTerm\":\"\u5F53\u524D\u77ED\u671F\u76EE\u6807\",\"progress\":\"0-100\",\"context\":\"\u5F53\u524D\u884C\u52A8\u65B9\u5411(1\u53E5)\",\"type\":\"power/wealth/revenge/protect/knowledge/faith(add\u65F6\u5FC5\u586B)\",\"priority\":\"1-10\"}],\"character_deaths\":[{\"name\":\"角色名\",\"reason\":\"死因描述\"}],\"char_updates\":[{\"name\":\"角色名\",\"loyalty_delta\":0,\"ambition_delta\":0,\"stress_delta\":0,\"intelligence_delta\":0,\"valor_delta\":0,\"military_delta\":0,\"administration_delta\":0,\"management_delta\":0,\"charisma_delta\":0,\"diplomacy_delta\":0,\"benevolence_delta\":0,\"legitimacy_delta\":0,\"add_traits\":[\"新获得的特质id\"],\"remove_traits\":[\"失去的特质id\"],\"new_location\":\"新所在地(可选,如被贬/外派/召回)\",\"new_stance\":\"新立场(可选)\",\"new_party\":\"新党派(可选)\",\"action_type\":\"行为类型(punish/reward/betray/mercy/declare_war/reform等)\",\"reason\":\"原因\"}],\"faction_changes\":[{\"name\":\"\u52BF\u529B\u540D\",\"strength_delta\":0,\"economy_delta\":0,\"playerRelation_delta\":0,\"reason\":\"\u539F\u56E0\"}],\"party_changes\":[{\"name\":\"\u515A\u6D3E\u540D\",\"influence_delta\":0,\"new_status\":\"\u6D3B\u8DC3/\u5F0F\u5FAE/\u88AB\u538B\u5236/\u5DF2\u89E3\u6563(\u53EF\u9009)\",\"new_leader\":\"\u65B0\u9996\u9886(\u53EF\u9009)\",\"new_agenda\":\"\u65B0\u8BAE\u7A0B(\u53EF\u9009)\",\"new_shortGoal\":\"\u65B0\u77ED\u671F\u76EE\u6807(\u53EF\u9009)\",\"reason\":\"\u539F\u56E0\"}],"+
-        "\"faction_events\":[{\"actor\":\"\u52BF\u529BA\",\"target\":\"\u52BF\u529BB\u6216\u7A7A(\u5185\u653F\u4E8B\u4EF6\u53EF\u4E0D\u586Btarget)\",\"action\":\"\u5177\u4F53\u884C\u4E3A\u63CF\u8FF0(30\u5B57)\",\"actionType\":\"\u5916\u4EA4/\u5185\u653F/\u519B\u4E8B/\u7ECF\u6D4E\",\"result\":\"\u7ED3\u679C(30\u5B57)\",\"strength_effect\":0,\"geoData\":{\"routeKm\":0,\"terrainDifficulty\":0.5,\"hasOfficialRoad\":true,\"routeDescription\":\"\u7ECF\u2026\u2026\",\"passesAndBarriers\":[],\"fortLevel\":0,\"garrison\":0}}],"+
+        "\"goal_updates\":[{\"name\":\"\u89D2\u8272\u540D\",\"goalId\":\"goal_1\",\"action\":\"update/add/complete/replace\",\"longTerm\":\"\u957F\u671F\u76EE\u6807(add/replace\u65F6\u5FC5\u586B)\",\"shortTerm\":\"\u5F53\u524D\u77ED\u671F\u76EE\u6807\",\"progress\":\"0-100\",\"context\":\"\u5F53\u524D\u884C\u52A8\u65B9\u5411(1\u53E5)\",\"type\":\"power/wealth/revenge/protect/knowledge/faith(add\u65F6\u5FC5\u586B)\",\"priority\":\"1-10\"}],\"character_deaths\":[{\"name\":\"角色名\",\"reason\":\"死因描述\"}],\"char_updates\":[{\"name\":\"角色名\",\"characterId\":\"可选·在世同名时必填\",\"loyalty_delta\":0,\"ambition_delta\":0,\"stress_delta\":0,\"intelligence_delta\":0,\"valor_delta\":0,\"military_delta\":0,\"administration_delta\":0,\"management_delta\":0,\"charisma_delta\":0,\"diplomacy_delta\":0,\"benevolence_delta\":0,\"legitimacy_delta\":0,\"add_traits\":[\"新获得的特质id\"],\"remove_traits\":[\"失去的特质id\"],\"new_location\":\"新所在地(可选,如被贬/外派/召回)\",\"new_stance\":\"新立场(可选)\",\"new_party\":\"新党派(可选)\",\"action_type\":\"行为类型(punish/reward/betray/mercy/declare_war/reform等)\",\"reason\":\"原因\"}],\"faction_changes\":[{\"name\":\"\u52BF\u529B\u540D\",\"strength_delta\":0,\"economy_delta\":0,\"playerRelation_delta\":0,\"reason\":\"\u539F\u56E0\"}],\"party_changes\":[{\"partyId\":\"在册党派编号；不知编号则省略此字段并填唯一全名\",\"cohesion_delta\":0,\"name\":\"\u515A\u6D3E\u540D\",\"influence_delta\":0,\"new_status\":\"\u6D3B\u8DC3/\u5F0F\u5FAE/\u88AB\u538B\u5236/\u5DF2\u89E3\u6563(\u53EF\u9009)\",\"new_leader\":\"\u65B0\u9996\u9886(\u53EF\u9009)\",\"new_agenda\":\"\u65B0\u8BAE\u7A0B(\u53EF\u9009)\",\"new_shortGoal\":\"\u65B0\u77ED\u671F\u76EE\u6807(\u53EF\u9009)\",\"reason\":\"\u539F\u56E0\"}],"+
+        "\"faction_events\":[{\"actor\":\"\u52BF\u529BA\",\"target\":\"\u52BF\u529BB\u6216\u7A7A(\u5185\u653F\u4E8B\u4EF6\u53EF\u4E0D\u586Btarget)\",\"action\":\"\u5177\u4F53\u884C\u4E3A\u63CF\u8FF0(30\u5B57)\",\"actionType\":\"\u5916\u4EA4/\u5185\u653F/\u519B\u4E8B/\u7ECF\u6D4E\",\"result\":\"\u7ED3\u679C(30\u5B57)\",\"diplomaticOutcome\":null,\"strength_effect\":0,\"geoData\":{\"routeKm\":0,\"terrainDifficulty\":0.5,\"hasOfficialRoad\":true,\"routeDescription\":\"\u7ECF\u2026\u2026\",\"passesAndBarriers\":[],\"fortLevel\":0,\"garrison\":0}}],"+
         "\"faction_ai_outcomes\":[{\"faction\":\"势力名\",\"factionId\":\"可选\",\"intent\":\"势力AI本回合意图\",\"action\":\"实际推动的行动\",\"target\":\"目标势力/地区/人物\",\"motive\":\"依据aiPersonality/aiDecisionWeights/aiConditionalBehaviors和当前局势的动机\",\"result\":\"结果\",\"publicSummary\":\"可进时政记的公开摘要\",\"posterityComment\":\"可进后人戏说的场景线索\",\"recordTarget\":\"shizhengji|houren|both|none\",\"structuralLinks\":[\"faction_events[0]\"]}],"+
         "\"faction_relation_changes\":[{\"from\":\"\u52BF\u529BA\",\"to\":\"\u52BF\u529BB\",\"type\":\"\u65B0\u5173\u7CFB\",\"delta\":\u53D8\u5316\u91CF,\"reason\":\"\u539F\u56E0\"}],"+
-        "\"class_changes\":[{\"name\":\"\u9636\u5C42\u540D\",\"satisfaction_delta\":0,\"influence_delta\":0,\"new_demands\":\"\u65B0\u8BC9\u6C42(\u53EF\u9009)\",\"new_status\":\"\u65B0\u5730\u4F4D(\u53EF\u9009)\",\"partyOutcomeRef\":[{\"partyName\":\"\u515A\u6D3E\u540D\",\"outcome\":\"win/lose/blocked\"}],\"reason\":\"\u539F\u56E0\"}],"+
+        "\"class_changes\":[{\"classId\":\"在册阶层编号；不知编号则省略此字段并填唯一全名\",\"name\":\"\u9636\u5C42\u540D\",\"satisfaction_delta\":0,\"influence_delta\":0,\"new_demands\":\"\u65B0\u8BC9\u6C42(\u53EF\u9009)\",\"new_status\":\"\u65B0\u5730\u4F4D(\u53EF\u9009)\",\"partyOutcomeRef\":[{\"partyName\":\"\u515A\u6D3E\u540D\",\"outcome\":\"win/lose/blocked\"}],\"reason\":\"\u539F\u56E0\"}],"+
         "\"class_alert_responses\":[{\"alertId\":\"class:\u9636\u5C42\u540D\",\"action\":\"address/defer/partial\",\"reason\":\"\u4E3A\u4F55\u5904\u7406\u3001\u6401\u7F6E\u6216\u90E8\u5206\u5904\u7406\"}],"+
         "\"regent_decisions\":[{\"subject\":\"\u5e1d\u4f4d/\u53d7\u6444\u8005\",\"regentName\":\"\u6444\u653f\u4eba\u9009\",\"action\":\"confirm/appoint/defer/revoke/stabilize\",\"hardCeiling\":true,\"reason\":\"\u5e7c\u4e3b\u6216\u5e74\u9f84/\u5065\u5eb7\u89e6\u53d1\u6444\u653f\"}],"+
         "\"reissue_topics\":[{\"topic\":\"\u7559\u4e2d\u8bae\u9898\u539f\u6587\",\"reason\":\"\u4e3a\u4f55\u5f62\u52bf\u5df2\u53d8\u3001\u5e94\u8d77\u590d\u518d\u8bae\"}],"+
@@ -2330,7 +2238,7 @@
         "\"item_changes\":[{\"name\":\"\u7269\u54C1\u540D\",\"acquired\":true,\"owner\":\"\u65B0\u6301\u6709\u8005\",\"reason\":\"\u83B7\u5F97/\u5931\u53BB\u539F\u56E0\"}],"+
         "\"era_state_delta\":{\"socialStability_delta\":0,\"economicProsperity_delta\":0,\"centralControl_delta\":0,\"militaryProfessionalism_delta\":0},"+
         "\"global_state_delta\":{\"taxPressure_delta\":0},"+
-        "\"office_changes\":[{\"dept\":\"\u90E8\u95E8\",\"position\":\"\u5B98\u804C\",\"action\":\"appoint/dismiss/promote/demote/transfer/evaluate/reform\",\"person\":\"\u4EBA\u540D\",\"reason\":\"\u539F\u56E0\",\"newDept\":\"\u65B0\u90E8\u95E8(transfer\u65F6)\",\"newPosition\":\"\u65B0\u5B98\u804C(transfer/promote\u65F6)\",\"newRank\":\"\u65B0\u54C1\u7EA7(promote/demote\u65F6)\",\"evaluator\":\"\u8003\u8BC4\u8005NPC\u540D(evaluate\u65F6\u5FC5\u586B)\",\"grade\":\"\u5353\u8D8A/\u79F0\u804C/\u5E73\u5EB8/\u5931\u804C(evaluate\u65F6)\",\"comment\":\"\u8003\u8BC4\u8BC4\u8BED(evaluate\u65F6)\",\"reformDetail\":\"\u6539\u9769\u5185\u5BB9(reform\u65F6\uFF1A\u589E\u8BBE/\u88C1\u6492/\u5408\u5E76/\u6539\u540D)\"}],"+
+        "\"office_changes\":[{\"dept\":\"部门\",\"position\":\"官职\",\"action\":\"appoint/dismiss/promote/demote/transfer/evaluate/reform\",\"person\":\"人名\",\"reason\":\"原因\",\"newDept\":\"新部门(transfer时)\",\"newPosition\":\"新官职(transfer/promote时)\",\"newRank\":\"新品级(promote/demote时)\",\"evaluator\":\"考评者NPC名(evaluate时必填)\",\"grade\":\"卓越/称职/平庸/失职(evaluate时)\",\"comment\":\"考评评语(evaluate时)\",\"reformDetail\":\"改革内容(reform时：增设/裁撤/合并/改名)\"}],"+
         "\"office_aggregate\":[{\"dept\":\"\u90E8\u95E8\u540D\",\"actualCount_delta\":\"\u5B9E\u6709\u4EBA\u6570\u53D8\u5316(+N\u9012\u8865/-N\u79BB\u804C)\",\"evaluation_summary\":{\"excellent\":0,\"good\":0,\"average\":0,\"poor\":0,\"named_excellent\":[\"\u5177\u8C61\u89D2\u8272\"],\"named_good\":[\"\u5177\u8C61\u89D2\u8272\"]},\"corruption_found\":0,\"named_corrupt\":[\"\u5177\u8C61\u8D2A\u8150\u8005\"],\"narrative\":\"\u6DF7\u5408\u53D9\u8FF0\u2014\u2014\u5177\u8C61\u89D2\u8272\u70B9\u540D+\u5176\u4F59\u7528\u6570\u5B57\"}],"+
         // 官制占位实体化——当推演涉及编辑器留的 generated:false 占位时，AI 按史料风格生成对应任职者
         "\"office_spawn\":[{\"dept\":\"部门名(与officeTree中的node.name精确匹配)\",\"position\":\"官职名(与positions[].name精确匹配)\",\"holderName\":\"按本朝代命名习惯起的真实姓名(不得重复现有角色)\",\"age\":35,\"abilities\":{\"intelligence\":60,\"administration\":65,\"military\":40,\"valor\":35,\"charisma\":55,\"diplomacy\":50,\"benevolence\":55},\"personality\":\"性格简述\",\"stance\":\"中立/君党/太子党/外戚党等\",\"loyalty\":55,\"reason\":\"为何在本回合被实体化(如'玩家下诏涉及此官''推演提及此官员')\"}],"+
@@ -2344,80 +2252,60 @@
         "\"faction_succession\":[{\"faction\":\"势力名\",\"oldLeader\":\"旧首脑\",\"newLeader\":\"新首脑\",\"legitimacy\":70,\"stability_delta\":-10,\"disputeType\":\"正常继承/争位/篡位/内战/外戚专政\",\"narrative\":\"继承叙事\"}],"+
         // 起义前兆——酝酿期状态（流民聚集/密谋/谶语流传），不一定爆发起义
         "\"revolt_precursor\":[{\"class\":\"蓄势阶层\",\"region\":\"发生地\",\"indicator\":\"famine饥荒/landConcentration土地兼并/heavyTax苛税/corvee繁役/officialCorruption吏治腐败/propheticOmen谶纬异象/secretSociety教门密谋\",\"severity\":\"mild/severe/critical\",\"detail\":\"具体表现(如'青州连续三年旱，流民十万涌入徐州')\",\"couldLeadTo\":\"可能导致的起义类型\"}],"+
-        // 阶层起义爆发——进入长周期生命周期，AI 每回合通过 revolt_update 推进
+        // 阶层起义爆发：落到本朝一州的并进民变案（人数按户口记，不取这里报的数）；兵变、割据、土司起事不写这里（写 faction_create＋map_changes＋army_changes）
         "\"class_revolt\":[{"+
-          "\"revoltId\":\"本次起义的唯一ID(如revolt_huangjin/revolt_1886)\","+
           "\"class\":\"起义阶层\","+
-          "\"region\":\"起义地区(须与行政区划匹配)\","+
-          "\"leaderName\":\"起义领袖姓名(按朝代命名，如张角、黄巢、李自成风格)\","+
-          "\"secondaryLeaders\":[\"副将/兄弟/军师\"],"+
-          "\"ideology\":\"religious宗教/dynastic光复/ethnic民族/populist民生/nobleClaim宗室分支/warlord军阀/tributary边疆\","+
-          "\"organizationType\":\"flowingBandit流寇/baseArea根据地/builtState建制/secretSociety教门/militaryMutiny军变\","+
-          "\"slogan\":\"口号(如'苍天已死黄天当立'、'均田免粮'、'驱除鞑虏')\","+
-          "\"religiousSect\":\"宗教派别(ideology=religious时必填，如太平道/白莲教)\","+
-          "\"historicalArchetype\":\"参考的历史原型(如'黄巾之乱''黄巢之乱''红巾军')\","+
-          "\"scale\":\"小/中/大/滔天\","+
-          "\"militaryStrength\":5000,"+
-          "\"composition\":\"兵员组成(如'流民为主、饥卒为辅、少数武装乡民')\","+
-          "\"supplyStatus\":50,"+
-          "\"phase\":\"brewing酝酿/uprising首义/expansion扩张/stalemate相持/turning转折/decline衰落/establishment建政/ending结局\","+
-          "\"demands\":[\"起义诉求\"],"+
-          "\"grievances\":[\"积怨(连续三年旱灾/徭役过重/官员贪索/土地兼并)\"],"+
-          "\"spreadPattern\":\"mobile流动作战/baseDefense根据地/urbanSiege攻城/cascade多点齐发\","+
-          "\"reason\":\"起义导火索\""+
+          "\"region\":\"起事的州（写本朝州名；只写到省也可，就在那省挑一州）\","+
+          "\"leaderName\":\"首领姓名（档里有的写原名，没有的按朝代起名）\","+
+          "\"secondaryLeaders\":[\"骨干\"],"+
+          "\"ideology\":\"religious宗教/dynastic光复/populist民生/warlord军阀（ethnic民族/nobleClaim宗室/tributary边疆不是民变，照 faction_create 写）\","+
+          "\"organizationType\":\"flowingBandit流寇/baseArea根据地/secretSociety教门/militaryMutiny军变\","+
+          "\"slogan\":\"口号(如'均田免粮')\","+
+          "\"religiousSect\":\"教派(宗教起事时写，如白莲教)\","+
+          "\"historicalArchetype\":\"参考的历史原型(如'黄巢之乱')\","+
+          "\"demands\":[\"诉求\"],"+
+          "\"reason\":\"起事导火索\""+
         "}],"+
-        // 起义进展更新——AI 每回合推进阶段（类似诏令生命周期）
-        "\"revolt_update\":[{"+
-          "\"revoltId\":\"匹配现有 revolt 的 id\","+
-          "\"newPhase\":\"新阶段(brewing→uprising→expansion→stalemate→turning→decline/establishment→ending)\","+
-          "\"territoryGained\":[\"本回合占领的城/州\"],"+
-          "\"territoryLost\":[\"本回合失去的\"],"+
-          "\"strength_delta\":1000,"+
-          "\"supplyStatus_delta\":-5,"+
-          "\"absorbedForces\":[\"本回合收编的势力/降将(如'归附了张某三千人'、'收编某都尉降卒')\"],"+
-          "\"externalSupport\":[\"外援(如'受契丹暗中接济粮草')\"],"+
-          "\"defectedOfficials\":[\"归附的朝廷官员(他们会自动转投起义军)\"],"+
-          "\"counterForces\":[\"对抗力量(如'某乡勇首领某某纠集千人抗拒')\"],"+
-          "\"narrative\":\"30-120 字阶段叙事——体现历史真实感\","+
-          "\"keyEvent\":\"本回合关键事件(如'攻陷长安'、'领袖受伤')\","+
-          "\"leaderCasualty\":\"领袖伤亡情况(可空；如'领袖中箭负伤'、'副将战死')\""+
-        "}],"+
-        // 起义镇压行动——朝廷派兵/士绅乡勇/外援等对抗
+        // 民变案的一股被剿平（编号见【各地民变】；交战照常写 battleResult，剿而未平不写这里）
         "\"revolt_suppress\":[{"+
-          "\"revoltId\":\"目标起义\","+
-          "\"suppressor\":\"镇压主力(官军将领/乡勇首领/异族援军)\","+
-          "\"suppressorForce\":20000,"+
-          "\"tactic\":\"围剿/坚壁清野/分化瓦解/利诱降服/借异族/迁徙裹挟\","+
-          "\"outcome\":\"victory彻底剿灭/partial部分镇压/stalemate相持/defeat反被击溃\","+
-          "\"casualties\":{\"rebel\":5000,\"official\":1500,\"civilian\":3000},"+
-          "\"narrative\":\"战况叙事\""+
+          "\"revoltId\":\"【各地民变】里那一股的 id\","+
+          "\"suppressor\":\"剿平它的官军或将领\","+
+          "\"outcome\":\"victory（只有平了才写）\","+
+          "\"leaderFate\":\"首领下场 captured被擒/killed伏诛/escaped脱身(可空=脱身)\","+
+          "\"narrative\":\"经过\""+
         "}],"+
-        // 起义招安——朝廷给条件换取归顺
+        // 民变案的一股受抚（授首领什么官走 office_changes，赏银走 fiscal_adjustments；拒抚不写）
         "\"revolt_amnesty\":[{"+
-          "\"revoltId\":\"目标起义\","+
-          "\"envoy\":\"招安使节NPC\","+
-          "\"terms\":\"招安条件(如'封某节度使，残部编入禁军')\","+
-          "\"outcome\":\"accepted接受/rejected拒绝/split分化(部分接受部分拒绝)\","+
-          "\"acceptedLeaders\":[\"接受招安的领袖\"],"+
-          "\"rejectedLeaders\":[\"拒绝的顽固派\"],"+
-          "\"fateOfAccepted\":\"归顺后安置(如'宋江等一十八人封武节大夫')\","+
-          "\"narrative\":\"招安过程\""+
+          "\"revoltId\":\"【各地民变】里那一股的 id\","+
+          "\"envoy\":\"招抚的人\","+
+          "\"terms\":\"招抚条件\","+
+          "\"outcome\":\"accepted（只有受抚了才写）\","+
+          "\"acceptedLeaders\":[\"受抚的首领、骨干\"],"+
+          "\"narrative\":\"经过\""+
         "}],"+
         // 问对承诺进展更新——NPC 对玩家承诺任务的执行报告
         "\"commitment_update\":[{\"id\":\"承诺id(匹配GM._npcCommitments)\",\"npcName\":\"承诺者\",\"progress_delta\":10,\"status\":\"executing/completed/failed/delayed\",\"feedback\":\"执行情况叙事(30-80字，具体描述做了什么、遇到什么)\",\"consequenceType\":\"success/partial/obstructed/abandoned\",\"failReason\":\"若status=failed/delayed·为何未成:推诿/无能/被掣肘/阳奉阴违/客观受阻(不填=未知·据承办人忠诚才干心绪判)\"}],"+
-        // 起义转化——建政/割据/融入他派/彻底消散
+        // 民变案的一股自行溃散，或给它起名号（这股的军打下城就用这名号立成势力）
         "\"revolt_transform\":[{"+
-          "\"revoltId\":\"目标起义\","+
-          "\"transformType\":\"toFaction升级为独立势力/merged融入他派/coopted被招安编入/dissolved自行消散/dynastyReplaced建立新朝(玩家GAMEOVER)\","+
-          "\"newFactionName\":\"新势力名(toFaction时必填)\","+
-          "\"mergedInto\":\"被并入的势力名(merged时必填)\","+
-          "\"finalTerritory\":\"最终控制区(toFaction时)\","+
-          "\"narrative\":\"转化叙事\""+
+          "\"revoltId\":\"【各地民变】里那一股的 id\","+
+          "\"transformType\":\"dissolved自行溃散/toFaction起名号\","+
+          "\"newFactionName\":\"名号(toFaction时写)\","+
+          "\"narrative\":\"经过\""+
+        "}],"+
+        // 被俘之人回来了（【被俘之人】里的人：朝廷赎还、敌方放还、本人逃归、官军救回）——没回来的不写
+        "\"captive_release\":[{"+
+          "\"name\":\"被俘之人\","+
+          "\"how\":\"ransom赎还/release放还/escape逃归/rescue救回\","+
+          "\"by\":\"执者\","+
+          "\"ransom\":{\"money\":0,\"grain\":0,\"cloth\":0},"+
+          "\"from\":\"guoku国库/neitang内帑(赎金出处·不写为国库)\","+
+          "\"to\":\"回到哪(不写回朝廷所在)\","+
+          "\"narrative\":\"经过\""+
         "}],"+
         // 势力关系动态变化
         "\"faction_relation_shift\":[{\"from\":\"势力A\",\"to\":\"势力B\",\"relation_delta\":-10,\"new_type\":\"敌对/联盟/交战/朝贡/通婚\",\"event\":\"变化事件\",\"reason\":\"原因\"}],"+
         // 党派新建——当局势催生新政治集团（非分裂自既有）
-        "\"party_create\":[{\"name\":\"新党派名\",\"ideology\":\"立场\",\"leader\":\"党魁(须已存在或同时在char_updates创建)\",\"influence\":20,\"socialBase\":[{\"class\":\"阶层名\",\"affinity\":0.6}],\"currentAgenda\":\"当前议程\",\"status\":\"活跃\",\"memberCount\":15,\"cohesion\":70,\"crossFaction\":false,\"trigger\":\"触发因素(诏令/事件/人物聚集)\",\"reason\":\"崛起原因\"}],"+
+        "\"party_create\":[{\"name\":\"新党派名\",\"members\":[\"在册成员名(无则空数组)\"],\"ideology\":\"立场\",\"leader\":\"党魁(须为当前在册活人)\",\"influence\":20,\"socialBase\":[{\"class\":\"阶层名\",\"affinity\":0.6}],\"currentAgenda\":\"当前议程\",\"status\":\"活跃\",\"memberCount\":15,\"cohesion\":70,\"crossFaction\":false,\"trigger\":\"触发因素(诏令/事件/人物聚集)\",\"reason\":\"崛起原因\"}],"+
         // 党派覆灭——被查禁/首领被杀/成员风流云散
         "\"party_dissolve\":[{\"name\":\"被解散党派名\",\"cause\":\"banned(查禁)/liquidated(肃清)/faded(自然消亡)/leaderKilled(领袖被杀)/absorbed(吞并他党)\",\"perpetrator\":\"主使者(可空)\",\"fatePerMember\":\"流放/下狱/归隐/转投别党\",\"reason\":\"原因\"}],"+
         // 势力新建——独立/割据/称帝/复国
@@ -2425,7 +2313,7 @@
         // 势力覆灭——被灭国/吞并/解体
         "\"faction_dissolve\":[{\"name\":\"被灭势力名\",\"cause\":\"conquered(征服)/absorbed(并入)/collapsed(内部崩解)/seceded_all(分崩离析)/replaced(被取而代之)\",\"conqueror\":\"征服者势力(conquered/absorbed时必填)\",\"territoryFate\":\"territory归属(如:并入某势力/独立成多国/设郡县)\",\"leaderFate\":\"首脑下场(降/死/逃亡)\",\"refugees\":[\"出逃核心人物\"],\"reason\":\"原因\"}],"+
         // 阶层兴起——新的社会阶层出现
-        "\"class_emerge\":[{\"name\":\"新阶层名\",\"size\":\"约5%\",\"mobility\":\"中\",\"economicRole\":\"商贸/军事/手工/治理\",\"status\":\"良民\",\"privileges\":\"\",\"obligations\":\"\",\"satisfaction\":50,\"influence\":15,\"demands\":\"诉求\",\"origin\":\"从哪演化来(如:军功地主自均田崩坏中兴起/士商自科举资格放开中兴起)\",\"unrestThreshold\":30,\"descriptor\":{\"stratum\":\"上/中/下\",\"fiscalStatus\":\"优免/编户/受饷/法外\",\"unrestArchetype\":\"暴烈/撤离/不合作/哗变\"},\"reason\":\"兴起原因\"}],"+
+        "\"class_emerge\":[{\"name\":\"新阶层名\",\"size\":\"约5%\",\"mobility\":\"中\",\"economicRole\":\"商贸/军事/手工/治理\",\"status\":\"良民\",\"privileges\":\"\",\"obligations\":\"\",\"satisfaction\":50,\"influence\":15,\"demands\":\"诉求\",\"representativeNpcs\":[],\"origin\":\"从哪演化来(如:军功地主自均田崩坏中兴起/士商自科举资格放开中兴起)\",\"unrestThreshold\":30,\"descriptor\":{\"stratum\":\"上/中/下\",\"fiscalStatus\":\"优免/编户/受饷/法外\",\"unrestArchetype\":\"暴烈/撤离/不合作/哗变\"},\"reason\":\"兴起原因\"}],"+
         // 阶层消亡——传统阶层衰落/被废除
         "\"class_dissolve\":[{\"name\":\"消亡阶层名\",\"cause\":\"abolished(法令废除)/assimilated(被吸收)/extincted(衰落消亡)/replaced(被新阶层取代)\",\"successorClass\":\"后继阶层(可空)\",\"membersFate\":\"成员去向(如:编入平民/降为贱籍/融入士绅)\",\"reason\":\"原因\"}],"+
         "\"vassal_changes\":[{\"action\":\"establish/break/change_tribute\",\"vassal\":\"\u5C01\u81E3\u52BF\u529B\u540D\",\"liege\":\"\u5B97\u4E3B\u52BF\u529B\u540D\",\"tributeRate\":0.3,\"reason\":\"\u539F\u56E0\"}],"+
@@ -2434,7 +2322,7 @@
         "\"admin_changes\":[{\"action\":\"appoint_governor/remove_governor/adjust\",\"division\":\"\u884C\u653F\u533A\u540D\",\"person\":\"\u4EBA\u540D\",\"prosperity_delta\":0,\"population_delta\":0,\"corruption_delta\":0,\"stability_delta\":0,\"unrest_delta\":0,\"reason\":\"\u5730\u65B9\u5B98\u6CBB\u7406\u884C\u4E3A\u63CF\u8FF0\"}],"+
         // 中国化管辖变更：封建/削藩/改土归流/册封等历史制度动作
         "\"autonomy_changes\":[{\"action\":\"enfeoff_prince/enfeoff_duke/enfeoff_tusi/invest_tributary/establish_fanzhen/grace_edict/abolish_fief/tusi_to_liuguan/conquer_as_prefecture\",\"division\":\"行政区划名\",\"holder\":\"持爵者(enfeoff类必填)\",\"titleName\":\"爵名(如亲王/国公/宣慰使)\",\"subtype\":\"real(实封)/nominal(虚封)\",\"loyalty\":60,\"tributeRate\":0.3,\"risk\":\"rebellion/secession/stable\",\"reason\":\"原因——须与中国历史事件命名对应(推恩令/削藩/改土归流/册封/设郡等)\"}],"+
-        "\"admin_division_updates\":[{\"action\":\"add/remove/rename/merge/split/reform/territory_gain/territory_loss\",\"parentDivision\":\"\u4E0A\u7EA7\u884C\u653F\u533A\u540D(add\u65F6\u5FC5\u586B)\",\"division\":\"\u884C\u653F\u533A\u540D\",\"newName\":\"\u65B0\u540D(rename\u65F6)\",\"level\":\"\u884C\u653F\u5C42\u7EA7\",\"population\":0,\"prosperity\":0,\"terrain\":\"\",\"specialResources\":\"\",\"taxLevel\":\"\u4E2D\",\"officialPosition\":\"\u4E3B\u5B98\u804C\u4F4D\",\"governor\":\"\u4E3B\u5B98\u540D\",\"description\":\"\u63CF\u8FF0\",\"mergeInto\":\"\u5408\u5E76\u76EE\u6807(merge\u65F6)\",\"splitResult\":[\"\u62C6\u5206\u540E\u540D\u79F0\u5217\u8868(split\u65F6)\"],\"lostTo\":\"\u5931\u53BB\u7ED9\u54EA\u4E2A\u52BF\u529B(territory_loss\u65F6)\",\"gainedFrom\":\"\u4ECE\u54EA\u4E2A\u52BF\u529B\u83B7\u5F97(territory_gain\u65F6)\",\"reason\":\"\u539F\u56E0\"}],"+
+        "\"admin_division_updates\":[{\"action\":\"territory_gain/territory_loss\",\"division\":\"行政区名\",\"lostTo\":\"落入哪个势力(territory_loss时必填)\",\"gainedFrom\":\"从哪个势力获得(territory_gain时)\",\"reason\":\"原因\"}],"+
         "\"harem_events\":[{\"type\":\"pregnancy/birth/death/rank_change/favor_change/scandal\",\"character\":\"\u5983\u5B50\u540D\",\"detail\":\"\u63CF\u8FF0\",\"newRank\":\"\u65B0\u4F4D\u5206id(rank_change\u65F6)\",\"favor_delta\":\"\u5BA0\u7231\u53D8\u5316\u6570\u503C(favor_change\u65F6)\"}],"+
         // 皇城宫殿变更
         "\"palace_changes\":[{\"action\":\"build/renovate/assign/ruined/abandon\",\"palace\":\"宫殿名\",\"subHall\":\"殿名(assign时必填)\",\"occupant\":\"居住者(assign时必填)\",\"previousOccupant\":\"原居者(assign/移居时)\",\"newPalace\":\"新宫殿名(build时)\",\"palaceType\":\"main_hall/imperial_residence/consort_residence/dowager/crown_prince/ceremonial/garden/office/offering(build时)\",\"costActual\":\"花费(两)\",\"timeActual\":\"工期(回合)\",\"feasibility\":\"合理/勉强/不合理\",\"judgedEffects\":\"AI判定效果(对威望/国库/民力的影响)\",\"reason\":\"原因\"}],"+
@@ -2496,7 +2384,7 @@
         "\"policy_changes\":[{\"action\":\"add/remove\",\"name\":\"\u56FD\u7B56\u540D\",\"reason\":\"\u539F\u56E0\"}],"+
         "\"scheme_actions\":[{\"schemer\":\"\u53D1\u8D77\u8005\u540D\",\"action\":\"advance/disrupt/abort/expose\",\"reason\":\"\u539F\u56E0\"}],"+
         "\"timeline_triggers\":[{\"name\":\"\u65F6\u95F4\u7EBF\u4E8B\u4EF6\u540D\",\"result\":\"\u5B9E\u9645\u53D1\u751F\u60C5\u51B5\"}],"+
-        "\"edict_feedback\":[{\"content\":\"\u8BCF\u4EE4\u5185\u5BB9\u6458\u8981\",\"assignee\":\"\u8D1F\u8D23\u6267\u884C\u7684\u5B98\u5458\u540D(\u5FC5\u586B)\",\"status\":\"executing/completed/obstructed/partial/pending_delivery(\u4FE1\u4F7F\u5728\u9014\u5C1A\u672A\u9001\u8FBE)\",\"feedback\":\"\u6267\u884C\u60C5\u51B5\u8BE6\u7EC6\u63CF\u8FF0\u2014\u2014\u8C01\u505A\u4E86\u4EC0\u4E48\u3001\u8FDB\u5C55\u5982\u4F55\u3001\u906D\u9047\u4EC0\u4E48\u963B\u529B\u3001\u4E3A\u4EC0\u4E48\u53D7\u963B\",\"progressPercent\":50}],"+
+        "\"edict_feedback\":[{\"edictId\":\"原诏令编号\",\"effectRefs\":[],\"clauses\":[],\"nextStep\":\"后续安排\",\"content\":\"\u8BCF\u4EE4\u5185\u5BB9\u6458\u8981\",\"assignee\":\"\u8D1F\u8D23\u6267\u884C\u7684\u5B98\u5458\u540D(\u5FC5\u586B)\",\"status\":\"executing/completed/obstructed/partial/pending_delivery(\u4FE1\u4F7F\u5728\u9014\u5C1A\u672A\u9001\u8FBE)\",\"feedback\":\"\u6267\u884C\u60C5\u51B5\u8BE6\u7EC6\u63CF\u8FF0\u2014\u2014\u8C01\u505A\u4E86\u4EC0\u4E48\u3001\u8FDB\u5C55\u5982\u4F55\u3001\u906D\u9047\u4EC0\u4E48\u963B\u529B\u3001\u4E3A\u4EC0\u4E48\u53D7\u963B\",\"progressPercent\":50}],"+
         // 诏令生命周期更新——AI每回合推进诏令的阶段状态，按中国施政真实模型
         "\"edict_lifecycle_update\":[{"+
           "\"edictId\":\"诏令ID——本回合新诏令必须取自上方【本回合诏令】列表中的tracker.id；延续推演的诏令必须用上方【生命周期推演中的诏令】列表中的已有id，不得凭空生成新id\","+
@@ -2510,7 +2398,7 @@
           "\"factionsAffected\":{\"契丹\":{\"relation_delta\":-5,\"attitude_shift\":\"hostile\",\"reason\":\"对此诏令的反应\"}},"+
           "\"partiesAffected\":{\"东林党\":{\"influence_delta\":-8,\"agenda_impact\":\"反对/支持/不关心\",\"reason\":\"态度依据\"}},"+
           "\"resistanceDescription\":\"阻力来源与形态描述(如'江南士绅联名抗税，地方胥吏怠工截留')\","+
-          "\"currentEffects\":{\"stateTreasury\":-50000,\"民心_江南\":-5},"+
+          "\"currentEffects\":{\"民心_江南\":-5},"+
           "\"unintendedConsequences\":\"意外后果(如'户部对账发现库银实际仅入库一半，其余被胥吏截留')\","+
           "\"pilotRegion\":\"试点地名(改革类必填)\","+
           "\"expansionRegions\":[\"已推广地区\"],"+
@@ -2521,30 +2409,33 @@
           "\"interventionOptions\":[\"加派干吏督办\",\"暂缓一州\",\"放弃\",\"更严苛执行\"],"+
           "\"narrativeSnippet\":\"30-80字本阶段叙事——体现程序感和阻力感\""+
         "}],"+
-        "\"npc_letters\":[{\"from\":\"\u89D2\u8272\u540D(\u5FC5\u987B\u662F\u4E0D\u5728\u4EAC\u57CE\u7684NPC)\",\"type\":\"report/plea/warning/personal/intelligence\",\"urgency\":\"normal/urgent/extreme\",\"content\":\"\u4FE1\u4EF6\u5185\u5BB9(100-200\u5B57\u53E4\u5178\u4E2D\u6587)\",\"suggestion\":\"\u53EF\u64CD\u4F5C\u7684\u5EFA\u8BAE\u6458\u8981(1-2\u53E5\u2014\u2014\u5982'\u8BF7\u6C42\u589E\u63F4\u4E09\u5343\u5175\u9A6C'\u3001'\u5EFA\u8BAE\u51CF\u514D\u6CB3\u5317\u8D4B\u7A0E'\u2014\u2014\u53EF\u9009\uFF0Cpersonal\u7C7B\u578B\u53EF\u4E0D\u586B)\",\"replyExpected\":true}],"+
+        "\"npc_letters\":[{\"fromId\":\"照抄发信人稳定编号，同名必填\",\"from\":\"\u89D2\u8272\u540D(\u5FC5\u987B\u662F\u4E0D\u5728\u4EAC\u57CE\u7684NPC)\",\"type\":\"report/plea/warning/personal/intelligence\",\"urgency\":\"normal/urgent/extreme\",\"content\":\"\u4FE1\u4EF6\u5185\u5BB9(100-200\u5B57\u53E4\u5178\u4E2D\u6587)\",\"suggestion\":\"\u53EF\u64CD\u4F5C\u7684\u5EFA\u8BAE\u6458\u8981(1-2\u53E5\u2014\u2014\u5982'\u8BF7\u6C42\u589E\u63F4\u4E09\u5343\u5175\u9A6C'\u3001'\u5EFA\u8BAE\u51CF\u514D\u6CB3\u5317\u8D4B\u7A0E'\u2014\u2014\u53EF\u9009\uFF0Cpersonal\u7C7B\u578B\u53EF\u4E0D\u586B)\",\"replyExpected\":true}],"+
         "\"npc_correspondence\":[{\"from\":\"\u53D1\u4FE1NPC\",\"to\":\"\u6536\u4FE1NPC\",\"content\":\"\u4FE1\u4EF6\u5185\u5BB9(50-150\u5B57)\",\"summary\":\"\u4E00\u53E5\u8BDD\u6982\u62EC\",\"implication\":\"\u5BF9\u5C40\u52BF\u7684\u6F5C\u5728\u5F71\u54CD\",\"type\":\"secret/alliance/conspiracy/routine\"}],"+
         "\"route_disruptions\":[{\"route\":\"\u8D77\u70B9-\u7EC8\u70B9\",\"reason\":\"\u963B\u65AD\u539F\u56E0(\u6218\u4E71/\u6D2A\u6C34/\u53DB\u519B\u5360\u636E)\",\"resolved\":false}],"+
         "\"foreshadowing\":[{\"action\":\"plant/resolve\",\"content\":\"\u4F0F\u7B14\u5185\u5BB9\",\"type\":\"threat/opportunity/mystery/romance\",\"resolveCondition\":\"\u56DE\u6536\u6761\u4EF6(plant\u65F6\u586B)\"}],"+
-        "\"current_issues_update\":[{\"action\":\"add/resolve/update\",\"title\":\"\u65F6\u653F\u8BAE\u9898\u6807\u9898(\u5982:\u6CB3\u5317\u5175\u997F\u62D6\u6B20\u3001\u6C34\u5229\u5E74\u4E45\u5931\u4FEE\u3001\u67D0\u5DDE\u523A\u53F2\u8D2A\u8150\u88AB\u52BE)\",\"category\":\"\u519B\u653F/\u8D22\u8D4B/\u6C34\u5229/\u5409\u51F6/\u8FB9\u9632/\u5F62\u52BF/\u4EBA\u4E8B/\u6C11\u751F\",\"description\":\"\u534A\u6587\u8A00200-500\u5B57\uFF0C\u7ED3\u5408\u63A8\u6F14\u5B9E\u9645\u7EC6\u5316\u63CF\u8FF0\u5177\u4F53\u65F6\u653F\u95EE\u9898\u7684\u6765\u7531\u3001\u6D89\u53CA\u4EBA\u7269\u3001\u5F53\u524D\u6001\u52BF\",\"id\":\"\u66F4\u65B0/\u89E3\u51B3\u65F6\u586B\u5DF2\u6709\u8981\u52A1id\"}],"+
+        "\"current_issues_update\":[{\"action\":\"add/resolve/update\",\"title\":\"时政议题标题(如:河北兵饷拖欠、水利年久失修、某州刺史贪腐被劾)\",\"category\":\"军政/财赋/水利/吉凶/边防/形势/人事/民生\",\"description\":\"半文言200-500字，结合推演实际细化描述具体时政问题的来由、涉及人物、当前态势\",\"id\":\"更新/解决时填已有要务id\"}],"+
         "\"character_memory_updates\":[{\"actor\":\"NPC name\",\"memory_type\":\"commitment/belief/relationship/preference/grudge/favor/fear/intention/reputation\",\"memory\":\"one concrete actor-scoped memory; no hard_state\",\"private\":false,\"confidence\":0.7,\"source_refs\":[{\"type\":\"jishiRecords/courtRecords/events/edictTracker\",\"id\":\"source id\"}]}],"+
         "\"map_changes\":{\"ownership_changes\":[],\"development_changes\":[]},"+
         // ═══ AI 至高权力·v2 新增语义通道（可选·按需使用）═══
         // char_updates 条目可混搭传统 delta 字段 + 以下扩展字段：
-        "\"char_updates\":[{\"name\":\"角色名(必填)\",\"loyalty_delta\":0,\"ambition_delta\":0,\"new_location\":\"简单改位置\",\"updates\":{\"officialTitle\":\"新官职\",\"title\":\"新头衔\",\"age\":45,\"任何字段\":\"任何值\"},\"careerEvent\":{\"title\":\"新职\",\"dept\":\"部门\",\"action\":\"appoint/dismiss/transfer\",\"reason\":\"原因\",\"summary\":\"仕途概要(会附加到 ch.careerHistory)\"},\"travelTo\":{\"toLocation\":\"目的地\",\"estimatedDays\":30,\"reason\":\"赴任/召回/出使\",\"assignPost\":\"到达后就任的官职(可选)\"}}],"+
+        // ⚠ 任职/官职改动**不要**用 updates.officialTitle（2026-09-18 起官方通道=下方 office_assignments·
+        //   内部落账走 _offAddCharOfficeTitle 语义 sink·绕开 _isPathBlocked 禁区）。
+        //   updates 里写 officialTitle 已被路由到同款 sink（兼容旧输出），但除非你迫不得已，否则**优先 office_assignments**。
+        "\"char_updates\":[{\"name\":\"角色名(必填)\",\"characterId\":\"可选·在世同名时必填\",\"loyalty_delta\":0,\"ambition_delta\":0,\"new_location\":\"简单改位置\",\"updates\":{\"title\":\"新头衔\",\"age\":45,\"忠诚相关字段\":\"普通属性值(勿写官职)\"},\"careerEvent\":{\"title\":\"新职\",\"dept\":\"部门\",\"action\":\"appoint/dismiss/transfer\",\"reason\":\"原因\",\"summary\":\"仕途概要(会附加到 ch.careerHistory)\"},\"travelTo\":{\"toLocation\":\"目的地\",\"estimatedDays\":30,\"reason\":\"赴任/召回/出使\",\"assignPost\":\"到达后就任的官职(可选)\"}}],"+
         // 任命+走位（若 toLocation ≠ ch.location 会自动启动走位·到期自动就任）
         "\"office_assignments\":[{\"name\":\"角色名\",\"post\":\"职位\",\"dept\":\"部门\",\"action\":\"appoint/dismiss/transfer\",\"concurrent\":false,\"fromLocation\":\"原地(可选)\",\"toLocation\":\"任职地(不同于原地则走位)\",\"estimatedDays\":30,\"reason\":\"原因；若为兼职/兼任/加兼须写明并置 concurrent:true\"}],"+
         // 岁入岁出动态增删（派人经商、大工程、新税目等）
-        "\"fiscal_adjustments\":[{\"action\":\"add/update/stop/remove\",\"target\":\"guoku/neitang/province:某省\",\"kind\":\"income/expense\",\"resource\":\"money/grain/cloth\",\"category\":\"商贸/工程/赈济/军饷/杂税\",\"name\":\"项目名(如:派郑和下西洋商队)\",\"amount\":50000,\"reason\":\"依据/推演得出\",\"recurring\":true,\"stopAfterTurn\":null}],"+
+        "\"fiscal_adjustments\":[{\"id\":\"财政项目稳定ID；更新沿用原ID，不同收支项使用不同ID\",\"action\":\"add/update/stop/remove\",\"target\":\"guoku/neitang/province:某省\",\"kind\":\"income/expense\",\"resource\":\"money/grain/cloth\",\"category\":\"商贸/工程/赈济/军饷/杂税\",\"name\":\"项目名(如:漕渠修浚)\",\"amount\":50000,\"reason\":\"依据/推演得出\",\"recurring\":true,\"stopAfterTurn\":null}],"+
         "\"tax_reforms\":[{\"op\":\"rate/add/remove\",\"taxId\":\"既有税目id(rate/remove时必填)\",\"rate\":0.05,\"tax\":{\"id\":\"新税id\",\"name\":\"税名\",\"base\":\"税基\",\"rate\":0.02,\"storeAs\":\"money\"},\"reason\":\"税制改革原因\"}],"+
         // 专题政策动作：只记录 AI 明确推出的硬政策，applier 会经 EdictParser 复用诏令政务桥落账
         "\"currency_adjustments\":[{\"action\":\"ban_private_mint/issue_paper/abolish_paper/debase_coin\",\"paperName\":\"会子/宝钞(可选)\",\"coinType\":\"copper/silver/iron/gold(可选)\",\"amount\":1000000,\"reserveRatio\":0.3,\"reason\":\"依据\"}],"+
         "\"population_adjustments\":[{\"action\":\"purge_hidden/resettle_refugees/baojia_setup/recount\",\"region\":\"地区(可选)\",\"amount\":0,\"reason\":\"依据\"}],"+
-        "\"central_local_actions\":[{\"action\":\"transfer_to_region/force_levy/dispatch_censor/set_region_allocation\",\"region\":\"地区\",\"amount\":50000,\"qiyunRatio\":0.7,\"cunliuRatio\":0.3,\"purpose\":\"disaster_relief/military_funding/regional_support\",\"reason\":\"依据\"}],"+
+        "\"central_local_actions\":[{\"action\":\"transfer_to_region/force_levy/dispatch_censor/set_region_allocation\",\"fromAccount\":\"guoku.money/neitang.money\",\"region\":\"地区\",\"amount\":50000,\"qiyunRatio\":0.7,\"cunliuRatio\":0.3,\"purpose\":\"disaster_relief/military_funding/regional_support\",\"reason\":\"依据\"}],"+
         "\"environment_actions\":[{\"action\":\"ban_logging/dredge/reclaim/fallow/open_waste\",\"region\":\"地区\",\"policyId\":\"可选\",\"reason\":\"依据\"}],"+
         "\"institution_changes\":[{\"action\":\"create/abolish\",\"name\":\"制度或官司名\",\"rank\":5,\"duties\":\"职责\",\"reason\":\"依据\"}],"+
         // 问天 directive 合规回报（若有 directive 则必填，逐条回报）
         "\"directive_compliance\":[{\"id\":\"dir_xxx\",\"status\":\"followed|partial|ignored\",\"reason\":\"若非 followed 说明原因\",\"evidence\":\"引用 zhengwen/events/npc_actions 中体现遵守的具体片段 30-80 字\"}],"+
-        // 势力/党派/阶层/区划任意字段修改（补充既有 xxx_changes 的不足）
+        // 通用字典形状，不是改账权限。势力名册和外交限制见两方关系快照、世界说明。
         "\"faction_updates\":[{\"name\":\"势力名\",\"updates\":{\"任何字段\":\"任何值\"}}],"+
         "\"party_updates\":[{\"name\":\"党派名\",\"updates\":{\"任何字段\":\"任何值\"}}],"+
         "\"class_updates\":[{\"name\":\"阶层名\",\"updates\":{\"任何字段\":\"任何值\"}}],"+
@@ -2558,6 +2449,7 @@
         // ★ P11.2B 诏令冲突链（KokoroMemo graph.py 范式·8 边类型缩为 4 种）
         "\"edict_relations\":[{\"from\":\"诏令编码或简称(如 T15-E03 / 盐法)\",\"to\":\"另一诏令编码或简称\",\"type\":\"supersedes/contradicts/continues/elaborates\",\"reason\":\"为何这样关联(40字)\"}]" +
         "}";
+      tp1 += '\n财政字段约定：直接收支逐项填 fiscal_adjustments（target、kind、resource、amount、reason）；央地调拨由 central_local_actions 的 transfer_to_region 单独扣款，须写 fromAccount（guoku.money/neitang.money），同笔不得再填 fiscal_adjustments。一次性收付 recurring:false，年例 recurring:true。currentEffects仅写非财务变量，不能另写库款余额。';
       // SC1 只负责结构化账本；实录/时政记交给 sc1d 专项成文，避免主推演同时承载长文本。
       try {
         tp1 = tp1.replace(/"turn_summary":"[^"]*",\s*"shilu_text":"[\s\S]*?",\s*"szj_title":"[\s\S]*?",\s*"shizhengji":"[\s\S]*?",\s*"szj_summary":"[\s\S]*?",/,
@@ -2588,7 +2480,7 @@
             _sc1qOut.collective_resolutions.slice(0, 8).forEach(function(cr) {
               if (!cr || !cr.topic) return;
               tp1 += '  · [' + (cr.forum || '?') + '] ' + cr.topic + ' → ' + String(cr.decision||'').slice(0, 80);
-              if (cr.adopted_by_emperor) tp1 += '·已采纳';
+              if (cr.adopted_by_emperor || cr.adopted_by_actor) tp1 += '·已采纳';
               if (Array.isArray(cr.required_actions) && cr.required_actions.length) tp1 += '·承办：' + cr.required_actions.slice(0,3).join('；');
               tp1 += '\n';
             });
@@ -2623,7 +2515,8 @@
             });
           }
         } catch(_sc1qInjE) { _dbg('[sc1q inject] fail', _sc1qInjE); }
-        var _pendingEdicts = GM._edictTracker.filter(function(e) { return e.turn === GM.turn && e.status === 'pending' && !e._offTreeAppoint; });   // 官制树 UI 任命不交 AI 识别(确定性落地·见 tm-endturn-apply)·仅手打诏令走 AI·2026-07-01
+        var _receiptCheck = global.TM.EdictEfficacy && global.TM.EdictEfficacy.isSettlementReceipt;
+        var _pendingEdicts = GM._edictTracker.filter(function(e) { return e.turn === GM.turn && e.status === 'pending' && !e._offTreeAppoint && !(_receiptCheck && _receiptCheck(e)); });   // 官制树 UI 任命不交 AI 识别(确定性落地·见 tm-endturn-apply)·仅手打诏令走 AI·2026-07-01
         if (_pendingEdicts.length > 0) {
           // 按内政/外交分类注入
           var _domesticEdicts = _pendingEdicts.filter(function(e){ return !e._crossFaction; });
@@ -2631,7 +2524,7 @@
           if (_domesticEdicts.length > 0) {
             tp1 += '\n\n【本回合内政诏令——每条必须在edict_feedback中逐条报告执行情况，填写assignee和feedback】\n';
             _domesticEdicts.forEach(function(e) {
-              tp1 += '  【' + e.category + '】' + e.content;
+              tp1 += '  #id=' + e.id + ' 【' + e.category + '】' + e.content;
               if (e._deliveryStatus === 'sending' && e._remoteTargets) {
                 tp1 += ' ⚠信使在途→' + e._remoteTargets.join('、') + '（远方NPC尚未收到，status应为pending_delivery）';
               }
@@ -2674,9 +2567,9 @@
             tp1 += '  ※ 对方势力有独立的君主/国策/宗教/敌友关系·可能：(1) 接受但变通执行 (2) 敷衍推诿 (3) 明确拒绝 (4) 反唇相讥甚至兴兵 (5) 暂缓答复以观望\n';
             tp1 += '  ※ 依势力对本朝 relation/attitude/militaryStrength 与议题内容择合理回应·不可如内政般"执行→反馈"·应按外交逻辑回报\n';
             tp1 += '  ※ edict_feedback 的 status 用 executing/partial/obstructed 映射外交层级（受理/半允/拒绝）·feedback 写对方朝堂/酋长/酋使的实际回应态度\n';
-            tp1 += '  ※ 连带反映到 faction_updates（relation_delta/attitude_shift 等）·必要时触发 factionsAffected/revolt_update/map_changes\n';
+            tp1 += '  ※ 有据的两方亲疏变化写 faction_relation_shift，勿用 faction_updates 改外交·必要时触发 factionsAffected/map_changes\n';
             _diplomaticEdicts.forEach(function(e) {
-              tp1 += '  【' + e.category + '】致' + (e._targetFactions||[]).join('·') + '：' + e.content;
+              tp1 += '  #id=' + e.id + ' 【' + e.category + '】致' + (e._targetFactions||[]).join('·') + '：' + e.content;
               if (e._targetNpcs && e._targetNpcs.length) tp1 += ' (目标人物: ' + e._targetNpcs.join('、') + ')';
               if (e._deliveryStatus === 'sending' && e._remoteTargets) {
                 tp1 += ' ⚠使节在途→' + e._remoteTargets.join('、') + '（尚未送达·status应为pending_delivery）';
@@ -2689,6 +2582,8 @@
         // 包括：前回合未完成(executing/partial/obstructed)、本回合刚下延续(pending_delivery)的诏令
         // 要求 AI 在 edict_feedback 中对这些"旧诏"也给出进展或连锁效应
         var _longLivingEdicts = GM._edictTracker.filter(function(e) {
+          if (_receiptCheck && _receiptCheck(e)) return false;
+          if (e._reliefCaseId) return false; // Retired standalone pilot data: no automatic reinterpretation or payment.
           if (e.turn >= GM.turn) return false;
           if (!e.status) return true;
           return e.status === 'executing' || e.status === 'partial' || e.status === 'obstructed' || e.status === 'pending_delivery';
@@ -2711,6 +2606,8 @@
           tp1 += '  ※ 连锁效应示例："辽饷加派"三回合后——民心持续下降·陕北流民骤增·边军哗饷已歇；"免除江南赋税"——地方士绅感恩·中央税入骤降·其他州县请援\n';
           tp1 += '  ※ 连锁效应必须同步反映到 数值变化（fiscal_adjustments/class_updates/region_updates 等）·不能只是文字\n';
         }
+        // 现行诏制：办结只是执行结束，条文仍作数的诏令须持续带给推演（tm-edict-efficacy.js）
+        if (typeof TM !== 'undefined' && TM.EdictEfficacy) tp1 += TM.EdictEfficacy.promptSection(GM, { excludeTurn: GM.turn }) + TM.EdictEfficacy.feedbackGuide(GM);
         // 往期在途诏令——信使已送达的，提醒AI该NPC现在知道了
         var _priorRemote = (GM._edictTracker||[]).filter(function(e) {
           return e.turn < GM.turn && e._letterIds && e._letterIds.length > 0;
@@ -2791,36 +2688,14 @@
           tp1 += '  ※ 前兆累积超 3 条且 severity=critical → 下回合应考虑 class_revolt 爆发\n';
         }
       }
-      // 注入进行中起义——AI 必须继续推进每一起
-      if (Array.isArray(GM._activeRevolts)) {
-        var _ongoingRev = GM._activeRevolts.filter(function(r){return !r.outcome;});
-        if (_ongoingRev.length > 0) {
-          tp1 += '\n\n【进行中的起义——每起必须在 revolt_update 中推进；满足条件应 suppress/amnesty/transform】\n';
-          _ongoingRev.forEach(function(r) {
-            var elapsed = GM.turn - r.startTurn;
-            tp1 += '  [id=' + r.id + '] ' + r.leaderName + '·' + r.class + '起义 已' + elapsed + '回合\n';
-            tp1 += '    意识形态:' + r.ideology + ' 组织:' + r.organizationType + ' 阶段:' + r.phase + ' 规模:' + r.scale + '\n';
-            if (r.historicalArchetype) tp1 += '    原型:' + r.historicalArchetype + '\n';
-            if (r.slogan) tp1 += '    口号「' + r.slogan + '」\n';
-            if (r.religiousSect) tp1 += '    教派:' + r.religiousSect + '\n';
-            tp1 += '    兵' + r.militaryStrength + ' 粮' + r.supplyStatus + '/100 控制:[' + r.territoryControl.join('、') + ']\n';
-            if (r.absorbedForces.length) tp1 += '    已收编:' + r.absorbedForces.slice(0,3).join('、') + '\n';
-            if (r.defectedOfficials.length) tp1 += '    叛投官员:' + r.defectedOfficials.slice(0,3).join('、') + '\n';
-            if (r.secondaryLeaders.length) tp1 += '    副将:' + r.secondaryLeaders.slice(0,3).join('、') + '\n';
-            if (r.history.length > 0) {
-              var _recH = r.history.slice(-3).map(function(h){return 'T'+h.turn+':'+(h.event||'').slice(0,30);}).join(' → ');
-              tp1 += '    近事:' + _recH + '\n';
-            }
-            if (r._needTransform) tp1 += '    ⚠已达建政阈值，本回合必须 revolt_transform type=toFaction 升级为独立势力\n';
-            if (r.phase === 'stalemate' && elapsed > _turnsForMonthsLocal(5)) tp1 += '    ⚠相持过久，考虑招安(revolt_amnesty)或加强剿灭(revolt_suppress)\n';
-            if (r.supplyStatus < 20) tp1 += '    ⚠粮草枯竭，可能自行 decline 或内讧\n';
-            // 拒抚接线（2026-07-22·玩家立案「拒抚后叛军蒸发」）：拒抚是变强信号·引导 AI 真备战/进逼·怎么打交 AI 演绎
-            if (r._warPrep && r._amnestyRejectedTurn != null && (GM.turn - r._amnestyRejectedTurn) < 3) {
-              tp1 += '    ⚠【拒抚·第' + r._amnestyRejectedTurn + '回合】朝廷条件已遭其拒·义军愈炽备战中——本回合 revolt_update 须体现真进逼(扩地/增兵/攻掠·由你演绎打哪)·不得 decline/dissolved(拒抚方炽·未经真镇压不得自散)' + (r._rejectedLeaders && r._rejectedLeaders.length ? '·拒抚首领:' + r._rejectedLeaders.slice(0,3).join('、') : '') + '\n';
-            }
-          });
-        }
+      // 旧账【进行中的起义】一段 11-21 删旧时删了（旧账 GM._activeRevolts 连同 revolt_update 删了）；民变各股实情在下面【各地民变】
+      // 民变案起事的各股（民变重做·收口，同志 11-15）：首领、人数、在哪州、本州主官、这股的军、附近的官军——推演看得到才判得了剿抚
+      if (typeof TM !== 'undefined' && TM.RevoltBand && typeof TM.RevoltBand.promptBlock === 'function') {
+        try { tp1 += TM.RevoltBand.promptBlock(GM); }
+        catch (_rbPE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_rbPE, 'endturn-ai] revolt band prompt:') : console.warn('[endturn-ai] revolt band prompt:', _rbPE); }
       }
+      if (typeof TM !== 'undefined' && TM.LiveContext) tp1 += '\n'+TM.LiveContext.publicFacts(GM,null,JSON.stringify((ctx&&ctx.meta&&ctx.meta.edicts)||GM.edicts||{}));
+      tp1 += '\n【交办验收规则】承诺进展是承办自报。完成须有与task id绑定的实际执行凭据；单写completed不会增加全国税收或降低全国腐败。请通过已支持的结构化执行动作落实，未落实须如实报告阻力。';
       // 注入问对承诺——NPC 应按应诺去做（或按性格推诿/拖延）
       if (GM._npcCommitments && Object.keys(GM._npcCommitments).length > 0) {
         var _pendingCmt = [];
@@ -2939,12 +2814,13 @@
       }
       // 方案融入：推演前先①税收级联自然结算 ②区划→七变量聚合 ③注入深化上下文
       try {
-        // ①地方按税制征收 → 分账 → 损耗 → 上解中央（所有税种钱粮布走三账）
-        if (typeof CascadeTax !== 'undefined' && typeof CascadeTax.collect === 'function') {
+        var _clockDrivenAi = !!(ctx && ctx.meta && ctx.meta.clockDriven);
+        // ①地方按税制征收 → 分账 → 损耗 → 上解中央（所有税种钱粮布走三账；即时时钟下由统一 30 日月结落账，AI 推演不重复征）
+        if (!_clockDrivenAi && typeof CascadeTax !== 'undefined' && typeof CascadeTax.collect === 'function') {
           try { CascadeTax.collect(); } catch(_ctE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_ctE, 'endTurn] CascadeTax.collect') : console.warn('[endTurn] CascadeTax.collect', _ctE); }
         }
-        // ①.5 固定支出（俸禄/军饷/宫廷）—— 三账扣减
-        if (typeof FixedExpense !== 'undefined' && typeof FixedExpense.collect === 'function') {
+        // ①.5 固定支出（俸禄/军饷/宫廷）—— 三账扣减（即时时钟下由统一 30 日月结扣减，AI 推演不重复扣）
+        if (!_clockDrivenAi && typeof FixedExpense !== 'undefined' && typeof FixedExpense.collect === 'function') {
           try { FixedExpense.collect(); } catch(_feE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_feE, 'endTurn] FixedExpense.collect') : console.warn('[endTurn] FixedExpense.collect', _feE); }
         }
         // ①.6 军事双 schema 同步·GM.armies → GM.population.military.types(派生)·防止后续 _tickMilitarySupply 用陈旧数据
@@ -3077,8 +2953,8 @@
             tp1 += '\n\n【★ 财政亏欠·上回合库不足未付】';
             _unresolved.slice(0, 12).forEach(function(s){
               var _tg = s.target === 'guoku' ? '帑廪' : s.target === 'neitang' ? '内帑' : s.target;
-              var _rl = s.resource === 'grain' ? '粮' : s.resource === 'cloth' ? '布' : '银';
-              tp1 += '\n  · T' + s.turn + ' ' + _tg + '(' + _rl + ')【' + (s.name||'') + '】请 ' + s.requested + ' · 仅拨 ' + s.applied + ' · 亏欠 ' + s.shortfall + (s.reason?'（'+s.reason+'）':'');
+              var _rl = s.resource === 'grain' ? '粮' : s.resource === 'cloth' ? '布' : '钱';
+              tp1 += '\n  · T' + s.turn + ' ' + _tg + '(' + _rl + ')【' + (s.name||'') + '】'+(s.id?'凭据 '+s.id+' · ':'')+'请 ' + s.requested + ' · 仅拨 ' + s.applied + ' · 亏欠 ' + s.shortfall + (s.reason?'（'+s.reason+'）':'');
             });
             tp1 += '\n  ※ 本回合 AI 必须就以上亏欠给出后果：';
             tp1 += '\n      - 赏赐亏欠 → 受赏者/势力不满或失望，npc_actions/关系下滑，可能 loyalty -5~-15';
@@ -3086,7 +2962,7 @@
             tp1 += '\n      - 赈济亏欠 → 饥荒扩散/民变概率↑，地方 region 民心下滑，新增 pendingCrisis';
             tp1 += '\n      - 工程/专款亏欠 → 工期停滞，project_updates 标 halted，工匠罢工';
             tp1 += '\n      - 外交赔款亏欠 → 敌方 faction 恼怒，可能宣战或报复，边境 hostility↑';
-            tp1 += '\n      - 如本回合已补齐（通过新的 fiscal_adjustments），标 _fiscalShortfalls[i].resolved=true（通过 anyPathChanges）';
+            tp1 += '\n      - 旧欠以共同账本 deficit / deficitDetails 的原凭据ID和实际支付记录核对；不能把同名新支出直接算成偿清旧欠，也不能只改 resolved 冒充销账。未取得冲欠凭据时仍按尚欠叙事。';
             tp1 += '\n      - 玩家可能下诏筹款（加税/借贷/抄家/鬻爵），AI 须判定执行阻力';
           }
         }
@@ -3106,30 +2982,12 @@
               var _corrTrue = (_v.corruption.trueIndex != null) ? _v.corruption.trueIndex : ((_v.corruption.overall != null) ? _v.corruption.overall : ((_v.corruption.index != null) ? _v.corruption.index : (_v.corruption.value || 0)));
               tp1 += '\n  吏治：真 ' + Math.round(_corrTrue) + ' / 视 ' + Math.round(_v.corruption.perceivedIndex||_corrTrue||0);
             }
-            if (_v.guoku)     tp1 += '\n  帑廪：钱 ' + Math.round((_v.guoku.money||0)/10000) + ' 万两 · 粮 ' + Math.round((_v.guoku.grain||0)/10000) + ' 万石 · 布 ' + Math.round((_v.guoku.cloth||0)/10000) + ' 万匹 · 月入 ' + Math.round((GM.guoku && GM.guoku.monthlyIncome||0)/10000) + ' 万';
-            if (_v.neitang)   tp1 += '\n  内帑：钱 ' + Math.round((_v.neitang.money||0)/10000) + ' 万两 · 粮 ' + Math.round((GM.neitang && GM.neitang.grain||0)/10000) + ' 万石 · 布 ' + Math.round((GM.neitang && GM.neitang.cloth||0)/10000) + ' 万匹 · 皇庄 ' + Math.round(_v.neitang.huangzhuangAcres||0) + ' 亩';
+            if ((_v.guoku || _v.neitang) && typeof FiscalEngine !== 'undefined' && FiscalEngine.readFiscalContext) {
+              tp1 += '\n  国库、内库征支：' + JSON.stringify(FiscalEngine.readFiscalContext({game:GM})) + '。按各库 unit、turnDays、flowBasis 解读；预计额尚未交割，不能视作现存。';
+            }
             // 本回合税收级联摘要（帮助 AI 了解自然结算已完成什么）
             try {
-              if (_v.fiscalDynamic && Array.isArray(_v.fiscalDynamic.active) && _v.fiscalDynamic.active.length > 0) {
-                var _fd = _v.fiscalDynamic;
-                var _fdRes = { money:'银', grain:'粮', cloth:'布' };
-                var _fdKind = { income:'入', expense:'出' };
-                var _fdTarget = { guoku:'帑廪', neitang:'内帑' };
-                var _fdMr = Number(_fd.monthRatio || 1);
-                tp1 += '\n  长期财政年例（按本剧本 ' + Math.round(_fd.turnDays || 30) + ' 日/回合折算，月比 ' + _fdMr.toFixed(2) + '）：';
-                _fd.active.slice(0, 12).forEach(function(item) {
-                  var tgt = _fdTarget[item.target] || item.target || '?';
-                  var res = _fdRes[item.resource] || item.resource || '银';
-                  var kind = _fdKind[item.kind] || item.kind || '';
-                  var annual = Math.round((item.annualAmount || item.amount || 0) / 10000);
-                  var turnAmt = Math.round((item.turnAmount || 0) / 10000);
-                  tp1 += '\n    · ' + tgt + kind + res + '《' + (item.name || item.category || '未名条目') + '》岁额约' + annual + '万，本回合约' + turnAmt + '万';
-                  if (item.stopAfterTurn) tp1 += '，止于T' + item.stopAfterTurn;
-                  if (item.reason) tp1 += '；因：' + item.reason;
-                  if (item.shortfall > 0) tp1 += '；上次亏欠' + Math.round(item.shortfall/10000) + '万';
-                });
-                tp1 += '\n    ※ 以上条目已进入财政结算，AI 推演时必须把它们视为持续财政压力/收入来源，而不是一次性旧闻；若玩家本回合扩大、裁撤或替换这些项目，必须用 fiscal_adjustments 的 action:update/stop/remove 改账；新增多个来源时输出多条 action:add recurring:true。';
-              }
+              tp1 += _tmDescribeRecurringFiscal(_v.fiscalDynamic);
             } catch(_fdE){}
             if (GM._lastCascadeSummary) {
               var cs = GM._lastCascadeSummary;
@@ -3261,7 +3119,7 @@
           //   与民心 sources（下方）对称补上，让推演知道腐败由俸薄/急征/鬻官/宠信…何源而起。
           try {
             if (GM.corruption && GM.corruption.sources) {
-              var _corrSrcCN = { lowSalary:'俸薄', laxSupervision:'监弛', emergencyLevy:'急征', officeSelling:'鬻官', nepotism:'荐幸', innerCircle:'宠信', redundancy:'冗员', institutional:'制弊', lumpSumSpending:'巨支' };
+              var _corrSrcCN = { lowSalary:'俸薄', laxSupervision:'监弛', emergencyLevy:'急征', officeSelling:'鬻官', nepotism:'荐幸', innerCircle:'宠信', redundancy:'冗员', institutional:'制弊', lumpSumSpending:'巨支', supervisionGap:'纠缺' };
               var _cs = GM.corruption.sources;
               var corrSrc = Object.keys(_cs).filter(function(k){ return Math.abs(_cs[k]) > 0.5; })
                 .sort(function(a,b){ return Math.abs(_cs[b]) - Math.abs(_cs[a]); })
@@ -3472,43 +3330,68 @@
             window.TM = window.TM || {}; window.TM.lastPromptTokens = window.TM.lastPromptTokens || {};
             window.TM.lastPromptTokens.sc1 = { tokens: _sc1TokRes.tokens, status: _sc1TokRes.status, budget: _sc1TokRes.budget.budget, trimmed: false, ts: Date.now() };
           }
+          // ≈ warn→critical 过渡带（0.80..0.995）→ 智能 preconditioning：
+          // 玩家实测 128K/256K context 下 SC1 prompt 常飘在 80-99% 区间。
+          // 此时不强启 Call A（拉一次上千 token 的摘要调用·性价比差），
+          // 而是提前做「静默分段降级」：把次要 section（门阀家族/近期NPC动向/民心14源）
+          // 用一次性规则截头到 400 字符，省得真到 critical 时 Call A 大砍。
+          // 不影响主字段（帑廪收/支·内帑、近期事件、玩家圣旨）。
+          // 规则在 tm-ai-infra.js:TM_SOFT_TRIM_RULES·sc1/sc1b/sc1c 共用。
+          if (_sc1TokRes.status === 'warn' && tp1.length > 8000 && typeof softTrimNarrativeSections === 'function') {
+            var _st = softTrimNarrativeSections(tp1);
+            if (_st && _st.trimmedChars > 0) {
+              tp1 = _st.text;
+              if (typeof console !== 'undefined') {
+                try { console.log('[TokenBudget] warn 降载·静默截 ' + _st.trimmedChars + ' 字（次要 section 头 400 字·sc1）'); } catch(_e) {}
+              }
+            }
+          }
           // critical → 双调用策略：Call A 压缩长段·Call B(SC1) 用压缩结果·保证质量不截断
           if (_sc1TokRes.status === 'critical' && tp1.length > 8000) {
             var _longSections = [
-              { rx: /\n  帑廪·收源细目：[\s\S]*?(?=\n  帑廪·支用|\n  内帑·|\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '帑廪收源' },
-              { rx: /\n  帑廪·支用细目：[\s\S]*?(?=\n  内帑·|\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '帑廪支用' },
-              { rx: /\n  内帑·收源细目：[\s\S]*?(?=\n  内帑·支用|\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '内帑收源' },
-              { rx: /\n  内帑·支用细目：[\s\S]*?(?=\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '内帑支用' },
-              { rx: /\n  地方贡献占比·主税种：[\s\S]*?(?=\n  户口|\n  民心|\n\n【|$)/, label: '地方贡献' },
-              { rx: /\n  民心·主要驱动：[\s\S]*?(?=\n\n【|$)/, label: '民心 14 源' },
-              { rx: /\n  腐败·6部门：[\s\S]*?(?=\n  民心·|\n  14|\n\n【|$)/, label: '腐败 6 部门' },
-              { rx: /\n  民心·分阶层：[\s\S]*?(?=\n  腐败·|\n\n【|$)/, label: '民心分阶层' },
-              { rx: /【门阀家族】[\s\S]*?(?=\n【|\n\n【|$)/, label: '门阀家族' },
-              { rx: /【近期NPC动向】[\s\S]*?(?=\n【|\n\n【|$)/, label: '近期NPC动向' }
+              { rx: /\n  帑廪·收源细目：[\s\S]*?(?=\n  帑廪·支用|\n  内帑·|\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '帑廪收源', maxKeep: 1500 },
+              { rx: /\n  帑廪·支用细目：[\s\S]*?(?=\n  内帑·|\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '帑廪支用', maxKeep: 1500 },
+              { rx: /\n  内帑·收源细目：[\s\S]*?(?=\n  内帑·支用|\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '内帑收源', maxKeep: 1200 },
+              { rx: /\n  内帑·支用细目：[\s\S]*?(?=\n  地方贡献|\n  户口|\n  民心|\n\n【|$)/, label: '内帑支用', maxKeep: 1200 },
+              { rx: /\n  地方贡献占比·主税种：[\s\S]*?(?=\n  户口|\n  民心|\n\n【|$)/, label: '地方贡献', maxKeep: 800 },
+              { rx: /\n  民心·主要驱动：[\s\S]*?(?=\n\n【|$)/, label: '民心 14 源', maxKeep: 600 },
+              { rx: /\n  腐败·6部门：[\s\S]*?(?=\n  民心·|\n  14|\n\n【|$)/, label: '腐败 6 部门', maxKeep: 600 },
+              { rx: /\n  民心·分阶层：[\s\S]*?(?=\n  腐败·|\n\n【|$)/, label: '民心分阶层', maxKeep: 600 },
+              { rx: /【门阀家族】[\s\S]*?(?=\n【|\n\n【|$)/, label: '门阀家族', maxKeep: 500 },
+              { rx: /【近期NPC动向】[\s\S]*?(?=\n【|\n\n【|$)/, label: '近期NPC动向', maxKeep: 500 }
             ];
             var _extracted = '';
             var _extractedLabels = [];
+            // critical 段的更聪明压缩：不是全段抽出来贴给 Call A，
+            // 而是先每段截到 maxKeep 字（保头部异常+支柱地区）再交 Call A 汇总。
+            // 这样 Call A 输入从 ~30KB 降到 ~7KB·二次压缩 700 字·总提速 ~4x，
+            // 还保住「具体数字+异常标注」这两个核心信号，避免 700 字摘要里只剩口号。
             _longSections.forEach(function(sect) {
               var match = tp1.match(sect.rx);
               if (match) {
-                _extracted += '\n[' + sect.label + ']' + match[0];
+                var _fullBody = match[0];
+                var _clipped = _fullBody.length > sect.maxKeep
+                  ? _fullBody.slice(0, sect.maxKeep) + '\n  …[critical·截 ' + (_fullBody.length - sect.maxKeep) + ' 字]'
+                  : _fullBody;
+                _extracted += '\n[' + sect.label + ']' + _clipped;
                 _extractedLabels.push(sect.label);
                 tp1 = tp1.replace(sect.rx, '');
               }
             });
-            // 仅当抽取出 > 1.5KB 内容时启动 Call A 压缩
+            // 仅当抽取出 > 1.5KB 内容时启动 Call A 压缩（压缩后临界，输入已被 maxKeep 预截到 ~7KB）
             if (_extracted.length > 1500 && typeof callAIMessages === 'function') {
               var _callASys = '你是天命游戏的「财政民心摘要史官」·阅读以下原始数据·压缩为 ≤ 700 字的「关键观察清单」·要求：(1) 保留具体数字（如「田赋88万·盐课168万」）(2) 标注异常（如「四川田赋仅 6 万远低预期」）(3) 标注 top 1-2 个支柱地区 (4) 用 · 分隔条目·不写解释性废话';
               var _callAUser = _extracted;
               try {
-                if (typeof toast === 'function') toast('[SC1] critical·启动 Call A 压缩长段...');
+                if (typeof toast === 'function') toast('[SC1] critical·启动 Call A 压缩长段(预截 ' + _extracted.length + ' 字)...');
                 var _callABody = {
                   model: P.ai.model || 'gpt-4o',
                   messages: [{ role: 'system', content: _callASys }, { role: 'user', content: _callAUser }],
                   temperature: 0.3,
                   max_tokens: _tok(1200)
                 };
-                var _callARaw = await callAIMessages(_callABody.messages, _callABody.max_tokens !== undefined ? _callABody.max_tokens : 1200, undefined, 'tier-low', { priority: 'critical' });
+                // Call A 本身就是为中转而设的·上抽 timeout 不被 90s 截
+                var _callARaw = await callAIMessages(_callABody.messages, _callABody.max_tokens !== undefined ? _callABody.max_tokens : 1200, undefined, 'tier-low', { priority: 'critical', timeoutMs: 180000 });
                 var _summary = (typeof _callARaw === 'string')
                   ? _callARaw
                   : ((_callARaw && _callARaw.choices && _callARaw.choices[0] && _callARaw.choices[0].message && _callARaw.choices[0].message.content) || '');
@@ -3578,6 +3461,7 @@
       // ★ 后置强调（depth=0 等价物·LSR 范式）：把表操作规则投到 user prompt 末尾·克服长上下文头部衰减
       if (_memTblRule) tp1 += '\n\n' + _memTblRule;
       tp1 += '\n\n[Memory output contract]\n';
+      tp1 += 'Optional long_term_memory_updates is an array of {kind,memory,confidence,source_refs,entities}. Kinds: episodic_event,semantic_fact,character_memory,relationship_event,commitment,decision_rationale,causal_lesson,institutional_memory,territorial_change,economic_pattern,unresolved_thread,correction. Use only IDs supplied in memory context as source_refs; omit unverifiable claims. Preserve uncertainty and separate completed obligations from open ones. Maximum 8 entries. ';
       tp1 += 'Optional field character_memory_updates must be an array. Each item must include actor, memory_type, memory, confidence, source_refs. ';
       tp1 += 'Use it only for durable actor-scoped memory: commitments, beliefs, grudges, favors, intentions, reputation, relationship changes. ';
       tp1 += 'Do not write hard_state here; deaths, offices, locations, resources, laws, and facts already owned by engine fields must stay in their proper schema fields. ';
@@ -3594,8 +3478,8 @@
         if (global.TM && global.TM.MemoryContextCompiler && typeof global.TM.MemoryContextCompiler.compileFromGM === 'function') {
           var _sc1MemBudgetRaw = (P && P.conf && P.conf.memorySc1ContextTokenBudget != null)
             ? P.conf.memorySc1ContextTokenBudget
-            : (P && P.conf && P.conf.memoryTurnContextTokenBudget);
-          var _sc1MemBudget = Number(_sc1MemBudgetRaw == null ? 1800 : _sc1MemBudgetRaw);
+            : (P && P.conf && P.conf.memoryTurnContextTokenBudget != null ? P.conf.memoryTurnContextTokenBudget : (global.TM.MemoryAdaptive ? global.TM.MemoryAdaptive.budget('memorySc1ContextTokenBudget', 1800) : 1800));
+          var _sc1MemBudget = (global.TM.ContextZones && typeof global.TM.ContextZones.finiteNonNegative === 'function') ? global.TM.ContextZones.finiteNonNegative(_sc1MemBudgetRaw == null ? 1800 : _sc1MemBudgetRaw, 1800) : Number(_sc1MemBudgetRaw == null ? 1800 : _sc1MemBudgetRaw);
           if (_sc1MemBudget > 0) {
             if (_sc1MemBudget < 300) _sc1MemBudget = 300;
             var _sc1MemCompileOpts = {
@@ -3604,9 +3488,11 @@
               actorScope: 'system',
               intent: 'turn_inference',
               maxTokens: _sc1MemBudget,
+              perHitMaxChars: global.TM.MemoryAdaptive ? global.TM.MemoryAdaptive.plan().perHitChars : 180,
               sc1q: (ctx && ctx.results && ctx.results.sc1q) || null
             };
             var _sc1CompiledContext = global.TM.MemoryContextCompiler.compileFromGM(GM, _sc1MemCompileOpts);
+            if (typeof global.TM.MemoryContextCompiler.requireCompiled === 'function') global.TM.MemoryContextCompiler.requireCompiled(_sc1CompiledContext, 'SC1_PRE_CONTEXT');
             if (_sc1CompiledContext && _sc1CompiledContext.text) {
               var _sc1MemoryBlock = '<memory-context-disclaimer>以下 SC1_PRE_CONTEXT 来自结构化记忆档案、编年/时政/人物 rollup 与权威账本投影；用于推演依据，不得覆盖本回合硬状态、死亡、任免、资源与显式诏令。</memory-context-disclaimer>\n' + _sc1CompiledContext.text;
               tp1 += '\n\n=== SC1_PRE_CONTEXT·structured memory context ===\n' + _sc1MemoryBlock;
@@ -3631,7 +3517,7 @@
                     lane: 'memory_context_compiler',
                     stage: 'sc1-pre-inference',
                     text: _sc1MemoryBlock,
-                    items: _sc1CompiledContext.hits || [],
+                    items: _sc1CompiledContext.injectedHits || _sc1CompiledContext.hits || [],
                     suppressed: _sc1CompiledContext.suppressed || [],
                     tokenEstimate: _sc1CompiledContext.tokenEstimate || 0
                   });
@@ -3642,7 +3528,9 @@
         }
       } catch(_sc1MemCtxE) {
         _dbg('[SC1_PRE_CONTEXT] compile fail:', _sc1MemCtxE);
-        try { if (typeof recordSubcallError === 'function') recordSubcallError('sc1', 'memory_context_compile', _sc1MemCtxE); } catch(_) {}
+        try { if (typeof recordSubcallError === 'function') recordSubcallError('sc1', 'memory_context_compile', _sc1MemCtxE); }
+        catch(_recordContextError) { _dbg('[SC1_PRE_CONTEXT] diagnostic record fail:', _recordContextError); }
+        if (_sc1MemCtxE && _sc1MemCtxE.code === 'mandatory_context_overflow') throw _sc1MemCtxE;
       }
 
       // Phase 2.5·sc1q.required_sc1_actions LSR·prompt 末尾压住·让 SC1 必须 cover sc1q 给的硬性条目
@@ -3673,25 +3561,37 @@
            + 'YOU MUST RETURN JSON ONLY. 不要包裹 markdown 代码块·不要前言·不要解释·不要附加任何 prose。\n'
            + '第一个字符必须是 `{`·最后一个字符必须是 `}`。任何非 JSON 字符都会导致整回合推演失败·后续 sc1b/sc1c/sc1d/sc2 等子调用会全部降级。\n'
            + '若某段叙事字段超出长度·宁可截短不要省略 JSON 结构。';
+      // FINAL RULE 的不可裁尾部；仍由下方原最终预算闸核算，不绕过上下文/输出上限。
+      if (TM.BuildingOrders) tp1 += TM.BuildingOrders.prompt(GM, ctx.input.buildingOrders, false);
+      tp1 += ns.sc1WritebackContractHint();
       var _sc1Body = {model:P.ai.model||"gpt-4o",messages:[{role:"system",content:_maybeCacheSys(sysPFor('sc1'))},{role:"user",content:tp1}],temperature:_sc1Temp,max_tokens:_tok(_sc1BaseTok)};
       // Phase 6 Q1·strict json_schema 优先 (P.ai.openaiStrict=true)·否则 json_object
       var _sc1Rf = _selectResponseFormat(_modelFamily, _buildSc1JsonSchema);
       if (_sc1Rf) _sc1Body.response_format = _sc1Rf;
+      // 所有记忆、sc1q、anomaly、JSON 规则与 response schema 都已加入后，才做唯一可信的最终整包预算。
+      // 预算同时保留 completion 空间；组件层 mustKeep 不得让最终 API 请求突破模型物理上下文。
+      var _sc1FinalBudgetOptions = { completionTokens: _sc1BaseTok };
+      if (global.TM && global.TM.AIOptions) _sc1Body = global.TM.AIOptions.apply(_sc1Body, P.ai, 'openai');
+      var _sc1Finalized = ns.finalizeSc1RequestBody(_sc1Body, _sc1FinalBudgetOptions);
+      _sc1Body = _sc1Finalized.body;
+      var _sc1OverflowReducer = ns.createSc1ContextOverflowReducer(_sc1FinalBudgetOptions);
+      ns.recordSc1FinalDiagnostics(_sc1Finalized.diagnostics);
+      var _sc1Limit = typeof _aiTotalResponseTimeout==='function' ? _aiTotalResponseTimeout({tier:'primary'}) : 0;
+      ctx.meta.sc1RecoveryDeadline = _sc1Limit>0 ? Date.now()+_sc1Limit : Infinity;
       var _streamSC1 = !!(P.ai && P.ai.stream_sc1 === true);  // Phase 0 D-1·默认关·需 P.ai.stream_sc1=true 显式开 (stream 用于进度条不打 JSON 抢救)
       var c1 = "";
       var data1 = null;
       var _sc1Call = null;
       var _sc1CriticalError = null;
       if (_streamSC1) {
-        // 流式·边接收边更新进度条（不尝试 partial JSON parse·避免数据损坏）
-        _sc1Body.stream = true;
+        // 流式直接消费已通过最终预算审核的完整 body；transport 只允许添加 stream:true。
         try {
           var _sc1PolicyForStream = ns.getCallPolicy('sc1');
-          c1 = await callAIMessagesStream(_sc1Body.messages, _sc1Body.max_tokens !== undefined ? _sc1Body.max_tokens : _sc1BaseTok, {
+          var _sc1AttemptOptions = global.TM&&TM.RecoveryAdapters ? TM.RecoveryAdapters.beginNormal(Object.assign({id:'sc1'},_sc1PolicyForStream)) : {};
+          c1 = await callAIBodyStream(_sc1Body, {
+            id:'sc1', _normalRecoveryTicket:_sc1AttemptOptions._normalRecoveryTicket,
             priority: 'critical',
             timeoutMs: _sc1PolicyForStream.timeoutMs,
-            temperature: _sc1Temp,
-            extraBody: _modelFamily === 'openai' ? { response_format: { type: 'json_object' } } : undefined,
             onChunk: function(text) {
               // 按字数大致估算进度：5K字约 55%·10K约 60%·15K约 65%
               var _approx = 50 + Math.min(15, Math.floor(text.length / 1500));
@@ -3699,39 +3599,41 @@
             }
           });
           data1 = { choices: [{ message: { content: c1 } }] };
+          if(_sc1AttemptOptions._normalRecoveryTicket){
+            data1.choices[0].finish_reason=_sc1AttemptOptions._normalRecoveryTicket.streamComplete?'stop':'length';
+            TM.RecoveryAdapters.markResponse(data1,_sc1AttemptOptions);
+          }
+          if (global.TM && TM.AIContinuation) c1 = await TM.AIContinuation.continueIfCut(_sc1Body, data1, c1, { id: 'sc1', url: url, key: P.ai.key, tier: 'primary', priority: 'critical', timeoutMs: _sc1PolicyForStream.timeoutMs, signal: ctx.signal || (ctx.meta && ctx.meta.signal) || null }); // 断处续：流式那条路同一规矩
           // 流式模式无 usage·不记 token
         } catch(_se) {
+          var _streamCompatibility = [400,422].indexOf(Number(_se && _se.status)) >= 0 && /stream|response_format|json_schema/i.test(String(_se && _se.message || ''));
+          if (typeof _aiErrorIsTerminal === 'function' && _aiErrorIsTerminal(_se) && !_streamCompatibility) throw _se;
           _dbg('[SC1 stream] failed·fallback to fetch:', _se);
           _sc1CriticalError = _se;
           _streamSC1 = false;
         }
       }
       if (!_streamSC1) {
-        delete _sc1Body.stream;  // 确保 fallback 不发 stream:true
         try {
-          _sc1Call = await _callEndturnAI(_sc1Body, {
-            id: 'sc1',
-            label: '结构化数据',
-            expectedKeys: ['turn_summary', 'shizhengji_basis', 'events', 'resource_changes', 'char_updates', 'edict_feedback', 'fiscal_adjustments', 'changes'],
-            priority: 'critical'
-          });
+          _sc1Call = await _callEndturnAI(_sc1Body, ns.sc1ProductionCallOptions('结构化数据', _sc1OverflowReducer));
           data1 = _sc1Call.data;
           c1 = _sc1Call.raw || '';
+          _sc1CriticalError = null;
         } catch(_sc1FetchErr) {
           // Phase 6 Q1-3·strict json_schema 失败 → 自动 fallback to json_object 重试一次
-          var _isStrictErr = (_sc1Body.response_format && _sc1Body.response_format.type === 'json_schema');
+          var _isStrictErr = (_sc1Body.response_format && _sc1Body.response_format.type === 'json_schema')
+            && [400,422].indexOf(Number(_sc1FetchErr && _sc1FetchErr.status)) >= 0
+            && /response_format|json_schema|strict/i.test(String(_sc1FetchErr && _sc1FetchErr.message || ''))
+            && !(_sc1FetchErr && _sc1FetchErr.contextOverflow);
           if (_isStrictErr) {
             console.warn('[SC1] strict json_schema 失败·fallback to json_object:', _sc1FetchErr && _sc1FetchErr.message);
             if (typeof recordSubcallError === 'function') recordSubcallError('sc1', 'strict_schema_fallback', _sc1FetchErr);
             _sc1Body.response_format = { type: 'json_object' };
             try {
-              _sc1Call = await _callEndturnAI(_sc1Body, {
-                id: 'sc1', label: '结构化数据·fallback',
-                expectedKeys: ['turn_summary', 'shizhengji_basis', 'events', 'resource_changes', 'char_updates', 'edict_feedback', 'fiscal_adjustments', 'changes'],
-                priority: 'critical'
-              });
+              _sc1Call = await _callEndturnAI(_sc1Body, ns.sc1ProductionCallOptions('结构化数据·fallback', _sc1OverflowReducer));
               data1 = _sc1Call.data;
               c1 = _sc1Call.raw || '';
+              _sc1CriticalError = null;
               if (GM && GM._turnAiResults) GM._turnAiResults._sc1StrictFallback = true;
             } catch(_sc1Retry) {
               _sc1CriticalError = _sc1Retry;
@@ -3747,10 +3649,11 @@
           }
         }
       }
+      if (_sc1CriticalError && typeof _aiErrorIsTerminal === 'function' && _aiErrorIsTerminal(_sc1CriticalError)) throw _sc1CriticalError;
       p1=null; // 赋值到外层声明的p1
       try {
         if (data1) _checkTruncated(data1, '结构化数据');
-        var _p1Parse = (_sc1Call && _sc1Call.parse) || await _parseOrRepairJsonResult(c1, data1, '结构化数据', { url: url, key: P.ai.key, body: _sc1Body, expectedKeys: ['turn_summary', 'shizhengji_basis', 'events', 'resource_changes', 'char_updates', 'edict_feedback', 'fiscal_adjustments', 'changes'], priority: 'critical' });
+        var _p1Parse = (_sc1Call && _sc1Call.parse) || await _parseOrRepairJsonResult(c1, data1, '结构化数据', { id:'sc1', maxRetries:ns.getCallPolicy('sc1').maxRetries, url: url, key: P.ai.key, body: _sc1Body, expectedKeys: ['turn_summary', 'shizhengji_basis', 'events', 'resource_changes', 'char_updates', 'edict_feedback', 'fiscal_adjustments', 'changes'], priority: 'critical' });
         if (_p1Parse && _p1Parse.raw) c1 = _p1Parse.raw;
         p1 = _p1Parse ? _p1Parse.parsed : null;
       } catch(_sc1ParseErr) {
@@ -3775,6 +3678,7 @@
         }
       }
       if ((!p1 || !_hasSc1StructuredResult(p1)) && (!_sc1ExtraPassUsed || (P.conf && P.conf.sc1RepairUncapped === true))) {
+        _sc1ExtraPassUsed = true;
         var _rescuedSc1 = await _trySc1Rescue(_sc1CriticalError || 'primary SC1 empty');
         if (_rescuedSc1 && _rescuedSc1.parsed) {
           p1 = _rescuedSc1.parsed;
@@ -3783,6 +3687,11 @@
           _sc1CriticalError = null;
           if (typeof toast === 'function') toast('⚠ SC1主结构化不稳定·已用轻量结构化救援账本继续');
         }
+      }
+      if (p1 && TM.BuildingOrders && TM.BuildingOrders.missing(GM, P, ctx.input.buildingOrders, p1).length && !_sc1ExtraPassUsed) {
+        _sc1ExtraPassUsed = true; // 与既有增量修复/救援共用一次额度，不新增无界重问。
+        var _buildingFilled = await _runIncrementalSc1Retry(p1, ['building_decisions'], ctx.input.buildingOrders);
+        if (_buildingFilled) p1 = _buildingFilled;
       }
       GM._turnAiResults.subcall1_raw = c1;
       GM._turnAiResults.subcall1 = p1;
@@ -3827,7 +3736,7 @@
       try {
         if (p1 && Array.isArray(p1.edict_relations) && p1.edict_relations.length > 0) {
           if (!Array.isArray(GM._edictRelations)) GM._edictRelations = [];
-          var _curT = GM.turn || 1;
+          var _relationAdded = false, _curT = GM.turn || 1;
           p1.edict_relations.forEach(function(er) {
             if (!er || !er.from || !er.to || !er.type) return;
             var validTypes = ['supersedes', 'contradicts', 'continues', 'elaborates'];
@@ -3838,10 +3747,10 @@
               type: er.type,
               reason: String(er.reason || '').slice(0, 80),
               turn: _curT
-            });
+            }); _relationAdded = true;
           });
-          // LRU 100 条
           if (GM._edictRelations.length > 100) GM._edictRelations = GM._edictRelations.slice(-100);
+          if (_relationAdded && global.TM && global.TM.MemoryRetrieval) global.TM.MemoryRetrieval.bumpRevision(GM, 'edges');
           _dbg('[EdictRelations] 本回合新增', p1.edict_relations.length, '条·总计', GM._edictRelations.length);
         }
       } catch(_erE) { _dbg('[EdictRelations] 解析失败:', _erE); }
@@ -3920,7 +3829,7 @@
 
       // ═══ Sub-call 1b + 1c + 1d · 并行执行（S3 优化）════════════════════════
       // 三者无交集字段，通过 async IIFE 并行启动，Promise.all 等待
-      var _sc1dP = (async function() {
+      var _runSc1d = async function() {
       // Sub-call 1d · 实录/时政记专项：SC1 只判账本，此处把账本改写为史官文本。
       try {
         // Phase 0 Q3·_seedFromBasicFacts·SC1 失败时不再早 return·从 edicts/player_status 兜底成文
@@ -3950,7 +3859,8 @@
           turn_summary: p1.turn_summary || '',
           shizhengji_basis: p1.shizhengji_basis || '',
           player_status: p1.player_status || p1.playerStatus || '',
-          edict_feedback: Array.isArray(p1.edict_feedback) ? p1.edict_feedback.slice(0, 16) : [],
+          edict_feedback: Array.isArray(p1.edict_feedback) ?
+            (TM.EdictOutcomes && TM.EdictOutcomes.narrativeReports ? TM.EdictOutcomes.narrativeReports(GM, GM.turn, p1.edict_feedback) : p1.edict_feedback).slice(0, 16) : [],
           events: Array.isArray(p1.events) ? p1.events.slice(0, 16) : [],
           resource_changes: p1.resource_changes || {},
           fiscal_adjustments: Array.isArray(p1.fiscal_adjustments) ? p1.fiscal_adjustments.slice(0, 16) : [],
@@ -3981,20 +3891,35 @@
               _facts1d._edictsSupplemented = true;
             }
           }
-          if (!_facts1d.player_status && P && P.playerInfo) {
-            _facts1d.player_status = (P.playerInfo.characterName ? P.playerInfo.characterName + ' ' : '') + '在朝·' + (GM._capital || P.playerInfo.capital || '京城') + '·维持现有政局';
+          var _pi1d = (ctx && ctx.prompt && ctx.prompt.perspective && !ctx.prompt.perspective.isSovereign && GM && GM.playerInfo) ? GM.playerInfo : (P && P.playerInfo);
+          if (!_facts1d.player_status && _pi1d) {
+            if (ctx && ctx.prompt && ctx.prompt.perspective && !ctx.prompt.perspective.isSovereign) {
+              var _loc1d = (ctx.prompt.perspective.seat && ctx.prompt.perspective.seat.location && ctx.prompt.perspective.seat.location.text) || '任所';
+              _facts1d.player_status = (_pi1d.characterName ? _pi1d.characterName + ' ' : '') + '在' + _loc1d + '·履职如常';
+            } else {
+              _facts1d.player_status = (_pi1d.characterName ? _pi1d.characterName + ' ' : '') + '在朝·' + (GM._capital || _pi1d.capital || '京城') + '·维持现有政局';
+            }
           }
           if (!_facts1d.turn_summary && _facts1d._edictsSupplemented) {
             _facts1d.turn_summary = '本回合主要处理玩家颁布的 ' + _facts1d.edict_feedback.length + ' 条诏令，余者朝局照常。';
             _facts1d._fallbackNote = 'SC1 main inference unstable; SC1d composed from edicts (debug-only, not player-facing)';
           }
         } catch(_supplE) { _dbg('[SC1d Slice 5] supplement fail', _supplE); }
+        var _persp1d = (ctx && ctx.prompt && ctx.prompt.perspective) || (typeof TM !== 'undefined' && TM && TM.PerspectiveInfer && typeof TM.PerspectiveInfer.buildPromptBlock === 'function' ? TM.PerspectiveInfer.buildPromptBlock(GM, { quota: 12 }) : null);
+        if (_persp1d && !_persp1d.isSovereign && typeof TM !== 'undefined' && TM && TM.PerspectiveInfer && typeof TM.PerspectiveInfer.filterWorldFactsForSeat === 'function') {
+          var _filt1d = TM.PerspectiveInfer.filterWorldFactsForSeat(GM, _facts1d, { seat: _persp1d.seat, cast: _persp1d.cast });
+          if (_filt1d && _filt1d.filtered) _facts1d = _filt1d.filtered;
+        }
         var _dateText1d = ''; try { _dateText1d = (typeof getTSText === 'function') ? getTSText(GM.turn || 1) : ''; } catch(_) {}
-        var tp1d = '【实录·时政记专项】\n';
+        var tp1d = (_persp1d && _persp1d.sc1dBlock ? (_persp1d.sc1dBlock + '【年谱成文专项】\n') : '【实录·时政记专项】\n');
+        if (TM.EdictOutcomes) tp1d += TM.EdictOutcomes.narrativeFacts(GM, GM.turn);
+        if (TM.TurnLedgerFacts && TM.TurnLedgerFacts.playerNarrative) tp1d += TM.TurnLedgerFacts.playerNarrative(GM, GM.turn);
+        // 史官成文在主写回之后：把账上实际动了的数目（库存期初与本回合动用、已落账收支、指标、人事、没落地的声明）交给史官
+        try { if (TM.TurnLedgerFacts) tp1d += TM.TurnLedgerFacts.block(GM, { turn: GM.turn, oldVars: ctx && ctx.input && ctx.input.oldVars, before: _unappliedBeforeSc1 }); } catch (_tlfE) { _dbg('[SC1d] ledger facts fail', _tlfE); }
         tp1d += '你只负责把 SC1 已判定的结构化账本改写为史官文本，不得新增任何事实、数值、死亡、任免、战事或地块变化。\n';
         tp1d += '本回合：T' + (GM.turn || 1) + (_dateText1d ? (' · ' + _dateText1d) : '') + '\n';
         tp1d += '玩家诏令/行止原始摘要：' + _packSc1d({ edicts: edicts || {}, xinglu: xinglu || '' }, 2500) + '\n';
-        tp1d += 'SC1结构化账本：' + _packSc1d(_facts1d, 12000) + '\n\n';
+        tp1d += 'SC1行动与奏报（数值以实际执行回执为准）：' + _packSc1d(_facts1d, 12000) + '\n\n';
         // 【sc1d 升级·D1】给时政记喂涉事 NPC 的认知/关系线索(所求/势/视上/睦/隙)——兄弟 sc1b/sc1c 都吃·时政记要写"谁办的·遇何阻力"却看不到 → 复用 _cogRelCueSC。
         try {
           var _d1Names = {};
@@ -4023,7 +3948,8 @@
           }
         } catch(_d2E) {}
         tp1d += '请返回严格 JSON，只包含以下字段：\n';
-        tp1d += '{"shilu_text":"实录' + _shiluMin + '-' + _shiluMax + '字。纯文言史官体，仿《资治通鉴》《明实录》，以月日/是月/上命为句式，只记可验证事实，不评论。","szj_title":"时政记副标题，七字对仗两句，用顿号或逗号分隔。","shizhengji":"时政记正文' + _szjMin + '-' + _szjMax + '字。仿朝政纪要体，分3-5段，逐条复述玩家诏令/奏疏批复/问对朝议，并写执行者、执行过程、阻力、实际效果、遗留隐患。不得编造 SC1 账本没有的变化。","szj_summary":"时政记总结一句话，概括局势与隐患。"}';
+        var _recordSpec1d = TM.Endturn.AI.prompt.recordSpecs(ctx);
+        tp1d += JSON.stringify({shilu_text:_recordSpec1d.shilu, szj_title:_recordSpec1d.szjTitle, shizhengji:_recordSpec1d.shizhengji, szj_summary:_recordSpec1d.szjSummary});
         tp1d += '\n可选字段 basis_refs：数组，列出 shilu_text/shizhengji 所依据的 SC1 字段、诏令、问对或奏疏摘要；不得把 basis_refs 当作新增事实。';
         tp1d += '\n可选字段 zhengwen：一段独立的"史臣曰/朝野时评"(80-160字·带立场的短评论断·区别于时政记的纪实体·不新增事实)；若无从评则留空。';
         var _sc1dBaseTok = Math.min(_effectiveOutCap || 7000, 7000);
@@ -4041,11 +3967,12 @@
         if (p1d) {
           GM._turnAiResults.subcall1d_raw = c1d;
           GM._turnAiResults.subcall1d = p1d;
-          p1.shilu_text = p1d.shilu_text || p1d.shilu || p1.shilu_text || '';
-          p1.szj_title = p1d.szj_title || p1d.shizhengji_title || p1d.title || p1.szj_title || '';
-          p1.shizhengji = p1d.shizhengji || p1d.shizheng || p1d.szj || p1.shizhengji || '';
-          p1.szj_summary = p1d.szj_summary || p1d.shizhengji_summary || p1d.summary || p1.szj_summary || '';
+          p1.shilu_text = _sc1Txt(p1d.shilu_text) || _sc1Txt(p1d.shilu) || _sc1Txt(p1.shilu_text) || '';
+          p1.szj_title = _sc1Txt(p1d.szj_title) || _sc1Txt(p1d.shizhengji_title) || _sc1Txt(p1d.title) || _sc1Txt(p1.szj_title) || '';
+          p1.shizhengji = _sc1Txt(p1d.shizhengji) || _sc1Txt(p1d.shizheng) || _sc1Txt(p1d.szj) || _sc1Txt(p1.shizhengji) || '';
+          p1.szj_summary = _sc1Txt(p1d.szj_summary) || _sc1Txt(p1d.shizhengji_summary) || _sc1Txt(p1d.summary) || _sc1Txt(p1.szj_summary) || '';
           if (Array.isArray(p1d.basis_refs)) p1.basis_refs = p1d.basis_refs.slice(0, 16);
+          if (p1d.personal_annal && typeof p1d.personal_annal === 'object') p1.personal_annal = p1d.personal_annal;
           if (p1d.zhengwen && String(p1d.zhengwen).trim()) p1.zhengwen = String(p1d.zhengwen);   // 【sc1d·D3】优先用 sc1d 独立时评(治 zhengwen 逐字拷贝 shizhengji 的 degenerate)
           else if (!p1.zhengwen) p1.zhengwen = p1.shizhengji;   // 无独立时评仍回退拷贝·不空政文面板
           GM._turnAiResults.subcall1 = p1;
@@ -4067,7 +3994,7 @@
         p1 = _attachSc1RecordFallback(p1, _sc1dErr);
         if (GM && GM._turnAiResults) GM._turnAiResults.subcall1 = p1;
       }
-      })();
+      };
 
       // 【sc1b/sc1c 升级·C2/B1】共享:把 sc07 的 _npcCognition(所求/朝局判断/视上)+ NPC 间关系(睦/隙)压成紧凑线索——
       //   让书信/阴谋/结盟不再无视「谁想要什么·谁信谁·谁恨谁」这两大既有富数据源(此前 sc1b/sc1c 只看对玩家亲和)。
@@ -4119,11 +4046,11 @@
 
         var _charsBriefB = '';
         try {
-          var _liveCharsB = (GM.chars||[]).filter(function(c){return c && c.alive!==false;});
+          var _liveCharsB = (GM.chars||[]).filter(function(c){return c && c.alive!==false && !c.dead;});
           _liveCharsB.sort(function(a,b){return (a.rank||99)-(b.rank||99);});
           var _netBudget = 600;   // 批辛·关系网线索总预算增量≤600 字·超则截断
           var _briefListB = _liveCharsB.slice(0,24).map(function(c){
-            var _p = c.name;
+            var _p = c.name + (c.id != null && String(c.id).trim() ? '〔编号:' + c.id + '〕' : '');
             if (c.officialTitle) _p += '\u00B7' + c.officialTitle;
             if (c.location) _p += '@' + c.location;
             if (c.faction) _p += '[' + c.faction + ']';
@@ -4140,7 +4067,8 @@
         } catch(_cbE){}
 
         var _capB = (GM._capital) || (P.playerInfo && P.playerInfo.capital) || '\u4EAC\u57CE';
-        var _pNameB = (P.playerInfo && P.playerInfo.characterName) || '';
+        var _playerB = TM.Player && typeof TM.Player.getCharacter === 'function' && TM.Player.getCharacter(GM);
+        var _pNameB = (_playerB && _playerB.name) || (P.playerInfo && P.playerInfo.characterName) || '';
         var _recentSZJ = (p1 && (p1.shizhengji || p1.shizhengji_basis || p1.turn_summary)) ? String(p1.shizhengji || p1.shizhengji_basis || p1.turn_summary).slice(0,1500) : '';
 
         var tp1b = '\u3010\u6587\u4E8B\u00B7\u9E3F\u96C1\u00B7\u4EBA\u9645\u4E92\u52A8\u00B7\u4E13\u9879\u63A8\u6F14\u3011\n';
@@ -4175,7 +4103,7 @@
           if (_chronCtxB) {
             tp1b += '\n' + _chronCtxB + '\n';
             tp1b += '\n\u3010\u2605 \u957F\u671F\u4E8B\u52BF\u7A7F\u900F\u5230\u6587\u4E8B/\u9E3F\u96C1/\u5BC6\u4FE1\u3011\n';
-            tp1b += '  \u00B7 cultural_works(\u540E\u4EBA\u620F\u8BF4/\u6587\u82D1\u4F5C\u54C1)\uFF1A\u8FDB\u5EA6 \u226570% \u5DE5\u7A0B\u00B7\u76F8\u5173 NPC \u5F53\u4F5C\u300C\u9882\u529F\u8BD7\u8D4B/\u54CF\u53F9\u5DE5\u827A\u300D\u00B7\u8FDB\u5EA6 <20% \u5386\u591A\u56DE\u5408\u00B7\u5F53\u4F5C\u300C\u8BBD\u523A\u8BD7/\u5F39\u52BE\u6587/\u6C11\u8C23\u8BAF\u4E4B\u300D\u3002\n';
+            tp1b += '  · cultural_works(后人戏说/文苑作品)：进度 \u226570% 工程·相关 NPC 当作「颂功诗赋/咏叹工艺」·进度 <20% 历多回合·当作「讽刺诗/弹劾文/民谣讥之」。\n';
             tp1b += '  \u00B7 npc_letters(\u9E3F\u96C1\u4F20\u4E66)\uFF1A\u53C2\u4E0E\u8BE5\u5DE5\u7A0B\u7684\u5730\u65B9\u5B98\u5E94\u6709\u594F\u62A5\u672C\u5DE5\u7A0B\u8FDB\u5C55\u7684\u4E66\u4FE1(\u5982\u6CBB\u6CB3 60% \u2192 \u6CB3\u9053\u603B\u7763\u594F\u300C\u6CB3\u5DE5\u73B0\u72B6\u00B7\u5824\u5DF2\u6210\u516B\u4E5D\u00B7\u5C1A\u9700\u2026\u2026\u300D)\u3002\n';
             tp1b += '  \u00B7 npc_correspondence(\u5BC6\u4FE1)\uFF1A\u957F\u671F\u5DE5\u7A0B\u4E2D\u5931\u610F/\u53CD\u5BF9\u65B9 NPC \u5E94\u6709\u79C1\u4E0B\u62B1\u6028/\u4E32\u8054(\u5982\u53D8\u6CD5\u5C06\u6210 \u2192 \u53CD\u5BF9\u515A\u515A\u9B41\u4E0E\u95E8\u751F\u5BC6\u8BAE\u300C\u6B64\u6CD5\u96BE\u4E45\u00B7\u5F53\u5F85\u65F6\u7FFB\u6848\u300D)\u3002\n';
             tp1b += '  \u00B7 npc_interactions(NPC \u4E92\u52A8)\uFF1A\u957F\u671F\u5DE5\u7A0B\u4E3B\u594F\u8005\u4E0E stakeholder \u4E4B\u95F4\u5E94\u6709\u534F\u8C03\u4E92\u52A8\u3002\n';
@@ -4198,14 +4126,15 @@
         tp1b += '  \u6309\u89E6\u53D1\u6E90\uFF08A\u79D1\u4E3E\u5BA6\u9014/B\u9006\u5883\u8D2C\u8C2A/C\u793E\u4EA4\u916C\u9162/D\u4EFB\u4E0A\u65BD\u653F/E\u6E38\u5386\u5C71\u6C34/F\u5BB6\u4E8B\u79C1\u60C5/G\u65F6\u5C40\u5929\u4E0B/H\u60C5\u611F\u5FC3\u5883\uFF09\u9009\u6709\u8D44\u683C\u7684 NPC \u751F\u6210\u5176\u4F5C\u54C1\u3002\n';
         tp1b += '  \u2605 content \u5FC5\u987B\u5168\u6587\u771F\u5B9E\u751F\u6210\uFF1A\u7EDD\u53E5 20/\u5F8B\u8BD7 40\u621656/\u8BCD\u6309\u8BCD\u724C\u5B57\u6570/\u8D4B 300-800/\u6587 200-600\uFF1B\u53E4\u6587\u5FCC\u73B0\u4EE3\u8BCD\u6C47\uFF1B\u683C\u5F8B\u8BD7\u5C3D\u529B\u8BB2\u5E73\u4EC4\u5BF9\u4ED7\u3002\u4E0D\u5F97\u5199\u5360\u4F4D\u7B26\u5982"(\u6B64\u5904\u8BD7)"\u3002\n';
         tp1b += '  \u5B57\u6BB5\uFF1A{author, turn:' + (GM.turn||1) + ', date, location, triggerCategory, trigger, motivation, lifeStage, genre, subtype, title, content, mood, theme, elegance, dedicatedTo[], inspiredBy, commissionedBy, praiseTarget, satireTarget, quality, politicalImplication, politicalRisk, narrativeContext, preservationPotential}\n';
-        tp1b += '  motivation\uFF1Aspontaneous\u81EA\u53D1/commissioned\u53D7\u547D/flattery\u5E72\u8C12/response\u916C\u7B54/mourning\u54C0\u60BC/critique\u8BBD\u8C15/celebration\u9882\u626C/farewell\u9001\u522B/memorial\u7EAA\u5FF5/ghostwrite\u4EE3\u7B14/duty\u5E94\u5236/self_express\u81EA\u62D2\n';
+        tp1b += '  motivation：spontaneous自发/commissioned受命/flattery干谒/response酬答/mourning哀悼/critique讽谕/celebration颂扬/farewell送别/memorial纪念/ghostwrite代笔/duty应制/self_express自抒\n';
         tp1b += '  genre\uFF1Ashi\u8BD7/ci\u8BCD/fu\u8D4B/qu\u66F2/ge\u6B4C\u884C/wen\u6563\u6587/apply\u5E94\u7528\u6587/ji\u8BB0\u53D9\u6587/ritual\u796D\u6587\u7891\u94ED/paratext\u5E8F\u8DCB\n';
         tp1b += '  politicalRisk\uFF1A\u8BBD\u8C15/critique \u7C7B\u9AD8\uFF0C\u5E73\u548C\u7C7B\u4F4E\u3002preservationPotential \u8D28\u91CF\u8D8A\u9AD8/\u9898\u6750\u8D8A\u91CD\u8D8A\u5BB9\u6613\u4F20\u4E16\u3002\n';
         tp1b += '  \u89E6\u53D1\u6761\u4EF6\uFF1A\u667A\u529B\u226570 + scholar/theologian/eccentric/pensive/curious \u7279\u8D28 \u2192 \u9AD8\u6743\u91CD\uFF1B\u9047\u8D2C/\u4E01\u5FE7/\u81F4\u4ED5/\u6218\u80DC/\u593A\u804C/\u4E54\u8FC1/\u5BFF\u8FB0 \u2192 \u5F3A\u89E6\u53D1\uFF1Bstress>60 \u501F\u6587\u53D1\u6CC4\u3002lazy/craven \u964D\u6743\u3002\n\n';
 
         tp1b += '\u25C6 npc_letters\uFF08\u9E3F\u96C1\u4F20\u4E66\u00B7\u6BCF\u56DE\u5408 2-5 \u5C01\uFF09\u2014\u2014\n';
         tp1b += '  \u4E0D\u5728 ' + _capB + ' \u7684 NPC \u9047\u91CD\u5927\u4E8B\u4EF6\u4E3B\u52A8\u5199\u4FE1\u7ED9\u7687\u5E1D\u3002from \u5FC5\u987B\u662F\u4E0D\u5728\u9996\u90FD\u7684 NPC\u3002\n';
-        tp1b += '  \u5B57\u6BB5\uFF1A{from, type:"report\u5954\u544A/plea\u6C42\u63F4/warning\u8B66\u62A5/personal\u79C1\u60C5/intelligence\u60C5\u62A5", urgency:"normal/urgent/extreme", content(100-200\u5B57\u53E4\u5178\u4E2D\u6587), suggestion(1-2\u53E5\u53EF\u7701), subjectLine:"\u4FE1\u51FD\u9898\u540D\u00B75-12\u5B57\u5982\u300A\u8FBD\u4E1C\u544A\u6025\u758F\u300B", replyExpected:true}\n';
+        tp1b += '  fromId 从上方名册逐字抄发信人的稳定编号；同名没有编号则不要写该信，玩家当前角色不能发信。\n';
+        tp1b += '  字段：{fromId, from, type:"report奏告/plea求援/warning警报/personal私情/intelligence情报", urgency:"normal/urgent/extreme", content(100-200字古典中文), suggestion(1-2句可省), subjectLine:"信函题名·5-12字如《辽东告急疏》", replyExpected:true}\n';
         tp1b += '  \u53C2\u8003\u4FE1\u4EF6\u6A21\u5F0F\uFF1A\u8FB9\u5C06\u544A\u6025\u00B7\u5730\u65B9\u5B98\u8BF7\u547D\u00B7\u6D41\u5B98\u8FF0\u60C5\u00B7\u51FA\u4F7F\u56DE\u62A5\u00B7\u79BB\u4EAC\u65E7\u81E3\u6000\u60F3\u00B7\u5BC6\u63A2\u5BC6\u62A5\u3002\n\n';
 
         tp1b += '\u25C6 npc_correspondence\uFF08NPC \u4E4B\u95F4\u5BC6\u4FE1\u00B72-5 \u6761\uFF09\u2014\u2014\n';
@@ -4220,7 +4149,7 @@
         tp1b += '  \u5BB4\u96C6/\u8BD7\u4F1A/\u996F\u884C/\u6258\u5B64\u7C7B\u53EF\u5E26 involvedOthers \u5217\u5168\u4F53\u4E0E\u4F1A\u8005(\u7ED3\u540C\u5E2D\u4E4B\u8C0A)\uFF1Bgift_present \u53EF\u5E26 giftPurpose(\u8D3A\u5BFF/\u6C42\u60C5/\u8C22\u6069)\u3002\n';
         tp1b += '  \u5B57\u6BB5\uFF1A{actor, target, type, description(30-60\u5B57), involvedOthers?, publicKnown?(true/false)}\n';
         tp1b += '  \u6309\u4EBA\u7269\u6027\u683C/\u6D3E\u7CFB/\u5173\u7CFB\u9009\u5408\u9002\u7684 type\uFF0C\u907F\u514D"\u5FA1\u53F2\u5FC5\u8C0F/\u5C06\u519B\u5FC5\u8BF7\u6218"\u5DE5\u5177\u4EBA\u6A21\u677F\u3002\n';
-        tp1b += '  \u7279\u522B\u6CE8\u610F\uFF1A\u5305\u542B\u5F39\u52BE/\u8350\u4E3E/\u5BC6\u5BFF/\u8FAD\u7E41/\u5F92\u5F92\u4F20\u9053\u7B49\u53E4\u5178\u653F\u6CBB\u884C\u4E3A\uFF0C\u4E00\u90E8\u5206 publicKnown=true \u8FDB\u98CE\u95FB\uFF0C\u4E00\u90E8\u5206 false \u79C1\u4E0B\u3002\n\n';
+        tp1b += '  特别注意：包含弹劾/荐举/密奏/辞官/师徒传道等古典政治行为，一部分 publicKnown=true 进风闻，一部分 false 私下。\n\n';
 
         tp1b += '\u3010\u786C\u89C4\u5219\u3011\n';
         tp1b += '  \u00B7 \u53EA\u8FD4\u56DE\u4E0A\u8FF0\u56DB\u4E2A\u5B57\u6BB5\u7684 JSON\uFF08\u65E0\u5176\u4ED6\u5B57\u6BB5\uFF09\n';
@@ -4249,6 +4178,18 @@
             if (typeof window !== 'undefined') {
               window.TM = window.TM || {}; window.TM.lastPromptTokens = window.TM.lastPromptTokens || {};
               window.TM.lastPromptTokens.sc1b = { tokens: _sc1bTokRes.tokens, status: _sc1bTokRes.status, ts: Date.now() };
+            }
+            // warn 静默降载·sc1b（与 sc1 共用 TM_SOFT_TRIM_RULES·次要 section 头 400 字）
+            if (_sc1bTokRes.status === 'warn' && tp1b.length > 8000 && typeof softTrimNarrativeSections === 'function') {
+              var _stB = softTrimNarrativeSections(tp1b);
+              if (_stB && _stB.trimmedChars > 0) {
+                tp1b = _stB.text;
+                // 同步重建 messages·user content 用降载后的 tp1b
+                _sc1bMsgs = [{role:'system',content:_maybeCacheSys(_sc1bSys)},{role:'user',content:tp1b}];
+                if (typeof console !== 'undefined') {
+                  try { console.log('[TokenBudget] warn 降载·静默截 ' + _stB.trimmedChars + ' 字（次要 section 头 400 字·sc1b）'); } catch(_e) {}
+                }
+              }
             }
           }
         } catch(_tokE) {}
@@ -4374,7 +4315,7 @@
         tp1c += '\u672C\u56DE\u5408\uFF1A' + (GM.turn||1) + ' \u00B7 ' + (typeof getTSText==='function'?getTSText(GM.turn):'') + '\n';
         if (_recentSZJC) tp1c += '\n\u3010\u672C\u56DE\u5408\u65F6\u653F\u3011\n' + _recentSZJC + '\n';
         if (_facsBriefC) tp1c += '\n\u3010\u975E\u73A9\u5BB6\u52BF\u529B\u3011\n' + _facsBriefC + '\n';
-        if (_relsBriefC) tp1c += '\n\u3010\u52BF\u529B\u5173\u7CFB\u5FEB\u7167\u3011\n' + _relsBriefC + '\n';
+        if (_relsBriefC) tp1c += '\n\u3010\u52BF\u529B\u5173\u7CFB\u5FEB\u7167\u3011\n' + _relsBriefC + '\n亲疏按箭头各记各的。同一事只填一次；faction_updates 只补近况等普通字段，身份、亲疏、战和、盟约、宗藩必须走专用命令。\n';
         if (_undercurrentsC) tp1c += '\n\u3010\u4E0A\u56DE\u5408\u52BF\u529B\u6697\u6D41\uFF08\u5E94\u6709\u540E\u7EED\uFF09\u3011\n' + _undercurrentsC + '\n';
         if (_activeSchemesC) tp1c += '\n\u3010\u8FDB\u884C\u4E2D\u9634\u8C0B\uFF08\u901A\u8FC7 scheme_actions \u63A8\u8FDB\uFF0C\u4E0D\u8981\u5728 npc_schemes \u91CD\u590D\uFF09\u3011\n' + _activeSchemesC + '\n';
         if (_hiddenMovesC) tp1c += '\n【近期暗流（前番已埋·可承接推进/收束·勿凭空另起）】\n' + _hiddenMovesC + '\n';
@@ -4394,14 +4335,15 @@
         tp1c += '    \u85E9\u5C5E\uFF1Ademand_tribute\u7D22\u8D21/pay_tribute\u732E\u8D21/royal_marriage\u548C\u4EB2/send_hostage\u8D28\u5B50/gift_treasure\u8D60\u5B9D\n';
         tp1c += '    \u7ECF\u6D4E\uFF1Aopen_market\u4E92\u5E02/trade_embargo\u8D38\u6613\u7981\u8FD0/pay_indemnity\u8D54\u6B3E\n';
         tp1c += '    \u6587\u5316\uFF1Acultural_exchange\u6587\u5316\u4EA4\u6D41/religious_mission\u5B97\u6559\u4F7F\u8282\n';
-        tp1c += '    \u519B\u4E8B\uFF1Amilitary_aid\u519B\u63F4/proxy_war\u4EE3\u7406\u6218\u4E89/incite_rebellion\u7172\u52A8\u53DB\u4E71\n';
+        tp1c += '    军事：military_aid军援/proxy_war代理战争/incite_rebellion煽动叛乱\n';
         tp1c += '    \u60C5\u62A5\uFF1Aspy_infiltration\u7EC6\u4F5C/assassin_dispatch\u523A\u5BA2\n';
         tp1c += '  \u5B57\u6BB5\uFF1A{from, to, type, viaProxy?(proxy_war\u65F6), terms, tributeItems?(tribute\u65F6), marriageDetails?(marriage\u65F6\u2014\u2014"XX\u516C\u4E3B\u5AC1YY\u738B"), hostageDetails?(hostage\u65F6\u2014\u2014"XX\u5B50\u5165\u8D28"), treatyType?(\u76DF\u597D/\u79F0\u81E3/\u505C\u6218/\u4E92\u4E0D\u4FB5\u72AF), description, durationTurns, reason}\n';
-        tp1c += '  \u5386\u53F2\u53C2\u8003\uFF1A\u662D\u541B\u51FA\u585E/\u6587\u6210\u516C\u4E3B\u5165\u85CF(kinshipTies+/hostility-)\uFF1B\u6E05\u521D\u8D28\u5B50(trust+)\uFF1B\u695A\u6C49\u7528\u8BF8\u4FAF\u4EE3\u7406\u6218\u4E89(trust-)\uFF1B\u5BCB\u6E0A\u5C81\u5E01/\u660E\u518C\u5C01\u671D\u9C9C\u7434\u7409\u7403\uFF1B\u5B8B\u8FBD\u6982\u573A/\u660E\u8499\u9A6C\u5E02(economicTies+)\n';
+        tp1c += '  历史参考：昭君出塞/文成公主入藏(kinshipTies+/hostility-)；清初质子(trust+)；楚汉用诸侯代理战争(trust-)；澶渊岁币/明册封朝鲜与琉球；宋辽榷场/明蒙马市(economicTies+)\n';
         tp1c += '  \u4E00\u81F4\u6027\u5F0F\uFF1A\u80CC\u76DF/\u6BC1\u7EA6/\u523A\u6740\u5F71\u54CD\u6DF1\u8FDC\u4E0D\u53EF\u8F7B\u6613"\u548C\u597D"\uFF1B\u548C\u4EB2/\u8D28\u5B50\u8981\u5177\u4F53\u4EBA\u540D\n\n';
 
         tp1c += '\u25C6 faction_events\uFF08\u52BF\u529B\u95F4/\u5185\u90E8\u4E8B\u4EF6\u00B7\u5E38\u6001 3-6 \u6761\uFF09\u2014\u2014\n';
-        tp1c += '  \u5B57\u6BB5\uFF1A{actor, target?(\u5185\u653F\u4E8B\u4EF6\u53EF\u7701), action(30\u5B57), actionType:"\u5916\u4EA4/\u5185\u653F/\u519B\u4E8B/\u7ECF\u6D4E", result(30\u5B57), strength_effect:0, geoData?:{routeKm, terrainDifficulty:0.5, hasOfficialRoad, routeDescription("\u7ECF\u2026\u2026"), passesAndBarriers[], fortLevel, garrison}}\n';
+        tp1c += '  \u5B57\u6BB5\uFF1A{actor, target?(\u5185\u653F\u4E8B\u4EF6\u53EF\u7701), action(30\u5B57), actionType:"\u5916\u4EA4/\u5185\u653F/\u519B\u4E8B/\u7ECF\u6D4E", result(30\u5B57), diplomaticOutcome?:{kind:"truce|alliance|trade|marriage",state:"effective"}|null, strength_effect:0, geoData?:{routeKm, terrainDifficulty:0.5, hasOfficialRoad, routeDescription("\u7ECF\u2026\u2026"), passesAndBarriers[], fortLevel, garrison}}\n';
+        tp1c += '  ' + FACTION_PACT_OUTPUT_RULE;
         tp1c += '  \u519B\u4E8B\u7C7B geoData \u5FC5\u586B\uFF0C\u5176\u4ED6\u7C7B\u53EF\u7701\n\n';
 
         tp1c += '\u25C6 faction_ai_outcomes\uFF08\u52BF\u529BAI\u4E3B\u5FAA\u73AF\u6865\u8D26\u672C\u00B72-6 \u6761\uFF09\u2014\u2014\n';
@@ -4414,10 +4356,10 @@
         tp1c += '  \u5173\u7CFB\u516D\u7EF4\uFF1Atrust\u4FE1\u4EFB/hostility\u654C\u610F/economicTies\u7ECF\u6D4E/culturalAffinity\u6587\u5316/kinshipTies\u59FB\u4EB2/territorialDispute\u9886\u571F\uFF1B\u6309\u4E92\u52A8\u5BFC\u81F4\u7684\u7EF4\u5EA6\u66F4\u65B0\n\n';
 
         tp1c += '\u25C6 faction_succession\uFF08\u52BF\u529B\u7EE7\u627F\u00B7\u4EC5\u5F53\u9996\u9886\u6B7B\u4EA1/\u5931\u5FC3/\u6C11\u53D8\u65F6\u89E6\u53D1\uFF09\u2014\u2014\n';
-        tp1c += '  \u5B57\u6BB5\uFF1A{faction, oldLeader, newLeader, legitimacy:70, stability_delta:-10, disputeType:"\u6B63\u5E38\u7EE7\u627F/\u4E89\u4F4D/\u7BE1\u4F4D/\u5185\u6218/\u5916\u621A\u4E13\u653F/\u91CD\u81E3\u63A8\u8F7D", narrative(40\u5B57)}\n\n';
+        tp1c += '  字段：{faction, oldLeader, newLeader, legitimacy:70, stability_delta:-10, disputeType:"正常继承/争位/篡位/内战/外戚专政/重臣推戴", narrative(40字)}\n\n';
 
         tp1c += '\u25C6 npc_schemes\uFF08NPC \u9634\u8C0B\u00B7\u65B0\u589E\u9634\u8C0B\u3002\u5E38\u6001 2-4 \u6761\uFF0C\u5F20\u529B\u671F 4-8 \u6761\uFF09\u2014\u2014\n';
-        tp1c += '  \u8DE8\u56DE\u5408\u9634\u8C0B\u2014\u2014\u6743\u81E3\u6392\u6324\u5BF9\u624B\u3001\u5C06\u519B\u6697\u8054\u5916\u90E8\u3001\u6536\u96C6\u53CD\u5BF9\u6D3E\u7F6A\u8BC1\u3001\u6B3E\u586B\u4E00\u8D1D\u3001\u4EA4\u5851\u540E\u5BAB\u3001\u6D41\u8A00\u9020\u52BF\u3001\u540E\u9752\u52FE\u7ED3\u7B49\u957F\u671F\u5E03\u5C40\n';
+        tp1c += '  跨回合阴谋——权臣排挤对手、将军暗联外部、收集反对派罪证、敛财自肥、交结后宫、流言造势、内外勾结等长期布局\n';
         tp1c += '  \u5B57\u6BB5\uFF1A{schemer, target, plan(40\u5B57\u63CF\u8FF0), progress:"\u915D\u917F\u4E2D/\u5373\u5C06\u53D1\u52A8/\u957F\u671F\u5E03\u5C40", allies:"\u540C\u8C0B\u8005\uFF08\u4EBA\u540D\u9017\u53F7\u5206\u9694\uFF09", motive:"\u52A8\u673A\u00B7\u636E\u5176\u6240\u6C42/\u6069\u6028(20\u5B57\u00B7\u5982\u300C\u6068\u674E\u67D0\u6784\u9677\u3001\u6B32\u62A5\u6B64\u4EC7\u300D)", method:"\u624B\u6BB5\u00B71\u8BCD\u5982\u8BEC\u9677/\u7ED3\u515A/\u8D3F\u8D42/\u6784\u9677/\u5BC6\u594F/\u8054\u59FB/\u6563\u8C23", secrecy:"\u9690\u79D8\u5EA6\u00B7\u6781\u9690/\u534A\u516C\u5F00/\u5F20\u626C", winCondition:"\u4F55\u4E3A\u5F97\u624B\u00B720\u5B57"}\n\n';
 
         tp1c += '\u25C6 scheme_actions\uFF08\u5DF2\u6709\u9634\u8C0B\u63A8\u8FDB\u00B71-3 \u6761\uFF0C\u5BF9\u5E94\u4E0A\u4E00\u56DE\u5408\u9634\u8C0B\uFF09\u2014\u2014\n';
@@ -4425,48 +4367,51 @@
 
         tp1c += '\u25C6 hidden_moves\uFF08NPC \u6697\u4E2D\u884C\u52A8\u00B7\u81F3\u5C11 8 \u6761\uFF0C\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\u2014\u2014\n';
         tp1c += '  \u6BCF\u6761\u683C\u5F0F\uFF1A"\u67D0\u89D2\u8272\uFF1A\u56E0\u4E3A\u4EC0\u4E48\u2192\u6697\u4E2D\u505A\u4E86\u4EC0\u4E48\u2192\u76EE\u7684\u662F\u4EC0\u4E48"\uFF0830-60\u5B57\uFF09\n';
-        tp1c += '  \u5FC5\u5305\u542B\uFF1A\u2265 3 \u6761 NPC\u5BF9NPC\u6697\u884C\uFF1B\u2265 1 \u6761 \u52BF\u529B\u5185\u90E8\u6697\u6D41\uFF1B\u2265 1 \u6761 \u5C0F\u4EBA\u7269\u52A8\u4F5C\uFF08\u5C0F\u540F\u8D2A\u5893/\u5546\u4EBA\u56E4\u8D27/\u63A2\u5B50\u4F20\u4FE1/\u6D41\u6C11\u805A\u96C6\uFF09\n\n';
+        tp1c += '  必包含：\u2265 3 条 NPC对NPC暗行；\u2265 1 条 势力内部暗流；\u2265 1 条 小人物动作（小吏贪墨/商人囤货/探子传信/流民聚集）\n\n';
 
         tp1c += '\u25C6 fengwen_snippets\uFF08\u98CE\u95FB\u5F55\u4E8B\u00B7\u5E38\u6001 12-20 \u6761\uFF09\u2014\u2014\n';
-        tp1c += '  \u4EBA\u7269\u548C\u52BF\u529B\u7684\u6D3B\u52A8\u98CE\u95FB\u2014\u2014\u6E90\u81EA\u5751\u95F4\u8033\u76EE\u3001\u671D\u5802\u98CE\u8BEE\u3001\u5F80\u6765\u5BC6\u51FD\u7B49\uFF0C\u901A\u8FC7\u8D77\u5C45\u6CE8/\u8033\u62A5/\u5857\u62A5/\u574A\u95F4\u4F20\u95FB\u62A5\u5165\u3002\n';
-        tp1c += '  \u5B57\u6BB5\uFF1A{type, text(30-60\u5B57\u53E4\u5178\u4E2D\u6587\u98CE), credibility(0.3-0.95), actors:["\u4EBA\u540D\u6216\u52BF\u529B\u540D"], source:"\u574A\u95F4/\u671D\u5802/\u8033\u76EE/\u5857\u62A5/\u5BC6\u672D/\u8FB9\u5173", mood?:"\u5FE7/\u559C/\u6012/\u6050/\u4EB2/\u4EC7(\u4F20\u9012\u7ED9 actors \u8BB0\u5FC6\u7684\u4E3B\u5BFC\u60C5\u7EEA)"}\n';
-        tp1c += '  type \u5206\u7C7B\uFF1A\u5F39\u52BE/\u8350\u4E3E/\u594F\u8BAE/\u7ED3\u515A/\u9020\u8C23/\u79C1\u8BBF/\u5BB4\u996E/\u6E38\u5BB4/\u8BD7\u793E/\u5B66\u8BBA/\u6C42\u5A5A/\u6BCD\u796D/\u4E39\u9053/\u85AC\u91CA/\u5DE1\u89C6/\u5DE1\u8005/\u8D51\u635C/\u53F8\u6CD5/\u6838\u67E5/\u6350\u4FF8/\u8D22\u884C/\u5BB6\u4E8B/\u7F6E\u4EA7/\u5C45\u7740/\u96C5\u793A/\u5BC6\u8054/\u6218\u62A5/\u8FB9\u62A5/\u548C\u4EB2/\u8D28\u5B50/\u671D\u8D21/\u4E92\u5E02/\u76DF\u7EA6/\u9063\u4F7F/\u63ED\u79C1\n';
+        tp1c += '  人物和势力的活动风闻——源自坊间耳目、朝堂风议、往来密函等，通过起居注/耳报/邸报/坊间传闻报入。\n';
+        tp1c += '  字段：{type, text(30-60字古典中文风), credibility(0.3-0.95), actors:["人名或势力名"], source:"坊间/朝堂/耳目/邸报/密札/边关", mood?:"忧/喜/怒/恐/亲/仇(传递给 actors 记忆的主导情绪)"}\n';
+        // 文风设置（tm-wenfeng.js）：「照旧」时不加
+        var _wfFw = (typeof TM !== 'undefined' && TM.Wenfeng) ? TM.Wenfeng.directive('fengwen') : '';
+        if (_wfFw) tp1c += '  ' + _wfFw + '\n';
+        tp1c += '  type 分类：弹劾/荐举/奏议/结党/造谣/私访/宴饮/游宴/诗社/学论/求婚/母祭/丹道/药释/巡视/巡者/赑搜/司法/核查/捐俸/财行/家事/置产/居着/雅集/密联/战报/边报/和亲/质子/朝贡/互市/盟约/遣使/揭私\n';
         tp1c += '  \u4F8B\uFF1A{type:"\u8BD7\u793E", text:"\u897F\u6E56\u4E09\u96C5\u96C6\u4E8E\u5317\u5C71\uFF0C\u67D0\u7532\u8D4B\u300A\u79CB\u6C34\u300B\uFF0C\u67D0\u4E59\u6B21\u97F5\uFF0C\u67D0\u4E19\u7ACB\u5212\u70B9\u65AD\u53E5\u3002", credibility:0.75, actors:["\u67D0\u7532","\u67D0\u4E59"], source:"\u574A\u95F4", mood:"\u559C"}\n';
         tp1c += '  \u3010\u786C\u89C4\u5219\u00B7\u98CE\u95FB\u8986\u76D6\u8981\u6C42\u3011\n';
-        tp1c += '    \u00B7 \u4E0A\u8FF0\u65B0\u83DC\u5355\u6240\u6709\u7C7B\u578B\u4E3B\u52A8\u884C\u4E3A\uFF08\u540D\u671B\u5EFA\u6784/\u5730\u65B9\u6CBB\u7406/\u4E2D\u592E\u5C65\u804C/\u79C1\u4EA7\u7ECF\u8425/\u516C\u5E93\u62C5\u5F53/\u653F\u6597\u535A\u5F08/\u4EBA\u6C11\u4E92\u52A8\u793E\u4EA4/\u79C1\u4EBA\u751F\u6D3B\uFF09\u5F53\u5C06\u751F\u6210 1+ \u6761\u98CE\u95FB\n';
+        tp1c += '    · 上述新菜单所有类型主动行为（名望建构/地方治理/中央履职/私产经营/公库担当/政斗博弈/人物互动社交/私人生活）当将生成 1+ 条风闻\n';
         tp1c += '    \u00B7 \u52BF\u529B\u7684\u516C\u5F00\u4E92\u52A8\u4E5F\u4F1A\u81EA\u52A8\u8FDB\u98CE\u95FB\uFF08\u5DF2\u7CFB\u7EDF\u81EA\u52A8\u5904\u7406\uFF0C\u4F60\u4E0D\u9700\u91CD\u590D\uFF09\n';
-        tp1c += '    \u00B7 \u65AD\u8BAE\u7ED3\u679C/\u94A5\u5B66\u4FEE\u9C81\u7B49\u79C1\u4EBA\u884C\u4E3A\u4F1A\u5728\u5750\u95F4\u52AD\u7EEC\u50E3\u6709\u81C0\u5854\u4E39\u9038\u4E0B\u906E\n';
+        tp1c += '    · 宴饮结交/讲学修书等私人行为会在坊间流传，亦应生成相应风闻\n';
         tp1c += '    \u26A0 \u3010\u9634\u8C0B npc_schemes \u4E0D\u5F97\u8FDB\u98CE\u95FB_snippets\uFF01\u3011\u2014\u2014\u9634\u8C0B\u9ED8\u8BA4\u9690\u85CF\uFF0C\u53EA\u6709\u5728 scheme_actions.expose \u65F6\u7531\u7CFB\u7EDF\u81EA\u52A8\u751F\u6210\u300C\u63ED\u79C1\u300D\u98CE\u95FB\u3002\n';
-        tp1c += '    \u00B7 \u4F53\u73B0\u5F53\u4E8B\u4EBA\u5FC3\u7EEA\uFF1Afengwen \u7684 mood \u5B57\u6BB5\u4F1A\u4F20\u9012\u7ED9 actors \u7684\u8BB0\u5FC6\u2014\u2014\u5F39\u52BE/\u63ED\u79C1 \u2192 \u6012\uFF1B\u8350\u4E3E/\u9054\u706E \u2192 \u559C\uFF1B\u4E0A\u7F8E\u4E0B\u9700 \u2192 \u4EB2\uFF1B\u5956\u5F0F\u80B2\u5169 \u2192 \u559C\uFF1B\u8D22\u5343\u9020\u8C23 \u2192 \u4EC7\u3002\n\n';
+        tp1c += '    · 体现当事人心绪：fengwen 的 mood 字段会传递给 actors 的记忆——弹劾/揭私 \u2192 怒；荐举/提携 \u2192 喜；宴饮唱和 \u2192 亲；奖掖后进 \u2192 喜；构陷造谣 \u2192 仇。\n\n';
 
         tp1c += '\u3010\u6D3B\u52A8\u5185\u5BB9\u65B9\u5411\uFF08AI \u63A8\u7406\u53C2\u8003\uFF09\u3011\n';
         tp1c += '  \u65E0\u9700\u6BCF\u79CD\u90FD\u7528\uFF0C\u6309 NPC/\u52BF\u529B\u6027\u683C\u3001\u5F53\u524D\u5C40\u52BF\u3001\u79C1\u5FC3\u81EA\u7531\u9009\u62E9\u2014\u2014\u8BE5\u5206\u7C7B\u4EC5\u4F9B\u6269\u5C55\u601D\u8DEF\uFF0C\u907F\u514D\u5355\u8C03\u91CD\u590D\u3002\n\n';
 
         tp1c += '  \u3010\u4EBA\u7269\u00B7\u653F\u6597\u671D\u5802\u535A\u5F08\u3011\n';
-        tp1c += '    \u00B7 \u4E0A\u758F\u4E89\u8FA9\uFF08\u4E3A\u67D0\u653F\u7B56\u5386\u4E0B\u53CD\u590D\u529B\u4E89\uFF09\n';
+        tp1c += '    · 上疏争辩（为某政策御前反复力争）\n';
         tp1c += '    \u00B7 \u5F39\u52BE\u53CD\u5F39\u8FDE\u73AF\uFF08\u5F39\u8005\u53CD\u88AB\u53CD\u8BD8\u7275\u8FDE\uFF09\n';
-        tp1c += '    \u00B7 \u7ED3\u515A\u00B7\u8054\u540D\u5954\u8FF0\uFF08\u7ACB\u573A\u76F8\u8FD1\u8005\u5171\u540C\u4E0A\u8868\uFF09\n';
+        tp1c += '    · 结党·联名奏述（立场相近者共同上表）\n';
         tp1c += '    \u00B7 \u79C1\u4E0B\u6E38\u8BF4\u4E2D\u7ACB\u6D3E\uFF08\u5BB4\u8BF7\u00B7\u8BB8\u4EE5\u597D\u5904\u6216\u5A01\u80C1\uFF09\n';
         tp1c += '    \u00B7 \u501F\u5929\u8C61/\u707E\u5F02\u8FDB\u8A00\uFF08\u9644\u4F1A\u9634\u9633\u00B7\u6258\u8A00\u5929\u8B66\uFF09\n';
         tp1c += '    \u00B7 \u8BA9\u65C1\u4EBA\u4F5C\u66FF\u8EAB\u2014\u2014\u907F\u76F4\u63A5\u51B2\u7A81\uFF08\u501F\u5FA1\u53F2\u53F0/\u501F\u8BD7\u6587\u5F71\u5C04/\u501F\u5F1F\u5B50\u9677\u9635\uFF09\n';
         tp1c += '    \u00B7 \u6536\u96C6\u5BF9\u624B\u628A\u67C4/\u4F3A\u673A\u53D1\u96BE\uFF08\u8D26\u76EE\u00B7\u79C1\u4EA4\u00B7\u5BB6\u4EBA\u8FC7\u5931\uFF09\n';
-        tp1c += '    \u00B7 \u5236\u9020\u8206\u8BBA\u00B7\u6563\u5E03\u6D41\u8A00\uFF08\u501F\u7AE5\u8C23\u00B7\u8C36\u8BED\u00B7\u79C1\u8BE9\uFF09\n';
+        tp1c += '    · 制造舆论·散布流言（借童谣·谶语·私语）\n';
         tp1c += '    \u00B7 \u6258\u5BA6\u5B98/\u5916\u621A/\u540E\u5983\u8FDB\u8A00\uFF08\u8D70\u5185\u7EBF\u00B7\u7ED5\u5F00\u524D\u671D\uFF09\n';
-        tp1c += '    \u00B7 \u62D2\u4E0D\u8868\u6001\u00B7\u660E\u54F2\u4FDD\u8EAB\uFF08\u7ACB\u573A\u4E0D\u660E\u00B7\u6301\u9EBB\u4F7F\u524D\uFF09\n';
-        tp1c += '    \u00B7 \u79BB\u673A\u8C0B\u4F4D\u00B7\u4E0A\u7591\u5DE5\u5F85\u52BF\uFF08\u5C0F\u4EBA\u4E4B\u9A9A\u6269\u5927/\u770B\u98CE\u4F7F\u8235\uFF09\n\n';
+        tp1c += '    · 拒不表态·明哲保身（立场不明·首鼠两端）\n';
+        tp1c += '    · 伺机谋位·隐忍待势（小人得志/看风使舵）\n\n';
 
         tp1c += '  \u3010\u4EBA\u7269\u00B7\u6CBB\u7406\u516C\u52A1\u5904\u7F6E\u3011\n';
-        tp1c += '    \u00B7 \u6279\u9605\u6587\u4E66/\u79EF\u538B\u6848\u724D\uFF08\u8BE5\u5B98\u7C7B\u578B\u6027\u663E\uFF09\n';
-        tp1c += '    \u00B7 \u53EC\u96C6\u50DA\u5C5E\u8BAE\u4E8B/\u5802\u6742\u00B7\u4F1A\u516C\u5546\u4E8B\n';
-        tp1c += '    \u00B7 \u5DE1\u89C6\u8F96\u533A\u00B7\u5DE1\u6D4E\u4EB2\u770B\uFF08\u6C34\u5229/\u5175\u9632/\u72F1\u8BBC/\u519C\u65F6\uFF09\n';
-        tp1c += '    \u00B7 \u5FAE\u670D\u8BBF\u6C11\u60C5\u00B7\u767E\u59D3\u6B8A\u547C\n';
-        tp1c += '    \u00B7 \u6574\u985D\u98CE\u7EAA\u00B7\u60E9\u8D2A\u9501\u5BB3\uFF08\u67E5\u5C5E\u90E8\u00B7\u6838\u7269\u5238\uFF09\n';
+        tp1c += '    · 批阅文书/积压案牍（视该官类型而定）\n';
+        tp1c += '    · 召集僚属议事/堂议·会同商事\n';
+        tp1c += '    · 巡视辖区·躬亲察看（水利/兵防/狱讼/农时）\n';
+        tp1c += '    · 微服访民情·体察疾苦\n';
+        tp1c += '    · 整顿风纪·惩贪除害（查属部·核物券）\n';
         tp1c += '    \u00B7 \u67E5\u9605\u6237\u7C4D\u00B7\u4E08\u91CF\u7530\u4EA9\u00B7\u6CBB\u7406\u9690\u6237\n';
         tp1c += '    \u00B7 \u4FEE\u8BA2\u5730\u65B9\u89C4\u7AE0\u00B7\u4FBF\u5B9C\u884C\u4E8B\n';
-        tp1c += '    \u00B7 \u8350\u4E3E\u90E8\u5C5E\u00B7\u8003\u8BFE\u9EDC\u9677\uFF08\u4E0A\u9650\u5355/\u8003\u8BE6\u5355\uFF09\n';
-        tp1c += '    \u00B7 \u5BA1\u7406\u7591\u96BE\u6848\u4EF6\u00B7\u5BB9\u6781\u51A4\u72F1\n';
+        tp1c += '    · 荐举部属·考课黜陟（上限单/考详单）\n';
+        tp1c += '    · 审理疑难案件·平反冤狱\n';
         tp1c += '    \u00B7 \u629A\u6170\u6D41\u6C11/\u53D1\u4ED3\u8D48\u6D4E/\u8D44\u9063\u8FD4\u4E61\n';
-        tp1c += '    \u00B7 \u7B79\u63AA\u519B\u9700/\u6574\u5907\u9632\u52A1/\u589E\u5385\u5C11\u961F\n';
+        tp1c += '    · 筹措军需/整备防务/增募兵勇\n';
         tp1c += '    \u00B7 \u62DB\u629A\u76D7\u8D3C/\u8BAE\u548C\u8FB9\u6C11\n';
         tp1c += '    \u00B7 \u7B79\u5EFA\u5DE5\u7A0B\uFF08\u6865\u6881/\u5824\u575D/\u9A7F\u9053/\u5B66\u5BAB/\u7985\u9662\uFF09\n';
         tp1c += '    \u00B7 \u5904\u7406\u4E0A\u7EA7\u578B\u6307\u4EE4\u00B7\u52A0\u76D6\u8F6C\u53D1\u4E0B\u53F8\n\n';
@@ -4474,127 +4419,127 @@
         tp1c += '  \u3010\u4EBA\u7269\u00B7\u5F7C\u6B64\u4E92\u52A8\u793E\u4EA4\u96C5\u4E8B\u3011\n';
         tp1c += '    \u00B7 \u540C\u50DA\u5BB4\u996E\u00B7\u8BD7\u9152\u5531\u548C\n';
         tp1c += '    \u00B7 \u5B66\u672F\u5207\u78CB\u00B7\u8BBA\u5B66\u8FA9\u96BE\u00B7\u8BB2\u4F1A\n';
-        tp1c += '    \u00B7 \u8BBF\u53CB\u95EE\u5B66\u00B7\u8BF7\u6559\u524D\u8F88\u00B7\u8868\u62A5\u5E08\u95E8\n';
-        tp1c += '    \u00B7 \u8054\u59FB\u6C42\u4EB2\u00B7\u4EA4\u6362\u5A5A\u8BFA\u00B7\u5408\u5C01\u5C54\u5973\n';
-        tp1c += '    \u00B7 \u5E08\u5F92\u4F20\u9053\u00B7\u6536\u5F92\u7ACB\u6D3E\u00B7\u9616\u5B8B\u4F20\u7ECF\n';
+        tp1c += '    · 访友问学·请教前辈·拜谒师门\n';
+        tp1c += '    · 联姻求亲·交换婚诺·议配儿女\n';
+        tp1c += '    · 师徒传道·收徒立派·开宗传经\n';
         tp1c += '    \u00B7 \u79C1\u4E0B\u8C03\u505C\u53CC\u65B9\u7EA0\u7EB7\u00B7\u8BB0\u6069\u4E0E\u6068\n';
         tp1c += '    \u00B7 \u5546\u8BAE\u5171\u540C\u4E0A\u758F\u00B7\u8054\u540D\u5448\u8BF7\n';
         tp1c += '    \u00B7 \u8F6C\u6C42\u540C\u95E8/\u540C\u4E61\u63F4\u5F15\n';
-        tp1c += '    \u00B7 \u5199\u4FE1\u6170\u95EE\u75C5\u8005\u00B7\u540A\u5510\u4E27\u8005\u00B7\u8D53\u793C\u7230\u5BD7\n';
+        tp1c += '    · 写信慰问病者·吊唁丧者·馈礼问安\n';
         tp1c += '    \u00B7 \u540C\u89C2\u4E66\u753B\u00B7\u5171\u8D4F\u53E4\u73A9\u00B7\u6B23\u8D4F\u82B1\u6728\n';
-        tp1c += '    \u00B7 \u7ED3\u793E\u96C5\u96C6\uFF08\u8BD7\u793E/\u6587\u793E/\u4E49\u793E/\u4E91\u7845\u4F1A\uFF09\n';
-        tp1c += '    \u00B7 \u65C5\u884C\u540C\u6E38\u00B7\u8BBF\u53E4\u5BFB\u80DC\u00B7\u5BFC\u6E38\u516C\u4E8B\n';
-        tp1c += '    \u00B7 \u8D60\u7B54\u6587\u5B57\u00B7\u6B21\u97F5\u552F\u92F3\u7B54\u7B54\n\n';
+        tp1c += '    · 结社雅集（诗社/文社/义社/耆英会）\n';
+        tp1c += '    · 旅行同游·访古寻胜·兼办公事\n';
+        tp1c += '    · 赠答文字·次韵唱酬\n\n';
 
         tp1c += '  \u3010\u4EBA\u7269\u00B7\u4E3B\u52A8\u5EFA\u6784\u540D\u671B\u8D24\u80FD\u884C\u4E3A\uFF08\u5FC3\u6709\u91CE\u671B/\u91CD\u89C6\u540D\u8282\u7684 NPC \u5E94\u4E3B\u52A8\u4E3A\u4E4B\uFF09\u3011\n';
-        tp1c += '    \u00B7 \u6551\u6D4E\u707E\u6C11\u00B7\u65BD\u7CA5\u6296\u8863\uFF08\u540D\u671B+ \u8D24\u80FD+\uFF09\n';
-        tp1c += '    \u00B7 \u6350\u8D44\u5174\u5B66\u00B7\u5EFA\u4E66\u9662\u00B7\u7F62\u5B66\u8D4F\u4E8B\uFF08\u540D\u671B+\uFF09\n';
+        tp1c += '    · 救济灾民·施粥舍衣（名望+ 贤能+）\n';
+        tp1c += '    · 捐资兴学·建书院·劝学奖士（名望+）\n';
         tp1c += '    \u00B7 \u8BB2\u5B66\u00B7\u7ACB\u8A00\u00B7\u8457\u4E66\u7ACB\u5B66\u6D3E\uFF08\u6587\u540D+\uFF09\n';
-        tp1c += '    \u00B7 \u5956\u638E\u540E\u8FDB\u00B7\u8350\u62D4\u8D24\u624D\u00B7\u63D0\u643A\u4E0B\u58EB\uFF08\u8D24\u80FD++\uFF09\n';
-        tp1c += '    \u00B7 \u4FEE\u5FD7\u7F16\u53F2\u00B7\u96C6\u8D24\u8BEF\u7279\u7AD9\uFF08\u6587\u5316\u8D21\u732E\u00B7\u540D\u671B+\uFF09\n';
+        tp1c += '    · 奖掖后进·荐拔贤才·提携下士（贤能++）\n';
+        tp1c += '    · 修志编史·集贤校书（文化贡献·名望+）\n';
         tp1c += '    \u00B7 \u5174\u4FEE\u6C34\u5229\u00B7\u5EFA\u8DEF\u7B51\u6865\u00B7\u60E0\u6C11\u5DE5\u7A0B\uFF08\u540D\u671B+ \u8D24\u80FD+\uFF09\n';
-        tp1c += '    \u00B7 \u6E05\u5EC9\u81EA\u5B88\u00B7\u62D2\u8D3F\u4E0D\u62DC\u00B7\u5404\u6D01\u8EAB\u4EE5\u98DF\uFF08\u8D24\u80FD+\uFF09\n';
-        tp1c += '    \u00B7 \u629A\u6070\u5B64\u5BA1\u00B7\u65BD\u60E0\u8001\u5F31\u00B7\u89E3\u56F0\u5982\u4EB2\uFF08\u8D24\u80FD+\uFF09\n';
-        tp1c += '    \u00B7 \u5E73\u53CD\u51A4\u72F1\u00B7\u56F4\u590D\u540D\u6D41\u00B7\u6B63\u6C89\u53D7\u5C48\uFF08\u540D\u671B++ \u8D24\u80FD+\uFF09\n';
+        tp1c += '    · 清廉自守·拒贿不受·洁身自好（贤能+）\n';
+        tp1c += '    · 抚恤孤寡·施惠老弱·解困如亲（贤能+）\n';
+        tp1c += '    · 平反冤狱·恢复名誉·昭雪受屈（名望++ 贤能+）\n';
         tp1c += '    \u00B7 \u4E3B\u6301\u4E61\u796D\u00B7\u8C03\u505C\u5B97\u65CF\u7EA0\u7EB7\uFF08\u5730\u65B9\u540D\u671B+\uFF09\n';
         tp1c += '    \u00B7 \u66FF\u4EBA\u62C5\u4FDD\u00B7\u8DF5\u8BFA\u5B88\u4FE1\u00B7\u4E49\u8D48\u6025\u96BE\uFF08\u4FE1\u4E49+ \u8D24\u80FD+\uFF09\n';
-        tp1c += '    \u00B7 \u4E3A\u56FD\u732E\u7B56\u00B7\u72AF\u9A6C\u76F4\u8C0F\u00B7\u62A5\u56FD\u5C4E\u8EAB\uFF08\u5FE0\u540D+\uFF09\n';
-        tp1c += '    \u00B7 \u6784\u7C50\u8BD7\u6587\u00B7\u9898\u8DCB\u540D\u54C1\u00B7\u9700\u987B\u96B6\u5B66\uFF08\u6587\u540D+\uFF09\n';
-        tp1c += '    \u00B7 \u7F6E\u4E49\u7530\u4E49\u58AE\u00B7\u4EA4\u4E8B\u5BD7\u65CF\u4EBA\uFF08\u65CF\u671B+ \u8D24\u80FD+\uFF09\n';
+        tp1c += '    · 为国献策·犯颜直谏·报国忘身（忠名+）\n';
+        tp1c += '    · 撰作诗文·题跋名品·研习书法（文名+）\n';
+        tp1c += '    · 置义田义塾·周济族人（族望+ 贤能+）\n';
         tp1c += '    \u2605 \u9700\u6839\u636E NPC \u6027\u683C\u4E0E\u91CE\u5FC3\u9009\u62E9\uFF1A\u6E05\u6D41\u58EB\u5927\u592B\u504F\u5411\u6587\u5316\u00B7\u8BB2\u5B66\u00B7\u7F6E\u4E49\u7530\uFF0C\n';
-        tp1c += '      \u529F\u5229\u578B\u504F\u5411\u6350\u8D44\u5174\u6559\u00B7\u8350\u62D4\u00B7\u60E0\u6C11\u5DE5\u7A0B\uFF0C\u5FE0\u81EA\u578B\u504F\u5411\u76F4\u8C0F\u00B7\u5CD7\u8074\u00B7\u62A5\u56FD\uFF0C\u4EC1\u5FB7\u578B\u504F\u5411\u5E73\u51A4\u00B7\u5B88\u4FE1\u00B7\u629A\u6070\u3002\n';
+        tp1c += '      功利型偏向捐资兴教·荐拔·惠民工程，忠直型偏向直谏·献策·报国，仁德型偏向平冤·守信·抚恤。\n';
         tp1c += '    \u2605 \u4EE5\u4E0A\u884C\u4E3A\u53EF\u901A\u8FC7 npc_interactions \u8F93\u51FA\uFF08type \u53EF\u4EE3\u5165 mediate/recommend/guarantee/petition_jointly\u7B49\uFF09\uFF0C\n';
-        tp1c += '      \u6216\u901A\u8FC7 fengwen_snippets \u98CE\u95FB\u6761\u5230\u6620\u5728\u73A9\u5BB6\u76F8\u5173\u9762\u677F\u3002\n\n';
+        tp1c += '      或通过 fengwen_snippets 风闻条目反映在玩家相关面板。\n\n';
 
         tp1c += '  \u3010\u5730\u65B9\u5B98\u00B7\u8F96\u533A\u6CBB\u7406\u884C\u4E3A\uFF08\u5728\u5730\u65B9\u4EFB\u804C\u7684 NPC \u5E94\u4E3A\u672C\u8F96\u4E4B\u653F\uFF09\u3011\n';
-        tp1c += '    \u00B7 \u52DD\u8BFE\u519C\u6851\u00B7\u7763\u7A3B\u5782\u6E9E\uFF08\u6625\u8015\u79CB\u6536\u65F6\u8282\uFF09\n';
-        tp1c += '    \u00B7 \u5174\u4FEE\u6C34\u5229\u00B7\u7591\u5824\u758F\u6CB3\u00B7\u62A4\u5821\u7B51\u9655\n';
-        tp1c += '    \u00B7 \u6E05\u4E08\u7530\u4EA9\u00B7\u6838\u9AA8\u6237\u53E3\u00B7\u8FFD\u8FFD\u9690\u6237\u00B7\u6536\u62DB\u6D41\u6C11\n';
-        tp1c += '    \u00B7 \u5BA1\u7406\u523B\u72F1\u00B7\u5A87\u96F7\u51A4\u72F1\u00B7\u907F\u796D\u6B24\u9F50\u7AED\n';
-        tp1c += '    \u00B7 \u6574\u987F\u9A7F\u4F20\u00B7\u5DE1\u4F50\u5173\u5361\u00B7\u6682\u6CC4\u76D7\u532A\u00B7\u7ACB\u7AAD\u5802\u6A50\n';
-        tp1c += '    \u00B7 \u5174\u529E\u5B66\u5BAB\u00B7\u9009\u62D4\u8D21\u751F\u00B7\u8BAE\u4E0A\u4E61\u5B66\u00B7\u9080\u6743\u8BB2\u5B66\n';
-        tp1c += '    \u00B7 \u5907\u8352\u4ED3\u5EEA\u00B7\u5E73\u7C74\u5E73\u7C75\u00B7\u8D48\u707E\u6296\u60E0\n';
-        tp1c += '    \u00B7 \u6574\u6CBB\u80E5\u540F\u00B7\u60E9\u8BAE\u7EB9\u5C24\u00B7\u63AD\u9664\u5347\u6597\u6301\u6237\n';
-        tp1c += '    \u00B7 \u7981\u6BC1\u6DEB\u7960\u00B7\u79FB\u98CE\u6613\u4FD7\u00B7\u65BD\u8005\u6E05\u81D5\u9664\u75B0\n';
-        tp1c += '    \u00B7 \u7AC0\u8BA7\u7269\u4EF7\u00B7\u7763\u67E5\u5E02\u6728\u00B7\u62B1\u514B\u632A\u66FF\u00B7\u7F6E\u55BD\u53AA\u5BBF\n';
-        tp1c += '    \u00B7 \u6309\u5BDF\u6B66\u4E61\u00B7\u56E0\u4E8B\u8BF7\u5D1C\u6C11\u529B\u00B7\u5BD2\u4E8B\u5385\u6EEA\n';
-        tp1c += '    \u2605 \u6210\u4EE3\u5B9E\u65BD\u53EF\u63D2 localActions (region/type/amount/reason/proposer)\uFF0C\u4EA6\u53EF\u5165 fengwen_snippets\u3002\n\n';
+        tp1c += '    · 劝课农桑·督促耕获（春耕秋收时节）\n';
+        tp1c += '    · 兴修水利·筑堤疏河·护堡筑寨\n';
+        tp1c += '    · 清丈田亩·核实户口·追查隐户·收招流民\n';
+        tp1c += '    · 审理刑狱·昭雪冤狱·清理积案\n';
+        tp1c += '    · 整顿驿传·巡查关卡·缉捕盗匪·编立保甲\n';
+        tp1c += '    · 兴办学宫·选拔贡生·倡立乡学·延师讲学\n';
+        tp1c += '    · 备荒仓廪·平籴平粜·赈灾施惠\n';
+        tp1c += '    · 整治胥吏·惩治贪蠹·革除升斗浮收\n';
+        tp1c += '    · 禁毁淫祠·移风易俗·施药除疫\n';
+        tp1c += '    · 平抑物价·督查市肆·禁止囤积·安置流寓\n';
+        tp1c += '    · 按察乡里·因事征调民力·农隙兴役\n';
+        tp1c += '    \u2605 具体实施可插 localActions (region/type/amount/reason/proposer)，亦可入 fengwen_snippets。\n\n';
 
-        tp1c += '  \u3010\u4E2D\u592E\u5B98\u5458\u00B7\u90E8\u5236\u5C65\u804C\u00B7\u9673\u66FF\u884C\u4E3A\uFF08\u4EAC\u4E2D\u4EFB\u804C\u7684 NPC \u5E94\u4E3A\u5C5E\u7CFB\u4E4B\u4E8B\uFF09\u3011\n';
-        tp1c += '    \u00B7 \u6279\u9605\u79EF\u538B\u6587\u4E66\u00B7\u4F1A\u5BA1\u5357\u5317\u9707\u58AC\u00B7\u5904\u7F6E\u5076\u6298\u5F52\u5B98\n';
-        tp1c += '    \u00B7 \u5802\u53F8\u4F1A\u516C\u00B7\u96F2\u4F7F\u548C\u8BAE\u00B7\u53EC\u96C6\u8FDE\u4E95\u00B7\u4F1A\u4F1A\u503E\u5CE7\u8868\n';
-        tp1c += '    \u00B7 \u4E3B\u6301\u90E8\u52A1\u4F1A\u8BAE\u00B7\u4E0B\u8BB0\u90E8\u5C5E\u00B7\u8003\u5BDF\u8D4E\u9EDC\u9676\n';
-        tp1c += '    \u00B7 \u5949\u65E8\u67E5\u6838\u67D0\u4E8B\u00B7\u8F9F\u9B42\u8C03\u9605\u6863\u6848\u00B7\u8C03\u5BFB\u7B25\u58AB\u53B2\u5171\n';
-        tp1c += '    \u00B7 \u5E9C\u540E\u805D\u4E0B\u90E8\u5C5E\u00B7\u7763\u8B3C\u6EE1\u8F93\u597A\u6210\u90E8\u00B7\u8003\u57CE\u51E1\u6240\u636F\n';
+        tp1c += '  【中央官员·部院履职·本职行为（京中任职的 NPC 应为本司之事）】\n';
+        tp1c += '    · 批阅积压文书·会审要案·处置奏折公文\n';
+        tp1c += '    · 堂司会商·遣使议和·召集僚属·会同具表\n';
+        tp1c += '    · 主持部务会议·训示部属·考察黜陟\n';
+        tp1c += '    · 奉旨查核某事·调阅档案·调取簿册核对\n';
+        tp1c += '    · 督责部属·督促各部完成职守·考核所属\n';
         tp1c += '    \u00B7 \u6D1D\u5C06\u6C97\u76EE\u00B7\u4F7F\u5B98\u4F53\u7B25\u7B49\u900F\u00B7\u5B66\u80FD\u6025\u89C4\n';
-        tp1c += '    \u00B7 \u4E3B\u6301\u5927\u793C\u00B7\u8FD8\u9882\u793E\u7A37\u00B7\u53EC\u5F00\u796D\u6BBF\u00B7\u66FF\u7687\u4E0B\u6388\u8BC4\n';
-        tp1c += '    \u00B7 \u63A5\u5F85\u5916\u4F7F\u00B7\u5C5E\u56FD\u671D\u8D21\u00B7\u4F1A\u8C08\u5916\u4F7F\u00B7\u8BB0\u6C88\u5916\u4E0B\n';
-        tp1c += '    \u00B7 \u7B79\u5212\u672C\u90E8\u6539\u9769\u00B7\u8BAE\u5E76\u5E9C\u5C40\u00B7\u5351\u963B\u51FA\u5C5E\u5B5D\u5FC6\u8ACB\u7684\n';
-        tp1c += '    \u00B7 \u540C\u4E8B\u4F1A\u8BAE\u3001\u8054\u540D\u4E0A\u7983\u00B7\u4F1A\u540C\u4E0D\u540C\u90E8\u95E8\u5E9C\u5177\u5171\u4EE4\n';
-        tp1c += '    \u2605 \u90E8\u5185\u884C\u4E3A\u53EF\u7528 npc_interactions (type:mediate/petition_jointly/recommend) \u6216 fengwen_snippets(type:\u594F\u8BAE/\u594F\u8BEE/\u8BAE\u793A)\u3002\n\n';
+        tp1c += '    · 主持大礼·祭告社稷·陪祀太庙·代陛下行礼\n';
+        tp1c += '    · 接待外使·属国朝贡·会谈外使·记录外情\n';
+        tp1c += '    · 筹划本部改革·议并府局·裁汰冗员\n';
+        tp1c += '    · 同事会议、联名上疏·会同不同部门共议政令\n';
+        tp1c += '    \u2605 部内行为可用 npc_interactions (type:mediate/petition_jointly/recommend) 或 fengwen_snippets(type:奏议/弹劾/核查)。\n\n';
 
-        tp1c += '  \u3010\u4EBA\u7269\u00B7\u79C1\u4EA7\u7ECF\u8425\u884C\u4E3A\uFF08\u51E0\u4E4E\u6240\u6709 NPC \u90FD\u4F1A\u8003\u8651\u5BB6\u5E9F\uFF09\u3011\n';
-        tp1c += '    \u00B7 \u8D2D\u7F6E\u7530\u4EA9\u00B7\u540A\u7F6E\u5B85\u9662\u00B7\u628A\u58F0\u540C\u4EA7\u00B7\u4FEE\u7F6E\u5E84\u56ED\n';
-        tp1c += '    \u00B7 \u79C1\u4E0B\u7ECF\u5546\u00B7\u5F00\u8BBE\u5178\u5F53\u00B7\u653E\u8D37\u53D6\u606F\u00B7\u6295\u81D3\u7980\u5385\u4E1A\n';
-        tp1c += '    \u00B7 \u6536\u53D7\u793C\u91D1\u00B7\u4E0B\u5C5E\u5B5D\u656C\u00B7\u5916\u585E\u6C14\u541F\u793C\u00B7\u4E92\u79FB\u8D35\u91CD\u8D60\u4E86\n';
-        tp1c += '    \u00B7 \u5C06\u4E2A\u4EBA\u8D22\u4EA7\u8F6C\u79FB\u6216\u863E\u533F\u00B7\u79C1\u4E0B\u884C\u4E50\n';
-        tp1c += '    \u00B7 \u5957\u7528\u516C\u5B34\u00B7\u6D6A\u8D39\u516C\u6B3E\u00B7\u4F53\u5F52\u6578\u8D22\u00B7\u8C15\u8106\u5173\u6BBF\n';
-        tp1c += '    \u00B7 \u878D\u8D44\u65CF\u4EA7\u00B7\u5BB6\u5B5F\u6E4F\u6E34\u00B7\u517B\u95E8\u5BA2\u6216\u96C7\u7528\u4EBA\n';
-        tp1c += '    \u00B7 \u538B\u4EAC\u4FE1\u00B7\u8D44\u52A9\u4ECE\u7BE5\u4EB2\u53CB\u00B7\u5B8C\u6210\u4E3B\u7537\u5973\u5A5A\u5B50\u5C00\n';
-        tp1c += '    \u00B7 \u8D2A\u6E9A\u6311\u62DB\u00B7\u8D37\u9057\u79C1\u4EBA\u50A8\u91D1\u00B7\u7528\u4E8E\u7529\u961F\u9886\u8A00\u6280\u5DE7\u7B49\n';
+        tp1c += '  【人物·私产经营行为（几乎所有 NPC 都会考虑家计）】\n';
+        tp1c += '    · 购置田亩·添置宅院·兼并田产·修置庄园\n';
+        tp1c += '    · 私下经商·开设典当·放贷取息·投资产业\n';
+        tp1c += '    · 收受礼金·下属孝敬·外官馈礼·互赠贵重礼物\n';
+        tp1c += '    · 将个人财产转移或藏匿·私下行乐\n';
+        tp1c += '    · 挪用公帑·浪费公款·侵吞钱财·贿赂关节\n';
+        tp1c += '    · 经营族产·家用开销·养门客或雇用人\n';
+        tp1c += '    · 接济亲族·资助贫寒亲友·操办儿女婚事\n';
+        tp1c += '    · 贪墨挪借·积攒私人储金·用于打点钻营等\n';
         tp1c += '    \u2605 \u901A\u8FC7 char_updates.updates.resources.private.money (delta) \u4F53\u73B0\u79C1\u4EA7\u53D8\u5316\uFF1B\n';
         tp1c += '      \u6216 fengwen_snippets (type:\u8D22\u884C/\u5BB6\u4E8B/\u7F6E\u4EA7) \u98CE\u95FB\u4F20\u3002\n';
-        tp1c += '    \u26A0 \u4FB5\u5E05\u7C7B\u884C\u4E3A (\u5957\u7528\u516C\u5B34/\u53D7\u8D3F) \u4F1A\u4F7F\u540D\u671B\u7F29\u51CF\uFF1B\u8907\u9ED1\u7684\u4F1A\u88AB\u8BAE\u79C1\u4E0B\u4F20\u6B66\n\n';
+        tp1c += '    \u26A0 侵占类行为 (挪用公帑/受贿) 会使名望缩减；败露的会被私下议论传开\n\n';
 
         tp1c += '  \u3010\u4EBA\u7269\u00B7\u516C\u5E93\u5173\u5207\u62C5\u5F53\u884C\u4E3A\uFF08\u4EC5\u6709\u80FD\u529B/\u5FD7\u5411/\u4E94\u5E38\u4EC1\u4E49+ \u7684 NPC \u624D\u4F1A\u4E3A\u4E4B\uFF09\u3011\n';
-        tp1c += '    \u00B7 \u6350\u4FF8\u8865\u516C\u5E93\u4E8F\u7A7A\u00B7\u8DDF\u4E0D\u53D7\u63D0\u996E\u00B7\u4EE5\u79C1\u8D27\u57AB\u529E\u516C\u4E8B\n';
-        tp1c += '    \u00B7 \u51FB\u76D8\u4FDD\u5F92\u00B7\u4E3B\u52A8\u6838\u67E5\u8D26\u76EE\u00B7\u67E5\u63ED\u8D2A\u5F0A\u00B7\u9A71\u9010\u8D2A\u5414\n';
-        tp1c += '    \u00B7 \u7BC0\u6D41\u7701\u8D39\u00B7\u5F01\u5E9F\u79C1\u8D39\u00B7\u8DDF\u683C\u5F15\u7BC0\u516C\u9A7F\u6F14\n';
-        tp1c += '    \u00B7 \u4E0A\u7687\u8BF7\u589E\u62E8\u6B3E\u00B7\u79E6\u8BF7\u6BEA\u52A8\u516C\u5E93\u00B7\u8BF7\u8C03\u9971\u6D88\u5206\u5F01\n';
-        tp1c += '    \u00B7 \u5F39\u52BE\u632A\u6324\u516C\u5E93\u8005\u00B7\u6770\u7D22\u56DE\u8086\u53D1\u6263\u6B3E\n';
+        tp1c += '    · 捐俸补公库亏空·拒不受馈赠·以私财垫办公事\n';
+        tp1c += '    · 盘库保帑·主动核查账目·查揭贪弊·驱逐贪吏\n';
+        tp1c += '    · 节流省费·裁废冗费·严格节制公费\n';
+        tp1c += '    · 上奏请增拨款·奏请调动公库·请调饷银分拨\n';
+        tp1c += '    · 弹劾挪用公库者·追索被克扣款项\n';
         tp1c += '    \u00B7 \u4E88\u4EE5\u4EFB\u4E00\u884C\u4E3A\u4E2D\u8D44\u8D28\u4E8E\u5751\u516C\u4EBA\u4EFB\u7684\u7269\u4EF7\u76D2\u5FAA\u5229\u751F\u4F1A\u8FE3\u4E4B\n';
         tp1c += '    \u2605 \u8D24\u80FD+\u5EC9 \u2265 65 \u4E14 \u4ED6 \u8D1F\u8D23\u4E86\u67D0\u516C\u5E93 \u2192 \u9AD8\u6982\u7387\u8003\u8651\u4E3A\u4E4B\uFF1B\n';
         tp1c += '      \u79C1\u5FC3\u91CD/\u5EC9<40 \u2192 \u5C11\u6709\u5173\u5207\uFF0C\u4E00\u5207\u79C1\u4E3A\u5148\u3002\n';
-        tp1c += '    \u2605 \u884C\u4E3A\u6279\u5230 npc_interactions (type:expose_secret/impeach/guarantee) \u6216 char_updates\u8C03\u516C\u5E93\uFF1B\n';
+        tp1c += '    \u2605 行为落到 npc_interactions (type:expose_secret/impeach/guarantee) 或 char_updates调公库；\n';
         tp1c += '      fengwen_snippets (type:\u53F8\u6CD5/\u6838\u67E5/\u6350\u4FF8) \u4F20\u98CE\u95FB\u3002\n\n';
 
         tp1c += '  \u3010\u4EBA\u7269\u00B7\u79C1\u4EBA\u751F\u6D3B\u65E5\u5E38\u3011\n';
         tp1c += '    \u00B7 \u5BB6\u4E8B\u5904\u7406\uFF08\u796D\u7956/\u5A5A\u5A36/\u4E27\u846C/\u8BAD\u5B50/\u5206\u5BB6\uFF09\n';
-        tp1c += '    \u00B7 \u5B97\u6559\u4FE1\u4EF0\uFF08\u8FDB\u5E99/\u793C\u4F5B/\u6C42\u9053/\u9F4B\u6212/\u7167\u706B\u7586\u75AB\uFF09\n';
+        tp1c += '    · 宗教信仰（进庙/礼佛/求道/斋戒/祈禳驱疫）\n';
         tp1c += '    \u00B7 \u517B\u751F\u4FDD\u5065\uFF08\u670D\u836F/\u9759\u5750/\u5BFC\u5F15/\u4E94\u79BD\u620F\uFF09\n';
-        tp1c += '    \u00B7 \u6587\u623F\u96C5\u4E8B\uFF08\u6536\u85CF\u91D1\u77F3/\u9898\u8DCB\u4E27\u672C/\u4E34\u5E16/\u523B\u5370\uFF09\n';
-        tp1c += '    \u00B7 \u56ED\u6797\u6E38\u61A9\uFF08\u8D4F\u82B1/\u542C\u7434/\u9493\u9C7C/\u5F02\u745E\u552F\u548C\uFF09\n';
+        tp1c += '    · 文房雅事（收藏金石/题跋善本/临帖/刻印）\n';
+        tp1c += '    · 园林游憩（赏花/听琴/钓鱼/弈棋唱和）\n';
         tp1c += '    \u00B7 \u7814\u7A76\u8457\u8FF0\uFF08\u6821\u52D8\u7ECF\u7C4D/\u64B0\u53F2/\u6CE8\u758F/\u4FEE\u65B9\u5FD7\uFF09\n';
         tp1c += '    \u00B7 \u5904\u7406\u75BE\u75C5\u00B7\u4E27\u670D\u5B88\u5236\n';
-        tp1c += '    \u00B7 \u4E91\u6E38\u53E4\u8FF9\u00B7\u65E0\u65E0\u5C81\u6708\u00B7\u6E29\u8F66\u6253\u5149\n\n';
+        tp1c += '    · 云游古迹·闲度岁月·消磨时光\n\n';
 
         tp1c += '  \u3010\u52BF\u529B\u00B7\u5185\u653F\u6D3B\u52A8\u3011\n';
         tp1c += '    \u00B7 \u6574\u987F\u5F8B\u6CD5\u00B7\u9881\u5E03\u65B0\u4EE4\n';
         tp1c += '    \u00B7 \u6E05\u67E5\u6237\u53E3\u00B7\u4E08\u91CF\u7530\u4EA9\n';
-        tp1c += '    \u00B7 \u6539\u5143\u00B7\u66F4\u5B9A\u5E74\u53F7\u00B7\u6539\u5236\u5189\u5B98\n';
+        tp1c += '    · 改元·更定年号·改制设官\n';
         tp1c += '    \u00B7 \u5BAB\u5EF7\u4EBA\u4E8B\u6574\u987F\u00B7\u7F62\u9769\u5B66\u5E9C/\u56FD\u5B50\u76D1\n';
-        tp1c += '    \u00B7 \u7F62\u9769\u5BA6\u5B98\u00B7\u6574\u9970\u5185\u5BAB\n\n';
+        tp1c += '    · 罢革宦官·整饬内宫\n\n';
 
         tp1c += '  \u3010\u52BF\u529B\u00B7\u519B\u4E8B\u6D3B\u52A8\u3011\n';
         tp1c += '    \u00B7 \u7B79\u5EFA\u65B0\u519B\u00B7\u6574\u7F16\u65E7\u90E8\n';
-        tp1c += '    \u00B7 \u4FEE\u7B51\u57CE\u9632\u00B7\u589E\u8BBE\u8FB9\u585E/\u5821\u91D1\n';
+        tp1c += '    · 修筑城防·增设边塞/堡垒\n';
         tp1c += '    \u00B7 \u8C03\u52A8\u9A7B\u519B\u00B7\u66F4\u6362\u5C06\u9886\n';
         tp1c += '    \u00B7 \u50A8\u5907\u7CAE\u8349\u00B7\u8C03\u8FD0\u519B\u9700\n';
         tp1c += '    \u00B7 \u5F81\u52DF\u5175\u6E90\u00B7\u7EC3\u5175\u8BB2\u6B66\n';
         tp1c += '    \u00B7 \u519B\u5C6F\u519B\u7530\u6539\u5236\n\n';
 
         tp1c += '  \u3010\u52BF\u529B\u00B7\u7ECF\u6D4E\u6C11\u751F\u6D3B\u52A8\u3011\n';
-        tp1c += '    \u00B7 \u5F00\u5E02\u901A\u5546\u00B7\u6574\u8083\u5E02\u6988\n';
+        tp1c += '    · 开市通商·整肃市肆\n';
         tp1c += '    \u00B7 \u53EC\u52DF\u6D41\u6C11\u5C6F\u57A6\n';
-        tp1c += '    \u00B7 \u63A8\u884C\u5E73\u7C74/\u5E73\u7C75\n';
+        tp1c += '    · 推行平籴/平粜\n';
         tp1c += '    \u00B7 \u6539\u94F8\u94B1\u5E01\u00B7\u6574\u7406\u76D0\u94C1\n';
         tp1c += '    \u00B7 \u5174\u529E\u77FF\u51B6\u00B7\u7B79\u5EFA\u6F15\u8FD0\n';
         tp1c += '    \u00B7 \u8BBE\u7ACB\u4ED3\u50A8\u00B7\u8D48\u707E\u6D4E\u6C11\n\n';
 
         tp1c += '  \u3010\u52BF\u529B\u00B7\u6587\u5316\u5B97\u6559\u5916\u4EA4\u6D3B\u52A8\u3011\n';
         tp1c += '    \u00B7 \u4E3E\u529E\u79D1\u4E3E/\u796D\u5929/\u5C01\u7985\n';
-        tp1c += '    \u00B7 \u5174\u5EFA\u5BFA\u89C2\u00B7\u656C\u4E8B\u795E\u7948\n';
-        tp1c += '    \u00B7 \u6574\u7406\u5178\u7C4D\u00B7\u7F16\u7EAE\u56FD\u53F2\n';
+        tp1c += '    · 兴建寺观·敬事神祇\n';
+        tp1c += '    · 整理典籍·编纂国史\n';
         tp1c += '    \u00B7 \u63A8\u5E7F\u672C\u65CF\u6587\u5316/\u6587\u5B57\n';
         tp1c += '    \u00B7 \u6291\u5236\u5F02\u7AEF\u00B7\u7981\u6BC1\u90AA\u8BF4\n';
         tp1c += '    \u00B7 \u6D3E\u9063\u4F7F\u8005/\u63A5\u7EB3\u6D41\u4EA1\n';
@@ -4606,7 +4551,7 @@
         tp1c += '  \u00B7 \u9632\u6B62"\u5FA1\u53F2\u5FC5\u8C0F\u00B7\u5C06\u519B\u5FC5\u6218\u00B7\u6E05\u6D41\u5FC5\u52BE\u5BA6\u5B98"\u5DE5\u5177\u4EBA\u6A21\u677F\u2014\u2014\u6309 NPC \u6027\u683C/\u6D3E\u7CFB/\u4E0E\u76EE\u6807\u5173\u7CFB/\u5FE0\u5FD7\u5EC9\u9009\u884C\u4E3A\n';
         tp1c += '  \u00B7 \u591A\u6570\u4EBA\u89C2\u671B/\u660E\u54F2\u4FDD\u8EAB\uFF0C\u5C11\u6570\u4EBA\u4ECB\u5165\n';
         tp1c += '  \u00B7 \u73A9\u5BB6 ' + _pNameC + ' \u4E0D\u5F97\u4F5C\u4EFB\u4F55\u5B57\u6BB5\u4E2D\u7684 actor/schemer\n';
-        tp1c += '  \u00B7 \u5386\u53F2\u8D26\u672C\u4E00\u81F4\u6027\u2014\u2014\u767E\u5E74\u524D\u7684\u4EE4\u6068/\u6069\u60E0\u4ECA\u4ECD\u6709\u4F59\u6CE2\uFF1B\u4E0D\u53EF\u8F7B\u6613\u201C\u548C\u597D\u201D\u4E4B\u524D\u7684\u5C60\u57CE/\u80CC\u76DF\u4EC7\u6577\n';
+        tp1c += '  · 历史账本一致性——百年前的仇恨/恩惠今仍有余波；不可轻易“和好”之前的屠城/背盟仇怨\n';
 
         tp1c += '\n\u8FD4\u56DE\u683C\u5F0F\u793A\u4F8B\uFF1A\n';
         tp1c += '{\n  "faction_interactions_advanced":[{...}],\n  "faction_events":[{...}],\n  "faction_ai_outcomes":[{...}],\n  "faction_relation_changes":[{...}],\n  "faction_succession":[{...}],\n  "npc_schemes":[{...}],\n  "scheme_actions":[{...}],\n  "hidden_moves":["..."],\n  "fengwen_snippets":[{...}]\n}';
@@ -4635,6 +4580,22 @@
             if (typeof window !== 'undefined') {
               window.TM = window.TM || {}; window.TM.lastPromptTokens = window.TM.lastPromptTokens || {};
               window.TM.lastPromptTokens.sc1c = { tokens: _sc1cTokRes.tokens, status: _sc1cTokRes.status, ts: Date.now() };
+            }
+            // warn 静默降载·sc1c
+            if (_sc1cTokRes.status === 'warn' && tp1c.length > 8000 && typeof softTrimNarrativeSections === 'function') {
+              var _stC = softTrimNarrativeSections(tp1c);
+              if (_stC && _stC.trimmedChars > 0) {
+                tp1c = _stC.text;
+                // 重建 messages·保留 anthropic cache_control 包装（若有）
+                if (_sc1cMsgs && _sc1cMsgs.length === 2 && Array.isArray(_sc1cMsgs[0].content)) {
+                  _sc1cMsgs = [_sc1cMsgs[0], {role:'user',content:tp1c}];
+                } else {
+                  _sc1cMsgs = [{role:'system',content:_sc1cSys},{role:'user',content:tp1c}];
+                }
+                if (typeof console !== 'undefined') {
+                  try { console.log('[TokenBudget] warn 降载·静默截 ' + _stC.trimmedChars + ' 字（次要 section 头 400 字·sc1c）'); } catch(_e) {}
+                }
+              }
             }
           }
         } catch(_tokE) {}
@@ -4667,6 +4628,8 @@
             if (Array.isArray(p1c.faction_relation_changes)) p1.faction_relation_changes = (Array.isArray(p1.faction_relation_changes) ? p1.faction_relation_changes : []).concat(p1c.faction_relation_changes);
             if (Array.isArray(p1c.faction_succession)) p1.faction_succession = (Array.isArray(p1.faction_succession) ? p1.faction_succession : []).concat(p1c.faction_succession);
             if (Array.isArray(p1c.scheme_actions)) p1.scheme_actions = (Array.isArray(p1.scheme_actions) ? p1.scheme_actions : []).concat(p1c.scheme_actions);
+            // 地方官自办：sc1c 提示词「地方官·辖区治理行为」那段也让写 localActions，原先没并进来，写了就丢
+            if (Array.isArray(p1c.localActions)) p1.localActions = (Array.isArray(p1.localActions) ? p1.localActions : []).concat(p1c.localActions);
 
             // ── npc_schemes / hidden_moves：sc1 不派发，内联处理 ──
             if (Array.isArray(p1c.npc_schemes)) {
@@ -4709,10 +4672,10 @@
               // type → 默认 mood 映射（若 AI 未显式给 mood）
               var _fwMoodMap = {
                 '\u5F39\u52BE':'\u6012','\u6784\u9677':'\u6012','\u9020\u8C23':'\u6012','\u8BBD\u523A':'\u6012','\u63ED\u79C1':'\u6012',
-                '\u8350\u4E3E':'\u559C','\u6350\u4FF8':'\u559C','\u5BB4\u996E':'\u559C','\u6E38\u5BB4':'\u559C','\u8BD7\u793E':'\u559C','\u5956\u5F0F':'\u559C','\u96C5\u793A':'\u559C','\u6C42\u5A5A':'\u559C','\u4E92\u5E02':'\u559C','\u76DF\u7EA6':'\u559C',
+                '荐举':'喜','捐俸':'喜','宴饮':'喜','游宴':'喜','诗社':'喜','奖掖':'喜','雅集':'喜','求婚':'喜','互市':'喜','盟约':'喜',
                 '\u7ED3\u515A':'\u5E73','\u79C1\u8BBF':'\u5E73','\u5B66\u8BBA':'\u5E73','\u8D22\u884C':'\u5E73','\u7F6E\u4EA7':'\u5E73','\u5C45\u7740':'\u5E73','\u8FB9\u62A5':'\u5E73','\u671D\u8D21':'\u5E73','\u9063\u4F7F':'\u5E73',
-                '\u6BCD\u796D':'\u5FE7','\u4E27\u796D':'\u5FE7','\u6218\u62A5':'\u5FE7','\u4E39\u9053':'\u5FE7','\u85AC\u91CA':'\u5FE7','\u5BB6\u4E8B':'\u5FE7',
-                '\u5BC6\u8054':'\u5FE7','\u5DE1\u89C6':'\u5E73','\u5DE1\u8005':'\u5E73','\u8D51\u635C':'\u6050','\u53F8\u6CD5':'\u5FE7','\u6838\u67E5':'\u5FE7','\u548C\u4EB2':'\u559C','\u8D28\u5B50':'\u5FE7'
+                '母祭':'忧','丧祭':'忧','战报':'忧','丹道':'忧','药释':'忧','家事':'忧',
+                '密联':'忧','巡视':'平','巡者':'平','赑搜':'恐','司法':'忧','核查':'忧','和亲':'喜','质子':'忧'
               };
               p1c.fengwen_snippets.forEach(function(fw){
                 if (!fw || !fw.text) return;
@@ -4763,8 +4726,19 @@
       })();  // end SC1c IIFE
 
       // 并行等待 SC1b + SC1c + SC1d 完成（互不争用写入字段）
-      try { await Promise.all([_sc1bP, _sc1cP, _sc1dP]); } catch(_sc1bcErr) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_sc1bcErr, 'sc1b+1c+1d parallel') : console.warn('[sc1b+1c+1d parallel]', _sc1bcErr); }
+      try { await Promise.all([_sc1bP, _sc1cP]); } catch(_sc1bcErr) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_sc1bcErr, 'sc1b+1c+1d parallel') : console.warn('[sc1b+1c+1d parallel]', _sc1bcErr); }
 
+      // 主推演没有完整结构时，不以其他子调用片段伪造完整回合。
+      if (!p1 || !_hasSc1StructuredResult(p1)) { var incomplete = new Error('主推演未形成完整结构化结果；保留响应并中止本回合'); incomplete.code = 'sc1-result-unavailable'; throw incomplete; }
+       if (TM.EdictOutcomes) {
+         var _edictCoverage = TM.EdictOutcomes.coverage(GM, edicts, p1, GM.turn);
+         if (_edictCoverage.missing.length) {
+           try {
+             var _edictRepair = await _callEndturnAI({model:P.ai.model||'gpt-4o',messages:[{role:'system',content:_maybeCacheSys(sysPFor('sc1'))},{role:'user',content:TM.EdictOutcomes.inputPrompt(GM, edicts, GM.turn)+'\n补齐以下遗漏诏令的判定：'+JSON.stringify(_edictCoverage.missing.map(function(t){return {edictId:t.id,content:t.content};}))+'\n已有主推演：'+JSON.stringify(p1)+'\n仅返回遗漏诏令的 edict_feedback 和必须补充的结构化操作。新增操作须带对应 edictId；effectRefs 只引用本次补充的操作。已有变化不得重复输出。缺少执行条件则报告原因。'}],max_tokens:_tok(4000),temperature:0.3},{id:'sc1_edicts',label:'诏令回报补正',expectedKeys:['edict_feedback'],priority:'high',maxRetries:0,repairMaxRetries:0});
+             if (_edictRepair && _edictRepair.parse && _edictRepair.parse.parsed) TM.EdictOutcomes.mergeSupplement(p1,_edictRepair.parse.parsed,_edictCoverage.missing.map(function(t){return t.id;}));
+           } catch (_edictRepairError) { ctx.meta.warnings.push('部分诏令回报待补正'); }
+         }
+       }
       // G2·失败降级链：若 SC1 主推演 JSON 失败或空·从 SC1b/SC1c 合成最小可用 p1·避免整回合卡死
       if (!p1 || !_hasSc1StructuredResult(p1)) {
         var _p1bG2 = GM._turnAiResults && GM._turnAiResults.subcall1b;
@@ -4822,11 +4796,16 @@
       ctx.results.sc1c = (GM._turnAiResults && GM._turnAiResults.subcall1c) || ctx.results.sc1c || null;
       ctx.results.sc1d = (GM._turnAiResults && GM._turnAiResults.subcall1d) || ctx.results.sc1d || null;
       ctx.followup.p1Summary = p1Summary || "";
+      // 主写回之前已有的未落地条目（如同回合早先失败那次留下的）：史官成文只认这次主写回新添的
+      var _unappliedBeforeSc1 = (GM && Array.isArray(GM._unappliedChanges)) ? GM._unappliedChanges.slice() : [];
       if (typeof afterSc1 === "function") {
         var _applyStarted = Date.now();
         try {
+          ctx.meta.mainWriteback = { ok:false, stage:"applying", turn:GM.turn };
           await afterSc1(ctx);
+          ctx.meta.mainWriteback = { ok:true, stage:"complete", turn:GM.turn };
         } catch(_applyCbErr) {
+          if (TM.Endturn.Validity && TM.Endturn.Validity.assertMainOwner) TM.Endturn.Validity.assertMainOwner(ctx);
           var _applyMs = Date.now() - _applyStarted;
           var _applyInfo = _formatAIError(_applyCbErr);
           ctx.meta.errors = Array.isArray(ctx.meta.errors) ? ctx.meta.errors : [];
@@ -4839,11 +4818,29 @@
           } catch(_) {}
           try { if (window.TM && TM.Endturn && TM.Endturn.Timing && typeof TM.Endturn.Timing.mark === 'function') TM.Endturn.Timing.mark(ctx, 'subcall', { id:'sc1_apply', label:'结构化应用', ok:false, attempts:1, ms:_applyMs, error:_applyInfo.message, status:_applyInfo.status }); } catch(_) {}
           try { if (typeof recordAIDiagnostic === 'function') recordAIDiagnostic('subcall_failed', { id:'sc1_apply', label:'结构化应用', error:_applyInfo.message, status:_applyInfo.status, ms:_applyMs }); } catch(_) {}
-          _seedRecordFromP1ForApplyFailure(ctx, p1);
-          if (typeof toast === 'function') toast('⚠ 结构化数据已生成，但应用变更失败；本回合继续，详见AI诊断');
-          console.warn('[SC1 apply] failed after structured result:', _applyCbErr);
+          ctx.meta.mainWriteback = { ok:false, stage:"failed", turn:GM.turn };
+          _applyCbErr.mainWriteback = true;
+          if (typeof toast === 'function') toast('⚠ 主写回失败，本回合不会提交；原响应已保留，详见AI诊断');
+          // 把未落地失败清单塞进日志参数——单看 _applyCbErr 只剩 Error 字符串，
+          // 玩家看不到是哪几条/为啥没落地；GM._unappliedChanges 里有但被藏。
+          var _unappliedDump = null;
+          try {
+            if (GM && Array.isArray(GM._unappliedChanges) && GM._unappliedChanges.length) {
+              _unappliedDump = GM._unappliedChanges.slice(-6);
+            }
+          } catch(_) {}
+          console.warn('[SC1 apply] failed after structured result:', _applyCbErr, _unappliedDump ? { unappliedTail: _unappliedDump } : '');
+          throw _applyCbErr;
         }
       }
+      p1 = ctx.results.sc1 || p1;
+      await _runSc1d();
+      if (TM.Endturn.Validity && TM.Endturn.Validity.assertMainOwner) TM.Endturn.Validity.assertMainOwner(ctx);
+      ['shizhengji','zhengwen'].forEach(function(k){if(p1[k])ctx.record[k]=p1[k];});
+      ctx.record.shiluText=p1.shilu_text||ctx.record.shiluText;
+      ctx.record.szjTitle=p1.szj_title||ctx.record.szjTitle;
+      ctx.record.szjSummary=p1.szj_summary||ctx.record.szjSummary;
+      if (TM.Endturn.AI.apply.stages.refreshNarrative) TM.Endturn.AI.apply.stages.refreshNarrative(ctx,p1);
       }); // end Sub-call 1 _runSubcall
 
     // 外层保险：_runSubcall 会吞掉最终异常并继续流程；若 sc1 包装层失败，仍要给后续写回/弹窗一个可用账本。
@@ -4881,8 +4878,8 @@
     return ctx;
   };
 
-  var SAFE_CALL_DEFAULT = { priority:'normal', timeoutMs:90000, maxRetries:1, repairTimeoutMs:45000, repairMaxRetries:1, subcallRetries:1 };
-  function _p(priority, timeoutMs, repairTimeoutMs, maxRetries, subcallRetries) { return { priority:priority, timeoutMs:timeoutMs, maxRetries:maxRetries == null ? 1 : maxRetries, repairTimeoutMs:repairTimeoutMs || 45000, repairMaxRetries:1, subcallRetries:subcallRetries == null ? 1 : subcallRetries }; }
+  var SAFE_CALL_DEFAULT = { priority:'normal', timeoutMs:90000, maxRetries:1, repairTimeoutMs:45000, repairMaxRetries:1, subcallRetries:0 };
+  function _p(priority, timeoutMs, repairTimeoutMs, maxRetries, subcallRetries) { return { priority:priority, timeoutMs:timeoutMs, maxRetries:maxRetries == null ? 1 : maxRetries, repairTimeoutMs:repairTimeoutMs || 45000, repairMaxRetries:1, subcallRetries:subcallRetries == null ? 0 : subcallRetries }; }
   var CALL_POLICIES = {
     // Phase 0 D-3·sc1 maxRetries 1→2·失败时多一次 repair·schema 简化留 Phase 2 (SC1 重构)
     // Phase 2.5·sc1q 对话承诺·temp=0.3 严格·timeout 短 (并行 sc0·8s 内完成)·失败 = 增量 missed·非 critical
@@ -4897,6 +4894,7 @@
     compress_ai_memory:_p('low',45000,30000), compress_foreshadows:_p('low',45000,30000), compress_conversation:_p('low',45000,30000),
     history_check:_p('critical',45000,30000)
   };
+  ns.listCallPolicies = function() { return Object.keys(CALL_POLICIES).map(function(id) { return { id:id, maxRetries:CALL_POLICIES[id].maxRetries }; }); };
   ns.getCallPolicy = function(id) {
     var policy = CALL_POLICIES[id] || {}, out = {};
     Object.keys(SAFE_CALL_DEFAULT).forEach(function(k) { out[k] = SAFE_CALL_DEFAULT[k]; });
@@ -4910,6 +4908,7 @@
     ['priority', 'timeoutMs', 'maxRetries', 'repairTimeoutMs', 'repairMaxRetries', 'repairPriority'].forEach(function(k) { if (out[k] == null && policy[k] != null) out[k] = policy[k]; });
     if (out.repairPriority == null && policy.priority != null) out.repairPriority = policy.priority;
     out._callPolicy = policy;
+    if (global.TM && TM.CallRetryPolicy) out = TM.CallRetryPolicy.options(Object.assign({id:id},out));
     return out;
   }
 

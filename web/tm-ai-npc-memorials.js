@@ -92,7 +92,13 @@
     // 权臣
     if (G.huangquan && G.huangquan.powerMinister) {
       var pm = G.huangquan.powerMinister;
-      obs.push('权臣：' + pm.name + '（权重 ' + Math.round(pm.weight||0) + '），皇权指数 ' + Math.round(G.huangquan.index||0));
+      if(pm.mode==='institutional'){
+        var reader=global.AuthorityEngines&&global.AuthorityEngines.readPowerMinisterStatus,state=reader?reader(pm,G):null;
+        if(!state||state.active||state.pending){
+          var offices=state&&state.officeNames||[],armies=state&&state.armyIds||[];
+          obs.push('现任职掌：'+pm.name+(offices.length?'任'+offices.join('、'):'职掌待核')+(armies.length?'；仍有'+armies.length+'军由其经手交割':'')+'。'+(pm.description||'所据官职与实际交接各有凭据，不先断其将夺位或失势。'));
+        }
+      }else obs.push('权臣：'+pm.name+(typeof pm.weight==='number'&&isFinite(pm.weight)?'（权重 '+Math.round(pm.weight)+'）':'')+'，皇权指数 '+Math.round(G.huangquan.index||0));
     }
     // 民心
     if (G.minxin) {
@@ -101,7 +107,7 @@
       if (G.minxin.revolts && G.minxin.revolts.length > 0) {
         var ongoing = G.minxin.revolts.filter(function(r){return r.status==='ongoing';});
         if (ongoing.length > 0) {
-          obs.push('进行中民变：' + ongoing.length + ' 起（' + ongoing.slice(0,3).map(function(r){return (r.region||'某地')+'L'+r.level;}).join('、') + '）');
+          obs.push('进行中民变：' + ongoing.length + ' 股（' + ongoing.slice(0,3).map(function(r){return (r.region||'某地') + '众约' + Math.round(Number(r.followers != null ? r.followers : r.scale) || 0);}).join('、') + '）');
         }
       }
     }
@@ -208,6 +214,8 @@
           parts.push('~' + rstr);
         }
       }
+      // 人2-8：「人物统一底子」开着时带上名单一行（性情、特质、所求，与问对、常朝同一份人格）；原来只有官职与数值，上面标题说的「人设」其实没有
+      if (global.TM && global.TM.Person && global.TM.Person.on()) { var _pl = global.TM.Person.line(c, { noName: true }); if (_pl) parts.push('性:' + _pl); }
       lines.push('  · ' + parts.join(' '));
     });
     return lines.join('\n');

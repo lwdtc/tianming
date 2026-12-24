@@ -6,7 +6,7 @@
 //   §v2 Rich     覆盖 render* 为富内容版（原 -ext.js）
 //   §v3 Extra    wrap render* 末尾追加 extra（原 -final.js）
 //   入口集   openHujiDashboard / openMinxinHeatmap / openTianweiInspection / openQianGangInspection /
-//            openMemorialsPanel / openRevoltInterventionPanel / openInstitutionsChronicle 等（grep open*）
+//            openMemorialsPanel / openInstitutionsChronicle 等（grep open*）
 // ─────────────────────────────────────────────
 /**
  * tm-var-drawers.js — 户口/民心/皇权/皇威 侧边抽屉（纯数据展示）
@@ -102,14 +102,15 @@
     if (!body) return;
     var G = global.GM || {}; var P = G.population || {};
     if (!P.national) { body.innerHTML = '<div class="vd-empty">户口未初始化</div>'; return; }
-    if (subt) subt.textContent = '户 ' + _fmt(P.national.households) + ' · 口 ' + _fmt(P.national.mouths) + ' · 丁 ' + _fmt(P.national.ding);
+    var publicPopulation = global.HujiEngine && typeof global.HujiEngine.getPopulationView === 'function' ? global.HujiEngine.getPopulationView({root:G}) : P.national;
+    if (subt) subt.textContent = '户 ' + _fmt(publicPopulation.households) + ' · 口 ' + _fmt(publicPopulation.mouths) + ' · 丁 ' + _fmt(publicPopulation.ding);
     var html = '';
 
     // § 总览
     html += '<section class="vd-section"><div class="vd-overview">';
-    html += '<div class="vd-ov-row"><span class="vd-ov-label">户数</span><span class="vd-ov-value">' + _fmt(P.national.households) + '</span></div>';
-    html += '<div class="vd-ov-row"><span class="vd-ov-label">人口</span><span class="vd-ov-value">' + _fmt(P.national.mouths) + '</span></div>';
-    html += '<div class="vd-ov-row"><span class="vd-ov-label">丁壮</span><span class="vd-ov-value">' + _fmt(P.national.ding) + '</span></div>';
+    html += '<div class="vd-ov-row"><span class="vd-ov-label">户数</span><span class="vd-ov-value">' + _fmt(publicPopulation.households) + '</span></div>';
+    html += '<div class="vd-ov-row"><span class="vd-ov-label">人口</span><span class="vd-ov-value">' + _fmt(publicPopulation.mouths) + '</span></div>';
+    html += '<div class="vd-ov-row"><span class="vd-ov-label">丁壮</span><span class="vd-ov-value">' + _fmt(publicPopulation.ding) + '</span></div>';
     html += '<div class="vd-ov-row"><span class="vd-ov-label">逃户</span><span class="vd-ov-value" style="color:var(--amber-400);">' + _fmt(P.fugitives||0) + '</span></div>';
     html += '<div class="vd-ov-row"><span class="vd-ov-label">隐户</span><span class="vd-ov-value" style="color:var(--amber-400);">' + _fmt(P.hiddenCount||0) + '</span></div>';
     if (P.meta && P.meta.registrationAccuracy !== undefined) {
@@ -159,20 +160,18 @@
     html += '<div class="vd-ov-row"><span class="vd-ov-label">段位</span><span class="vd-ov-value">' + _esc(m.phase||'peaceful') + '</span></div>';
     html += '</div></section>';
 
-    // 进行中民变（只展示，不干预）— 干预靠写诏/朱批奏疏
+    // 进行中民变（只展示，不干预）— 干预靠写诏/朱批奏疏。每股列在哪州、众多少、因何、首领（五级名号 11-21 随五级梯删了）
     if (m.revolts) {
-      var ongoing = m.revolts.filter(function(r){return r.status==='ongoing';});
+      var ongoing = m.revolts.filter(function(r){return r && r.status==='ongoing';});
       if (ongoing.length > 0) {
-        var LEVELS = (typeof global.AuthorityComplete !== 'undefined' && global.AuthorityComplete.REVOLT_LEVELS) || [];
         var rh = '';
         ongoing.forEach(function(r) {
-          var lv = LEVELS[(r.level||1) - 1] || { name:'L'+r.level };
           rh += '<div style="padding:6px 8px;background:rgba(192,64,48,0.08);border-left:3px solid var(--vermillion-400);border-radius:3px;margin:2px 0;font-size:0.74rem;">';
-          rh += '<b style="color:var(--vermillion-300);">[' + _esc(lv.name) + ']</b> ' + _esc(r.region||'某地') + ' · ' + _fmt(r.scale||5000) + (r.cause?' · 因 '+_esc(r.cause):'');
-          if (r.leader) rh += ' · 首 ' + _npcLink(r.leader);
+          rh += _esc((r.province ? r.province + '·' : '') + (r.region||'某地')) + ' · 众 ' + _fmt(Number(r.followers != null ? r.followers : r.scale) || 0) + (r.cause?' · 因 '+_esc(r.cause):'');
+          if (r.leaderName) rh += ' · 首 ' + _npcLink(r.leaderName);
           rh += '</div>';
         });
-        html += _sec('进行中民变', ongoing.length + ' 起', rh);
+        html += _sec('进行中民变', ongoing.length + ' 股', rh);
       }
     }
 
@@ -355,7 +354,6 @@
     // 反击权臣 / 朱批 / 问疑 → 奏疏 / 问对
     global.openPowerCounterUI = _jumpToTab('gt-memorial');
     global.openMemorialsPanel = _jumpToTab('gt-memorial');
-    global.openRevoltInterventionPanel = _jumpToTab('gt-memorial');
     // 制度志 → 官制 tab
     global.openInstitutionsChronicle = _jumpToTab('gt-office');
     // 天时地利 → 史记/编年
@@ -471,13 +469,6 @@
   function _meter(value, max, color) {
     var pct = Math.max(0, Math.min(100, (value / (max||100)) * 100));
     return '<div style="height:5px;background:var(--bg-3);border-radius:3px;overflow:hidden;"><div style="height:100%;width:' + pct + '%;background:' + (color||'var(--gold-400)') + ';"></div></div>';
-  }
-  function _wrap(label, innerHtml, closeExpr) {
-    return '<section class="vd-section" style="background:linear-gradient(180deg,rgba(184,154,83,0.08),transparent);border:1px solid var(--gold-d);border-radius:6px;padding:0.8rem 1rem;">' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem;padding-bottom:0.3rem;border-bottom:1px dashed var(--color-border-subtle);">' +
-        '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;letter-spacing:0.08em;">' + _esc(label) + '</div>' +
-        '<button style="background:none;border:none;color:var(--txt-d);cursor:pointer;font-size:1rem;" onclick="' + closeExpr + '">×</button>' +
-      '</div>' + innerHtml + '</section>';
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -975,35 +966,16 @@
       html += _sec('天下民情图', Object.keys(m.byRegion).length + ' 区', rh);
     }
 
-    // § 民变 5 级升级链 + 4 干预
-    var LEVELS = (typeof global.AuthorityComplete !== 'undefined' && global.AuthorityComplete.REVOLT_LEVELS) || [];
-    if (LEVELS.length > 0) {
-      var lh = '<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:3px;margin-bottom:6px;">';
-      LEVELS.forEach(function(lv) {
-        var count = (m.revolts||[]).filter(function(r){return r.status==='ongoing' && r.level===lv.id;}).length;
-        var act = count > 0 ? 'background:var(--vermillion-400);color:#fff;' : 'background:var(--bg-2);color:var(--txt-d);';
-        lh += '<div style="padding:4px;text-align:center;border-radius:2px;font-size:0.7rem;' + act + '">' +
-          '<div>' + _esc(lv.name) + '</div>' +
-          '<div style="font-size:0.72rem;font-weight:600;">' + count + '</div>' +
-        '</div>';
+    // § 民变：各股在哪州、众多少、因何（只看；剿、抚、赈从诏令进，推演判）。「五级升级链」五格 11-21 随五级梯删了
+    var ongoingBands = (m.revolts||[]).filter(function(r){return r && r.status==='ongoing';});
+    if (ongoingBands.length > 0) {
+      var lh = '';
+      ongoingBands.forEach(function(r) {
+        lh += '<div style="padding:6px 8px;background:rgba(192,64,48,0.08);border-left:3px solid var(--vermillion-400);border-radius:3px;margin-bottom:4px;font-size:0.74rem;">';
+        lh += '<div>' + (r.leaderName ? '<b style="color:var(--vermillion-300);">' + _esc(r.leaderName) + '</b> ' : '') + _esc((r.province ? r.province + '·' : '') + (r.region||'某地')) + ' · 众 ' + _fmt(Number(r.followers != null ? r.followers : r.scale) || 0) + (r.cause?' · 因 '+_esc(r.cause):'') + '</div>';
+        lh += '</div>';
       });
-      lh += '</div>';
-      // 进行中民变详表 + 4 干预
-      var ongoing = (m.revolts||[]).filter(function(r){return r.status==='ongoing';});
-      if (ongoing.length > 0) {
-        ongoing.forEach(function(r) {
-          var lvDef = LEVELS[(r.level||1) - 1] || { name:'L'+r.level };
-          lh += '<div style="padding:6px 8px;background:rgba(192,64,48,0.08);border-left:3px solid var(--vermillion-400);border-radius:3px;margin-bottom:4px;font-size:0.74rem;">';
-          lh += '<div><b style="color:var(--vermillion-300);">[' + _esc(lvDef.name) + ']</b> ' + _esc(r.region||'某地') + ' · 众 ' + _fmt(r.scale||5000) + (r.cause?' · 因 '+_esc(r.cause):'') + '</div>';
-          if (!r._suppressionOrder) {
-            // 干预策由大臣奏疏献策，玩家朱批
-          } else {
-            lh += '<div style="color:var(--amber-400);margin-top:2px;">官军 ' + _fmt(r._suppressionOrder.strength) + ' 讨伐中</div>';
-          }
-          lh += '</div>';
-        });
-      }
-      html += '<section class="vd-section"><div class="vd-section-title" style="color:var(--vermillion-400);">民变 · 五级升级链 <span class="vd-badge">流言→聚啸→暴动→起义→改朝</span></div>' + lh + '</section>';
+      html += '<section class="vd-section"><div class="vd-section-title" style="color:var(--vermillion-400);">民变 <span class="vd-badge">' + ongoingBands.length + ' 股</span></div>' + lh + '</section>';
     }
 
     // § 异象三库（天象/祥瑞/谶纬）
@@ -1313,15 +1285,18 @@
     var preset = G.fiscalConfig && G.fiscalConfig.centralLocalRules && G.fiscalConfig.centralLocalRules.preset;
     if (G.fiscal && G.fiscal.regions) {
       var rids = Object.keys(G.fiscal.regions);
+      var regionLabels = global.PhaseG4 && global.PhaseG4.regionLabelsForDisplay ? global.PhaseG4.regionLabelsForDisplay(G) : null;
       var clh = '<div style="font-size:0.74rem;">';
       clh += '<div>· 当前预设：<b>' + _esc(preset||'qiyun_cunliu') + '</b></div>';
       var modeName = {tang_three:'唐三分（州留/道留/中央）',qiyun_cunliu:'明清起运存留',song_cash:'宋钱入中央',custom:'自定'}[preset||'qiyun_cunliu'];
       clh += '<div style="color:var(--txt-d);">' + _esc(modeName||'') + '</div>';
       // 表头
-      clh += '<table style="width:100%;margin-top:4px;font-size:0.71rem;"><tr style="color:var(--gold-500);"><td>省</td><td>名义</td><td>实征</td><td>留存</td><td>起运</td><td>合规</td></tr>';
+      clh += '<table style="width:100%;margin-top:4px;font-size:0.71rem;"><tr style="color:var(--gold-500);"><td>地区</td><td>名义</td><td>实征</td><td>留存</td><td>起运</td><td>合规</td></tr>';
       rids.slice(0, 15).forEach(function(rid) {
-        var r = G.fiscal.regions[rid];
-        clh += '<tr><td>' + _esc(rid) + '</td>';
+        var r = G.fiscal.regions[rid] || {};
+        var region = (Array.isArray(G.regions) ? G.regions : []).find(function(row) { return row && (String(row.id) === rid || row.name === rid); });
+        var regionName = (regionLabels && regionLabels[rid]) || (region && region.name) || r.regionName || r.name || (/^div_/.test(rid) ? '地区未载' : rid);
+        clh += '<tr><td title="' + _esc(rid) + '">' + _esc(regionName) + '</td>';
         clh += '<td>' + _fmt(r.claimedRevenue||0) + '</td>';
         clh += '<td>' + _fmt(r.actualRevenue||0) + '</td>';
         clh += '<td>' + _fmt(r.retainedBudget||0) + '</td>';
@@ -1612,7 +1587,7 @@
     var SRC_LBL = {
       lowSalary:'俸薄',laxSupervision:'监弛',emergencyLevy:'急征',
       officeSelling:'鬻官',nepotism:'荐幸',innerCircle:'宠信',
-      redundancy:'冗员',institutional:'制弊',lumpSumSpending:'巨支'
+      redundancy:'冗员',institutional:'制弊',lumpSumSpending:'巨支',supervisionGap:'纠缺'
     };
     if (c.sources) {
       var sh = '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:2px;">';
@@ -1707,17 +1682,13 @@
       html += _sec('九旧分类映射', '士农工商兵僧胥役豪流', mh);
     }
 
-    // § 异象三库按类
+    // § 异象库按类（祥瑞不再由代码掷、没有库，11-09；见 tm-authority-complete P1-13）
     var AC = (typeof global.AuthorityComplete !== 'undefined') ? global.AuthorityComplete : null;
-    if (AC && AC.HEAVEN_SIGNS && AC.AUSPICIOUS_SIGNS) {
+    if (AC && AC.HEAVEN_SIGNS) {
       var lih = '<div style="font-size:0.7rem;">';
       lih += '<div style="color:var(--vermillion-400);margin-bottom:2px;">天象库（' + AC.HEAVEN_SIGNS.length + '）：</div>';
       AC.HEAVEN_SIGNS.forEach(function(s) {
         lih += '<span style="padding:1px 5px;margin:1px;background:rgba(192,64,48,0.1);border-radius:2px;display:inline-block;">' + _esc(s.name) + '</span>';
-      });
-      lih += '<div style="color:#6aa88a;margin:4px 0 2px;">祥瑞库（' + AC.AUSPICIOUS_SIGNS.length + '）：</div>';
-      AC.AUSPICIOUS_SIGNS.forEach(function(s) {
-        lih += '<span style="padding:1px 5px;margin:1px;background:rgba(106,168,138,0.1);border-radius:2px;display:inline-block;">' + _esc(s.name) + '</span>';
       });
       var PL = (typeof global.PhaseD !== 'undefined' && global.PhaseD.PROPHECY_LIBRARY) || [];
       if (PL.length > 0) {

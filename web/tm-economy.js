@@ -75,8 +75,8 @@ function calculateMonthlyIncome(region, eraState) {
   if (GM.classes && GM.classes.length > 0) {
     var classMod = 1.0;
     GM.classes.forEach(function(cls) {
-      var sat = parseInt(cls.satisfaction) || 50;
-      var inf = parseInt(cls.influence || cls.classInfluence) || 50;
+      var sat = finiteNumberOr(parseInt(cls.satisfaction, 10), 50);
+      var inf = finiteNumberOr(parseInt(cls.influence, 10), finiteNumberOr(parseInt(cls.classInfluence, 10), 50));
       if (sat < 30 && inf > 20) {
         classMod -= (30 - sat) / 300 * (inf / 100);
       }
@@ -87,21 +87,101 @@ function calculateMonthlyIncome(region, eraState) {
   return Math.floor(baseIncome);
 }
 
+function requireEconomyRatio(value, field, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new RangeError(field + ' must be between 0 and 1');
+  }
+  return value;
+}
+
+function collectPlayerEconomyFactionAliases(runtimeMap) {
+  var aliases = Object.create(null);
+  function add(value) {
+    var normalized = String(value == null ? '' : value).replace(/\s+/g, '').toLowerCase();
+    if (normalized) aliases[normalized] = true;
+  }
+  function matches(value) {
+    var normalized = String(value == null ? '' : value).replace(/\s+/g, '').toLowerCase();
+    return !!(normalized && aliases[normalized]);
+  }
+
+  add(P && P.playerInfo && P.playerInfo.factionName);
+  add(P && P.playerFaction);
+  add(GM && GM.playerFaction);
+
+  var factions = [];
+  if (GM && Array.isArray(GM.facs)) factions = factions.concat(GM.facs);
+  if (P && Array.isArray(P.factions)) factions = factions.concat(P.factions);
+  factions.forEach(function(faction) {
+    if (!faction) return;
+    if (faction.isPlayer || matches(faction.id) || matches(faction.name) || matches(faction.key)) {
+      add(faction.id);
+      add(faction.name);
+      add(faction.key);
+    }
+  });
+
+  var mapFactions = runtimeMap && runtimeMap.factions;
+  if (mapFactions && typeof mapFactions === 'object') {
+    Object.keys(mapFactions).forEach(function(key) {
+      var meta = mapFactions[key] || {};
+      var values = [key, meta.id, meta.key, meta.label, meta.short, meta.scenarioFactionId, meta.scenarioFactionName];
+      if (values.some(matches)) values.forEach(add);
+    });
+  }
+
+  return aliases;
+}
+
+function runtimeRegionBelongsToPlayer(region, aliases) {
+  if (!region) return false;
+  var values = [
+    region.occupiedBy, region.controller, region.currentOwner, region.owner,
+    region.factionId, region.ownerKey, region.currentOwnerKey, region.controllerKey,
+    region.stableFactionId, region.factionName, region.ownerName
+  ];
+  return values.some(function(value) {
+    var normalized = String(value == null ? '' : value).replace(/\s+/g, '').toLowerCase();
+    return !!(normalized && aliases[normalized]);
+  });
+}
+
 // 更新经济系统（在 endTurn 中调用）
 function updateEconomy(timeRatio) {
   if (!GM.eraState) return;
 
   var es = GM.eraState;
-  var centralControl = es.centralControl || 0.5;
+  var centralControl = finiteNumberOr(es.centralControl, 0.5);
+  var ecCfg = P.economyConfig || {};
+  var redistributionRate = requireEconomyRatio(ecCfg.redistributionRate, 'economyConfig.redistributionRate', 0.3);
+  var privateRatio = requireEconomyRatio(ecCfg.privateIncomeRatio, 'economyConfig.privateIncomeRatio', 0.15);
 
   // 1. 计算各地区的收入和贡奉
   var totalTribute = 0;
   var tributeByRegion = {}; // 记录各地区贡奉
 
+  // 运行局以 GM 地图为唯一事实来源；P 仅是新局前/旧档缺少运行地图时的模板回退。
+  var runtimeMap = null;
+  if (typeof getLiveMapData === 'function') runtimeMap = getLiveMapData();
+  if (!runtimeMap && GM) runtimeMap = GM.mapData || GM.map || null;
+  if (!runtimeMap && P) runtimeMap = P.mapData || P.map || null;
+  var runtimeRegions = runtimeMap && Array.isArray(runtimeMap.regions) ? runtimeMap.regions : [];
+  var playerAliases = collectPlayerEconomyFactionAliases(runtimeMap);
+  var hasPlayerAlias = Object.keys(playerAliases).length > 0;
+  var hasExplicitPlayerRegion = hasPlayerAlias && runtimeRegions.some(function(region) {
+    return runtimeRegionBelongsToPlayer(region, playerAliases);
+  });
+
   // 如果有地图系统
-  if (P.map && P.map.regions && P.map.regions.length > 0) {
-    P.map.regions.forEach(function(region) {
-      if (!region || !region.name) return;
+  if (runtimeRegions.length > 0) {
+    runtimeRegions.forEach(function(region) {
+      if (!region || (!region.id && !region.name)) return;
+      // 新地图明确标出了玩家领地时，只征收玩家控制区。无法识别归属的旧地图
+      // 保留原来的全图兼容行为，避免旧档突然失去全部收入。
+      if (hasExplicitPlayerRegion && !runtimeRegionBelongsToPlayer(region, playerAliases)) return;
+      var regionKey = String(region.id || region.name);
+      var regionName = String(region.name || region.id);
 
       // 计算月度收入
       var income = calculateMonthlyIncome(region, es);
@@ -117,12 +197,14 @@ function updateEconomy(timeRatio) {
       // 层级乘数：根据区域对应的行政层级调整贡赋
       if (typeof getTierRule === 'function' && region.adminLevel) {
         var _tierRule = getTierRule(region.adminLevel);
-        tributeRatio *= (_tierRule.tributeMultiplier || 1.0);
+        tributeRatio *= finiteNumberOr(_tierRule.tributeMultiplier, 1.0);
       }
       var tribute = Math.floor(income * tributeRatio);
 
       totalTribute += tribute;
-      tributeByRegion[region.name] = {
+      tributeByRegion[regionKey] = {
+        id: region.id || '',
+        name: regionName,
         income: income,
         tribute: tribute,
         ratio: tributeRatio,
@@ -131,18 +213,18 @@ function updateEconomy(timeRatio) {
 
       // 记录变化
       if (tribute > 0) {
-        recordChange('economy', region.name, 'tribute', 0, tribute, '向中央贡奉');
+        recordChange('economy', regionName, 'tribute', 0, tribute, '向中央贡奉');
       }
     });
   }
 
   // 1b. 无地图模式：从 GM.provinceStats 计算贡奉（地方区划已由 updateProvinceEconomy 维护）
-  if (totalTribute === 0 && GM.provinceStats && Object.keys(GM.provinceStats).length > 0) {
+  if (runtimeRegions.length === 0 && GM.provinceStats && Object.keys(GM.provinceStats).length > 0) {
     Object.keys(GM.provinceStats).forEach(function(provName) {
       var prov = GM.provinceStats[provName];
       if (!prov) return;
       var income = prov.taxRevenue || 0;
-      var tributeRatio = (es.centralControl || 0.5) * 0.8; // 简化：集权度×0.8
+      var tributeRatio = finiteNumberOr(es.centralControl, 0.5) * 0.8; // 简化：集权度×0.8
       var tribute = Math.floor(income * tributeRatio);
       totalTribute += tribute;
       tributeByRegion[provName] = { income: income, tribute: tribute, ratio: tributeRatio, type: 'civil' };
@@ -152,29 +234,24 @@ function updateEconomy(timeRatio) {
 
   // 2. 中央收到贡奉后，按比例回拨
   // 从配置读取回拨比例，默认 0.3
-  var redistributionRate = (P.economyConfig && P.economyConfig.redistributionRate !== undefined)
-    ? P.economyConfig.redistributionRate
-    : 0.3;
   var redistributed = Math.floor(totalTribute * redistributionRate);
 
   // 3. 按贡献占比分配回拨
   if (totalTribute > 0 && redistributed > 0) {
-    Object.keys(tributeByRegion).forEach(function(regionName) {
-      var regionData = tributeByRegion[regionName];
+    Object.keys(tributeByRegion).forEach(function(regionKey) {
+      var regionData = tributeByRegion[regionKey];
       var share = regionData.tribute / totalTribute;
       var allocation = Math.floor(redistributed * share);
 
       if (allocation > 0) {
-        recordChange('economy', regionName, 'allocation', 0, allocation, '中央回拨');
+        recordChange('economy', regionData.name || regionKey, 'allocation', 0, allocation, '中央回拨');
       }
     });
   }
 
   // 4. 更新中央财政——双层国库（国库/内库分离）
   var netRevenue = totalTribute - redistributed;
-  var ecCfg = P.economyConfig || {};
   var dualTreasury = ecCfg.dualTreasury === true;
-  var privateRatio = ecCfg.privateIncomeRatio || 0.15;
 
   if (dualTreasury) {
     // ═══ 双层国库模式 ═══
@@ -194,7 +271,9 @@ function updateEconomy(timeRatio) {
     }
 
     // 破产检测
-    var bankruptThreshold = ecCfg.bankruptcyThreshold || -5000;
+    var bankruptThreshold = (ecCfg.bankruptcyThreshold === undefined || ecCfg.bankruptcyThreshold === null)
+      ? -5000
+      : finiteNumberOr(ecCfg.bankruptcyThreshold, -5000);
     if (GM.stateTreasury < bankruptThreshold) {
       if (!GM._bankruptcyTurns) GM._bankruptcyTurns = 0;
       GM._bankruptcyTurns++;
@@ -204,7 +283,7 @@ function updateEconomy(timeRatio) {
         addEB('财政', '连续三回合国库空虚，引发兵变/辞官潮！');
         // 军队士气下降
         (GM.armies || []).forEach(function(a) {
-          if (a.soldiers > 0) a.morale = Math.max(0, (a.morale || 70) - 15);
+          if (a.soldiers > 0) a.morale = Math.max(0, finiteNumberOr(a.morale, 70) - 15);
         });
       }
     } else {
@@ -214,7 +293,7 @@ function updateEconomy(timeRatio) {
     // 同步到传统fiscal变量（向后兼容——旧的经济变量仍可用）
     var _fiscalKey = typeof _findVarByType === 'function' ? _findVarByType('economy') : null;
     if (GM.vars && _fiscalKey && GM.vars[_fiscalKey]) {
-      GM.vars[_fiscalKey].value = clamp(GM.stateTreasury, GM.vars[_fiscalKey].min || 0, GM.vars[_fiscalKey].max || 100000);
+      GM.vars[_fiscalKey].value = clamp(GM.stateTreasury, finiteNumberOr(GM.vars[_fiscalKey].min, 0), finiteNumberOr(GM.vars[_fiscalKey].max, 100000));
     }
 
   } else {
@@ -222,7 +301,7 @@ function updateEconomy(timeRatio) {
     var _fiscalKey = typeof _findVarByType === 'function' ? _findVarByType('economy') : null;
     if (GM.vars && _fiscalKey && GM.vars[_fiscalKey]) {
       var oldValue = GM.vars[_fiscalKey].value;
-      GM.vars[_fiscalKey].value = clamp(oldValue + netRevenue, GM.vars[_fiscalKey].min || 0, GM.vars[_fiscalKey].max || 100000);
+      GM.vars[_fiscalKey].value = clamp(oldValue + netRevenue, finiteNumberOr(GM.vars[_fiscalKey].min, 0), finiteNumberOr(GM.vars[_fiscalKey].max, 100000));
       if (netRevenue !== 0) {
         recordChange('resources', _fiscalKey, 'value', oldValue, GM.vars[_fiscalKey].value,
           '\u8D21\u5949\u6536\u5165' + totalTribute + '\uFF0C\u56DE\u62E8' + redistributed);
@@ -256,7 +335,8 @@ function updateEconomy(timeRatio) {
   var _fiscalKey2 = typeof _findVarByType === 'function' ? _findVarByType('economy') : null;
   if (GM.vars && _fiscalKey2 && GM.vars[_fiscalKey2]) {
     var _ms3 = (typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30) / 30;
-    var fiscalHealth = GM.vars[_fiscalKey2].value / (GM.vars[_fiscalKey2].max || 10000);
+    var fiscalMax = finiteNumberOr(GM.vars[_fiscalKey2].max, 10000);
+    var fiscalHealth = fiscalMax > 0 ? finiteNumberOr(GM.vars[_fiscalKey2].value, 0) / fiscalMax : 0;
     if (fiscalHealth > 0.7) {
       es.economicProsperity = Math.min(1.0, es.economicProsperity + 0.02 * _ms3);
     } else if (fiscalHealth < 0.3) {
@@ -374,7 +454,10 @@ function updateCharacters(timeRatio) {
       var ageInc = Math.floor(curTotalDays / 365) - Math.floor(prevTotalDays / 365);
 
       if (ageInc > 0) {
-        chr.age = (typeof chr.age === 'number' ? chr.age : parseInt(chr.age) || 0) + ageInc;
+        var currentAge = typeof getValidAge === 'function'
+          ? getValidAge(chr, 30)
+          : (Number.isFinite(Number(chr.age)) && Number(chr.age) >= 0 ? Math.floor(Number(chr.age)) : 30);
+        chr.age = currentAge + ageInc;
         recordChange('characters', chr.name, 'age', oldAge, chr.age, '时间流逝');
 
         // 死亡风险由NaturalDeathSystem计算并报告给AI，由AI通过character_deaths决定
@@ -409,13 +492,13 @@ function updateCharacters(timeRatio) {
 function calculateInheritanceScore(candidate, eraState, deadChar) {
   if (!candidate || !eraState) return 0;
 
-  var legitimacy = candidate.legitimacy || 0.5;
-  var ability = candidate.ability || 0.5;
+  var legitimacy = finiteNumberOr(candidate.legitimacy, 0.5);
+  var ability = finiteNumberOr(candidate.ability, 0.5);
   var supportCount = (candidate.support || []).length;
   var oppositionCount = (candidate.opposition || []).length;
 
   // 根据时代状态调整权重
-  var centralControl = eraState.centralControl || 0.5;
+  var centralControl = finiteNumberOr(eraState.centralControl, 0.5);
   var legitimacySource = eraState.legitimacySource || '血统';
   var dynastyPhase = eraState.dynastyPhase || '盛期';
 
@@ -514,8 +597,9 @@ function applyInheritanceOutcome(inheritanceData, deadChar, deadCharOffices, off
         if (candidateChar) {
           // 落选候选人的忠诚度下降
           var oldLoyalty = (typeof candidateChar.loyalty === 'number' && isFinite(candidateChar.loyalty)) ? candidateChar.loyalty : 50;
-          var heirLegitimacy = (inheritanceData.candidates.find(function(c) { return c.name === heir; }) || {legitimacy: 0.5}).legitimacy;
-          var legitimacyGap = (candidate.legitimacy || 0.5) - heirLegitimacy;
+          var heirCandidate = inheritanceData.candidates.find(function(c) { return c.name === heir; });
+          var heirLegitimacy = finiteNumberOr(heirCandidate && heirCandidate.legitimacy, 0.5);
+          var legitimacyGap = finiteNumberOr(candidate.legitimacy, 0.5) - heirLegitimacy;
           var loyaltyDrop = -Math.max(1, Math.round((0.2 + Math.max(0, legitimacyGap)) * 20)); // 资格越强却落选，不满越大
           if (typeof adjustCharacterLoyalty === 'function') {
             adjustCharacterLoyalty(candidateChar, loyaltyDrop, '\u7EE7\u627F\u843D\u9009\u4E0D\u6EE1\uFF1A' + deadChar.name, { source:'inheritance-candidate-lost' });
@@ -543,7 +627,7 @@ function applyInheritanceOutcome(inheritanceData, deadChar, deadCharOffices, off
       // 继承后的忠诚变化改为可解释：正统性越高越感激，野心过高则转为自恃。
       var heirCandidate = inheritanceData.candidates.find(function(c) { return c.name === heir; }) || {legitimacy: 0.5};
       var ambition = (typeof heirChar.ambition === 'number' && isFinite(heirChar.ambition)) ? heirChar.ambition : 50;
-      var loyaltyChange = Math.round(((heirCandidate.legitimacy || 0.5) - 0.5) * 16) + (ambition > 75 ? -4 : (ambition < 35 ? 4 : 1));
+      var loyaltyChange = Math.round((finiteNumberOr(heirCandidate.legitimacy, 0.5) - 0.5) * 16) + (ambition > 75 ? -4 : (ambition < 35 ? 4 : 1));
       loyaltyChange = Math.max(-6, Math.min(12, loyaltyChange));
       if (typeof adjustCharacterLoyalty === 'function') {
         adjustCharacterLoyalty(heirChar, loyaltyChange, '\u7EE7\u627F' + deadChar.name + '\u9057\u7F3A', { source:'inheritance-heir-result' });
@@ -587,7 +671,7 @@ function applyInheritanceOutcome(inheritanceData, deadChar, deadCharOffices, off
           speechStyle: "",
           rels: []
         };
-        (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })(newHeir);
+        createRuntimeCharacter(newHeir);
         // 维护索引
         addToIndex('char', newHeir.name, newHeir);
         addEB('\u4EBA\u7269', heir + '\u51FA\u73B0\uFF0C\u7EE7\u627F' + deadChar.name + '\u7684\u5B98\u804C\u3002');
@@ -598,7 +682,7 @@ function applyInheritanceOutcome(inheritanceData, deadChar, deadCharOffices, off
     deadCharOffices.forEach(function(office) {
       office.position.holder = '';
     });
-    addEB('\u7EDD\u5F7C', deadChar.name + '\u53BB\u4E16\uFF0C' + officeList + '\u51FA\u7F3A\u3002');
+    addEB('绝嗣', deadChar.name + '去世，' + officeList + '出缺。');
     addEB('\u540E\u679C', inheritanceData.consequence);
   }
 }
@@ -634,6 +718,15 @@ async function handleInheritance(deadChar) {
 
   // 无指定继承人时，使用 AI 生成继承候选人和推演后果
   if (P.ai.key) {
+    var _inheritLease = (typeof _tmCaptureWorldLease === 'function') ? _tmCaptureWorldLease() : {
+      gmRef: GM, pRef: P, turn: GM.turn, sid: GM.sid,
+      loadGen: (typeof window !== 'undefined' && window._tmLoadGen) || 0
+    };
+    function _inheritLeaseCurrent() {
+      if (typeof _tmWorldLeaseCurrent === 'function') return _tmWorldLeaseCurrent(_inheritLease);
+      return GM === _inheritLease.gmRef && P === _inheritLease.pRef && GM.turn === _inheritLease.turn && GM.sid === _inheritLease.sid &&
+        (((typeof window !== 'undefined' && window._tmLoadGen) || 0) === _inheritLease.loadGen);
+    }
     try {
       var officeList = deadCharOffices.map(function(o) {
         return o.deptName + ' ' + o.posName + '(' + o.rank + ')';
@@ -642,17 +735,17 @@ async function handleInheritance(deadChar) {
       var eraContext = '';
       if (GM.eraState && GM.eraState.contextDescription) {
         eraContext = '时代背景：' + GM.eraState.contextDescription + '\n' +
-          '政治统一度：' + (GM.eraState.politicalUnity || 0.5) + '（0=分裂，1=统一）\n' +
-          '中央集权度：' + (GM.eraState.centralControl || 0.5) + '（0=地方割据，1=高度集权）\n' +
-          '社会稳定度：' + (GM.eraState.socialStability || 0.5) + '（0=动荡，1=稳定）\n' +
-          '官僚体系强度：' + (GM.eraState.bureaucracyStrength || 0.5) + '（0=人治，1=制度化）\n' +
+          '政治统一度：' + finiteNumberOr(GM.eraState.politicalUnity, 0.5) + '（0=分裂，1=统一）\n' +
+          '中央集权度：' + finiteNumberOr(GM.eraState.centralControl, 0.5) + '（0=地方割据，1=高度集权）\n' +
+          '社会稳定度：' + finiteNumberOr(GM.eraState.socialStability, 0.5) + '（0=动荡，1=稳定）\n' +
+          '官僚体系强度：' + finiteNumberOr(GM.eraState.bureaucracyStrength, 0.5) + '（0=人治，1=制度化）\n' +
           '正统性来源：' + (GM.eraState.legitimacySource || '血统') + '\n' +
           '王朝阶段：' + (GM.eraState.dynastyPhase || '盛期') + '\n';
       }
 
       var prompt = deadChar.name + '去世，任' + officeList + '。\n' +
         eraContext +
-        '死者信息：年龄' + (deadChar.age || '?') + '岁，忠诚度' + (deadChar.loyalty || 50) + '，派系' + (deadChar.faction || '无') + '\n' +
+        '死者信息：年龄' + (deadChar.age || '?') + '岁，忠诚度' + finiteNumberOr(deadChar.loyalty, 50) + '，派系' + (deadChar.faction || '无') + '\n' +
         '其他人物：' + JSON.stringify(GM.chars.filter(function(c) {
           return c.alive !== false && c.name !== deadChar.name;
         }).map(function(c) {
@@ -689,40 +782,24 @@ async function handleInheritance(deadChar) {
         '   - 其他候选人反应（接受/不满/反叛）\n' +
         '   - 对局势的影响（稳定/动荡/战争）';
 
-      var url = P.ai.url;
-      if (url.indexOf('/chat/completions') < 0) url = url.replace(/\/+$/, '') + '/chat/completions';
-
-      var response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + P.ai.key
-        },
-        body: JSON.stringify({
-          model: P.ai.model || 'gpt-4o',
-          messages: [{role: 'user', content: prompt}],
-          temperature: 0.7,
-          max_tokens: Math.round(1000 * ((typeof getCompressionParams==='function') ? Math.max(1.0, getCompressionParams().scale) : 1.0))
-        })
+      if (typeof callAIMessages !== 'function') throw new Error('统一 AI 适配器不可用');
+      var content = await callAIMessages([
+        { role: 'system', content: '你是历史制度与官职继承顾问。严格按用户给定时代背景推演，并只输出指定 JSON。' },
+        { role: 'user', content: prompt }
+      ], Math.round(1000 * ((typeof getCompressionParams==='function') ? Math.max(1.0, getCompressionParams().scale) : 1.0)), null, 'primary', {
+        priority: 'normal', timeoutMs: 60000, maxRetries: 2
       });
-
-      if (!response.ok) {
-        throw new Error('AI \u8C03\u7528\u5931\u8D25');
+      if (!_inheritLeaseCurrent()) return;
+      var inheritanceData = (typeof robustParseJSON === 'function') ? robustParseJSON(content || '') : JSON.parse(content || '');
+      if (!inheritanceData || typeof inheritanceData !== 'object' || Array.isArray(inheritanceData) ||
+          !Array.isArray(inheritanceData.candidates) || typeof inheritanceData.recommendation !== 'string') {
+        throw new Error('继承 AI 返回结构不合法');
       }
-
-      var data = await response.json();
-      var content = (data.choices&&data.choices[0]&&data.choices[0].message)?data.choices[0].message.content:'';
-
-      // 提取 JSON
-      var jsonMatch = content.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        var inheritanceData = JSON.parse(jsonMatch[0]);
-
-        applyInheritanceOutcome(inheritanceData, deadChar, deadCharOffices, officeList);
-      }
+      applyInheritanceOutcome(inheritanceData, deadChar, deadCharOffices, officeList);
 
     } catch (error) {
       console.error('\u7EE7\u627F AI \u63A8\u6F14\u5931\u8D25:', error);
+      if (!_inheritLeaseCurrent()) return;
       // AI 失败时，简单处理：官职空缺
       deadCharOffices.forEach(function(office) {
         office.position.holder = '';

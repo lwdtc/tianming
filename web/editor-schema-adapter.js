@@ -21,8 +21,8 @@
 //   - editor-crud.js (导入/导出 button)
 //   - editor.html script include
 // Tests:
-//   - syntax-check (verify-all)
-//   - render-smoke (boot loads OK)
+//   - syntax-check
+//   - smoke-render-panels (boot loads OK)
 // Refactor notes:
 //   - Phase 0 implemented (sc18 schema unify·event/variable bucket-ize)
 //   - Phase 5 namespace·TM.Editor.SchemaAdapter

@@ -22,43 +22,6 @@
   'use strict';
 
   function _safeNum(v) { return (typeof v === 'number' && isFinite(v)) ? v : 0; }
-  function _arr(v) { return Array.isArray(v) ? v : []; }
-  function _normFactionName(v) { return String(v == null ? '' : v).replace(/\s+/g, '').trim(); }
-  function _isMarkedPlayerFaction(f) {
-    return !!(f && (f.isPlayer || f.playerControlled || f.controlledBy === 'player' || f.controller === 'player' || f.controlType === 'player'));
-  }
-  function _resolvePlayerFactionNames() {
-    var G = global.GM || {};
-    var P0 = global.P || {};
-    var names = [];
-    function push(v) {
-      var s = String(v == null ? '' : v).trim();
-      var k = _normFactionName(s);
-      if (s && names.map(_normFactionName).indexOf(k) < 0) names.push(s);
-    }
-    var pi = P0.playerInfo || {};
-    push(pi.factionName);
-    push(P0.playerFactionName);
-    push(P0.playerFaction);
-    push(G.playerFactionName);
-    push(G.playerFaction);
-    if (G.playerInfo) push(G.playerInfo.factionName);
-    _arr(G.facs).forEach(function(f){ if (_isMarkedPlayerFaction(f)) push(f.name); });
-    _arr(G.chars).forEach(function(c){ if (c && (c.isPlayer || c.playerControlled || c.controlledBy === 'player')) push(c.faction || c.factionName || c.ownerFaction); });
-    return names;
-  }
-  function _isPlayerFaction(f, playerFactionNames) {
-    if (!f) return false;
-    if (_isMarkedPlayerFaction(f)) return true;
-    var k = _normFactionName(f.name);
-    return !!k && _arr(playerFactionNames).some(function(n){ return _normFactionName(n) === k; });
-  }
-  function _isAlive(c) {
-    if (!c) return false;
-    if (c.alive === false) return false;
-    if (c.dead === true) return false;
-    return true;
-  }
   function _clampLoyalty(v) { return Math.max(0, Math.min(100, v)); }
 
   // 决策·按势力 derived 状态选互动类型
@@ -151,61 +114,8 @@
   }
 
   function generateNpcChaoyi() {
-    if (typeof global.GM === 'undefined') return null;
-    var GM = global.GM;
-    if (!Array.isArray(GM.facs)) return null;
-    var turn = _safeNum(GM.turn) || 1;
-    var playerFacNames = _resolvePlayerFactionNames();
-
-    var totalRun = 0;
-    GM.facs.forEach(function(fac) {
-      if (!fac || !fac.name) return;
-      if (_isPlayerFaction(fac, playerFacNames)) return;
-      var entry = GM._facIndex && GM._facIndex[fac.name];
-      if (!entry) return;
-      var alive = (entry.chars || []).filter(_isAlive);
-      if (alive.length === 0) return;
-
-      var parties = entry.parties || {};
-      if (Object.keys(parties).length < 2) return;  // 0/1 派不议
-
-      var type = _decideType(fac, Object.keys(parties));
-      if (!type) return;
-
-      var result = _runInteraction(fac, type, parties, alive);
-
-      var chaoyi = {
-        id: 'npccy_' + turn + '_' + fac.name,
-        turn: turn,
-        type: type,
-        parties: Object.keys(parties),
-        participants: result.participants,
-        summary: result.summary,
-        effects: result.effects
-      };
-
-      if (!Array.isArray(fac.npcChaoyi)) fac.npcChaoyi = [];
-      if (fac.npcChaoyi.length > 30) fac.npcChaoyi = fac.npcChaoyi.slice(-30);
-      fac.npcChaoyi.push(chaoyi);
-      if (global.TM && global.TM.FactionActionEngine && typeof global.TM.FactionActionEngine.recordLocalAction === 'function') {
-        try {
-          global.TM.FactionActionEngine.recordLocalAction(fac, 'court_alignment', {
-            type: chaoyi.type,
-            summary: chaoyi.summary,
-            parties: chaoyi.parties,
-            participants: chaoyi.participants,
-            partyImbalanceDelta: chaoyi.effects && chaoyi.effects.partyImbalanceDelta,
-            loyaltyDeltaByParty: chaoyi.effects && chaoyi.effects.loyaltyDeltaByParty
-          }, chaoyi);
-        } catch(_){}
-      }
-      // Phase H2·attack/cooperate 入近事快报
-      if (global.TM && global.TM.FactionNpcNewsBridge) {
-        try { global.TM.FactionNpcNewsBridge.pushChaoyi(fac, chaoyi); } catch(_){}
-      }
-      totalRun++;
-    });
-    return { run: totalRun };
+    var boundary=global.TM&&TM.PoliticalActions;
+    return boundary?boundary.localCandidates('court_alignment'):{actions:0,issued:0,run:0,generated:0,reason:'political_boundary_unavailable'};
   }
 
   function getNpcChaoyiFor(facName) {

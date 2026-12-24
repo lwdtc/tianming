@@ -2,9 +2,8 @@
 // 官方剧本唯一生成入口。
 //
 // 数据真源只有仓根 scenarios/*（官方）.json；本脚本只从真源向下生成：
-//   - web/scenarios/*.js                         网页/安卓内置注册脚本
-//   - web/tm-official-scenario-bundle.js         Electron seeder bundle
-//   - web/preview/official-scenarios-bundle.js   剧本编辑器 fallback bundle
+//   - web/scenarios/*.js                         网页/安卓/桌面内置注册脚本（也是桌面 seeder 与剧本工坊预览的数据来源）
+//   - web/preview/official-scenarios-bundle.js   剧本编辑器适配器（读三个内建脚本的注册表，按 id 换 key）
 //   - web/preview/scenario-editor-reset-data.js  剧本编辑器 reset 基线
 //   - web/bundled-scenarios/*.json + manifest.json（Pages/热更按需加载素材）
 //
@@ -13,11 +12,16 @@
 //   node web/scripts/sync-official-scenarios.js --check  # 只比较，不写文件
 //
 // 禁止反向从任何 bundle/内置 JS “导出”覆盖根 JSON。
+//
+// 真源里地图只存 map 一份，不写 mapData；派生物一律是 map、mapData 俱全的运行时形态，
+// 由 official-scenario-source.js 在读真源时补回。真源若又带上与 map 相同的 mapData，这里直接报错。
 'use strict';
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { serializeScenarioExpression } = require('./official-scenario-expression.js');
+const officialSource = require('./official-scenario-source.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const WEB_ROOT = path.join(REPO_ROOT, 'web');
@@ -34,6 +38,12 @@ const ENTRIES = [
     filename: '绍宋·建炎元年八月（官方）.json',
     id: 'sc-jianyan1-1127-shaosong',
     builtin: 'scenarios/shaosong-jianyan-1127.js'
+  },
+  {
+    key: 'tang840',
+    filename: '晚唐·开成五年（官方）.json',
+    id: 'sc-tang840-840',
+    builtin: 'scenarios/tang840-840.js'
   }
 ];
 
@@ -44,8 +54,13 @@ function sha256(value) {
 function readSources() {
   return ENTRIES.map((entry) => {
     const sourcePath = path.join(SOURCE_DIR, entry.filename);
-    const raw = fs.readFileSync(sourcePath, 'utf8');
-    const data = JSON.parse(raw);
+    const source = officialSource.readOfficialScenario(sourcePath);
+    if (officialSource.hasRedundantMapData(source.stored)) {
+      throw new Error(officialSource.redundantMessage(sourcePath));
+    }
+    // raw 是真源原文（哈希、字节数认它）；data 是补回 mapData 后的运行时形态，派生物都从它生成。
+    const raw = source.raw;
+    const data = source.data;
     if (!data || data.id !== entry.id) {
       throw new Error(entry.filename + ' id 应为 ' + entry.id + '，实为 ' + (data && data.id));
     }
@@ -60,14 +75,19 @@ function readSources() {
   });
 }
 
+// 内建脚本有两种落点：
+//   - 游戏页（有 P）：像从前一样注册进 P.scenarios，不另留引用，loader 复位时才能把整份数据放掉；
+//   - 没有 P 的独立页面（剧本工坊预览、node 测试）：只登进 TMOfficialScenarioBuiltins 注册表，不轮询。
+// 桌面 seeder 走 loader 装载后从 P.scenarios 取数据，所以不再需要第二份 seeder 主包。
 function serializeBuiltin(entry) {
   return [
     '/* GENERATED FILE. Source: ' + entry.sourceRel + '. Run `node web/scripts/sync-official-scenarios.js`. */',
     '(function(global) {',
     '  "use strict";',
-    '  var scenario = ' + JSON.stringify(entry.data) + ';',
+    '  var scenario = ' + serializeScenarioExpression(entry.data) + ';',
     '  function register() {',
-    '    if (!global.P || !Array.isArray(global.P.scenarios)) { setTimeout(register, 200); return; }',
+    '    if (!global.P) { global.TMOfficialScenarioBuiltins = global.TMOfficialScenarioBuiltins || {}; global.TMOfficialScenarioBuiltins[scenario.id] = scenario; return; }',
+    '    if (!Array.isArray(global.P.scenarios)) { setTimeout(register, 200); return; }',
     '    var i = global.P.scenarios.findIndex(function(s) { return s && s.id === scenario.id; });',
     '    if (i >= 0) global.P.scenarios.splice(i, 1);',
     '    global.P.scenarios.push(scenario);',
@@ -79,24 +99,20 @@ function serializeBuiltin(entry) {
   ].join('\n');
 }
 
-function serializeSeeder(entries) {
-  const bundle = entries.map((entry) => ({
-    filename: entry.filename.replace(/\.json$/, ''),
-    source: '../' + entry.sourceRel,
-    data: entry.data
-  }));
-  return '// GENERATED FILE. Source: ../scenarios/*（官方）.json. Run `node web/scripts/sync-official-scenarios.js`.\n'
-    + '(function(global){\n'
-    + '  global.TMOfficialScenarioBundle = ' + JSON.stringify(bundle) + ';\n'
-    + '})(typeof window !== "undefined" ? window : globalThis);\n';
-}
-
 function serializePreview(entries) {
-  const bundle = {};
-  entries.forEach((entry) => { bundle[entry.key] = entry.data; });
-  return '/* GENERATED FILE. Source: ../../scenarios/*（官方）.json. Run `node web/scripts/sync-official-scenarios.js`. */\n'
+  // 预览页不自带数据副本：先装 ../scenarios/*.js 三个内建（页面没有 P，它们只进注册表），这里按 id 换成编辑器用的 key。
+  const keyById = {};
+  entries.forEach((entry) => { keyById[entry.id] = entry.key; });
+  return '/* GENERATED FILE. Source: ../scenarios/*.js（须先装载）. Run `node web/scripts/sync-official-scenarios.js`. */\n'
     + '(function(global){\n'
-    + '  global.TM_OFFICIAL_SCENARIOS = ' + JSON.stringify(bundle) + ';\n'
+    + '  var KEY_BY_ID = ' + JSON.stringify(keyById) + ';\n'
+    + '  var registry = global.TMOfficialScenarioBuiltins;\n'
+    + '  var out = {};\n'
+    + '  Object.keys(KEY_BY_ID).forEach(function(id){\n'
+    + '    if (!registry || !registry[id]) throw new Error("official-scenarios-bundle.js: 须先装载 ../scenarios/*.js（缺 " + id + "）");\n'
+    + '    out[KEY_BY_ID[id]] = registry[id];\n'
+    + '  });\n'
+    + '  global.TM_OFFICIAL_SCENARIOS = out;\n'
     + '})(typeof window !== "undefined" ? window : globalThis);\n';
 }
 
@@ -106,10 +122,30 @@ function serializeEditorResetData(sourceHash) {
   return [
     '/* GENERATED FILE. Run `node web/scripts/sync-official-scenarios.js`. */',
     '(function(global){',
-    '  global.TM_SCENARIO_EDITOR_RESET_DATA = ' + JSON.stringify(payload) + ';',
+    // Share the canonical runtime serializer so the same map isn't embedded twice.
+    '  var data = ' + JSON.stringify(Object.fromEntries(Object.entries(payload).filter(([key]) => key !== 'scenario'))) + ';',
+    '  data.scenario = ' + serializeScenarioExpression(payload.scenario) + ';',
+    '  global.TM_SCENARIO_EDITOR_RESET_DATA = data;',
     '})(typeof window !== "undefined" ? window : globalThis);',
     ''
   ].join('\n');
+}
+
+// 外藩职任：非玩家势力的 officeTree 与议事规程（politicalRules），按势力 id 存。
+// 剧本给外藩新补职任后，此前开局的存档里没有这些职任，读档与过回合时由 TM.PoliticalActions 照此补回（tm-political-actions.js）。
+// 存成 JSON 字串：只有补旧档时才解析，开局不必把几十万字的对象建出来；manifest.json 缩进时也不会把它摊成上千行。
+function factionOffices(data) {
+  const player = data.playerInfo && data.playerInfo.factionName;
+  const out = {};
+  (Array.isArray(data.factions) ? data.factions : []).forEach((fac) => {
+    if (!fac || !fac.id || fac.isPlayer || (player && fac.name === player)) return;
+    if (!fac.officeTree && !fac.politicalRules) return;
+    const row = { name: fac.name };
+    if (fac.officeTree) row.officeTree = fac.officeTree;
+    if (fac.politicalRules) row.politicalRules = fac.politicalRules;
+    out[fac.id] = row;
+  });
+  return JSON.stringify(out);
 }
 
 function buildArtifacts() {
@@ -122,9 +158,10 @@ function buildArtifacts() {
     entry.builtinBytes = Buffer.byteLength(entry.builtinContent, 'utf8');
     entry.builtinHash = sha256(Buffer.from(entry.builtinContent, 'utf8'));
     files.set(path.join(WEB_ROOT, entry.builtin), entry.builtinContent);
-    files.set(path.join(WEB_ROOT, 'bundled-scenarios', entry.filename), entry.raw);
+    // 内置 JSON 副本给 Pages/安卓/热更在运行时取用，装的是运行时形态，不是真源原文。
+    entry.runtimeJson = officialSource.runtimeText(entry.data);
+    files.set(path.join(WEB_ROOT, 'bundled-scenarios', entry.filename), entry.runtimeJson);
   });
-  files.set(path.join(WEB_ROOT, 'tm-official-scenario-bundle.js'), serializeSeeder(entries));
   files.set(path.join(WEB_ROOT, 'preview', 'official-scenarios-bundle.js'), serializePreview(entries));
   files.set(path.join(WEB_ROOT, 'preview', 'scenario-editor-reset-data.js'), serializeEditorResetData(tianqi.hash));
 
@@ -152,7 +189,12 @@ function buildArtifacts() {
       bytes: entry.builtinBytes,
       sha256: entry.builtinHash,
       sourceBytes: entry.bytes,
-      sourceSha256: entry.hash
+      sourceSha256: entry.hash,
+      factionOffices: factionOffices(entry.data),
+      // 旧档没有变量的账目映射。只给同剧本、同 ID、同单位的官方变量补充元数据，不覆盖自定义变量。
+      armyArrearsVars: (Array.isArray(entry.data.variables) ? entry.data.variables : [])
+        .filter(v => v && v.armyArrears)
+        .map(v => ({ id:v.id, name:v.name, unit:v.unit, armyArrears:v.armyArrears }))
     }))
   };
   const manifestJson = JSON.stringify(manifest, null, 2);

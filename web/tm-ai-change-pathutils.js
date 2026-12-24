@@ -75,6 +75,8 @@
     var p = String(path || '').trim().replace(/\s+/g, '');
     p = p.replace(/\[(\d+)\]/g, '.$1');
     p = p.replace(/^(GM|gm)\./, '');
+    p = p.replace(/^factions(?=\.|$)/i, 'facs');
+    var variablePrefix = /^(vars|variables|var|变量|變量|七变量|七變量)\./i.test(p);
     p = p.replace(/^(vars|variables|var|变量|變量|七变量|七變量)\./i, '');
     var aliases = {
       '皇权': 'huangquan.index',
@@ -121,7 +123,7 @@
       '內帑': 'neitang.money',
       'neitang.balance': 'neitang.money'
     };
-    return aliases[p] || p;
+    return aliases[p] || (variablePrefix && !/^(guoku|neitang|huangwei|huangquan|minxin|corruption)\./.test(p) ? 'vars.' + p : p);
   }
 
   function _syncCoreVarSideEffects(path, value, meta) {
@@ -410,6 +412,8 @@
   }
 
   function _applyPathDelta(obj, path, delta, reason) {
+    var edictRoute = global.TM && TM.EdictEffects && TM.EdictEffects.route(obj, path, delta, 'delta', reason);
+    if (edictRoute) return edictRoute;
     path = _normalizeCoreVarPath(path);
     if (_isPathBlocked(path)) return { ok: false, path: path, reason: 'blocked' };
     // AI JSON 必须给真 number。旧逻辑把非数字目标当 0，并直接做 old + delta；
@@ -442,30 +446,38 @@
     return { ok: true, path: path, old: old, new: r.parent[r.key], delta: delta, reason: reason };
   }
 
+  function _isPresetWorkTextWrite(obj, path, patch) {
+    var parts = String(path || '').replace(/^GM\./i,'').replace(/\[(\d+)\]/g,'.$1').split('.');
+    if (parts[0] !== 'culturalWorks' || parts.length < 2) return false;
+    var resolved = _resolvePath(obj, parts.slice(0,2).join('.'));
+    if (!resolved.value || !resolved.value._scenarioPreset) return false;
+    var fields = ['id','title','name','author','creator','content','text','preview','background','narrativeContext','description'];
+    if (parts.length > 2) return fields.indexOf(parts[2]) >= 0;
+    return patch && typeof patch === 'object' && fields.some(function(key){return Object.prototype.hasOwnProperty.call(patch,key);});
+  }
+
   function _applyPathSet(obj, path, value, reason) {
+    var edictRoute = global.TM && TM.EdictEffects && TM.EdictEffects.route(obj, path, value, 'set', reason);
+    if (edictRoute) return edictRoute;
     path = _normalizeCoreVarPath(path);
+    if (_isPresetWorkTextWrite(obj,path,value)) return {ok:false,path:path,reason:'scenario manuscript text is immutable'};
     if (_isPathBlocked(path)) return { ok: false, path: path, reason: 'blocked' };
     var valueGate = _validateNestedJsonValue(path, value, 0);
     if (!valueGate.ok) return { ok: false, path: path, reason: valueGate.reason };
     var pathKey = String(path || '').replace(/^GM\./, '');
     var r = _resolvePath(obj, path);
-    if (!r.parent) {
-      // 尝试创建路径
-      var keys = String(path).split('.');
-      var cur = obj;
-      for (var i = 0; i < keys.length - 1; i++) {
-        // 防御:数组上用非数字键 autovivify 会写幽灵属性(arr['名字']·真元素不动·静默失败)→拒绝建路径。
-        if (Array.isArray(cur) && !/^\d+$/.test(keys[i])) return { ok: false, path: path, reason: 'array-non-numeric-key:' + keys[i] };
-        if (cur[keys[i]] === undefined) cur[keys[i]] = {};
-        cur = cur[keys[i]];
-      }
-      cur[keys[keys.length-1]] = value;
-      _syncCoreVarSideEffects(path, value, { op: 'set', reason: reason });
-      _recordToTurnChanges(path, undefined, value, reason);
-      if (pathKey === 'armies' && Array.isArray(value)) _callArmyRefresh(obj);
-      return { ok: true, path: path, old: undefined, new: value, reason: reason };
-    }
+    // 明确列出的动态 map 键属于 schema；除此之外 set 只能修改已存在叶子，禁止幽灵字段。
+    var declaredDynamic = /^corruption\.byDept\.(central|provincial|county|military|palace|technical)$/.test(path);
+    if (!r.parent || (!r.exists && !declaredDynamic)) return { ok: false, path: path, reason: 'path not declared in state schema' };
     var old = r.value;
+    if (r.exists && _jsonSchemaType(old) !== _jsonSchemaType(value)) {
+      return { ok: false, path: path, reason: 'set value type does not match existing schema' };
+    }
+    // 通用 set 只允许叶子标量。整体替换人物、战争、财政配置等对象/数组，会绕过
+    // 领域 sink 的身份、存亡和不变量校验；复杂结构必须走语义操作或受形状约束的 merge/push。
+    if (r.exists && (_jsonSchemaType(old) === 'object' || _jsonSchemaType(old) === 'array')) {
+      return { ok: false, path: path, reason: 'structured set requires a domain operation or schema-aware merge' };
+    }
     if (/^chars\.[^.]+\.loyalty$/.test(String(path)) && typeof global.setCharacterLoyalty === 'function') {
       var loySet = global.setCharacterLoyalty(r.parent, value, reason, {
         source: 'ai-anypath-loyalty-set',
@@ -483,7 +495,7 @@
     return { ok: true, path: path, old: old, new: value, reason: reason };
   }
 
-  function _applyPathPush(obj, path, value) {
+  function _applyPathPush(obj, path, value, row, militaryOpts) {
     var pathKey = String(path || '').replace(/^GM\./, '');
     if (_isPathBlocked(path)) return { ok: false, path: path, reason: 'blocked' };
     // collection push 的 payload 视作一个元素做敏感路径校验；armies 是例外，它会立即路由
@@ -497,24 +509,43 @@
       if (change.delta == null && change.soldiers_delta == null) {
         change.delta = Number(change.soldiers != null ? change.soldiers : (change.size != null ? change.size : change.strength)) || 0;
       }
-      return _callArmyChange(change, { source: 'path_push.armies' });
+      return _callArmyChange(change, { source: 'path_push.armies', pathRow:row,
+        lossBattles:militaryOpts && militaryOpts.lossBattles, applied:militaryOpts && militaryOpts.applied });
     }
     var r = _resolvePath(obj, path);
-    if (!r.parent) {
-      var keys = String(path).split('.');
-      var cur = obj;
-      for (var i = 0; i < keys.length - 1; i++) {
-        // 防御:数组上用非数字键 autovivify 会写幽灵属性(arr['名字']·真元素不动·静默失败)→拒绝建路径。
-        if (Array.isArray(cur) && !/^\d+$/.test(keys[i])) return { ok: false, path: path, reason: 'array-non-numeric-key:' + keys[i] };
-        if (cur[keys[i]] === undefined) cur[keys[i]] = {};
-        cur = cur[keys[i]];
-      }
-      cur[keys[keys.length-1]] = [value];
-      return { ok: true };
-    }
-    if (!Array.isArray(r.parent[r.key])) r.parent[r.key] = [];
+    if (!r.parent || !r.exists) return { ok: false, path: path, reason: 'push target not declared in state schema' };
+    if (!Array.isArray(r.parent[r.key])) return { ok: false, path: path, reason: 'push target must be an array' };
+    var schemaGate = _validateGenericPushElement(pathKey, value);
+    if (!schemaGate.ok) return { ok: false, path: path, reason: schemaGate.reason };
     r.parent[r.key].push(value);
-    if (pathKey === 'armies') _callArmyRefresh(obj);
+    return { ok: true, path: path, old: null, new: value };
+  }
+
+  function _validateGenericPushElement(pathKey, value) {
+    // 通用 push 不是创建人物、战争、奏疏、灾害等领域实体的旁路。那些集合有各自的
+    // 身份、去重和生命周期不变量，必须走结构化字段或领域操作。这里只保留无身份的
+    // 事件日志 append；armies 已在上方立即路由到军队语义 sink。
+    if (pathKey !== 'evtLog') {
+      return { ok: false, reason: 'generic push requires a declared collection schema or domain operation' };
+    }
+    if (!_isPlainObject(value)) return { ok: false, reason: 'evtLog element must be a plain object' };
+    var allowed = { turn: true, type: true, text: true, time: true };
+    var keys = Object.keys(value);
+    for (var i = 0; i < keys.length; i++) {
+      if (!allowed[keys[i]]) return { ok: false, reason: 'evtLog element contains unknown field: ' + keys[i] };
+    }
+    if (typeof value.text !== 'string' || !value.text.trim() || value.text.length > 4000) {
+      return { ok: false, reason: 'evtLog.text must be a non-empty string up to 4000 characters' };
+    }
+    if (value.turn != null && (typeof value.turn !== 'number' || !isFinite(value.turn) || value.turn < 0 || Math.floor(value.turn) !== value.turn)) {
+      return { ok: false, reason: 'evtLog.turn must be a non-negative integer' };
+    }
+    if (value.type != null && (typeof value.type !== 'string' || value.type.length > 80)) {
+      return { ok: false, reason: 'evtLog.type must be a string up to 80 characters' };
+    }
+    if (value.time != null && (typeof value.time !== 'string' || value.time.length > 120)) {
+      return { ok: false, reason: 'evtLog.time must be a string up to 120 characters' };
+    }
     return { ok: true };
   }
 
@@ -524,6 +555,12 @@
     // vm/iframe 跨 realm 的 Object.prototype 引用不同；仍只接受构造器名为 Object 的普通 JSON 对象。
     return proto === null || !!(proto && Object.prototype.hasOwnProperty.call(proto, 'constructor') &&
       typeof proto.constructor === 'function' && proto.constructor.name === 'Object');
+  }
+
+  function _jsonSchemaType(value) {
+    if (Array.isArray(value)) return 'array';
+    if (value === null) return 'null';
+    return typeof value;
   }
 
   function _validateMergePatch(basePath, patch, depth) {
@@ -567,22 +604,47 @@
     return target;
   }
 
+  function _validateMergeShape(target, patch, basePath) {
+    if (!_isPlainObject(target)) return { ok: false, reason: 'merge target must be a plain object' };
+    var keys = Object.keys(patch);
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      var childPath = basePath ? (basePath + '.' + key) : key;
+      if (!Object.prototype.hasOwnProperty.call(target, key)) {
+        return { ok: false, reason: 'merge field not declared in state schema: ' + childPath };
+      }
+      if (_isPlainObject(patch[key])) {
+        var nested = _validateMergeShape(target[key], patch[key], childPath);
+        if (!nested.ok) return nested;
+      } else {
+        var targetType = _jsonSchemaType(target[key]);
+        var patchType = _jsonSchemaType(patch[key]);
+        if (targetType !== patchType) {
+          return { ok: false, reason: 'merge value type does not match existing schema: ' + childPath };
+        }
+        if (targetType === 'array' || targetType === 'object') {
+          return { ok: false, reason: 'merge cannot replace structured field without a domain operation: ' + childPath };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
   /**
    * anyPathChanges.op="merge" 的明确语义：仅对普通对象做深 merge；数组/标量叶子替换，
    * 目标不存在时创建普通对象。先完整校验 payload，再一次性落账，避免半写入与原型污染。
    */
   function _applyPathMerge(obj, path, patch, reason) {
     path = _normalizeCoreVarPath(path);
+    if (_isPresetWorkTextWrite(obj,path,patch)) return {ok:false,path:path,reason:'scenario manuscript text is immutable'};
     if (_isPathBlocked(path)) return { ok: false, path: path, reason: 'blocked' };
     var gate = _validateMergePatch(path, patch, 0);
     if (!gate.ok) return { ok: false, path: path, reason: gate.reason };
     var r = _resolvePath(obj, path);
-    if (!r.parent) {
-      var created = {};
-      _mergePlainObject(created, patch);
-      return _applyPathSet(obj, path, created, reason);
-    }
+    if (!r.parent || !r.exists) return { ok: false, path: path, reason: 'merge target not declared in state schema' };
     if (!_isPlainObject(r.value)) return { ok: false, path: path, reason: 'merge target must be a plain object' };
+    var shapeGate = _validateMergeShape(r.value, patch, path);
+    if (!shapeGate.ok) return { ok: false, path: path, reason: shapeGate.reason };
     var old = {};
     _mergePlainObject(old, r.value);
     _mergePlainObject(r.value, patch);
@@ -594,21 +656,24 @@
    * changes[] 的统一强类型 dispatcher。返回实际落地数，失败逐项写入 failed；
    * applier 主文件仅负责聚合计数，避免再次膨胀为路径语义巨石。
    */
-  function _applyDeclaredPathChanges(obj, changes, report, failed) {
+  function _applyDeclaredPathChanges(obj, changes, report, failed, militaryOpts) {
     var count = 0;
     (Array.isArray(changes) ? changes : []).forEach(function(ch) {
       if (!ch || typeof ch !== 'object' || typeof ch.path !== 'string' || !ch.path.trim()) {
         failed.push({ change: ch, reason: 'invalid change/path' });
         return;
       }
-      if (_isPathBlocked(ch.path)) { failed.push({ path: ch.path, reason: 'blocked' }); return; }
+      if (_isPathBlocked(ch.path)) {
+        var reason = ch.op === 'push' && _managedFactionWrite(ch.path) ? _validateGenericPushElement(ch.path, ch.value).reason : 'blocked';
+        failed.push({ path: ch.path, reason: reason }); return;
+      }
       var result;
       var hasValue = Object.prototype.hasOwnProperty.call(ch, 'value');
       var hasDelta = Object.prototype.hasOwnProperty.call(ch, 'delta');
       var op = ch.op == null || ch.op === '' ? (hasValue ? 'set' : (hasDelta ? 'delta' : '')) : String(ch.op).toLowerCase();
       if (op === 'push') {
         if (!hasValue) { failed.push({ path: ch.path, reason: 'push requires value' }); return; }
-        result = _applyPathPush(obj, ch.path, ch.value);
+        result = _applyPathPush(obj, ch.path, ch.value, ch, militaryOpts);
       } else if (op === 'set') {
         if (!hasValue) { failed.push({ path: ch.path, reason: 'set requires value' }); return; }
         result = _applyPathSet(obj, ch.path, ch.value, ch.reason);
@@ -622,6 +687,7 @@
         failed.push({ path: ch.path, reason: 'unsupported op: ' + (op || '(missing)') });
         return;
       }
+      if (global.TM && TM.EdictEffects) TM.EdictEffects.recordApplied(obj,ch,result);
       if (result && result.ok) {
         count++;
         if (Array.isArray(report)) report.push({
@@ -658,6 +724,32 @@
     /_savedKeju|_savedCourtRecords|_savedWentianHistory/i
   ];
 
+
+  // 通用字段不能取代立国、易主、消长、宗藩、战和与盟约。检查整行，不能先改一半。
+  // 语义更新显式剥离 leader 等镜像后仍经普通路径闸；人际关系、宗族关系不是这里的对象。
+  function _managedFactionWrite(path, value, route) {
+    var p = String(path).replace(/\[([^\]]+)\]/g, '.$1').replace(/[\s'"_+\-]/g, '').toLowerCase()
+      .replace(/^gm\./, '').split('.').filter(Boolean);
+    var root = p[0];
+    if (/^(?:factionrelations(?:map)?|savedfactionrelations(?:map)?|activewars|wartruces|truces|treaties|战争|盟约|停战|势力关系)$/.test(root)) return true;
+    if (!/^(?:facs|factions?|fac|势力)$/.test(root)) return false;
+    if (p.length < 3 && !route) return true;
+    var identity = /^(?:id|name|label|aliases|facid|factionid|leaderid|leadercharacterid|head|isplayer|isplayerfaction|player|alive|destroyed|defeated|dissolvedturn|编号|名号|已亡)$/;
+    var ledger = /^(?:relations?|relation(?:delta|s)?|factionrelations(?:map)?|playerrelation(?:delta)?|attitude(?:shift)?|allies|allyids|enemies|neutrals|alliances?|allianceids|treatyallianceids|treat(?:y|ies)|treatypartners?|treatypartnerids|activewars|wartruces|truces|vassal(?:s|ids?|type|terms|loyalty|autonomy)?|tribute(?:rate|exemption|exemptuntil)?|(?:liege|suzerain|overlord)(?:id|name|faction|factionid)?|势力关系|关系|对玩家关系|态度|盟友|敌人|宗主(?:国|势力)?|藩属|附庸|贡率|条约|盟约|停战|战事)$/;
+    function blocked(parts, v, depth) {
+      if (depth > 24 || parts.some(function(k){return ledger.test(k);})) return true;
+      var key = parts.join('.');
+      if (identity.test(parts[0]) && !(route === 'create' && key === 'name')) return true;
+      if (/^(?:leaderinfo|leadership)\.id$/.test(key)) return true;
+      if (/^(?:leader|ruler|newleader|leadername|leaderinfo\.name|leadership\.(?:leader|ruler|newleader))$/.test(key) &&
+          !(route === 'semantic' || route === 'create' && key === 'leader')) return true;
+      return v !== null && typeof v === 'object' && Object.keys(v).some(function(n) {
+        var names = n.replace(/\[([^\]]+)\]/g, '.$1').replace(/[\s'"_+\-]/g, '').toLowerCase().split('.').filter(Boolean);
+        return blocked(parts.concat(names), v[n], depth+1);
+      });
+    }
+    return blocked(p.slice(2), value, 0);
+  }
   function _isPathBlocked(path) {
     if (!path) return true;
     // 归一化后再对禁区：apply 端在检查之后才剥 GM./vars./空白前缀·裸测原始串可被「GM.turn」这类写法穿透(2026-07-04 审查定罪)
@@ -666,6 +758,7 @@
       var _norm = _normalizeCoreVarPath(String(path));
       if (_norm && probes.indexOf(_norm) < 0) probes.push(_norm);
     } catch (_e) { return true; }
+    if (probes.some(function(path) { return _managedFactionWrite(path); })) return true;
     if (BLOCKED_PATHS.some(function(re) { return probes.some(function(p) { return re.test(p); }); })) return true;
 
     return probes.some(function(raw) {
@@ -682,12 +775,63 @@
       if (/^(?:facs|factions)\.[^.]+\.leaderInfo\.(?:name|leader|ruler)(?:\.|$)/i.test(p)) return true;
       if (/^(?:parties|partyState)\.[^.]+\.(?:leader|head|leaderName|leader_name|ruler|newLeader|new_leader)(?:\.|$)/i.test(p)) return true;
       if (/^armies\.[^.]+\.(?:commander|commanderName|commanderDisplayName|commander_name|general|generalName|leader|leaderName|commandingOfficer|chiefCommander|chiefGeneral|mainGeneral|newCommander|newGeneral)(?:\.|$)/i.test(p)) return true;
+      if (/^commandOrders(?:\.|$)/i.test(p) || /^armies\.[^.]+\.commandChain(?:\.|$)/i.test(p)) return true;
+      if (/^armies\.[^.]+\.(?:destination|location|garrison)(?:\.|$)/i.test(p)) {
+        var key = segs[1], a = (global.GM && global.GM.armies || []).find(function(a,i) { return String(i) === key || a.id === key || a.name === key; });
+        if (a && a.commandChain && a.commandChain.mode === 'receipt') return true;
+      }
       if (/^officeTree(?:\.|$).*\.(?:holder|actualHolders)(?:\.|$)/i.test(p)) return true;
       if (/^(?:adminHierarchy|regionMap|provinceStats)(?:\.|$).*\.(?:governor|governorName|officialPosition)(?:\.|$)/i.test(p)) return true;
       // 刀C·C3(2026-07-19)·敏感人物字段(失势向量)不得借万能键(anyPathChanges/changes)绕过 char_update 来源判据·须走 char_updates(经 _mergeUpdatesToEntity C3 闸)。
       if (/^chars\.[^.]+\.(?:stance|grade|reputation|fame|faction)(?:\.|$)/i.test(p)) return true;
       return false;
     });
+  }
+
+  // Ordinary character writeback resolves to a single living roster entry.
+  // A supplied ID is authoritative; a dead or invalid ID never retargets a namesake.
+  // References for irreversible writes: an explicit ID can never fall back to a name.
+  function resolveExactCharacter(G, id, legacyId, name, nameOnly) {
+    var key = function(value) { return value == null ? '' : String(value).trim(); };
+    var stable = key(id), oldId = key(legacyId), label = key(name);
+    var target = stable || oldId || label;
+    var fail = function(code) { return { entity: null, code: code, target: target }; };
+    if (!target) return fail('missing-required-field');
+    if (stable && oldId && stable !== oldId) return fail('conflicting-identity');
+    var chars = G && Array.isArray(G.chars) ? G.chars : [];
+    var hits = chars.filter(function(ch) {
+      if (!ch) return false;
+      if (stable || oldId) return key(ch.id) === target;
+      return key(ch.name) === target || (!nameOnly && key(ch.id) === target);
+    });
+    if (hits.length !== 1) return fail(hits.length ? 'ambiguous-reference' : 'character-not-found');
+    var ch = hits[0];
+    if ((stable || oldId) && label && key(ch.name) !== label && key(ch.id) !== label &&
+        !(Array.isArray(ch.aliases) && ch.aliases.some(function(alias) { return key(alias) === label; }))) return fail('conflicting-identity');
+    return { entity: ch, target: target };
+  }
+
+  function resolveLivingCharacter(G, id, legacyId, name, justDied) {
+    var key = function(value) { return value == null ? '' : String(value).trim(); };
+    var stable = key(id), aliasId = key(legacyId), label = key(name);
+    var target = stable || aliasId || label;
+    var chars = G && Array.isArray(G.chars) ? G.chars : [];
+    var living = function(ch) { return (ch.alive !== false && ch.dead !== true) || ch._fakeDeath === true || !!(justDied && justDied.has(ch)); };
+    var fail = function(code) { return { entity: null, code: code, target: target }; };
+    if (!target) return fail('missing-required-field');
+    if (stable && aliasId && stable !== aliasId) return fail('conflicting-identity');
+    var byId = chars.filter(function(ch) { return ch && key(ch.id) === target; });
+    if (byId.length > 1) return fail('ambiguous-reference');
+    if (byId.length === 1) {
+      var entity = byId[0];
+      if (label && key(entity.id) !== label && key(entity.name) !== label &&
+          !(Array.isArray(entity.aliases) && entity.aliases.some(function(a) { return key(a) === label; }))) return fail('conflicting-identity');
+      return living(entity) ? { entity: entity } : fail('target-not-living');
+    }
+    if (stable || aliasId) return fail('character-not-found');
+    var named = chars.filter(function(ch) { return ch && key(ch.name) === label; });
+    var active = named.filter(living);
+    return active.length === 1 ? { entity: active[0] } : fail(active.length > 1 ? 'ambiguous-reference' : named.length ? 'target-not-living' : 'character-not-found');
   }
 
   // ── Export ──
@@ -710,7 +854,10 @@
     applyDeclaredPathChanges: _applyDeclaredPathChanges,
     isPlainObject: _isPlainObject,
     validateNestedJsonValue: _validateNestedJsonValue,
-    isPathBlocked: _isPathBlocked
+    managedFactionWrite: _managedFactionWrite,
+    isPathBlocked: _isPathBlocked,
+    resolveExactCharacter: resolveExactCharacter,
+    resolveLivingCharacter: resolveLivingCharacter
   };
 
   if (typeof module !== 'undefined' && module.exports) {

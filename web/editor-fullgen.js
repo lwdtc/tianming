@@ -14,6 +14,14 @@
 //       showToast/toggleEditorPreview/updateEditorPreview
 // ============================================================
 
+  // 旧编辑器载入时就地合并 scriptData，引用不变；为国师提供独立加载身份。
+  var _legacyDocumentPrefix = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), _legacyDocumentSequence = 0;
+  function _beginLegacyEditorDocument() {
+    window.TM = window.TM || {};
+    window.TM.legacyEditorDocument = { id: _legacyDocumentPrefix + '-' + (++_legacyDocumentSequence) };
+  }
+  _beginLegacyEditorDocument();
+
   function openFullGenModal() {
     document.getElementById(
       'fullGenModal'
@@ -149,7 +157,7 @@
           + '\ncontextDescription(100-200字的时代背景描述，包含政治格局、社会矛盾、经济状况等)}'
           + '\n数值必须基于史实精确评估，如安史之乱后socialStability应<0.3，开元盛世应>0.8。只输出JSON。' },
       { key:'characters', label:'\u4E3B\u8981\u4EBA\u7269', minItems: 12,
-        prompt: '\u4F60\u662F\u5929\u547D\u6E38\u620F\u526F\u672C\u8BBE\u8BA1\u5E08\uFF0C\u7CBE\u901A\u4E2D\u56FD\u53E4\u4EE3\u53F2\u3002' + ctx + playerSpec + historicalCharLimit + refContext
+        prompt: '你是天命游戏剧本设计师，精通中国古代史。' + ctx + playerSpec + historicalCharLimit + refContext
           + '\n\u751F\u621012-20\u540D\u91CD\u8981\u4EBA\u7269\uFF0C\u8FD4\u56DEJSON\u6570\u7EC4\u3002'
           + '\n\n\u3010\u6BCF\u4E2A\u4EBA\u7269\u5FC5\u987B\u5305\u542B\u5168\u90E8\u5B57\u6BB5\u3011\uFF1A'
           + '\nname, title(\u5B98\u804C/\u5C01\u53F7), type("historical"\u6216"fictional"), faction, party, role, attitude'
@@ -174,17 +182,17 @@
           + '\n- \u53EA\u6709\u5B8C\u5168\u865A\u6784\u7684\u8D2B\u5BD2\u5C0F\u5352/\u5BB6\u4EC6\u7B49\u624D\u7528"fictional"'
           + '\n\n\u3010\u5176\u4ED6\u89C4\u5219\u3011\uFF1A'
           + '\n- ' + (playerCharacter ? '\u5FC5\u987B\u5305\u542B\u73A9\u5BB6\u89D2\u8272' + playerCharacter : '\u7981\u6B62\u751F\u6210\u73A9\u5BB6\u89D2\u8272(' + emperor + ')')
-          + '\n- \u5E94\u5305\u542B1-3\u540D\u540E\u5BAB\u5983\u5ABE(spouse=true,\u6709\u5177\u4F53motherClan)'
+          + '\n- 应包含1-3名后宫妃嫔(spouse=true,有具体motherClan)'
           + '\n- faction\u5E94\u5BF9\u5E94\u5DF2\u6709\u52BF\u529B\u6216"' + dynasty + '\u671D\u5EF7"'
           + '\n\u53EA\u8F93\u51FAJSON\u3002' },
       { key:'factions', label:'\u52BF\u529B', minItems: 6,
-        prompt: '\u4F60\u662F\u5929\u547D\u6E38\u620F\u526F\u672C\u8BBE\u8BA1\u5E08\u3002' + ctx
+        prompt: '你是天命游戏剧本设计师。' + ctx
           + '\n\u751F\u62106-10\u4E2A\u4E0E\u73A9\u5BB6\u52BF\u529B\u5E76\u5B58\u7684\u72EC\u7ACB\u653F\u6743\u5B9E\u4F53\uFF0C\u8FD4\u56DEJSON\u6570\u7EC4\u3002'
           + '\n\u6BCF\u4E2A\u52BF\u529B\u5FC5\u987B\u5305\u542B\uFF1A'
           + '\n{name,type(\u4E3B\u6743\u56FD/\u85E9\u9547/\u756A\u5C5E\u5C0F\u56FD/\u540D\u4E49\u4ECE\u5C5E),leader,leaderTitle,'
           + '\nterritory(\u5360\u636E\u5730\u76D8),goal(\u6218\u7565\u76EE\u6807),strength(1-100\u6570\u5B57),attitude(\u53CB\u597D/\u4E2D\u7ACB/\u654C\u5BF9/\u9644\u5C5E/\u5B97\u4E3B/\u540D\u4E49\u4ECE\u5C5E/\u671D\u8D21),'
           + '\nresources(\u4E3B\u8981\u8D44\u6E90),mainstream(\u4E3B\u4F53\u6C11\u65CF),culture(\u6587\u5316\u7279\u5F81),'
-          + '\nmilitaryStrength(\u5175\u529B\u6982\u4F30,\u6570\u5B57),economy(0-100\u7ECF\u6D4E\u5B9E\u529B),playerRelation(-100~100\u5BF9\u7389\u5173\u7CFB),description(100\u5B57)}'
+          + '\nmilitaryStrength(兵力概估,数字),economy(0-100经济实力),playerRelation(-100~100对玩家关系),description(100字)}'
           + '\n\n\u3010\u91CD\u8981\u3011'
           + '\n- \u4E0D\u8981\u751F\u6210\u73A9\u5BB6\u6240\u5728\u52BF\u529B\uFF08' + dynasty + '\u671D\u5EF7\uFF09'
           + '\n- \u4E0D\u8981\u5C06\u515A\u6D3E\u3001\u9636\u5C42\u3001\u5546\u4F1A\u3001\u5B97\u6559\u7EC4\u7EC7\u5217\u4E3A\u52BF\u529B'
@@ -237,7 +245,7 @@
           + '\n\n只输出JSON。',
         validator: function(raw) {
           try {
-            var m = raw.match(/\{[\s\S]*\}/);
+            var m = extractJSONMatch(raw, 'object');
             if (!m) return {valid: false, reason: '未找到JSON对象'};
             var obj = JSON.parse(m[0]);
             if (!obj.initialTroops || !Array.isArray(obj.initialTroops)) {
@@ -271,7 +279,7 @@
       { key:'variables_other', label:'剧本变量', minItems: 5,
         prompt: '你是天命游戏副本设计师。' + ctx + '\n生成5-8个该剧本特有的变量，返回JSON数组，每项：{name,type,defaultValue,description}。这些变量应与剧本背景紧密相关。\n\n【重要】变量名称(name字段)必须使用简体中文，不得使用英文或拼音。例如："宦官势力"、"藩镇割据度"、"科举公正度"等。\n\n只输出JSON。' },
       { key:'adminHierarchy', label:'\u884C\u653F\u533A\u5212', minItems: 8,
-        prompt: '\u4F60\u662F\u5929\u547D\u6E38\u620F\u526F\u672C\u8BBE\u8BA1\u5E08\uFF0C\u7CBE\u901A\u4E2D\u56FD\u5386\u53F2\u884C\u653F\u533A\u5212\u3002' + ctx
+        prompt: '你是天命游戏剧本设计师，精通中国历史行政区划。' + ctx
           + '\n\u4E3A\u73A9\u5BB6\u52BF\u529B\u751F\u6210\u884C\u653F\u533A\u5212\u6811\uFF0C\u5305\u542B2-3\u5C42\u5D4C\u5957\u3002'
           + '\n\u8FD4\u56DEJSON\u6570\u7EC4\uFF0C\u6BCF\u9879\uFF1A{id,name,level,description,children}\u3002'
           + '\n\u7B2C\u4E00\u5C42\uFF1A8-12\u4E2A\u9876\u5C42\u884C\u653F\u533A\uFF08\u5982\u5510\u4EE3\u7684\u201C\u9053\u201D\u3001\u5B8B\u4EE3\u7684\u201C\u8DEF\u201D\u3001\u660E\u4EE3\u7684\u201C\u5E03\u653F\u4F7F\u53F8\u201D\uFF09'
@@ -383,7 +391,7 @@
       var cl = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
       try { var p = JSON.parse(cl); if (Array.isArray(p)) return p; if (typeof p === 'object') { for (var k in p) { if (Array.isArray(p[k])) return p[k]; } } } catch(e) {}
       var m = _reArr(cl); if (m) try { return JSON.parse(m[0]); } catch(e) {}
-      var om = cl.match(/\{[\s\S]*\}/); if (om) try { var o = JSON.parse(om[0]); for (var k2 in o) { if (Array.isArray(o[k2])) return o[k2]; } if (o.name) return [o]; } catch(e) {}
+      var om = extractJSONMatch(cl, 'object'); if (om) try { var o = JSON.parse(om[0]); for (var k2 in o) { if (Array.isArray(o[k2])) return o[k2]; } if (o.name) return [o]; } catch(e) {}
       return null;
     }
 
@@ -531,7 +539,7 @@
         raw = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
         try {
           if (s.key === 'scriptInfo') {
-            var m = raw.match(/\{[\s\S]*\}/);
+            var m = extractJSONMatch(raw, 'object');
             var obj = JSON.parse(m ? m[0] : raw);
             if (obj.name) { scriptData.name = obj.name; var _el = document.getElementById('scriptName'); if (_el) _el.value = obj.name; }
             if (obj.dynasty) { scriptData.dynasty = obj.dynasty; var _el2 = document.getElementById('scriptDynasty'); if (_el2) _el2.value = obj.dynasty; }
@@ -540,33 +548,33 @@
             if (obj.openingText) { scriptData.openingText = obj.openingText; var _el5 = document.getElementById('scriptOpeningText'); if (_el5) _el5.value = obj.openingText; }
             if (obj.globalRules) { scriptData.globalRules = obj.globalRules; var _el6 = document.getElementById('gs-globalRules'); if (_el6) _el6.value = obj.globalRules; }
           } else if (s.key === 'playerInfo') {
-            var mpi = raw.match(/\{[\s\S]*\}/);
+            var mpi = extractJSONMatch(raw, 'object');
             var pi = JSON.parse(mpi ? mpi[0] : raw);
             if (!scriptData.playerInfo) scriptData.playerInfo = {};
             ['factionName','factionType','factionLeader','factionLeaderTitle','factionTerritory','factionStrength','factionCulture','factionGoal','factionResources','factionDesc','characterName','characterTitle','characterFaction','characterAge','characterGender','characterPersonality','characterFaith','characterCulture','characterBio','characterDesc'].forEach(function(k) {
               if (pi[k]) scriptData.playerInfo[k] = pi[k];
             });
           } else if (s.key === 'eraState') {
-            var mes = raw.match(/\{[\s\S]*\}/);
+            var mes = extractJSONMatch(raw, 'object');
             var es = JSON.parse(mes ? mes[0] : raw);
             ['politicalUnity','centralControl','legitimacySource','socialStability','economicProsperity','culturalVibrancy','bureaucracyStrength','militaryProfessionalism','landSystemType','dynastyPhase','contextDescription'].forEach(function(k) {
               if (es[k] !== undefined) scriptData.eraState[k] = es[k];
             });
           } else if (s.key === 'worldSettings') {
-            var mws = raw.match(/\{[\s\S]*\}/);
+            var mws = extractJSONMatch(raw, 'object');
             var ws = JSON.parse(mws ? mws[0] : raw);
             ['culture','weather','religion','economy','technology','diplomacy'].forEach(function(k) {
               if (ws[k]) scriptData.worldSettings[k] = ws[k];
             });
           } else if (s.key === 'government') {
-            var mgov = raw.match(/\{[\s\S]*\}/);
+            var mgov = extractJSONMatch(raw, 'object');
             var gov = JSON.parse(mgov ? mgov[0] : raw);
             ['name','description','selectionSystem','promotionSystem'].forEach(function(k) {
               if (gov[k]) scriptData.government[k] = gov[k];
             });
           } else if (s.key === 'economyConfig') {
             var _ecClean = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-            var mec = _ecClean.match(/\{[\s\S]*\}/);
+            var mec = extractJSONMatch(_ecClean, 'object');
             var ec = JSON.parse(mec ? mec[0] : _ecClean);
             if (!scriptData.economyConfig) scriptData.economyConfig = {};
             ['redistributionRate','baseIncome','taxRate','inflationRate','tradeBonus','agricultureMultiplier','commerceMultiplier'].forEach(function(k) {
@@ -574,7 +582,7 @@
             });
           } else if (s.key === 'buildingSystem') {
             var _bsClean = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-            var mbs = _bsClean.match(/\{[\s\S]*\}/);
+            var mbs = extractJSONMatch(_bsClean, 'object');
             var bs = null;
             try { bs = JSON.parse(mbs ? mbs[0] : _bsClean); } catch(e) { var _bsArr = _robustParseArray(raw); if (_bsArr) bs = {buildingTypes: _bsArr}; }
             if (!scriptData.buildingSystem) scriptData.buildingSystem = { enabled: false, buildingTypes: [] };
@@ -584,7 +592,7 @@
             }
           } else if (s.key === 'postSystem') {
             var _psClean = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-            var mps = _psClean.match(/\{[\s\S]*\}/);
+            var mps = extractJSONMatch(_psClean, 'object');
             var ps = null;
             try { ps = JSON.parse(mps ? mps[0] : _psClean); } catch(e) { var _psArr = _robustParseArray(raw); if (_psArr) ps = {postRules: _psArr}; }
             if (!scriptData.postSystem) scriptData.postSystem = { enabled: false, postRules: [] };
@@ -596,7 +604,7 @@
             _applyVassalSystem(raw);
           } else if (s.key === 'titleSystem') {
             var _tsClean = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-            var mts = _tsClean.match(/\{[\s\S]*\}/);
+            var mts = extractJSONMatch(_tsClean, 'object');
             var ts = null;
             try { ts = JSON.parse(mts ? mts[0] : _tsClean); } catch(e) { var _tsArr = _robustParseArray(raw); if (_tsArr) ts = {titleRanks: _tsArr}; }
             if (!scriptData.titleSystem) scriptData.titleSystem = { enabled: false, titleRanks: [] };
@@ -742,7 +750,7 @@
               });
             }
           } else if (s.key === 'haremConfig') {
-            var mhc = raw.match(/\{[\s\S]*\}/);
+            var mhc = extractJSONMatch(raw, 'object');
             var hcObj = JSON.parse(mhc ? mhc[0] : raw);
             if (hcObj && hcObj.rankSystem) {
               scriptData.haremConfig = hcObj;
@@ -761,7 +769,7 @@
               if (typeof renderContradictions === 'function') renderContradictions();
             }
           } else if (s.key === 'keju') {
-            var mkj = raw.match(/\{[\s\S]*\}/);
+            var mkj = extractJSONMatch(raw, 'object');
             var kjObj = JSON.parse(mkj ? mkj[0] : raw);
             if (kjObj) {
               if (!scriptData.keju) scriptData.keju = {};
@@ -798,7 +806,7 @@
             var arr = null;
             try { var _pp = JSON.parse(_cl); if (Array.isArray(_pp)) arr = _pp; else if (typeof _pp === 'object') { for (var _ww in _pp) { if (Array.isArray(_pp[_ww])) { arr = _pp[_ww]; break; } } } } catch(e0) {}
             if (!arr) { var m2 = _reArr(_cl); if (m2) try { arr = JSON.parse(m2[0]); } catch(e1) {} }
-            if (!arr) { var _om = _cl.match(/\{[\s\S]*\}/); if (_om) try { var _oo = JSON.parse(_om[0]); for (var _kk in _oo) { if (Array.isArray(_oo[_kk])) { arr = _oo[_kk]; break; } } if (!arr && _oo.name) arr = [_oo]; } catch(e2) {} }
+            if (!arr) { var _om = extractJSONMatch(_cl, 'object'); if (_om) try { var _oo = JSON.parse(_om[0]); for (var _kk in _oo) { if (Array.isArray(_oo[_kk])) { arr = _oo[_kk]; break; } } if (!arr && _oo.name) arr = [_oo]; } catch(e2) {} }
             if (Array.isArray(arr)) {
               if (!Array.isArray(scriptData[s.key])) scriptData[s.key] = [];
 
@@ -900,7 +908,7 @@
   }
 
   function _applyVassalSystem(raw) {
-    var mvs = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim().match(/\{[\s\S]*\}/);
+    var mvs = extractJSONMatch(raw, 'object');
     var vs = JSON.parse(mvs ? mvs[0] : raw);
     if (!scriptData.vassalSystem) scriptData.vassalSystem = { enabled: false, vassalTypes: [], officialVassalMapping: {} };
     if (!scriptData.vassalSystem.officialVassalMapping) scriptData.vassalSystem.officialVassalMapping = {};
@@ -925,7 +933,7 @@
   }
 
   function _applyMilitary(raw) {
-    var mmil = raw.match(/\{[\s\S]*\}/);
+    var mmil = extractJSONMatch(raw, 'object');
     var mil = JSON.parse(mmil ? mmil[0] : raw);
     if (!scriptData.military) scriptData.military = {troops:[],facilities:[],organization:[],campaigns:[],initialTroops:[],militarySystem:[]};
     var addedTroops = 0, addedSystems = 0;
@@ -1236,6 +1244,7 @@
 
   // 将加载的数据合并到scriptData并刷新UI
   function _mergeAndRenderScriptData(d) {
+    _beginLegacyEditorDocument();
     if (typeof SchemaAdapter !== 'undefined' && d && (Array.isArray(d.events) || Array.isArray(d.relations) || Array.isArray(d.factionRelations) || Array.isArray(d.variables) || (SchemaAdapter.needsMilitaryMigration && SchemaAdapter.needsMilitaryMigration(d)))) {
       try {
         var _ad = SchemaAdapter.importScenario(d);
@@ -1335,15 +1344,10 @@
   function exportScript() {
     var _scForExport = (typeof SchemaAdapter !== 'undefined') ? SchemaAdapter.exportScenario(scriptData) : scriptData;
     var json = JSON.stringify(_scForExport, null, 2);
-    var blob = new Blob(
-      [json], {type: 'application/json'}
-    );
-    var a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    var name = scriptData.name || 'tianming_script';
-    a.download = name + '.json';
-    a.click();
-    showToast('剧本已导出');
+    return TM.fileExport.saveJson(json, (scriptData.name || 'tianming_script') + '.json').then(function(result) {
+      if (result.mode === 'canceled') { showToast('已取消导出'); return; }
+      showToast(result.mode === 'native' ? ('剧本已保存到所选位置 · ' + result.fileName) : '剧本已导出');
+    }).catch(function(error) { showToast('导出失败: ' + (error.message || error)); });
   }
 
   function importScript() {
@@ -2273,4 +2277,4 @@
 
   // R140-nestflat: single exit for the array-JSON extraction regex; keeps the
   // /[...]/ brace out of doFullGenerate. Pure behavior-equivalent expression extraction.
-  function _reArr(s) { return s.match(/\[\s*\{[\s\S]*\]/); }
+  function _reArr(s) { return extractJSONMatch(s, 'array'); }

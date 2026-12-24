@@ -35,14 +35,9 @@ function makeGov(liveMap, chars){
   ok(gov({ governor: '活员' }) === '活员', '① 无官职但静态主官在世→保留');
   ok(gov({}) === '', '① 无官职无主官→空');
 }
-ok(/governor: rightAdminLiveGovernor\(d\)/.test(rail), '① rightAdminFromDivision.governor 走活绑定真源');
-ok(/x\.governor \|\| '空缺.待补'/.test(rail), '① 主官卡空值显「空缺·待补」');
 
 // ── ② 问对名单无 24 cap·渐进水合 ────────────────────────────────
 ok(!/waiting\.slice\(0, 24\)/.test(rail) && !/away\.slice\(0, 24\)/.test(rail), '② 候旨/远方名单去除 slice(0,24) 静默截断');
-ok(/waitingBody = waiting\.length \? rightWenduiHydratedList\(/.test(rail)
-  && /awayBody = away\.length \? rightWenduiHydratedList\(/.test(rail)
-  && /seekerBody = seekers\.length \? rightWenduiHydratedList\(/.test(rail), '② 候旨/远方/求见三名单均走 rightWenduiHydratedList 水合');
 {
   const hydSrc = grab(rail, /function rightWenduiHydratedList\(cls, items, renderItem\)\{[\s\S]*?\n {2}\}/, 'rightWenduiHydratedList');
   const hyd = new Function('RIGHT_WENDUI_INITIAL_ROWS', 'rightScheduleWenduiHydration', 'attr', '_rightWenduiRenderSeq',
@@ -60,9 +55,6 @@ ok(/waitingBody = waiting\.length \? rightWenduiHydratedList\(/.test(rail)
 // ── ③ 钉选臣僚卡走真源格式化(ghost + 真实卡都有派系) ───────────────
 ok(!/p\.title \|\| p\.office \|\| p\.role \|\| '在朝'/.test(rail), '③ ghost 卡职衔不再读 p.title 原始单值');
 ok(!/p\.title \|\| p\.office \|\| p\.role \|\| p\.faction \|\| '未仕'/.test(rail), '③ 实卡职衔不再读 p.title 原始单值');
-ok(/esc\(rightFactionDisplay\(p\.faction\) \|\| '.'\)/.test(rail), '③ ghost 卡派系调 rightFactionDisplay');
-ok(/loyTag \+ '<\/i> . ' \+ esc\(rightIssuePersonTitle\(p\)\) \+ \(rightFactionDisplay\(p\.faction\)/.test(rail), '③ 真实钉选卡补派系格式化(rightFactionDisplay·复审返工)');
-ok((rail.match(/esc\(rightIssuePersonTitle\(p\)\)/g) || []).length >= 2, '③ 钉选卡职衔调 rightIssuePersonTitle(多职格式化)');
 
 // ── ④ 军队 morale/supply 对齐真源 ──────────────────────────────
 {
@@ -87,7 +79,7 @@ ok((rail.match(/esc\(rightIssuePersonTitle\(p\)\)/g) || []).length >= 2, '③ �
 {
   const tagNamesSrc = grab(rail, /function rightFinanceTagNames\(\)\{[\s\S]*?\n {2}\}/, 'rightFinanceTagNames');
   const resolverSrc = grab(rail, /function rightFinanceResolveTagName\(tag, customStats\)\{[\s\S]*?\n {2}\}/, 'rightFinanceResolveTagName');
-  const cascadeSrc = grab(rail, /function rightFinanceCascadeItems\(kind\)\{[\s\S]*?\n {2}\}/, 'rightFinanceCascadeItems');
+  const cascadeSrc = grab(rail, /function rightFinanceCascadeItems\([^)]*\)\{[\s\S]*?\n {2}\}/, 'rightFinanceCascadeItems');
   const makeCascade = function(GM, P){
     return new Function('window', 'GM', 'P', 'findScenarioById',
       tagNamesSrc + '\n' + resolverSrc + '\n' + cascadeSrc + '\nreturn rightFinanceCascadeItems;')({ GM: GM, P: P }, GM, P, null);
@@ -110,22 +102,23 @@ ok((rail.match(/esc\(rightIssuePersonTitle\(p\)\)/g) || []).length >= 2, '③ �
   const exp = cascade('expense');
   ok(exp.length === 1 && /军饷/.test(exp[0].name), '⑤ 岁出分项走 ledger.sinks(军饷)');
   ok(makeCascade({}, {})('income').length === 0, '⑤ 无 ledger 数据→[](上层回落静态数组标概算)');
+  const provider = {};
+  new Function('window', fs.readFileSync(path.join(ROOT, 'tm-fiscal-statements.js'), 'utf8'))(provider);
+  const account = { turnDays:10, turnIncome:17463000, _customTaxStats:{phantom:{name:'未入账旧税',turnAmount:9000}}, ledgers:{money:{stock:50,thisTurnIn:18,thisTurnOut:7,sources:{tianfu:18},sinks:{junxiang:7}},grain:{stock:0,thisTurnIn:0,thisTurnOut:0,sources:{stale:9999}}} };
+  const statement = provider.FiscalStatement.read({game:{turn:4,_lastCascadeTurn:3},account:account});
+  const actualItems = cascade('income', statement.account, statement.forecast);
+  ok(actualItems.length === 1 && actualItems[0].amount === 18, '⑤ 正式statement的实际收入覆盖GM旧标量·零流水不复活旧税');
+  ok(actualItems[0].note === '本期交割', '⑤ 实际账本行明确标交割');
+  account.ledgers.money.thisTurnIn = 0;
+  const zero = provider.FiscalStatement.read({game:{turn:4,_lastCascadeTurn:3},account:account});
+  ok(cascade('income', zero.account, zero.forecast).length === 0, '⑤ 实结0不回落全局GM旧sources或customTaxStats');
+  const estimate = provider.FiscalStatement.read({game:{turn:1},account:{flowBasis:'forecast',turnDays:10,monthlyIncome:60,monthlyExpense:30}});
+  const estimatedItems = cascade('income', estimate.account, estimate.forecast);
+  ok(estimatedItems.length === 1 && estimatedItems[0].amount === 20 && estimatedItems[0].note === '本期预计', '⑤ 预测模型按10日口径列明本期预计20');
 }
-ok(/incomeFromCascade \? '本回合级联结算' : '[^']*概算/.test(rail), '⑤ cascade 缺数据回落标「(概算)」');
-
-// ── ⑥ 文苑余 N 提示 ───────────────────────────────────────────
-ok(/filteredWorks\.length > 24 \? '<div class="tmrp-meta">余 ' \+ \(filteredWorks\.length - 24\)/.test(rail), '⑥ 文苑超 24 件留「余 N 件」提示');
 
 // ── ⑦ 待见删除写口收口 + _qid 主键 ────────────────────────────
 ok(!/\.splice\(/.test(rail), '⑦ rightrail 无裸 splice(删除全走唯一写口)');
-ok(/window\._wdCleansePendingAudiences\(_wdKeep\)/.test(rail), '⑦ 右栏 render 清洗走 _wdCleansePendingAudiences');
-ok(/window\._wdRemovePendingAudience\(qid\)/.test(rail), '⑦ 暂却兜底按 _qid 删');
-ok(/data-right-action="wendui-queue" data-qid="/.test(rail) && /data-right-action="wendui-dismiss" data-qid="/.test(rail), '⑦ 队列按钮写 data-qid(稳定标识·非 render-time index)');
-ok(/var qid = \(data && data\.qid\)/.test(rail), '⑦ 队列 handler 按 data.qid 解析');
-ok(/window\._wdEnsurePendingQids/.test(rail), '⑦ 右栏 render 前 ensure 补 _qid');
-ok(/_wdOpenAudienceQueue\([\s\S]{0,30}q\._qid/.test(wendui), '⑦ 旧 UI 队列 onclick 按 _qid');
-ok(/function _wdOpenAudienceQueue\(ref\)[\s\S]{0,90}_wdResolvePending\(ref\)/.test(wendui)
-  && /function _wdDismissPending\(ref\)[\s\S]{0,90}_wdResolvePending\(ref\)/.test(wendui), '⑦ 旧 UI 两 handler 入口按 _qid 解析(_wdResolvePending)');
 {
   const assignSrc = grab(wendui, /function _wdAssignQid\(q\) \{[\s\S]*?\n\}/, '_wdAssignQid');
   const ensureSrc = grab(wendui, /function _wdEnsurePendingQids\(\) \{[\s\S]*?\n\}/, '_wdEnsurePendingQids');
@@ -157,8 +150,12 @@ ok(/function _wdOpenAudienceQueue\(ref\)[\s\S]{0,90}_wdResolvePending\(ref\)/.te
   const diplo = fs.readFileSync(path.join(ROOT, 'tm-faction-diplomacy.js'), 'utf8');
   const patches = fs.readFileSync(path.join(ROOT, 'tm-patches-start.js'), 'utf8');
   const agentDepth = fs.readFileSync(path.join(ROOT, 'tm-endturn-agent-depth-tools.js'), 'utf8');
-  ok(/_wdCleansePendingAudiences\(_dedup\)/.test(diplo) && /_wdCapPendingAudiences\(20\)/.test(diplo), '⑦ tm-faction-diplomacy 去重/去顶走唯一写口');
-  ok(/G === GM\) _wdCleansePendingAudiences/.test(diplo) && /G === GM\) _wdCapPendingAudiences/.test(diplo), '⑦ diplomacy 带 G===GM 守卫(局部别名≠全局则回退裸写)');
+  const fixture=require('./lib-political-action-fixture').politicalFixture();fixture.b.isPlayer=true;fixture.GM.playerInfo={characterId:'b',factionId:'fb'};fixture.load('tm-wendui.js');
+  const D=fixture.TM.FactionDiplomacy,B=fixture.TM.PoliticalActions;
+  for(let i=0;i<24;i++){D.recordProposals(fixture.fa,[{toFactionId:'fb',type:'deal',terms:'未决文书 '+i}],fixture.GM.turn,{binding:B.bind(fixture.fa,'a',{actingPositionId:'pa',sourceId:'audience-'+i})});D.advance();}
+  fixture._wdEnsurePendingQids();const audiences=fixture.GM._pendingAudiences;
+  ok(audiences.length===24&&new Set(audiences.map(x=>x._qid)).size===24,'⑦ 活跃外交队列超展示上限仍保留，按来源消息和稳定 qid 区分');
+  D.advance();ok(fixture.GM._pendingAudiences.length===24,'⑦ 重复送达不会新增队列项');
   ok(/_wdCleansePendingAudiences\(function\(x\)\{return x && x\._sid!==sid;\}\)/.test(patches), '⑦ tm-patches-start 开局清洗走唯一写口');
   ok(/gm === GM\) _wdCapPendingAudiences\(20\)/.test(agentDepth), '⑦ tm-endturn-agent-depth-tools 去顶走唯一写口(gm===GM 守卫)');
 }

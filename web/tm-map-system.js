@@ -14,7 +14,14 @@
 /**
  * 初始化地图数据结构
  */
+function _mapSystemFiniteNumberOr(value, fallback) {
+  return (typeof value === 'number' && Number.isFinite(value)) ? value : fallback;
+}
+
 function initMapSystem() {
+  // 旧档可能只有 GM.map，而兼容初始化会预先造出一个空 GM.mapData。
+  // 在补脚手架前先建立世界拥有的可写运行态；模板只允许作为克隆源。
+  ensureWritableRuntimeMap();
   if (!GM.mapData) {
     GM.mapData = {
       cities: {},
@@ -97,11 +104,88 @@ function ensureMapDataScaffold(mapData) {
   return mapData;
 }
 
-function getLiveMapData() {
-  if (typeof GM !== 'undefined' && GM && GM.mapData && GM.mapData.regions) return GM.mapData;
-  if (typeof P !== 'undefined' && P && P.map && P.map.regions) return P.map;
-  if (typeof P !== 'undefined' && P && P.mapData && P.mapData.regions) return P.mapData;
+var TM_RUNTIME_MAP_SCHEMA_VERSION = 1;
+
+function hasRuntimeMapContent(mapData) {
+  if (!mapData || typeof mapData !== 'object') return false;
+  if (Array.isArray(mapData.regions) && mapData.regions.length > 0) return true;
+  if (Array.isArray(mapData.items) && mapData.items.length > 0) return true;
+  if (Array.isArray(mapData.roads) && mapData.roads.length > 0) return true;
+  return ['cities', 'polygons', 'edges'].some(function(field) {
+    return mapData[field] && typeof mapData[field] === 'object' && Object.keys(mapData[field]).length > 0;
+  });
+}
+
+function _scenarioMapSource() {
+  if (typeof GM === 'undefined' || !GM || !GM.sid || typeof findScenarioById !== 'function') return null;
+  var scenario = findScenarioById(GM.sid);
+  if (!scenario || typeof scenario !== 'object') return null;
+  if (scenario.mapData && typeof scenario.mapData === 'object') return scenario.mapData;
+  if (scenario.map && typeof scenario.map === 'object') return scenario.map;
   return null;
+}
+
+/**
+ * Resolve the best available map for read-only consumers.
+ *
+ * IMPORTANT: this function intentionally performs no migration or normalization.
+ * A returned P/scenario object is a source template and must never be mutated.
+ */
+function peekMapSource() {
+  if (typeof GM !== 'undefined' && GM) {
+    if (hasRuntimeMapContent(GM.mapData)) return GM.mapData;
+    if (hasRuntimeMapContent(GM.map)) return GM.map;
+    if (GM.mapData && typeof GM.mapData === 'object') return GM.mapData;
+    if (GM.map && typeof GM.map === 'object') return GM.map;
+  }
+  if (typeof P !== 'undefined' && P) {
+    if (hasRuntimeMapContent(P.mapData)) return P.mapData;
+    if (hasRuntimeMapContent(P.map)) return P.map;
+    if (P.mapData && typeof P.mapData === 'object') return P.mapData;
+    if (P.map && typeof P.map === 'object') return P.map;
+  }
+  return _scenarioMapSource();
+}
+
+/**
+ * Return the current world's only writable map.
+ * Legacy GM/P/scenario maps are cloned once into GM.mapData before normalization.
+ */
+function ensureWritableRuntimeMap(options) {
+  options = options || {};
+  if (typeof GM === 'undefined' || !GM || typeof GM !== 'object') {
+    throw new Error('writable runtime map requires an active GM world');
+  }
+
+  var existing = GM.mapData;
+  if (!options.forceClone && existing && typeof existing === 'object'
+      && hasRuntimeMapContent(existing)) {
+    if (existing.mapSchemaVersion !== TM_RUNTIME_MAP_SCHEMA_VERSION) {
+      _normalizeGameMapRuntimeInPlace(existing);
+    }
+    return existing;
+  }
+
+  var source = options.sourceMap;
+  if (!source || typeof source !== 'object') {
+    if (hasRuntimeMapContent(GM.map)) source = GM.map;
+    else if (hasRuntimeMapContent(existing)) source = existing;
+    else if (typeof P !== 'undefined' && P && hasRuntimeMapContent(P.mapData)) source = P.mapData;
+    else if (typeof P !== 'undefined' && P && hasRuntimeMapContent(P.map)) source = P.map;
+    else source = _scenarioMapSource();
+  }
+
+  var liveMap = source && typeof source === 'object' ? cloneMapValue(source) : {};
+  if (!liveMap || typeof liveMap !== 'object') liveMap = {};
+  _normalizeGameMapRuntimeInPlace(liveMap);
+  GM.mapData = liveMap; // arch-ok: the current world owns the only writable runtime map
+  return liveMap;
+}
+
+// Compatibility alias for read-only callers. Mutation sites must use
+// ensureWritableRuntimeMap() explicitly.
+function getLiveMapData() {
+  return peekMapSource();
 }
 
 function cloneMapValue(value) {
@@ -193,9 +277,10 @@ function findScenarioFactionByMapValue(value, mapData) {
   return { id: value, key: value, name: value, color: '' };
 }
 
-function normalizeGameMapRuntime(mapData) {
+function _normalizeGameMapRuntimeInPlace(mapData) {
   if (!mapData || typeof mapData !== 'object') return mapData;
   ensureMapDataScaffold(mapData);
+  mapData.mapSchemaVersion = TM_RUNTIME_MAP_SCHEMA_VERSION;
   mapData.width = mapData.width || mapData.config.width || 1200;
   mapData.height = mapData.height || mapData.config.height || 800;
   mapData.config.width = mapData.width;
@@ -222,7 +307,8 @@ function normalizeGameMapRuntime(mapData) {
     }
     if (!region.terrain) region.terrain = region.data?.terrain || 'plains';
     var ownerValue = region.currentOwner || region.owner || region.factionId || region.ownerKey || '';
-    var resolved = findScenarioFactionByMapValue(ownerValue, mapData);
+    var resolved = findScenarioFactionByMapValue(ownerValue, mapData)
+      || { id: '', key: '', name: '', color: '' };
     region.owner = resolved.id || ownerValue;
     region.currentOwner = region.owner;
     region.controller = region.controller || region.owner;
@@ -258,7 +344,7 @@ function normalizeGameMapRuntime(mapData) {
         owner: region.owner || '',
         characters: region.characters || [],
         troops: region.troops || 0,
-        development: region.development || 50,
+        development: _mapSystemFiniteNumberOr(region.development, 50),
         events: region.events || '',
         color: region.color || '#cccccc'
       };
@@ -267,16 +353,19 @@ function normalizeGameMapRuntime(mapData) {
   return mapData;
 }
 
+function normalizeGameMapRuntime(mapData) {
+  if (!mapData) return ensureWritableRuntimeMap();
+  if (typeof GM !== 'undefined' && GM && mapData === GM.mapData) {
+    return ensureWritableRuntimeMap();
+  }
+  // Public normalization is a runtime mutation boundary. Legacy GM.map and
+  // caller-supplied/template maps are clone sources, never writable targets.
+  return ensureWritableRuntimeMap({ sourceMap: mapData, forceClone: true });
+}
+
 function bindRuntimeMapState(sourceMap) {
   if (!sourceMap || !sourceMap.regions) return null;
-  var liveMap = cloneMapValue(sourceMap);
-  normalizeGameMapRuntime(liveMap);
-  if (typeof GM !== 'undefined' && GM) GM.mapData = liveMap;
-  if (typeof P !== 'undefined' && P) {
-    P.map = liveMap;
-    P.mapData = liveMap;
-  }
-  return liveMap;
+  return ensureWritableRuntimeMap({ sourceMap: sourceMap, forceClone: true });
 }
 
 function findMapRegion(mapData, regionRef) {
@@ -284,11 +373,14 @@ function findMapRegion(mapData, regionRef) {
     regionRef = mapData;
     mapData = null;
   }
-  mapData = mapData || getLiveMapData();
+  mapData = mapData || peekMapSource();
   if (!mapData || !Array.isArray(mapData.regions)) return null;
-  return mapData.regions.find(function(region) {
-    return region && (region.id === regionRef || region.name === regionRef || region.adminBinding === regionRef || region.mapRegionId === regionRef);
-  }) || null;
+  var exact=mapData.regions.filter(function(r){return r && String(r.id)===String(regionRef);});
+  if(exact.length>1)throw new Error('地块 ID 不唯一：'+regionRef);
+  if(exact.length)return exact[0];
+  var matches=mapData.regions.filter(function(r){if(!r)return false;var binding=r.adminBinding;if(binding && typeof binding==='object')binding=binding.id || binding.divisionId;return [r.name,binding,r.mapRegionId].some(function(v){return v!=null && String(v)===String(regionRef);});});
+  if(matches.length>1)throw new Error('地块引用不唯一，请使用稳定 ID：'+regionRef);
+  return matches[0] || null;
 }
 
 function pushMapTurnChange(change) {
@@ -299,13 +391,25 @@ function pushMapTurnChange(change) {
 }
 
 function setMapRegionOwner(regionRef, newOwner, opts) {
+  if (newOwner === undefined) return null;
+  if (newOwner === null) newOwner = '';
   opts = opts || {};
-  var mapData = opts.mapData || getLiveMapData();
+  var mapData = ensureWritableRuntimeMap({ sourceMap: opts.mapData });
   var region = findMapRegion(mapData, regionRef);
   if (!region) return null;
-  var resolved = findScenarioFactionByMapValue(newOwner, mapData);
+  if(typeof TM!=='undefined' && TM.FactionMembership && typeof TM.FactionMembership.applyProvinceTransfers==='function'){
+    TM.FactionMembership.applyProvinceTransfers([{regionRef:region.id || region.name,newOwner:opts.targetFactionId || newOwner,reason:opts.reason}],opts);
+    return region;
+  }
+  // One live-world transaction owns administration, countries and both map views.
+  if (typeof TM !== 'undefined' && TM.FactionMembership && TM.FactionMembership.assignProvince) {
+    TM.FactionMembership.assignProvince(region.id || region.name, newOwner, opts);
+    return region;
+  }
+  var resolved = findScenarioFactionByMapValue(newOwner, mapData) || { id:'', key:'', name:'', color:'' };
   var oldOwner = region.owner;
   var oldOwnerKey = region.ownerKey;
+  if (oldOwner === resolved.id && oldOwnerKey === resolved.key) return region;
   region.owner = resolved.id || newOwner;
   region.currentOwner = region.owner;
   region.controller = region.owner;
@@ -336,8 +440,10 @@ function setMapRegionOwner(regionRef, newOwner, opts) {
 }
 
 function updateMapRegionFields(regionRef, patch, opts) {
+  var ownerFields=['owner','currentOwner','controller','ownerKey','currentOwnerKey','controllerKey','factionId','factionKey','factionName','ownerName','ownerFactionId','controllerFactionId','sovereignFactionId','groupKey','stableOwnerKey','stableFactionId','mapFactionId'];
+  if(patch && [patch,patch.data].some(function(obj){return obj && ownerFields.some(function(k){return Object.prototype.hasOwnProperty.call(obj,k);});}))throw new Error('归属字段必须通过统一易主接口写入');
   opts = opts || {};
-  var mapData = opts.mapData || getLiveMapData();
+  var mapData = ensureWritableRuntimeMap({ sourceMap: opts.mapData });
   var region = findMapRegion(mapData, regionRef);
   if (!region || !patch || typeof patch !== 'object') return null;
   Object.keys(patch).forEach(function(key) {
@@ -353,28 +459,91 @@ function updateMapRegionFields(regionRef, patch, opts) {
   return region;
 }
 
-function applyRuntimeAIMapChanges(aiResponse, mapData) {
-  if (!aiResponse || !aiResponse.map_changes) return;
-  var changes = aiResponse.map_changes;
-  (changes.ownership_changes || []).forEach(function(change) {
-    setMapRegionOwner(change.region_id || change.region_name, change.new_owner, { mapData: mapData, reason: change.reason || 'AI推演领地易主' });
+function _prepareRuntimeAIMapChanges(aiResponse,mapData) {
+  if(!aiResponse || aiResponse.map_changes==null)return {ok:true,applied:0};
+  var changes=aiResponse.map_changes;
+  if(!changes || typeof changes!=='object' || Array.isArray(changes))throw new Error('地图变更格式无效');
+  var kinds=['ownership_changes','troop_changes','development_changes','events'],lists={},total=0;
+  kinds.forEach(function(k){if(changes[k]!=null && !Array.isArray(changes[k]))throw new Error('地图变更列表无效：'+k);lists[k]=changes[k] || [];total+=lists[k].length;});
+  if(!total)return {ok:true,applied:0,ownershipChanges:0};
+  var source=peekMapSource() || mapData;
+  if(!source || !Array.isArray(source.regions) || !source.regions.length)throw new Error('当前世界没有可更新的地图');
+  function resolve(row){
+    if(!row || typeof row!=='object' || Array.isArray(row))throw new Error('地图变更条目无效');
+    var explicit=row.region_id!=null && row.region_id!=='';
+    var ref=explicit?row.region_id:row.region_name;
+    if(typeof ref!=='string' && typeof ref!=='number')throw new Error('地图变更缺少地块引用');
+    var matches=explicit?source.regions.filter(function(r){return r && String(r.id)===String(ref);}):null;
+    if(explicit && matches.length!==1)throw new Error('地块 ID 不存在或不唯一：'+ref);
+    var r=explicit?matches[0]:findMapRegion(source,String(ref));
+    if(!r)throw new Error('地块不存在：'+ref);return r;
+  }
+  var owners=[],seen=new Map(),extras=[];
+  lists.ownership_changes.forEach(function(row){
+    var r=resolve(row);if(!Object.prototype.hasOwnProperty.call(row,'new_owner'))throw new Error('易主缺少 new_owner');
+    var owner=row.new_owner;if(owner!==null && typeof owner!=='string' && typeof owner!=='number')throw new Error('新势力引用无效');
+    var value=owner==null?'':String(owner).trim(),resolved=findScenarioFactionByMapValue(value,source);
+    var facs=(GM.facs || []).filter(function(f){return f && resolved && (String(f.id)===String(resolved.id) || f.name===value);});
+    if(value && facs.length!==1)throw new Error('目标势力不存在或不唯一：'+value);
+    var target=value?(facs[0].id || facs[0].name):'',id=r.id || r.name;
+    if(seen.has(id)){if(seen.get(id)!==target)throw new Error('同一地块存在冲突易主：'+id);return;}
+    seen.set(id,target);owners.push({regionRef:id,newOwner:target,reason:row.reason || 'AI推演领地易主'});
   });
-  (changes.troop_changes || []).forEach(function(change) {
-    var region = findMapRegion(mapData, change.region_id || change.region_name);
-    if (region) updateMapRegionFields(region.id, { troops: Math.max(0, Number(region.troops || 0) + Number(change.delta || 0)) }, { mapData: mapData, reason: change.reason || 'AI推演驻军变化' });
-  });
-  (changes.development_changes || []).forEach(function(change) {
-    var region = findMapRegion(mapData, change.region_id || change.region_name);
-    if (region) updateMapRegionFields(region.id, { development: clamp(Number(region.development || 50) + Number(change.delta || 0), 0, 100) }, { mapData: mapData, reason: change.reason || 'AI推演发展度变化' });
-  });
-  (changes.events || []).forEach(function(event) {
-    var region = findMapRegion(mapData, event.region_id || event.region_name);
-    if (region) updateMapRegionFields(region.id, { events: (region.events ? region.events + '\n' : '') + (event.description || '') }, { mapData: mapData, reason: 'AI推演地块事件' });
-  });
+  ['troop_changes','development_changes','events'].forEach(function(kind){lists[kind].forEach(function(row){
+    var r=resolve(row),op={id:r.id || r.name,kind:kind,reason:row.reason || 'AI推演地块变化'};
+    if(kind==='events'){
+      if(typeof row.description!=='string')throw new Error('地块事件描述无效');op.value=row.description;
+    }else{
+      if((typeof row.delta!=='number' && typeof row.delta!=='string') || String(row.delta).trim()==='' || !Number.isFinite(Number(row.delta)))throw new Error('地图数值变化不是有限数字');
+      op.value=Number(row.delta);
+    }
+    extras.push(op);
+  });});
+  return {source:source,owners:owners,extras:extras,total:total};
+}
+
+function applyRuntimeAIMapChanges(aiResponse,mapData) {
+  var plan=_prepareRuntimeAIMapChanges(aiResponse,mapData);
+  if(!plan.total)return {ok:true,applied:0,ownershipChanges:0};
+  var source=plan.source,owners=plan.owners,extras=plan.extras;
+  var membership=typeof TM!=='undefined' && TM.FactionMembership;
+  if(owners.length && (!membership || typeof membership.applyProvinceTransfers!=='function'))throw new Error('统一领地写入模块未加载');
+  var hadMap=Object.prototype.hasOwnProperty.call(GM,'mapData'),oldMap=GM.mapData;
+  try{
+    var runtime=ensureWritableRuntimeMap({sourceMap:source,forceClone:source===oldMap && source.mapSchemaVersion!==TM_RUNTIME_MAP_SCHEMA_VERSION});
+    var records=extras.map(function(op){return findMapRegion(runtime,op.id);});
+    function applyExtras(){
+      extras.forEach(function(op,i){
+        var r=records[i],patch={};
+        if(op.kind==='troop_changes')patch.troops=Math.max(0,Number(r.troops || 0)+op.value);
+        else if(op.kind==='development_changes')patch.development=Math.max(0,Math.min(100,_mapSystemFiniteNumberOr(r.development,50)+op.value));
+        else patch.events=(r.events?r.events+'\n':'')+op.value;
+        updateMapRegionFields(r.id,patch,{mapData:runtime,reason:op.reason});
+      });return extras.length>0;
+    }
+    var result=membership && typeof membership.applyProvinceTransfers==='function'
+      ? membership.applyProvinceTransfers(owners,{records:records,mutate:applyExtras})
+      : (applyExtras(),{ok:true,applied:0,ownershipChanges:0});
+    result.applied+=extras.length;return result;
+  }catch(error){
+    // Legacy/template binding is part of this operation too; never leave a failed replacement map installed.
+    if(GM.mapData!==oldMap){if(hadMap)GM.mapData=oldMap;else delete GM.mapData;} // arch-ok: the map owner restores its own binding when the AI write transaction is rejected.
+    throw error;
+  }
 }
 
 function getMapAIContextData(mapData) {
-  mapData = normalizeGameMapRuntime(mapData || getLiveMapData());
+  var sourceMap = mapData || peekMapSource();
+  if (!sourceMap) return null;
+  // AI context is read-only. Normalize a detached compatibility view when the
+  // active world has not yet bound a current-schema runtime map.
+  if (typeof GM !== 'undefined' && GM && sourceMap === GM.mapData
+      && sourceMap.mapSchemaVersion === TM_RUNTIME_MAP_SCHEMA_VERSION) {
+    mapData = sourceMap;
+  } else {
+    mapData = cloneMapValue(sourceMap);
+    _normalizeGameMapRuntimeInPlace(mapData);
+  }
   if (!mapData) return null;
   return {
     id: mapData.id || '',
@@ -404,7 +573,9 @@ function getMapAIContextData(mapData) {
 var TMMapRuntime = {
   bind: bindRuntimeMapState,
   normalize: normalizeGameMapRuntime,
-  getMap: getLiveMapData,
+  getMap: peekMapSource,
+  peekMapSource: peekMapSource,
+  ensureWritableRuntimeMap: ensureWritableRuntimeMap,
   findRegion: findMapRegion,
   setRegionOwner: setMapRegionOwner,
   updateRegion: updateMapRegionFields,
@@ -682,8 +853,11 @@ function createTerrainPattern(ctx, patternType) {
  * 说明：地图主要用于可视化和帮助AI理解地理关系
  * 实际游戏推演以行政区划（cities/territories）为准
  */
-function updateMapColors() {
-  if (!P.map) return;
+function updateMapColors(options) {
+  options = options || {};
+  var runtimeMap = ensureWritableRuntimeMap();
+  if (!runtimeMap) return;
+  var runtimeGM = (typeof GM !== 'undefined' && GM) ? GM : null;
 
   _dbg('[Map] 更新地图颜色...');
 
@@ -691,9 +865,10 @@ function updateMapColors() {
 
   // 建立 region.id → autonomy 类型 映射（若该地块映射了行政区划）
   var _regionAutonomyMap = {};
-  if (P.adminHierarchy) {
-    Object.keys(P.adminHierarchy).forEach(function(fk) {
-      var fh = P.adminHierarchy[fk]; if (!fh || !fh.divisions) return;
+  var runtimeAdminHierarchy = (runtimeGM && runtimeGM.adminHierarchy) || null;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+  if (runtimeAdminHierarchy) {
+    Object.keys(runtimeAdminHierarchy).forEach(function(fk) {
+      var fh = runtimeAdminHierarchy[fk]; if (!fh || !fh.divisions) return;
       (function _walk(ds) {
         ds.forEach(function(d) {
           if (d.mappedRegions && d.autonomy && d.autonomy.type) {
@@ -706,11 +881,11 @@ function updateMapColors() {
     });
   }
 
-  // 批五·义军占据覆色：region.id → 占据者（民变演绎层写 div.occupiedBy·此处渲染层消费）。
-  // 双树防御走查：P 与 GM 的 adminHierarchy 通常同引用·若分叉则以任一侧有 occupiedBy 为准（占据只由
-  // tm-revolt-inference 写在 GM 叶上·P 侧缺失=静默无覆色·安全失效不破图）。
+  // 批五·义军占据覆色：region.id → 占据者（div.occupiedBy·此处渲染层消费）。原写口是旧民变演绎层的「占府」，
+  // 11-21 删旧时删了，眼下没有别处写 occupiedBy（民变成势后城走易主写口，按势力色上色）；这里留着，旧档里有的照旧覆色。
   var _regionOccupiedMap = {};
-  [P.adminHierarchy, (typeof GM !== 'undefined' && GM && GM.adminHierarchy !== P.adminHierarchy) ? GM.adminHierarchy : null].forEach(function(ah) {
+  [runtimeGM ? runtimeGM.adminHierarchy : null,
+    null].forEach(function(ah) {   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
     if (!ah) return;
     Object.keys(ah).forEach(function(fk) {
       var fh = ah[fk]; if (!fh || !fh.divisions) return;
@@ -730,8 +905,8 @@ function updateMapColors() {
   var _AUTONOMY_COLORS = { fanguo:'#9a7bd8', fanzhen:'#f87171', jimi:'#66bb6a', chaogong:'#f59e0b' };
 
   // 更新智能格式地块颜色
-  if (P.map.regions && Array.isArray(P.map.regions)) {
-    P.map.regions.forEach(function(region) {
+  if (runtimeMap.regions && Array.isArray(runtimeMap.regions)) {
+    runtimeMap.regions.forEach(function(region) {
       if (!region) return;
 
       // 根据 owner/currentOwner/ownerKey 查找对应势力
@@ -742,12 +917,12 @@ function updateMapColors() {
       }
 
       // 查找势力
-      var faction = GM.facs ? GM.facs.find(function(f) { return f.name === owner || f.id === owner || f.name === region.factionName || f.id === region.factionId; }) : null;
+      var faction = runtimeGM && runtimeGM.facs ? runtimeGM.facs.find(function(f) { return f.name === owner || f.id === owner || f.name === region.factionName || f.id === region.factionId; }) : null;
       var baseColor = null;
       if (faction && faction.color) baseColor = faction.color;
-      else if (GM.mapData && GM.mapData.factionColors && GM.mapData.factionColors[owner]) baseColor = GM.mapData.factionColors[owner].main;
-      else if (GM.mapData && GM.mapData.factionColors && region.factionName && GM.mapData.factionColors[region.factionName]) baseColor = GM.mapData.factionColors[region.factionName].main;
-      else if (GM.mapData && GM.mapData.factions && region.ownerKey && GM.mapData.factions[region.ownerKey]) baseColor = GM.mapData.factions[region.ownerKey].color;
+      else if (runtimeMap.factionColors && runtimeMap.factionColors[owner]) baseColor = runtimeMap.factionColors[owner].main;
+      else if (runtimeMap.factionColors && region.factionName && runtimeMap.factionColors[region.factionName]) baseColor = runtimeMap.factionColors[region.factionName].main;
+      else if (runtimeMap.factions && region.ownerKey && runtimeMap.factions[region.ownerKey]) baseColor = runtimeMap.factions[region.ownerKey].color;
       else if (region.factionColor) baseColor = region.factionColor;
       if (!baseColor) { region.color = '#cccccc'; return; }
       // 按 autonomy 覆盖或混合——非直辖显示管辖类型色
@@ -762,7 +937,7 @@ function updateMapColors() {
       // 批五·义军占据覆色压轴（占据是既成军事事实·压过 autonomy 显示·退据即自动还色）
       var _occ = _regionOccupiedMap[region.id];
       if (_occ) {
-        var _occC = (GM.mapData && GM.mapData.factionColors && GM.mapData.factionColors[_occ]) || null;
+        var _occC = (runtimeMap.factionColors && runtimeMap.factionColors[_occ]) || null;
         if (_occC && _occC.main) { region.color = _occC.main; region.occupiedBy = _occ; }
       } else if (region.occupiedBy) {
         delete region.occupiedBy;
@@ -772,8 +947,8 @@ function updateMapColors() {
   }
 
   // 更新传统格式地块颜色
-  if (P.map.items && Array.isArray(P.map.items)) {
-    P.map.items.forEach(function(item) {
+  if (runtimeMap.items && Array.isArray(runtimeMap.items)) {
+    runtimeMap.items.forEach(function(item) {
       if (!item) return;
 
       var owner = item.currentOwner || item.owner || item.factionId || item.ownerKey;
@@ -782,15 +957,15 @@ function updateMapColors() {
         return;
       }
 
-      var faction = GM.facs ? GM.facs.find(function(f) { return f.name === owner || f.id === owner || f.name === item.factionName || f.id === item.factionId; }) : null;
+      var faction = runtimeGM && runtimeGM.facs ? runtimeGM.facs.find(function(f) { return f.name === owner || f.id === owner || f.name === item.factionName || f.id === item.factionId; }) : null;
       if (faction && faction.color) {
         item.color = faction.color;
         updateCount++;
-      } else if (GM.mapData && GM.mapData.factionColors && GM.mapData.factionColors[owner]) {
-        item.color = GM.mapData.factionColors[owner].main;
+      } else if (runtimeMap.factionColors && runtimeMap.factionColors[owner]) {
+        item.color = runtimeMap.factionColors[owner].main;
         updateCount++;
-      } else if (GM.mapData && GM.mapData.factions && item.ownerKey && GM.mapData.factions[item.ownerKey]) {
-        item.color = GM.mapData.factions[item.ownerKey].color;
+      } else if (runtimeMap.factions && item.ownerKey && runtimeMap.factions[item.ownerKey]) {
+        item.color = runtimeMap.factions[item.ownerKey].color;
         updateCount++;
       } else if (item.factionColor) {
         item.color = item.factionColor;
@@ -804,7 +979,7 @@ function updateMapColors() {
   _dbg('[Map] 地图颜色更新完成，更新了 ' + updateCount + ' 个地块');
 
   // 如果有地图显示组件，触发重绘
-  if (typeof refreshMapDisplay === 'function') {
+  if (options.refresh !== false && typeof refreshMapDisplay === 'function') {
     refreshMapDisplay();
   }
 }
@@ -1034,90 +1209,12 @@ function findCapitalCity(faction) {
 // ==================== Voronoi图生成系统 ====================
 
 /**
- * 判断点是否在三角形外接圆内
- */
-function pointInCircumcircle(point, triangle) {
-  var ax = triangle[0].x - point.x;
-  var ay = triangle[0].y - point.y;
-  var bx = triangle[1].x - point.x;
-  var by = triangle[1].y - point.y;
-  var cx = triangle[2].x - point.x;
-  var cy = triangle[2].y - point.y;
-
-  var det = (ax * ax + ay * ay) * (bx * cy - cx * by) -
-            (bx * bx + by * by) * (ax * cy - cx * ay) +
-            (cx * cx + cy * cy) * (ax * by - bx * ay);
-
-  return det > 0;
-}
-
-/**
- * 判断两条边是否相等
- */
-function edgesEqual(edge1, edge2) {
-  return (edge1[0] === edge2[0] && edge1[1] === edge2[1]) ||
-         (edge1[0] === edge2[1] && edge1[1] === edge2[0]);
-}
-
-/**
- * 计算三角形外接圆圆心
- */
-function calculateCircumcenter(triangle) {
-  var ax = triangle[0].x, ay = triangle[0].y;
-  var bx = triangle[1].x, by = triangle[1].y;
-  var cx = triangle[2].x, cy = triangle[2].y;
-
-  var d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-  var ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d;
-  var uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d;
-
-  return { x: ux, y: uy };
-}
-
-/**
- * 判断点是否在边界内侧
- */
-function isInsideBoundary(point, edge, bounds) {
-  if (edge.dx === 0 && edge.dy === 1) return point.x >= bounds.minX;
-  if (edge.dx === 1 && edge.dy === 0) return point.y <= bounds.maxY;
-  if (edge.dx === 0 && edge.dy === -1) return point.x <= bounds.maxX;
-  if (edge.dx === -1 && edge.dy === 0) return point.y >= bounds.minY;
-  return true;
-}
-
-/**
- * 计算线段与边界的交点
- */
-function computeIntersection(p1, p2, edge, bounds) {
-  var x1 = p1.x, y1 = p1.y;
-  var x2 = p2.x, y2 = p2.y;
-
-  if (edge.dx === 0 && edge.dy === 1) {
-    var t = (bounds.minX - x1) / (x2 - x1);
-    return { x: bounds.minX, y: y1 + t * (y2 - y1) };
-  }
-  if (edge.dx === 1 && edge.dy === 0) {
-    var t = (bounds.maxY - y1) / (y2 - y1);
-    return { x: x1 + t * (x2 - x1), y: bounds.maxY };
-  }
-  if (edge.dx === 0 && edge.dy === -1) {
-    var t = (bounds.maxX - x1) / (x2 - x1);
-    return { x: bounds.maxX, y: y1 + t * (y2 - y1) };
-  }
-  if (edge.dx === -1 && edge.dy === 0) {
-    var t = (bounds.minY - y1) / (y2 - y1);
-    return { x: x1 + t * (x2 - x1), y: bounds.minY };
-  }
-  return null;
-}
-
-/**
  * 渲染高亮效果
  */
 function renderHighlights(ctx) {
   var state = GM.mapData.state;
 
-  if (state.hoveredCityId) {
+  if (state.hoveredCityId != null) {
     var polygon = GM.mapData.polygons[state.hoveredCityId];
     if (polygon) {
       ctx.beginPath();
@@ -1139,7 +1236,7 @@ function renderHighlights(ctx) {
     }
   }
 
-  if (state.selectedCityId && state.selectedCityId !== state.hoveredCityId) {
+  if (state.selectedCityId != null && state.selectedCityId !== state.hoveredCityId) {
     var polygon = GM.mapData.polygons[state.selectedCityId];
     if (polygon) {
       ctx.beginPath();
@@ -1344,7 +1441,9 @@ function getCityAtPosition(x, y) {
   for (var cityId in GM.mapData.polygons) {
     var polygon = GM.mapData.polygons[cityId];
     if (isPointInPolygon(mapX, mapY, polygon)) {
-      return parseInt(cityId);
+      // 城市键允许数字、字符串和 UUID。对象键在运行时本来就是字符串，
+      // 强转数字会把 UUID 变成 NaN，也会让合法的 "0" 在调用方被当作不存在。
+      return cityId;
     }
   }
 
@@ -1380,7 +1479,7 @@ function initMapInteraction() {
     if (GM.mapData.state.hoveredCityId !== cityId) {
       GM.mapData.state.hoveredCityId = cityId;
       _scheduleRender();
-      canvas.style.cursor = cityId ? 'pointer' : 'default';
+      canvas.style.cursor = cityId != null ? 'pointer' : 'default';
     }
   });
 
@@ -1391,7 +1490,7 @@ function initMapInteraction() {
 
     var cityId = getCityAtPosition(x, y);
 
-    if (cityId) {
+    if (cityId != null) {
       GM.mapData.state.selectedCityId = cityId;
       renderMap();
       showCityInfo(cityId);
@@ -1462,45 +1561,73 @@ function showCityInfo(cityId) {
   var faction = findFacByName(city.owner);
   // faction may be null if owner not found — safe, not dereferenced below
 
-  var html = '<div style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--bg);border:2px solid var(--gold);border-radius:0.5rem;padding:1.5rem;min-width:300px;z-index:10000;">';
-  html += '<h3 style="color:var(--gold);margin-bottom:1rem;">' + city.name + '</h3>';
-  html += '<div style="margin-bottom:0.5rem;"><strong>归属：</strong>' + city.owner + '</div>';
-  html += '<div style="margin-bottom:0.5rem;"><strong>人口：</strong>' + (city.population||0).toLocaleString() + '</div>';
-  html += '<div style="margin-bottom:0.5rem;"><strong>收入：</strong>' + (city.income||0).toLocaleString() + ' 金/月</div>';
+  var overlay = document.createElement('div');
+  overlay.id = 'city-info-overlay';
+  overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:10001;'; // 须压过 map-viewer-overlay(10000)·旧9999令城市详情被压在地图下(2026-07-04 审查定罪)
+
+  var panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--bg);border:2px solid var(--gold);border-radius:0.5rem;padding:1.5rem;min-width:300px;z-index:10000;';
+
+  var title = document.createElement('h3');
+  title.style.cssText = 'color:var(--gold);margin-bottom:1rem;';
+  title.textContent = String(city.name == null ? '' : city.name);
+  panel.appendChild(title);
+
+  function appendField(label, value) {
+    var row = document.createElement('div');
+    row.style.cssText = 'margin-bottom:0.5rem;';
+    var strong = document.createElement('strong');
+    strong.textContent = label + '：';
+    row.appendChild(strong);
+    row.appendChild(document.createTextNode(String(value == null ? '' : value)));
+    panel.appendChild(row);
+  }
+
+  appendField('归属', city.owner);
+  appendField('人口', _mapSystemFiniteNumberOr(city.population, 0).toLocaleString());
+  appendField('收入', _mapSystemFiniteNumberOr(city.income, 0).toLocaleString() + ' 金/月');
+
   var _cgv = Number(city.garrison || 0);
   if (_cgv > 0) {
-    html += '<div style="margin-bottom:0.5rem;"><strong>驻军：</strong>' + _cgv.toLocaleString() + '</div>';
+    appendField('驻军', _cgv.toLocaleString());
   } else {
     // 无逐块驻军实体：兜底显所属势力机动军力（游牧显「机动兵力」·余显「势力军力」），免得游牧/无常驻势力显 0
     var _cms = faction && Number(faction.militaryStrength || faction.military || 0);
     if (isFinite(_cms) && _cms > 0) {
       var _cnomad = /部落|游牧|游猎/.test(String((faction && faction.type) || '') + String((faction && faction.traits) ? faction.traits.join('') : ''));
-      html += '<div style="margin-bottom:0.5rem;"><strong>' + (_cnomad ? '机动兵力' : '势力军力') + '：</strong>' + _cms.toLocaleString() + '</div>';
+      appendField(_cnomad ? '机动兵力' : '势力军力', _cms.toLocaleString());
     } else {
-      html += '<div style="margin-bottom:0.5rem;"><strong>驻军：</strong>0</div>';
+      appendField('驻军', 0);
     }
   }
 
-  if ((city.neighbors||[]).length > 0) {
-    html += '<div style="margin-top:1rem;"><strong>相邻城市：</strong></div>';
-    html += '<div style="font-size:0.9rem;color:var(--txt-s);">';
-    (city.neighbors||[]).forEach(function(neighborId) {
-      var neighbor = GM.mapData.cities[neighborId];
-      if (neighbor) {
-        html += neighbor.name + ' (' + neighbor.owner + ')、';
-      }
-    });
-    html = html.slice(0, -1);
-    html += '</div>';
+  var neighborLabels = [];
+  (city.neighbors || []).forEach(function(neighborId) {
+    var neighbor = GM.mapData.cities[neighborId];
+    if (neighbor) neighborLabels.push(String(neighbor.name == null ? '' : neighbor.name) + ' (' + String(neighbor.owner == null ? '' : neighbor.owner) + ')');
+  });
+  if (neighborLabels.length > 0) {
+    var neighborTitle = document.createElement('div');
+    neighborTitle.style.cssText = 'margin-top:1rem;';
+    var neighborStrong = document.createElement('strong');
+    neighborStrong.textContent = '相邻城市：';
+    neighborTitle.appendChild(neighborStrong);
+    panel.appendChild(neighborTitle);
+
+    var neighborList = document.createElement('div');
+    neighborList.style.cssText = 'font-size:0.9rem;color:var(--txt-s);';
+    neighborList.textContent = neighborLabels.join('、');
+    panel.appendChild(neighborList);
   }
 
-  html += '<button class="bt" onclick="closeCityInfo()" style="width:100%;margin-top:1rem;">关闭</button>';
-  html += '</div>';
-
-  var overlay = document.createElement('div');
-  overlay.id = 'city-info-overlay';
-  overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:10001;'; // 须压过 map-viewer-overlay(10000)·旧9999令城市详情被压在地图下(2026-07-04 审查定罪)
-  overlay.innerHTML = html;
+  var closeButton = document.createElement('button');
+  closeButton.type = 'button';
+  closeButton.className = 'bt';
+  closeButton.style.cssText = 'width:100%;margin-top:1rem;';
+  closeButton.textContent = '关闭';
+  closeButton.addEventListener('click', closeCityInfo);
+  panel.appendChild(closeButton);
+  overlay.appendChild(panel);
 
   document.body.appendChild(overlay);
 }
@@ -1615,7 +1742,7 @@ function createSampleMapData() {
  */
 function initGameMap() {
   // AI地理志模式：跳过地图初始化
-  if (P.map && P.map.enabled === false) {
+  if ((GM && GM._useAIGeo) || (P.map && P.map.enabled === false)) {
     console.log('[initGameMap] 地图已禁用（AI地理志模式），跳过初始化');
     return;
   }
@@ -1623,8 +1750,6 @@ function initGameMap() {
   // 同步地图数据格式（确保两种格式都可用）
   if (GM.mapData && GM.mapData.regions && GM.mapData.regions.length > 0) {
     normalizeGameMapRuntime(GM.mapData);
-    P.map = GM.mapData;
-    P.mapData = GM.mapData;
   } else if (P.map && P.map.regions && P.map.regions.length > 0) {
     bindRuntimeMapState(P.map);
   } else if (P.mapData && P.mapData.regions && P.mapData.regions.length > 0) {
@@ -1702,7 +1827,7 @@ function syncGameMapData() {
         owner: region.owner || '',
         characters: region.characters || [],
         troops: region.troops || 0,
-        development: region.development || 50,
+        development: _mapSystemFiniteNumberOr(region.development, 50),
         events: '',
         color: region.color || '#cccccc'
       };
@@ -1726,7 +1851,7 @@ function syncGameMapData() {
         owner: item.owner || '',
         characters: item.characters || [],
         troops: item.troops || 0,
-        development: item.development || 50,
+        development: _mapSystemFiniteNumberOr(item.development, 50),
         color: item.color || '#cccccc'
       };
     });
@@ -1760,15 +1885,15 @@ function updateMapState() {
   Object.values(GM.mapData.cities).forEach(function(city) {
     var faction = findFacByName(city.owner);
     if (faction) {
-      if (faction.population) {
+      if (faction.population !== undefined) {
         city.population = faction.population;
       }
 
-      if (faction.income) {
+      if (faction.income !== undefined) {
         city.income = faction.income;
       }
 
-      if (faction.military) {
+      if (faction.military !== undefined) {
         city.garrison = faction.military;
       }
     }
@@ -1799,29 +1924,33 @@ function syncArmiesToMap() {
   GM.mapData.armies = [];
 
   GM.armies.forEach(function(army) {
-    // 获取军队所在城市的坐标
-    var city = GM.mapData.cities[army.location] || findCityByName(army.location);
-    if (!city) return;
+    // location 兼容旧城市名，也接受稳定节点引用/locationId/regionId/mapRegionId。
+    var boundLocation = window.TMMapLocations && window.TMMapLocations.read(army, 'army', GM);
+    var node = resolveMapNode(boundLocation ? boundLocation.regionId : (army.locationNode || army.locationId || army.regionId || army.mapRegionId || army.location || army.garrison));
+    if (!node) return;
 
     var mapArmy = {
       id: army.id,
       faction: army.faction,
       size: army.soldiers || 0,
-      x: city.x,
-      y: city.y,
+      x: node.x,
+      y: node.y,
       location: army.location,
+      locationNodeId: node.id,
+      locationNodeType: node.type,
       moving: false,
       moveProgress: 0
     };
 
     // 如果军队正在移动，设置目标位置
-    if (army.targetLocation) {
-      var targetCity = GM.mapData.cities[army.targetLocation] || findCityByName(army.targetLocation);
-      if (targetCity) {
+    if (army.targetLocation || army.targetLocationNode || army.targetLocationId || army.targetRegionId || army.destination) {
+      var targetNode = resolveMapNode(army.targetLocationNode || army.targetLocationId || army.targetRegionId || army.targetLocation || army.destination);
+      if (targetNode) {
         mapArmy.moving = true;
-        mapArmy.targetX = targetCity.x;
-        mapArmy.targetY = targetCity.y;
-        mapArmy.moveProgress = army.moveProgress || 0;
+        mapArmy.targetX = targetNode.x;
+        mapArmy.targetY = targetNode.y;
+        mapArmy.targetNodeId = targetNode.id;
+        mapArmy.moveProgress = army.moveProgress != null ? army.moveProgress : 0;
       }
     }
 
@@ -1834,41 +1963,84 @@ function syncArmiesToMap() {
  */
 function syncBattlesToMap() {
   if (!GM.mapData) return;
-  GM.mapData.battles = [];
-
-  // 从事件日志中查找正在进行的战斗
-  if (GM.evtLog && GM.evtLog.length > 0) {
-    var recentEvents = GM.evtLog.slice(-10); // 最近10条事件
-    recentEvents.forEach(function(evt) {
-      if (evt.type === '战争' && evt.text && evt.text.indexOf('战斗') !== -1) {
-        // 解析战斗信息
-        var match = evt.text.match(/(.+?)与(.+?)在(.+?)发生战斗/);
-        if (match) {
-          var attacker = match[1];
-          var defender = match[2];
-          var location = match[3];
-
-          var city = GM.mapData.cities[location] || findCityByName(location);
-          if (city) {
-            GM.mapData.battles.push({
-              attacker: attacker,
-              defender: defender,
-              location: location,
-              x: city.x,
-              y: city.y,
-              turn: GM.turn
-            });
-          }
-        }
-      }
+  var mapped = [], seen = {};
+  function addStructuredBattle(battle, active) {
+    if (!battle) return;
+    var id = battle.id || battle.battleId || ('battle-' + (battle.turn || GM.turn || 0) + '-' + mapped.length);
+    if (seen[id]) return;
+    var locationRef = battle.locationNode || battle.locationNodeId || battle.regionId || battle.mapRegionId || battle.location || battle.province;
+    var node = resolveMapNode(locationRef);
+    if (!node) return;
+    seen[id] = true;
+    mapped.push({
+      id: id,
+      attacker: battle.attackerFaction || battle.attackerArmy || battle.attacker || '',
+      defender: battle.defenderFaction || battle.defenderArmy || battle.defender || '',
+      location: (locationRef && locationRef.nodeId) || locationRef || node.name,
+      locationNodeId: node.id,
+      locationNodeType: node.type,
+      x: node.x,
+      y: node.y,
+      turn: battle.turn != null ? battle.turn : (GM.turn || 0),
+      active: !!active
     });
   }
+  (GM.activeBattles || []).forEach(function(b) { addStructuredBattle(b, b && b.phase !== 'resolved'); });
+  (GM._turnBattleResults || []).forEach(function(b) { addStructuredBattle(b, false); });
+  (GM.battleHistory || []).slice(-20).forEach(function(b) { addStructuredBattle(b, false); });
+  GM.mapData.battles = mapped;
 
   // 清理旧战斗（超过3回合的）
   var battleKeepTurns = (typeof turnsForMonths === 'function') ? turnsForMonths(3) : 3;
   GM.mapData.battles = GM.mapData.battles.filter(function(battle) {
-    return GM.turn - battle.turn <= battleKeepTurns;
+    return battle.active || GM.turn - battle.turn <= battleKeepTurns;
   });
+}
+
+/** 将城市/地区/港口/海域/野外节点的稳定引用解析成统一地图坐标。 */
+function resolveMapNode(ref) {
+  if (!GM.mapData || ref == null) return null;
+  var raw = ref;
+  if (raw && typeof raw === 'object') raw = raw.nodeId || raw.id || raw.regionId || raw.mapRegionId || raw.name;
+  if (raw == null || raw === '') return null;
+  var key = String(raw);
+  function xy(row, id, type) {
+    if (!row) return null;
+    var center = row.center || row.centroid;
+    var x = row.x, y = row.y;
+    if (Array.isArray(center)) { x = center[0]; y = center[1]; }
+    else if (center && typeof center === 'object') { x = center.x; y = center.y; }
+    x = Number(x); y = Number(y);
+    if (!isFinite(x) || !isFinite(y)) return null;
+    return { id: String(id || row.id || row.name || key), name: row.name || row.title || key, type: type, x: x, y: y, row: row };
+  }
+  var cities = GM.mapData.cities || {};
+  if (cities[key]) { var directCity = xy(cities[key], key, 'city'); if (directCity) return directCity; }
+  for (var cityId in cities) {
+    if (!Object.prototype.hasOwnProperty.call(cities, cityId)) continue;
+    if (cities[cityId] && (String(cities[cityId].id) === key || cities[cityId].name === key)) {
+      var namedCity = xy(cities[cityId], cityId, 'city'); if (namedCity) return namedCity;
+    }
+  }
+  var groups = [
+    { rows: GM.mapData.regions, type: 'region' }, { rows: GM.mapData.items, type: 'item' },
+    { rows: GM.mapData.ports, type: 'port' }, { rows: GM.mapData.oceans, type: 'ocean' },
+    { rows: GM.mapData.nodes, type: 'node' }
+  ];
+  for (var gi = 0; gi < groups.length; gi++) {
+    var rows = Array.isArray(groups[gi].rows) ? groups[gi].rows : [];
+    for (var ri = 0; ri < rows.length; ri++) {
+      var row = rows[ri];
+      if (row && (String(row.id) === key || row.name === key || row.mapRegionId === key || row.regionId === key)) {
+        var found = xy(row, row.id || key, groups[gi].type); if (found) return found;
+      }
+    }
+  }
+  if (window.TMMapLocations && window.TMMapLocations.enabled(GM.mapData)) {
+    var alias = window.TMMapLocations.resolveText(key, GM.mapData, {}, 'node', GM);
+    if (alias.regionId && alias.regionId !== key) return resolveMapNode(alias.regionId);
+  }
+  return null;
 }
 
 /**
@@ -1888,21 +2060,6 @@ function updateArmyMovement() {
       }
     }
   });
-}
-
-/**
- * 根据名字查找城市
- */
-function findCityByName(name) {
-  if (!GM.mapData || !GM.mapData.cities) return null;
-
-  for (var id in GM.mapData.cities) {
-    var city = GM.mapData.cities[id];
-    if (city.name === name) {
-      return city;
-    }
-  }
-  return null;
 }
 
 /**
@@ -1988,12 +2145,12 @@ function closeMapViewer() {
  * 在doActualStart中调用（地图启用时）
  */
 function buildAdjacencyGraph() {
-  if (!P.map || !P.map.regions || !P.map.regions.length) return;
-  if (!GM.mapData) GM.mapData = {};
+  var runtimeMap = ensureWritableRuntimeMap();
+  if (!runtimeMap || !runtimeMap.regions || !runtimeMap.regions.length) return;
 
   var graph = {};
-  var regions = P.map.regions;
-  var roads = P.map.roads || [];
+  var regions = runtimeMap.regions;
+  var roads = runtimeMap.roads || [];
 
   // 构建road索引（双向查找）
   var roadMap = {};
@@ -2016,8 +2173,8 @@ function buildAdjacencyGraph() {
 
       // 地形移动消耗
       var terrainCost = 1.0;
-      if (neighbor && neighbor.terrain && GM.mapData.terrains) {
-        var tDef = GM.mapData.terrains[neighbor.terrain];
+      if (neighbor && neighbor.terrain && runtimeMap.terrains) {
+        var tDef = runtimeMap.terrains[neighbor.terrain];
         if (tDef && tDef.movementCost) terrainCost = tDef.movementCost;
       } else if (neighbor && neighbor.terrain && typeof initTerrainTypes !== 'undefined') {
         // fallback: 从默认terrain定义读取
@@ -2038,7 +2195,7 @@ function buildAdjacencyGraph() {
     });
   });
 
-  GM.mapData.adjacencyGraph = graph;
+  runtimeMap.adjacencyGraph = graph;
   _dbg('[Map] 邻接图构建完成:', Object.keys(graph).length, '个节点');
 }
 
@@ -2055,64 +2212,112 @@ function findPath(from, to, options) {
   if (from === to) return { path: [from], cost: 0, distance: 0, hasPostRoad: false, terrainTypes: [] };
 
   options = options || {};
-  var openSet = [{ node: from, g: 0, f: 0, path: [from], terrains: [], postRoad: false }];
-  var closed = {};
+  var heap = [];
+  var sequence = 0;
+  var bestG = Object.create(null);
+  var previous = Object.create(null);
+  var regionByNode = Object.create(null);
+  if (options.avoidEnemy) {
+    var runtimeMap = getLiveMapData() || {};
+    (runtimeMap.regions || []).forEach(function(region) {
+      if (!region) return;
+      var id = region.id || region.name;
+      if (id != null) regionByNode[id] = region;
+    });
+  }
+  function less(a, b) { return a.f < b.f || (a.f === b.f && a.order < b.order); }
+  function heapPush(item) {
+    heap.push(item);
+    var index = heap.length - 1;
+    while (index > 0) {
+      var parent = Math.floor((index - 1) / 2);
+      if (!less(heap[index], heap[parent])) break;
+      var swap = heap[parent]; heap[parent] = heap[index]; heap[index] = swap;
+      index = parent;
+    }
+  }
+  function heapPop() {
+    if (!heap.length) return null;
+    var first = heap[0];
+    var last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      var index = 0;
+      while (true) {
+        var left = index * 2 + 1;
+        var right = left + 1;
+        var smallest = index;
+        if (left < heap.length && less(heap[left], heap[smallest])) smallest = left;
+        if (right < heap.length && less(heap[right], heap[smallest])) smallest = right;
+        if (smallest === index) break;
+        var swap = heap[index]; heap[index] = heap[smallest]; heap[smallest] = swap;
+        index = smallest;
+      }
+    }
+    return first;
+  }
+  bestG[from] = 0;
+  heapPush({ node: from, g: 0, f: 0, order: sequence++ });
 
-  while (openSet.length > 0) {
-    // 取f值最小的节点
-    openSet.sort(function(a, b) { return a.f - b.f; });
-    var current = openSet.shift();
+  while (heap.length > 0) {
+    var current = heapPop();
+    if (!current || current.g !== bestG[current.node]) continue;
 
     if (current.node === to) {
+      var path = [to];
+      var terrains = [];
+      var hasPostRoad = false;
+      var cursor = to;
+      while (cursor !== from) {
+        var step = previous[cursor];
+        if (!step) return null;
+        terrains.push(step.terrain);
+        hasPostRoad = hasPostRoad || step.hasPostRoad;
+        cursor = step.node;
+        path.push(cursor);
+      }
+      path.reverse();
+      terrains.reverse();
       return {
-        path: current.path,
+        path: path,
         cost: current.g,
-        distance: current.path.length - 1,
-        hasPostRoad: current.postRoad,
-        terrainTypes: current.terrains
+        distance: path.length - 1,
+        hasPostRoad: hasPostRoad,
+        terrainTypes: terrains
       };
     }
-
-    if (closed[current.node]) continue;
-    closed[current.node] = true;
 
     var edges = graph[current.node] || [];
     for (var i = 0; i < edges.length; i++) {
       var edge = edges[i];
-      if (closed[edge.target]) continue;
 
-      // 关隘阻断：敌方控制的关隘不可通过
-      if (edge.passLevel > 0 && options.avoidEnemy) {
-        var region = (P.map.regions || []).find(function(r) { return (r.id || r.name) === edge.target; });
+      if (options.waterOnly && edge.type !== 'water') continue;
+
+      // avoidEnemy 是全节点约束，不只作用于关隘。
+      if (options.avoidEnemy) {
+        var region = regionByNode[edge.target];
         if (region) {
-          var regionOwner = region.occupiedBy || region.owner || '';
+          var regionOwner = region.occupiedBy || region.controller || region.owner || '';
           if (regionOwner && options.faction && regionOwner !== options.faction) {
-            continue; // 敌占关隘，跳过
+            continue;
           }
         }
       }
 
-      // 计算移动消耗
-      var g = current.g + edge.distance * edge.movementCost;
-
-      // 水路加速
-      if (edge.type === 'water') g *= 0.3;
-      // 栈道减速
-      if (edge.type === 'mountain_pass') g *= 1.5;
-      // 驿道加速
-      if (edge.hasPostRoad) g *= 0.7;
-
-      var newTerrains = current.terrains.concat(edge.terrain);
-      var hasRoad = current.postRoad || edge.hasPostRoad;
-
-      openSet.push({
-        node: edge.target,
-        g: g,
-        f: g, // 无启发式（退化为Dijkstra，保证最优）
-        path: current.path.concat(edge.target),
-        terrains: newTerrains,
-        postRoad: hasRoad
-      });
+      // 只调整当前边成本；累计 g 绝不能因向前走一条正成本边而下降。
+      var edgeCost = Math.max(0, Number(edge.distance) || 0) * Math.max(0, Number(edge.movementCost) || 0);
+      if (edge.type === 'water') edgeCost *= 0.3;
+      if (edge.type === 'mountain_pass') edgeCost *= 1.5;
+      if (edge.hasPostRoad) edgeCost *= 0.7;
+      var g = current.g + edgeCost;
+      if (bestG[edge.target] != null && g >= bestG[edge.target]) continue;
+      bestG[edge.target] = g;
+      previous[edge.target] = {
+        node: current.node,
+        terrain: edge.terrain,
+        hasPostRoad: !!edge.hasPostRoad
+      };
+      heapPush({ node: edge.target, g: g, f: g, order: sequence++ }); // Dijkstra·保证非负边最优
     }
   }
 
@@ -2133,14 +2338,16 @@ function calculateSupplyLine(baseCityId, armyCityId, factionName) {
   }
 
   // 效率随距离递减
-  var distanceDecay = (P.battleConfig && P.battleConfig.supplyConfig && P.battleConfig.supplyConfig.distanceDecay) || 0.08;
+  var configuredDecay = P.battleConfig && P.battleConfig.supplyConfig && P.battleConfig.supplyConfig.distanceDecay;
+  var distanceDecay = configuredDecay == null ? 0.08 : Math.max(0, Number(configuredDecay) || 0);
   var efficiency = Math.max(0.1, 1.0 - pathResult.distance * distanceDecay);
 
   // 检查路径上是否有敌方占领的节点（补给线被截断）
   var isCut = false;
+  var runtimeMap = getLiveMapData() || {};
   for (var i = 1; i < pathResult.path.length - 1; i++) {
     var node = pathResult.path[i];
-    var region = (P.map.regions || []).find(function(r) { return (r.id || r.name) === node; });
+    var region = (runtimeMap.regions || []).find(function(r) { return (r.id || r.name) === node; });
     if (region) {
       var nodeOwner = region.occupiedBy || region.owner || '';
       if (nodeOwner && factionName && nodeOwner !== factionName) {
@@ -2161,11 +2368,12 @@ function calculateSupplyLine(baseCityId, armyCityId, factionName) {
 // ============================================================
 function drawMinimap(){
   var c=_$("g-minimap");if(!c)return;
-  if(!P.mapData || !P.mapData.regions || P.mapData.regions.length === 0) return;
+  var liveMap=getLiveMapData();
+  if(!liveMap || !liveMap.regions || liveMap.regions.length === 0) return;
   var ctx=c.getContext("2d");
   ctx.fillStyle="#1a1a2e";ctx.fillRect(0,0,c.width,c.height);
-  var scale=c.width/(P.mapData.width||800);
-  P.mapData.regions.forEach(function(r){
+  var scale=c.width/(liveMap.width||800);
+  liveMap.regions.forEach(function(r){
     ctx.save();ctx.globalAlpha=0.35;ctx.fillStyle=r.color||"#c9a84c";
     if(r.type==="rect"&&r.rect){
       ctx.fillRect(r.rect.x*scale,r.rect.y*scale,r.rect.w*scale,r.rect.h*scale);
@@ -2199,6 +2407,7 @@ var InteractiveMap = {
   dragStartY: 0,
   selectedRegion: null,
   hoveredRegion: null,
+  mapData: null,
 
   // 初始化
   init: function(canvas) {
@@ -2207,6 +2416,7 @@ var InteractiveMap = {
     this.scale = 1;
     this.offsetX = 0;
     this.offsetY = 0;
+    this.mapData = getLiveMapData();
 
     // 绑定事件
     this.bindEvents();
@@ -2292,10 +2502,11 @@ var InteractiveMap = {
 
   // 获取指定坐标的区域
   getRegionAt: function(x, y) {
-    if (!P.mapData || !P.mapData.regions) return null;
+    var mapData = this.mapData || getLiveMapData();
+    if (!mapData || !mapData.regions) return null;
 
-    for (var i = P.mapData.regions.length - 1; i >= 0; i--) {
-      var r = P.mapData.regions[i];
+    for (var i = mapData.regions.length - 1; i >= 0; i--) {
+      var r = mapData.regions[i];
 
       if (r.type === 'rect' && r.rect) {
         if (x >= r.rect.x && x <= r.rect.x + r.rect.w &&
@@ -2329,7 +2540,8 @@ var InteractiveMap = {
 
   // 绘制地图
   draw: function() {
-    if (!this.ctx || !P.mapData || !P.mapData.regions) return;
+    var mapData = this.mapData || getLiveMapData();
+    if (!this.ctx || !mapData || !mapData.regions) return;
 
     var ctx = this.ctx;
     var w = this.canvas.width;
@@ -2345,7 +2557,7 @@ var InteractiveMap = {
     ctx.scale(this.scale, this.scale);
 
     // 绘制所有区域
-    P.mapData.regions.forEach(function(r) {
+    mapData.regions.forEach(function(r) {
       var isSelected = this.selectedRegion && this.selectedRegion.name === r.name;
       var isHovered = this.hoveredRegion && this.hoveredRegion.name === r.name;
 
@@ -2430,76 +2642,33 @@ var InteractiveMap = {
   showRegionInfo: function(region) {
     var infoDiv = document.getElementById('map-region-info');
     if (!infoDiv) return;
+    infoDiv.replaceChildren();
 
-    var html = '<h4 style="color:var(--gold);margin-bottom:0.5rem;">' + region.name + '</h4>';
+    var title = document.createElement('h4');
+    title.style.cssText = 'color:var(--gold);margin-bottom:0.5rem;';
+    title.textContent = String(region && region.name != null ? region.name : '');
+    infoDiv.appendChild(title);
 
-    // 显示控制者
-    if (region.controller) {
-      html += '<div style="margin-bottom:0.3rem;"><strong>控制者:</strong> ' + region.controller + '</div>';
+    function appendInfoRow(label, value) {
+      var row = document.createElement('div');
+      row.style.cssText = 'margin-bottom:0.3rem;';
+      var strong = document.createElement('strong');
+      strong.textContent = label + ': ';
+      row.appendChild(strong);
+      row.appendChild(document.createTextNode(String(value)));
+      infoDiv.appendChild(row);
     }
 
-    // 显示人口
-    if (region.population) {
-      html += '<div style="margin-bottom:0.3rem;"><strong>人口:</strong> ' + region.population + '</div>';
-    }
+    if (region && region.controller != null) appendInfoRow('控制者', region.controller);
+    if (region && region.population != null) appendInfoRow('人口', region.population);
+    if (region && region.income != null) appendInfoRow('收入', region.income);
 
-    // 显示收入
-    if (region.income) {
-      html += '<div style="margin-bottom:0.3rem;"><strong>收入:</strong> ' + region.income + '</div>';
+    if (region && region.desc != null && region.desc !== '') {
+      var description = document.createElement('div');
+      description.style.cssText = 'margin-top:0.5rem;color:var(--txt-d);font-size:0.85rem;';
+      description.textContent = String(region.desc);
+      infoDiv.appendChild(description);
     }
-
-    // 显示描述
-    if (region.desc) {
-      html += '<div style="margin-top:0.5rem;color:var(--txt-d);font-size:0.85rem;">' + region.desc + '</div>';
-    }
-
-    infoDiv.innerHTML = html;
   }
 };
 
-// 打开交互式地图
-function openInteractiveMap() {
-  if (!P.mapData || !P.mapData.regions || P.mapData.regions.length === 0) {
-    toast('❌ 当前剧本没有地图数据');
-    return;
-  }
-
-  var ov = document.createElement('div');
-  ov.className = 'generic-modal-overlay';
-  ov.id = 'interactive-map-overlay';
-
-  var html = '<div class="generic-modal" style="max-width:90vw;max-height:90vh;width:1200px;display:flex;flex-direction:column;">';
-  html += '<div class="generic-modal-header">';
-  html += '<h3>🗺️ 交互式地图</h3>';
-  html += '<button onclick="closeInteractiveMap()">✕</button>';
-  html += '</div>';
-
-  html += '<div style="flex:1;display:flex;overflow:hidden;">';
-
-  // 左侧地图画布
-  html += '<div style="flex:1;position:relative;">';
-  html += '<canvas id="interactive-map-canvas" width="900" height="600" style="width:100%;height:100%;cursor:grab;"></canvas>';
-  html += '</div>';
-
-  // 右侧信息面板
-  html += '<div style="width:280px;border-left:1px solid var(--bg-3);padding:1rem;overflow-y:auto;">';
-  html += '<div id="map-region-info" style="color:var(--txt-d);font-size:0.9rem;">点击地图区域查看详情</div>';
-  html += '</div>';
-
-  html += '</div>';
-  html += '</div>';
-
-  ov.innerHTML = html;
-  document.body.appendChild(ov);
-
-  // 初始化交互式地图
-  var canvas = document.getElementById('interactive-map-canvas');
-  if (canvas) {
-    InteractiveMap.init(canvas);
-  }
-}
-
-function closeInteractiveMap() {
-  var ov = document.getElementById('interactive-map-overlay');
-  if (ov) ov.remove();
-}

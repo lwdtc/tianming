@@ -21,6 +21,9 @@
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function safe(v, d) { return (v === undefined || v === null) ? (d || 0) : v; }
+  function finiteNumberOr(value, fallback) {
+    return (typeof value === 'number' && Number.isFinite(value)) ? value : fallback;
+  }
 
   // 民心走 MinxinLedger 总闸(2026-07-04 收口)：delta 落叶子+按源封顶。
   // 直写 GM.minxin.trueIndex 是死路——它只是聚合缓存·下次 aggregateTrue 按叶子人口加权重算即冲掉。
@@ -37,14 +40,26 @@
     return 1;
   }
 
+  // 营葬银由已结算的战果派生；亲征延期/重试/Agent同口，无战回合自清。这里只维护费用镜像，不直接改库存。
+  function syncBattleCasualtyBonus(game) {
+    var g = game || global.GM, ms = global.MilitarySystems;
+    if (!g || !ms || !ms.turnBattleCasualties || !ms.battlePlayerFaction) return 0;
+    var totals = ms.turnBattleCasualties(g), pf = ms.battlePlayerFaction(g);
+    var amount = Math.round(Math.max(0, Number(totals[pf]) || 0) * 5);
+    g.guoku = g.guoku || {}; g.guoku._battleCasualtyBonus = amount; // arch-ok: GuokuEngine owns fiscal display/expense mirrors, no stock mutation
+    return amount;
+  }
+
+  // 破产链各级只认账上真发生的事（11-09 同志定，见 _bankruptcyFacts）；事件只写账上的事实，不替后果说话——
+  // 欠饷之后营伍骚不骚动归各军欠饷那条线，灾荒成不成民变归天灾、民变那条线。
   var BANKRUPTCY_STAGES = [
     { stage:1, id:'cash_warning',       name:'帑廪告急',     event:'第一阶段：帑廪告急，支出逼近库底。' },
     { stage:2, id:'salary_arrears',     name:'欠俸积压',     event:'第二阶段：百官欠俸，廉耻渐薄。' },
-    { stage:3, id:'emergency_borrowing',name:'举债续命',     event:'第三阶段：向商贾豪强举债，财政信用受损。' },
-    { stage:4, id:'tax_credit_break',   name:'加派失信',     event:'第四阶段：加派与拖欠并行，民间不信朝廷财计。' },
-    { stage:5, id:'army_pay_break',     name:'军饷断裂',     event:'第五阶段：军饷断绝，营伍骚动。' },
-    { stage:6, id:'relief_failure',     name:'赈济断裂',     event:'第六阶段：赈济不继，灾荒转为民变。' },
-    { stage:7, id:'fiscal_collapse',    name:'财政崩溃',     event:'第七阶段：财政崩溃，皇权与皇威皆被动摇。' }
+    { stage:3, id:'emergency_borrowing',name:'举债续命',     event:'第三阶段：帑廪亏空，借银度日。' },
+    { stage:4, id:'tax_credit_break',   name:'加派失信',     event:'第四阶段：加派未停，欠账仍在。' },
+    { stage:5, id:'army_pay_break',     name:'军饷断裂',     event:'第五阶段：帑廪发不足军饷，本期欠发。' },
+    { stage:6, id:'relief_failure',     name:'赈济断裂',     event:'第六阶段：灾荒未平而帑廪已空，赈济无以为继。' },
+    { stage:7, id:'fiscal_collapse',    name:'财政崩溃',     event:'第七阶段：俸饷皆欠，欠账逾一岁所入，财政崩溃。' }
   ];
 
   function _bankruptcyStageDef(stage) {
@@ -61,6 +76,8 @@
     if (!Array.isArray(b.history)) b.history = [];
     if (!b.effects) b.effects = {};
     if (!Array.isArray(b.effects.appliedStageIds)) b.effects.appliedStageIds = [];
+    // 本次危机里已报过的级（见 _announceBankruptcyFacts）。旧档正在危机里的，按已起过后果的级算作报过，免得读档后把同几级再报一遍。
+    if (!Array.isArray(b.episodeStageIds)) b.episodeStageIds = b.active ? b.effects.appliedStageIds.slice() : [];
     b.stateMachine = true;
     if (b.stage > 0) {
       var def = _bankruptcyStageDef(b.stage);
@@ -80,9 +97,9 @@
   function ensureGuokuModel() {
     if (!GM.guoku) GM.guoku = {};
     var g = GM.guoku;
-    if (g.balance === undefined) g.balance = 1000000;
-    if (g.monthlyIncome === undefined) g.monthlyIncome = 80000;
-    if (g.monthlyExpense === undefined) g.monthlyExpense = 75000;
+    if (g.balance === undefined) g.balance = unifiedFiscalActive() ? (Number.isFinite(Number(g.money)) ? Number(g.money) : 0) : 1000000; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+    if (g.monthlyIncome === undefined) g.monthlyIncome = unifiedFiscalActive() ? 0 : 80000; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+    if (g.monthlyExpense === undefined) g.monthlyExpense = unifiedFiscalActive() ? 0 : 75000; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
     if (g.annualIncome === undefined) g.annualIncome = g.monthlyIncome * 12;
     if (g.lastDelta === undefined) g.lastDelta = 0;
     if (g.trend === undefined) g.trend = 'stable';
@@ -91,13 +108,14 @@
     if (!g.ledgers) g.ledgers = {};
     ['money','grain','cloth'].forEach(function(k) {
       if (!g.ledgers[k]) {
-        g.ledgers[k] = { stock:0, lastTurnIn:0, lastTurnOut:0,
+        g.ledgers[k] = { stock:Number(k === 'money' ? g.balance : g[k]) || 0, lastTurnIn:0, lastTurnOut:0, // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
                          sources:{}, sinks:{}, history:[] };
       }
       if (g.ledgers[k].history === undefined) g.ledgers[k].history = [];
     });
     // 同步 money.stock 与 balance
-    if (g.ledgers.money.stock === 0 && g.balance !== 0) g.ledgers.money.stock = g.balance;
+    if (!unifiedFiscalActive() && g.ledgers.money.stock === 0 && g.balance !== 0) g.ledgers.money.stock = g.balance; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+    if (unifiedFiscalActive()) {g.balance=Number(g.ledgers.money.stock)||0;g.money=g.balance;} // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
 
     if (!g.unit) g.unit = { money:'两', grain:'石', cloth:'匹' };
     if (!g.sources) g.sources = { tianfu:0, dingshui:0, caoliang:0, yanlizhuan:0,
@@ -119,9 +137,10 @@
   // ═════════════════════════════════════════════════════════════
 
   // 取 CascadeTax 全国汇总·若不可用退回户口估算
+  var _forecasting = false; // 开局预估期间为真：预估只读账，合计不补地块默认值
   function _sumEB(field, fallback) {
     if (typeof CascadeTax !== 'undefined' && CascadeTax.sumEconomyBase) {
-      var v = CascadeTax.sumEconomyBase(field);
+      var v = CascadeTax.sumEconomyBase(field, _forecasting ? {readOnly:true} : undefined);
       if (v > 0) return v;
     }
     return fallback || 0;
@@ -144,8 +163,8 @@
       var regTotal = safe(hukou.registeredTotal, 10000000);
       // 全国总耕地（亩）·退化兜底=人口×0.3 户均田
       var totalFarmland = _sumEB('farmland', regTotal * 0.3);
-      var landTaxRate = (GM.policies && GM.policies.landTaxRate) || 0.04;  // 4% 田税
-      var taxMult = (hukou.taxRateMultiplier || 1);
+      var landTaxRate = finiteNumberOr(GM.policies && GM.policies.landTaxRate, 0.04);  // 4% 田税
+      var taxMult = finiteNumberOr(hukou.taxRateMultiplier, 1);
       var actualRate = safe((GM.guoku || {}).actualTaxRate, 1);
       var total = totalFarmland * landTaxRate * taxMult * actualRate;
       _setSubs('tianfu', [
@@ -159,7 +178,7 @@
       var hukou = GM.hukou || {};
       var regTotal = safe(hukou.registeredTotal, 10000000);
       var dingCount = safe(hukou.ding, regTotal * 0.25);
-      var pollTax = (GM.policies && GM.policies.pollTaxPerCapita) || 0.03;
+      var pollTax = finiteNumberOr(GM.policies && GM.policies.pollTaxPerCapita, 0.03);
       var actualRate = safe((GM.guoku || {}).actualTaxRate, 1);
       var total = dingCount * pollTax * actualRate;
       _setSubs('dingshui', [
@@ -170,7 +189,7 @@
     // 漕粮（折银）—— 漕粮按户口估算（漕户）·绝对量与户口正相关
     caoliang: function() {
       var regTotal = safe((GM.hukou || {}).registeredTotal, 10000000);
-      var grainPrice = ((GM.currency || {}).market && GM.currency.market.grainPrice) || 100;
+      var grainPrice = finiteNumberOr((GM.currency || {}).market && GM.currency.market.grainPrice, 100);
       var grainAmount = regTotal * 0.005;  // 漕粮石数 ~人口×0.5%
       var actualRate = safe((GM.guoku || {}).actualTaxRate, 1);
       var total = grainAmount * grainPrice / 100 * actualRate;  // 折银 × 实征率
@@ -188,8 +207,8 @@
       var regTotal = safe(hukou.registeredTotal, 10000000);
       // 盐课：按全国 saltProduction 求和（产盐区有·普通区为 0）
       var saltProd = _sumEB('saltProduction', 0);
-      var saltPrice = (GM.policies && GM.policies.saltPrice) || 0.05;  // 单价 文/斤
-      var saltRate = (GM.policies && GM.policies.saltTaxRate) || 0.40; // 盐课税率
+      var saltPrice = finiteNumberOr(GM.policies && GM.policies.saltPrice, 0.05);  // 单价 文/斤
+      var saltRate = finiteNumberOr(GM.policies && GM.policies.saltTaxRate, 0.40); // 盐课税率
       var saltTax = saltProd * saltPrice * saltRate;
       // 若 saltProduction 全为 0（剧本未配产盐区），退化按人口
       if (saltProd <= 0) saltTax = regTotal * 0.015;
@@ -214,7 +233,7 @@
         if (!GM.hasMaritimePort) { _setSubs('shipaiShui', []); return 0; }
         maritimeTotal = safe(GM.maritimeTradeVolume, 0);
       }
-      var maritimeRate = (GM.policies && GM.policies.maritimeTaxRate) || 0.08;
+      var maritimeRate = finiteNumberOr(GM.policies && GM.policies.maritimeTaxRate, 0.08);
       var actualRate = safe((GM.guoku || {}).actualTaxRate, 1);
       var total = maritimeTotal * maritimeRate * actualRate;
       _setSubs('shipaiShui', [
@@ -229,7 +248,7 @@
       var regTotal = safe(hukou.registeredTotal, 10000000);
       // 退化：若 division 没配·按户口估
       if (commerceTotal <= 0) commerceTotal = regTotal * 0.05;
-      var commerceRate = (GM.policies && GM.policies.commerceTaxRate) || 0.03;
+      var commerceRate = finiteNumberOr(GM.policies && GM.policies.commerceTaxRate, 0.03);
       var actualRate = safe((GM.guoku || {}).actualTaxRate, 1);
       var total = commerceTotal * commerceRate * actualRate;
       _setSubs('quanShui', [
@@ -250,7 +269,7 @@
     // ★ 矿冶·新增类·按 division.mineralProduction 求和（mineralRegion）
     mining: function() {
       var mineralTotal = _sumEB('mineralProduction', 0);
-      var mineralRate = (GM.policies && GM.policies.mineralTaxRate) || 0.20;
+      var mineralRate = finiteNumberOr(GM.policies && GM.policies.mineralTaxRate, 0.20);
       var miningTax = mineralTotal * mineralRate;
       // 铸钱息（若货币系统启用）·按粗估
       var mintBonus = 0;
@@ -269,7 +288,7 @@
     // ★ 渔课·新增类·按 division.fishingProduction 求和（fishingRegion）
     fishingTax: function() {
       var fishingTotal = _sumEB('fishingProduction', 0);
-      var fishingRate = (GM.policies && GM.policies.fishingTaxRate) || 0.10;
+      var fishingRate = finiteNumberOr(GM.policies && GM.policies.fishingTaxRate, 0.10);
       var actualRate = safe((GM.guoku || {}).actualTaxRate, 1);
       var total = fishingTotal * fishingRate * actualRate;
       _setSubs('fishingTax', [
@@ -357,9 +376,9 @@
       var threeFees = 0;
       var threeFeesNote = [];
       var pol = GM.policies || {};
-      if (pol.liaoXiang) { var lx = pol.liaoXiangAmount || 5200000; threeFees += lx; threeFeesNote.push('辽 ' + Math.round(lx/10000) + '万'); }
-      if (pol.jiaoXiang) { var jx = pol.jiaoXiangAmount || 3300000; threeFees += jx; threeFeesNote.push('剿 ' + Math.round(jx/10000) + '万'); }
-      if (pol.lianXiang) { var lnx = pol.lianXiangAmount || 7300000; threeFees += lnx; threeFeesNote.push('练 ' + Math.round(lnx/10000) + '万'); }
+      if (pol.liaoXiang) { var lx = finiteNumberOr(pol.liaoXiangAmount, 5200000); threeFees += lx; threeFeesNote.push('辽 ' + Math.round(lx/10000) + '万'); }
+      if (pol.jiaoXiang) { var jx = finiteNumberOr(pol.jiaoXiangAmount, 3300000); threeFees += jx; threeFeesNote.push('剿 ' + Math.round(jx/10000) + '万'); }
+      if (pol.lianXiang) { var lnx = finiteNumberOr(pol.lianXiangAmount, 7300000); threeFees += lnx; threeFeesNote.push('练 ' + Math.round(lnx/10000) + '万'); }
       // 武学训练·小项
       var wuxue = totalSoldiers * 0.5;  // 0.5两/兵·年
       // 营葬犒赏·按近期阵亡数（兜底小额）
@@ -397,8 +416,13 @@
       if (byType.plague) subs.push({ id: 'relief_plague', name: '瘟疫赈抚', amount: byType.plague * unitCost.plague, note: byType.plague + ' 处' });
       if (byType.locust) subs.push({ id: 'relief_locust', name: '蝗灾赈济', amount: byType.locust * unitCost.locust, note: byType.locust + ' 处' });
       if (byType.other) subs.push({ id: 'relief_other', name: '其他灾赈', amount: byType.other * unitCost.other, note: byType.other + ' 处' });
-      // 流民安置·按全国 fugitives 人户
-      var fugitives = (GM.hukou && GM.hukou.fugitives) || 0;
+      // 流民安置·按全国逃户户数，单户 1.2 两。hukou.fugitives 是口数（户口结算里 fugitiveHouseholds = 口数 ÷ 户均口数），
+      // 原先拿口数乘单户价，多算四五倍；开局 GM.hukou 还没结算过、是空的，预估就漏了这一项，故退读 population
+      var hk = GM.hukou || {}, pop = GM.population || {}, nat = pop.national || {};
+      var fugMouths = finiteNumberOr(hk.fugitives, 0) > 0 ? hk.fugitives : finiteNumberOr(pop.fugitives, 0);
+      var fugHh = finiteNumberOr(hk.fugitiveHouseholds, 0) > 0 ? hk.fugitiveHouseholds : finiteNumberOr(nat.fugitiveHouseholds, 0);
+      var perHh = finiteNumberOr(nat.mouths, 0) / Math.max(1, finiteNumberOr(nat.households, 0));
+      var fugitives = Math.round(fugHh > 0 ? fugHh : fugMouths / Math.max(2.5, perHh > 0 ? perHh : 5));
       if (fugitives > 0) {
         var migCost = Math.round(fugitives * 1.2);  // 单户安置 1.2 两
         subs.push({ id: 'relief_migrants', name: '流民安置', amount: migCost, note: fugitives + ' 户·路费/口粮' });
@@ -423,8 +447,7 @@
         }
       });
       // 漕渠维护·年常项·按全国 postRelays 部分支出
-      var postRelaysG = (typeof CascadeTax !== 'undefined' && CascadeTax.sumEconomyBase) ?
-        CascadeTax.sumEconomyBase('postRelays') : 0;
+      var postRelaysG = _sumEB('postRelays', 0);
       var caoQu = Math.max(50000, postRelaysG * 30);  // 漕路驿站维护
       // 宫殿太庙修缮·常项
       var palace = 30000;
@@ -434,7 +457,7 @@
       var quality = 1, qualityMult = 1;
       try {
         if (typeof CorruptionEngine !== 'undefined' && CorruptionEngine.Consequences) {
-          quality = CorruptionEngine.Consequences.calcConstructionQuality() || 1;
+          quality = finiteNumberOr(CorruptionEngine.Consequences.calcConstructionQuality(), 1);
           qualityMult = quality > 0.5 ? (1 / quality) : 2;  // cap at 2x
         }
       } catch(_){}
@@ -461,7 +484,7 @@
       var monthly = 8000;  // 月祀祠+节庆祀年支
       var shidian = 6000;  // 太学释奠(春秋两次祀孔)
       // 帝陵岁祭·按 GM.imperialClan.tombsCount 算
-      var tombs = (GM.imperialClan && GM.imperialClan.tombsCount) || 12;
+      var tombs = finiteNumberOr(GM.imperialClan && GM.imperialClan.tombsCount, 12);
       var lingji = tombs * 1500;  // 单陵岁祭 1500 两
       var total = yearly + grand + monthly + shidian + lingji;
       _setSubsExp('jisi', [
@@ -510,21 +533,20 @@
     // 其他·拆 教育科举(用 kejuQuota) / 驿递站银(用 postRelays) / 杂支
     qita: function() {
       // 教育科举·按全国 kejuQuota 求和 × 单生开销
-      var kejuQuota = (typeof CascadeTax !== 'undefined' && CascadeTax.sumEconomyBase) ?
-        CascadeTax.sumEconomyBase('kejuQuota') : 0;
+      var kejuQuota = _sumEB('kejuQuota', 0);
       var eduCost = kejuQuota * 50;  // 单生 50 两(路费+程仪+卷纸)·年
       // 当前正在举办大考时额外开销
       if (GM.P && GM.P.keju && GM.P.keju.currentExam) eduCost += 30000;
       // 驿递站银·按全国 postRelays × 站银
-      var postRelays = (typeof CascadeTax !== 'undefined' && CascadeTax.sumEconomyBase) ?
-        CascadeTax.sumEconomyBase('postRelays') : 0;
+      var postRelays = _sumEB('postRelays', 0);
       var postCost = postRelays * 200;  // 单驿年银 200 两
       if (postCost === 0) postCost = 30000;  // 无配置兜底
       // 杂支兜底
       var miscCost = safe((GM.guoku || {}).otherExpense, 0);
-      // 救荒社仓·按全国户数粗估（100 户一仓，年支 0.5 两）
-      var householdsTotal = (GM.hukou && GM.hukou.households) || 0;
-      if (householdsTotal === 0) householdsTotal = (GM.hukou && GM.hukou.registeredTotal) || 10000000;
+      // 救荒社仓·按全国户数粗估（100 户一仓，年支 0.5 两）。hukou.households 没人写，原先总落到 registeredTotal——那是口数，
+      // 多算四五倍；开局 GM.hukou 还空着，又落到一千万的缺省，预估与第一回合对不上。改读户口结算的在册户数，开局退读 population
+      var householdsTotal = finiteNumberOr(GM.hukou && GM.hukou.registeredHouseholds, 0) || finiteNumberOr(GM.population && GM.population.national && GM.population.national.households, 0);
+      if (householdsTotal === 0) householdsTotal = finiteNumberOr(GM.hukou && GM.hukou.registeredTotal, 10000000);
       if (householdsTotal > 1e8) householdsTotal = householdsTotal / 5;  // 防止误传 mouths
       var sheCang = Math.round(householdsTotal / 100 * 0.5);
       // 修史印典·年常支
@@ -548,7 +570,98 @@
   // 三数对照（与腐败联动）
   // ═════════════════════════════════════════════════════════════
 
+  function openingFiscalPending(G) {
+    G = G || GM;
+    if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(G)) return false;
+    return !!(G && G.turn === 1 && (G._isFreshNewGame === true || (G.guoku && G.guoku.openingFiscalPending)) && G._lastCascadeTaxTurn == null && G._lastFixedExpenseTurn == null);
+  }
+
+  // 新开局（包括尚未过回合便保存再读回）只写显示预估，不写账本、库存或征收标记。
+  function previewOpeningFiscal(opts) {
+    opts = opts || {};
+    var G = opts.game || GM, days = Number(opts.turnDays) || 30;
+    if (!openingFiscalPending(G) || !G.guoku || !global.CascadeTax) return null;
+    var g = G.guoku, budget = global.CascadeTax.previewBudget({game:G, faction:'player', turnDays:days});
+    if (budget) global.CascadeTax.applyBudgetSnapshot({game:G, faction:'player', budget:budget});
+    else {
+      var revenue = global.CascadeTax.previewRevenue({game:G, faction:'player', turnDays:days});
+      var expense = global.FixedExpense.preview({game:G, turnDays:days});
+      if (!revenue || !expense) return null;
+      g.sources = {}; g.sourcesDetail = {}; // arch-ok: 国库开局预估写口初始化本库显示分目，不写收款账。
+      revenue.regions.forEach(function(region) { region.taxes.forEach(function(t) {
+        if (t.resource !== 'money') return;
+        var key = global.FiscalStatement.flowTag({sourceTag:t.sourceTag || t.id}, 'central', 'in').key;
+        g.sources[key] = (g.sources[key] || 0) + t.central * 365 / days; // arch-ok: 国库写口汇总征收引擎报价，仅供年度收入显示。
+      }); });
+      // 帑廪实付多少，预估就写多少，和第一次结账同一套算法：宫廷扣在内帑不算；赈济工程祭祀赏赐杂支、内廷转运、定拨内帑结账时才扣，要算。
+      // 内廷转运按月入折算，先写月入。计算器只写本库分目，不动库存
+      g.monthlyIncome = Math.round(revenue.totals.central.money*30/days); // arch-ok: 国库预估写口写本库月入显示量，不写ledger。
+      var mr = days/30, residual = {};
+      _forecasting = true;
+      ['zhenzi','gongcheng','jisi','shangci','qita','neiting'].forEach(function(k) { var v = 0; try { v = Expenses[k]() || 0; } catch(_e) { v = 0; } residual[k] = v/12*mr; });
+      _forecasting = false;
+      var flowOut = {
+        money:{军饷:expense.army.money, 俸禄:expense.salary.money, 宗禄:expense.royal.money, 赈济:residual.zhenzi, 工程:residual.gongcheng, 祭祀:residual.jisi, 赏赐:residual.shangci, 内廷转运:residual.neiting, 其他:residual.qita},
+        grain:{军饷:expense.army.grain, 俸禄:expense.salary.grain, 宗禄:expense.royal.grain},
+        cloth:{军饷:expense.army.cloth, 俸禄:expense.salary.cloth, 宗禄:expense.royal.cloth}
+      };
+      var flowTotal = function(map) { return Object.keys(map).reduce(function(n, key) { return n + (Number(map[key]) || 0); }, 0); };
+      // 结账的后手也要算：先清还旧欠（_repayDeficit 同一算法），剩下的库够才定拨内帑（内帑 tick 外层同一条件）
+      var repay = _repayDeficitAmount(safe(g.balance, 0) + revenue.totals.central.money - flowTotal(flowOut.money), g.monthlyIncome, mr);
+      if (repay > 0) flowOut.money.清偿旧欠 = repay;
+      var toPrivy = global.NeitangEngine && global.NeitangEngine.autoTransferIn ? global.NeitangEngine.autoTransferIn(mr) : 0;
+      if (toPrivy > 0 && safe(g.balance, 0) + revenue.totals.central.money - flowTotal(flowOut.money) <= toPrivy) toPrivy = 0;
+      if (toPrivy > 0) flowOut.money.定拨内帑 = toPrivy;
+      g.forecastFlow = {money:{out:flowOut.money}, grain:{out:flowOut.grain}, cloth:{out:flowOut.cloth}, toPrivy:toPrivy}; // arch-ok: 国库预估写口留本期各目供册子显示，不写ledger。
+      var yearOf = 365/days;
+      g.expenses = {fenglu:expense.salary.money*yearOf, junxiang:expense.army.money*yearOf, zhenzi:residual.zhenzi*yearOf, gongcheng:residual.gongcheng*yearOf, jisi:residual.jisi*yearOf, shangci:residual.shangci*yearOf, neiting:residual.neiting*yearOf, qita:(expense.royal.money+residual.qita+toPrivy+repay)*yearOf}; // arch-ok: 国库写口维护本库支出预估分类，不扣库存。
+      ['money','grain','cloth'].forEach(function(k) {
+        var suffix = k === 'money' ? '' : k[0].toUpperCase()+k.slice(1), cost = flowTotal(flowOut[k]);
+        ['Income','Expense'].forEach(function(dir) {
+          var amount = dir === 'Income' ? revenue.totals.central[k] : cost;
+          g['turn'+suffix+dir] = amount; // arch-ok: 国库预估写口按资源写本期显示量，不写ledger。
+          g['monthly'+suffix+dir] = Math.round(amount*30/days); // arch-ok: 同一预估折算月显示量。
+          g['annual'+suffix+dir] = Math.round(amount*365/days); // arch-ok: 同一预估折算年显示量。
+        });
+      });
+      g.flowBasis = 'forecast'; g.turnDays = days; g.lastDelta = g.turnIncome-g.turnExpense; // arch-ok: 国库写口标明本库显示为未结算预估。
+    }
+    g.openingFiscalPending = true; // arch-ok: 国库开局写口保留未结算状态供新档重入，非征收完成标记。
+    return {budget:budget};
+  }
+
+  function finishOpeningFiscal(G) {
+    var g = G && G.guoku;
+    if (g && g.openingFiscalPending) { delete g.openingFiscalPending; g.flowBasis = 'actual'; } // arch-ok: 国库结算写口只在财政引擎成功入账后结束开局预估状态。
+    if (g) delete g.forecastFlow; // arch-ok: 入账后预估分目作废。
+  }
+
+  function sourceFiscalConfig() {
+    var cfg = (typeof P !== 'undefined' && P && P.fiscalConfig) || null;
+    if (cfg && cfg.productionTaxVersion && GM._isFreshNewGame !== true && !(GM.fiscalConfig && GM.fiscalConfig.productionTaxVersion)) return cfg.legacyTaxConfig || cfg;
+    return cfg;
+  }
+
+  var _batchDeclaredActive = false;
+  var _batchDeclaredCache = null;
+  function declaredProductionForecast() {
+    if (_batchDeclaredActive) return _batchDeclaredCache;
+    if (!GM.fiscalConfig || !GM.fiscalConfig.productionTaxVersion || !global.CascadeTax || !global.CascadeTax.previewRevenue) return null;
+    return global.CascadeTax.previewRevenue({game:GM, faction:'player'});
+  }
+
   function computeTaxFlow(annualNominal) {
+    if(unifiedFiscalActive()){
+      var b=global.CascadeTax.previewBudget({faction:'player',turnDays:360}),n=b.annual.nominal.money,actual=b.annual.central.money+b.annual.localRetain.money;
+      return {nominal:n,actualReceived:actual,peasantPaid:b.annual.grossCollected.money,leakageRate:n>0?Math.max(0,1-actual/n):0,overCollectRate:0,purchasingPower:1,compliance:1,huangquanMult:1};
+    }
+    var declared = declaredProductionForecast();
+    if (declared) {
+      var n = declared.totals.nominal.money, actual = declared.totals.central.money;
+      return {nominal:n,actualReceived:actual,peasantPaid:declared.totals.collected.money,
+        leakageRate:n > 0 ? Math.max(0,1-(actual+declared.totals.localRetain.money)/n) : 0,
+        overCollectRate:0,purchasingPower:1,compliance:1,huangquanMult:1};
+    }
     // 腐败漏损率
     var leakageRate = 0;
     var overCollectRate = 0;
@@ -566,8 +679,8 @@
 
     // 通胀购买力系数·grainPrice 越高·购买力越低（实征银两的实际购买力衰减）
     var purchasingPower = 1.0;
-    var grainIdx = (GM.currency && GM.currency.market && GM.currency.market.grainPrice) ||
-                   (GM.prices && GM.prices.grain) || 1.0;
+    var grainIdx = finiteNumberOr(GM.currency && GM.currency.market && GM.currency.market.grainPrice,
+                   finiteNumberOr(GM.prices && GM.prices.grain, 1.0));
     purchasingPower = Math.max(0.5, 1 / Math.max(0.7, grainIdx));
 
     // ── p2 inline (R9a 2026-05-04)·民心顺从度 + 皇权可支配性 ──
@@ -600,9 +713,9 @@
   // 月度结算
   // ═════════════════════════════════════════════════════════════
 
-  function _isRecurringFiscalEntryActive(entry) {
+  function _isRecurringFiscalEntryActive(entry, fiscalTurn) {
     if (!entry || !entry.recurring) return false;
-    var turn = GM.turn || 0;
+    var turn = fiscalTurn != null ? fiscalTurn : (GM.turn || 0);
     if (entry.stopAfterTurn !== undefined && entry.stopAfterTurn !== null &&
         turn > Number(entry.stopAfterTurn)) return false;
     if (entry.lastSettledTurn === turn) return false;
@@ -624,19 +737,25 @@
 
   function _applyRecurringFiscalEntries(container, mr) {
     var result = { moneyIn: 0, moneyOut: 0 };
-    var turn = GM.turn || 0;
+    var turn = unifiedFiscalActive() && container.accounting && container.accounting.turn != null ? container.accounting.turn : (GM.turn || 0);
     function applyList(list, kind) {
-      (list || []).forEach(function(entry) {
-        if (!_isRecurringFiscalEntryActive(entry)) return;
+      (list || []).forEach(function(entry, entryIndex) {
+        if (!_isRecurringFiscalEntryActive(entry, turn)) return;
         var resource = (entry.resource === 'grain' || entry.resource === 'cloth') ? entry.resource : 'money';
-        var amount = Math.max(0, Number(entry.amount) || 0) / 12 * mr;
+        var annual = Number(entry.amount); if (!Number.isFinite(annual) || annual <= 0) return;
+        var amount = annual / 12 * mr;
         if (amount <= 0) return;
         var ledger = _ensureLedger(container, resource);
-        var label = entry.name || entry.category || (kind === 'income' ? 'recurring income' : 'recurring expense');
+        var statement = global.FiscalStatement, direction = kind === 'income' ? 'in' : 'out', scope = 'central';
+        var tag = statement ? statement.flowTag(entry,scope,direction) : null;
+        var label = tag ? (kind === 'income' ? tag.key : tag.label) : entry.name || entry.category || (kind === 'income' ? 'recurring income' : 'recurring expense');
+        if (statement && !entry.id) entry.id = 'recurring-'+scope+'-'+kind+'-'+turn+'-'+entryIndex;
         if (kind === 'income') {
           ledger.stock = (Number(ledger.stock) || 0) + amount;
           ledger.thisTurnIn = (Number(ledger.thisTurnIn) || 0) + amount;
           ledger.sources[label] = (Number(ledger.sources[label]) || 0) + amount;
+          if (statement) statement.recordFlow(ledger,scope,'in',label,entry.id,entry.name || tag.label,amount);
+          if (ledger.available != null) ledger.available = Math.min(ledger.stock,(Number(ledger.available)||0)+amount);
           if (resource === 'money') result.moneyIn += amount;
         } else {
           // 扣账不打负·落0+记欠(与 deductFromLedger 同语义)——旧写法直打负余额·同一国库账里
@@ -651,6 +770,8 @@
             ledger.sinks[label + '_欠'] = (Number(ledger.sinks[label + '_欠']) || 0) + _short;
             ledger.deficit = (Number(ledger.deficit) || 0) + _short;
           }
+          if (statement) statement.recordExpense(ledger,{expenseId:entry.id,name:entry.name || tag.label,sourceTag:tag.key,funding:scope==='internal'?'internal':'central'},_ded,_short);
+          if (ledger.available != null) ledger.available = Math.max(0,Math.min(ledger.stock,(Number(ledger.available)||0)-_ded));
           if (resource === 'money') result.moneyOut += _ded;
         }
         if (resource === 'money') {
@@ -666,19 +787,55 @@
     return result;
   }
 
+  function unifiedFiscalActive() {
+    return !!(global.CascadeTax && global.CascadeTax.isUnified && global.CascadeTax.isUnified(GM,'player'));
+  }
+  function monthlySettleUnified(mr) {
+    var g=GM.guoku,days=Math.max(0.001,mr*30),year=360,resources={};
+    _applyRecurringFiscalEntries(g,mr);
+    ['money','grain','cloth'].forEach(function(k){
+      var led=g.ledgers[k],suffix=k==='money'?'':k.charAt(0).toUpperCase()+k.slice(1);
+      var income=Number(led.thisTurnIn)||0,expense=Number(led.thisTurnOut)||0;
+      g[k]=led.stock;if(k==='money')g.balance=led.stock; // arch-ok guoku period summary synchronizes its authoritative resource ledgers
+      g['turn'+suffix+'Income']=income;g['turn'+suffix+'Expense']=expense; // arch-ok guoku owner derives period resource totals from ledgers
+      g['monthly'+suffix+'Income']=income/mr;g['monthly'+suffix+'Expense']=expense/mr; // arch-ok guoku owner derives period resource totals from ledgers
+      g['annual'+suffix+'Income']=income*year/days;g['annual'+suffix+'Expense']=expense*year/days; // arch-ok guoku owner derives period resource totals from ledgers
+      led.lastTurnIn=income;led.lastTurnOut=expense;
+      resources[k]={income:income,expense:expense,stock:Number(led.stock)||0,deficit:Number(led.deficit)||0};
+    });
+    g.turnDays=days;g.lastDelta=g.turnIncome-g.turnExpense; // arch-ok guoku settlement owns period and actual net cash flow
+    global.FiscalEngine.syncAccountStatement({game:GM,account:g,scope:'central',actual:true,turnDays:days}); // arch-ok guoku settlement derives source and expense views
+    g.trend=g.lastDelta>g.annualIncome*.01?'up':(g.lastDelta < -g.annualIncome*.01?'down':'stable'); // arch-ok guoku settlement derives its balance trend
+    var entries=g.history.monthly,last=entries[entries.length-1];
+    var period=g.accounting||g.period, fiscalTurn=period&&period.turnKey!=null?period.turnKey:GM.turn;
+    var row={turn:GM.turn,fiscalTurn:fiscalTurn,periodDays:days,balance:g.balance,income:g.monthlyIncome,expense:g.monthlyExpense,periodIncome:g.turnIncome,periodExpense:g.turnExpense,delta:g.lastDelta,resources:resources};
+    if(last&&last.fiscalTurn===fiscalTurn)entries[entries.length-1]=row;else entries.push(row);
+    if(entries.length>720)g.history.monthly=entries.slice(-720); // arch-ok guoku settlement bounds its own ledger history
+    checkBankruptcy(mr);
+  }
+
   function monthlySettle(mr) {
+    if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.tick(GM, {turnDays:(mr == null ? getMonthRatio() : mr)*30}, 'public');
     mr = mr || getMonthRatio();
     ensureGuokuModel();
     var g = GM.guoku;
+    if (unifiedFiscalActive()) return monthlySettleUnified(mr);
 
-    // 计算八源年度名义收入
+    // 计算八源年度名义收入（同一次 monthlySettle 内 GM 未变，新税表预估只算一次供十类复用，避免重复 10 遍全境 previewRevenue）
     var totalIncomeAnnual = 0;
     var sourceBreakdown = {};
-    for (var k in Sources) {
-      var v = 0;
-      try { v = Sources[k]() || 0; } catch(e) { v = 0; }
-      sourceBreakdown[k] = v;
-      totalIncomeAnnual += v;
+    _batchDeclaredCache = declaredProductionForecast();
+    _batchDeclaredActive = true;
+    try {
+      for (var k in Sources) {
+        var v = 0;
+        try { v = Sources[k]() || 0; } catch(e) { /* 单项税源异常回退 0 */ v = 0; }
+        sourceBreakdown[k] = v;
+        totalIncomeAnnual += v;
+      }
+    } finally {
+      _batchDeclaredActive = false;
+      _batchDeclaredCache = null;
     }
 
     // 腐败漏损
@@ -708,13 +865,12 @@
 
     // ★ 央地财政正确衔接（防止 CascadeTax/FixedExpense 写入被覆盖）
     var cascadeRanThisTurn = (GM._lastCascadeTurn === GM.turn) || (GM._lastCascadeTurn === (GM.turn - 1)) || ((g.ledgers.money.thisTurnIn || 0) > 0);
-    var fixedRanThisTurn = (GM._lastFixedExpenseTurn === GM.turn);
     var oldBalance = g.balance || 0;
     var periodIn, periodOut;
     if (cascadeRanThisTurn) {
       // ✓ 正确路径：cascade 已写入 thisTurnIn·FixedExpense 已扣 fenglu/junxiang/neiting → ledger.stock 当前已含两者
       periodIn = g.ledgers.money.thisTurnIn || 0;
-      // monthlySettle 只补 residual 5 类（赈济/工程/祭祀/赏赐/其他）·neiting 由 FixedExpense / NeitangEngine 处理
+      // monthlySettle 补 residual（赈济/工程/祭祀/赏赐/其他）与内廷转运；FixedExpense 只扣俸饷宗禄，宫廷扣在内帑
       var residualMap = {
         zhenzi: { label: '赈济', amount: expBreakdown.zhenzi || 0 },
         gongcheng: { label: '工程', amount: expBreakdown.gongcheng || 0 },
@@ -722,22 +878,43 @@
         shangci: { label: '赏赐', amount: expBreakdown.shangci || 0 },
         qita: { label: '其他', amount: expBreakdown.qita || 0 }
       };
-      // 若 FixedExpense 未跑·neiting 也归 residual
-      if (!fixedRanThisTurn) residualMap.neiting = { label: '内廷转运', amount: expBreakdown.neiting || 0 };
+      // 内廷转运帑廪照付：内帑那头 Sources.guokuTransfer 收这笔。原先按 FixedExpense 跑没跑分支，真跑过反而没人付，内帑白得
+      residualMap.neiting = { label: '内廷转运', amount: expBreakdown.neiting || 0 };
+      // 库里有多少付多少（11-12 同志「按推荐来」）：原先不论库里有没有照扣，存银扣成负数，内帑照应付全额收转运——
+      // 帑廪没出的钱，内帑先收到了。现在各项按应付同比例少付（与俸饷、各军短发同一口径）：
+      // 赈济、工程、祭祀、赏赐、杂支短的照俸饷记欠（帑廪册「某某_欠」与欠项明细，库有余时照旧按月清偿）；
+      // 内廷转运短的不记欠，内帑只收帑廪实付的那部分（neitingTransferPaid，内帑 Sources.guokuTransfer 照它折）。
+      var led = g.ledgers.money, due = {}, totalDue = 0;
+      Object.keys(residualMap).forEach(function(catKey) {
+        var amt = (residualMap[catKey].amount / 12) * mr;
+        due[catKey] = amt > 0 ? amt : 0;
+        totalDue += due[catKey];
+      });
+      var stockBefore = safe(led.stock, 0);
+      var payFrac = totalDue > 0 ? Math.min(1, Math.max(0, stockBefore) / totalDue) : 1;
       periodOut = 0;
-      if (!g.ledgers.money.sinks) g.ledgers.money.sinks = {};
+      if (!led.sinks) led.sinks = {};
       // 累加 residual 到 stock + thisTurnOut + sinks（不覆盖 FixedExpense 写入的 俸禄/军饷/宫廷）
       Object.keys(residualMap).forEach(function(catKey) {
-        var item = residualMap[catKey];
-        var thisTurnAmt = (item.amount / 12) * mr;
-        if (thisTurnAmt > 0) {
-          periodOut += thisTurnAmt;
-          g.ledgers.money.sinks[item.label] = (g.ledgers.money.sinks[item.label] || 0) + thisTurnAmt;
+        var item = residualMap[catKey], amt = due[catKey];
+        if (!(amt > 0)) return;
+        var paid = amt * payFrac, short = amt - paid;
+        if (paid > 0) {
+          periodOut += paid;
+          led.sinks[item.label] = (led.sinks[item.label] || 0) + paid;
+        }
+        if (short > 0 && catKey !== 'neiting') {
+          led.sinks[item.label + '_欠'] = (led.sinks[item.label + '_欠'] || 0) + short;
+          led.deficit = safe(led.deficit, 0) + short;
+          if (global.FiscalStatement && global.FiscalStatement.recordArrears) global.FiscalStatement.recordArrears(led, item.label, short);
         }
       });
-      g.ledgers.money.stock = (g.ledgers.money.stock || 0) - periodOut;
-      g.ledgers.money.thisTurnOut = (g.ledgers.money.thisTurnOut || 0) + periodOut;
-      g.balance = g.ledgers.money.stock;
+      g.neitingTransferPaid = { turn: GM.turn, due: due.neiting || 0, paid: (due.neiting || 0) * payFrac };
+      var stockAfter = stockBefore - periodOut;
+      if (stockBefore >= 0 && stockAfter < 0) stockAfter = 0; // 同比例付清时的浮点尾差
+      led.stock = stockAfter;
+      led.thisTurnOut = safe(led.thisTurnOut, 0) + periodOut;
+      g.balance = led.stock;
     } else {
       // ✗ Fallback·cascade 未跑·走老逻辑
       periodIn = g.monthlyIncome * mr;
@@ -775,6 +952,9 @@
       g.monthlyIncome = Math.round((g.ledgers.money.thisTurnIn || 0) / mr);
       g.monthlyExpense = Math.round((g.ledgers.money.thisTurnOut || 0) / mr);
       g.annualIncome = Math.round(g.monthlyIncome * 12);
+      // 年支同年入一样按真账（11-14）：原先只有固定支出那一段（fiscal-engine fixedCollect 写的俸禄、军饷、宗禄），截川纲、赈济、
+      //   工程等每回合另走的没进，推演给 AI 的国用摘要里月支按真账、年支却只算固定支出——绍宋看着年入年出差两百余万，实则每回合持平
+      g.annualExpense = Math.round(g.monthlyExpense * 12);
     }
     // 趋势
     var threshold = g.annualIncome * 0.01;
@@ -851,27 +1031,40 @@
   // 破产检查
   // ═════════════════════════════════════════════════════════════
 
-  function _bankruptcyTargetStage(g, b) {
+  // 破产链各级只认账上真发生的事（11-09 同志定）。原先按「连续亏空几个月」一级级升：第三月就算「举债」、第四月就算
+  // 「加派」、第八月必到「财政崩溃」，没借一文钱、没下一道加派诏也照扣；第六个月起每月还随机掷兵变、饥民暴动。
+  // 现在每一级都要账上真有那件事（只在危机中才判，危机＝库里亏空或本期有新欠，不算「待诏给付」的开局旧欠）：
+  //   一级 帑廪告急：在危机中。
+  //   二级 欠俸积压：本期俸禄真欠发了（帑廪册「俸禄_欠」，银或粮）。
+  //   三级 举债续命：身上真有没还完的借款。
+  //   四级 加派失信：真下了加派、还在征。
+  //   五级 军饷断裂：本期军饷真欠发了（帑廪册「军饷_欠」，银或粮）。
+  //   六级 赈济断裂：有灾未赈而库里亏空。
+  //   七级 财政崩溃：俸、饷同欠，而且新欠（不计待诏旧欠）已超过一年岁入。
+  function _bankruptcyFacts(g, owed) {
     var annual = Math.max(1, safe(g.annualIncome, safe(g.monthlyIncome, 80000) * 12));
-    var deficitRatio = Math.max(0, -(g.balance || 0) / annual);
-    var delta = safe(g.lastDelta, safe(g.monthlyIncome, 0) - safe(g.monthlyExpense, 0));
-    var expensePressure = Math.max(0, (safe(g.monthlyExpense, 0) - safe(g.monthlyIncome, 0)) / Math.max(1, safe(g.monthlyIncome, annual / 12)));
-    var byRatio = deficitRatio >= 1.05 ? 6 :
-      deficitRatio >= 0.75 ? 5 :
-      deficitRatio >= 0.50 ? 4 :
-      deficitRatio >= 0.25 ? 3 :
-      deficitRatio >= 0.10 ? 2 :
-      (g.balance < 0 || delta < -annual * 0.02 || expensePressure > 0.35) ? 1 : 0;
-    var byMonths = b.consecutiveMonths >= 8 ? 7 :
-      b.consecutiveMonths >= 6 ? 6 :
-      b.consecutiveMonths >= 5 ? 5 :
-      b.consecutiveMonths >= 4 ? 4 :
-      b.consecutiveMonths >= 3 ? 3 :
-      b.consecutiveMonths >= 2 ? 2 :
-      b.consecutiveMonths >= 1 ? 1 : 0;
-    if (deficitRatio >= 1.0 && b.consecutiveMonths >= 6) byRatio = Math.max(byRatio, 7);
-    if (deficitRatio >= 1.5 && b.consecutiveMonths >= 4) byRatio = Math.max(byRatio, 7);
-    return Math.max(byRatio, byMonths);
+    var ledgers = g.ledgers || {}, em = g.emergency || {};
+    function short(tag) {
+      return ['money', 'grain'].some(function(k) {
+        var sinks = ledgers[k] && ledgers[k].sinks;
+        return !!sinks && safe(sinks[tag + '_欠'], 0) > 0;
+      });
+    }
+    var broke = (g.balance || 0) < 0 || owed > 0;
+    var unrelieved = Array.isArray(GM.activeDisasters) && GM.activeDisasters.some(function(d) { return d && !d._relieved; });
+    var f = { 1: broke };
+    f[2] = broke && short('俸禄');
+    f[3] = broke && ((Array.isArray(em.loans) && em.loans.length > 0) || !!(em.loan && em.loan.active));
+    f[4] = broke && !!(em.extraTax && em.extraTax.active);
+    f[5] = broke && short('军饷');
+    f[6] = broke && unrelieved;
+    f[7] = f[2] && f[5] && owed >= annual;
+    return f;
+  }
+
+  function _bankruptcyTargetStage(facts) {
+    for (var s = 7; s >= 1; s--) if (facts[s]) return s;
+    return 0;
   }
 
   function _pushBankruptcyHistory(b, def, direction) {
@@ -888,13 +1081,6 @@
     if (b.history.length > 80) b.history.splice(0, b.history.length - 80);
   }
 
-  function _adjustAuthorityIndex(key, delta) {
-    if (!delta || !GM[key]) return;
-    if (typeof GM[key] === 'number') GM[key] = clamp(GM[key] + delta, 0, 100);
-    else if (typeof GM[key].index === 'number') GM[key].index = clamp(GM[key].index + delta, 0, 100);
-    else if (key === 'minxin' && typeof GM[key].trueIndex === 'number') GM[key].trueIndex = clamp(GM[key].trueIndex + delta, 0, 100);
-  }
-
   function _applyBankruptcyStageEffects(def) {
     if (!def || !GM.guoku) return;
     var b = _ensureBankruptcyState(GM.guoku);
@@ -903,6 +1089,13 @@
     if (!Array.isArray(b.effects.ledger)) b.effects.ledger = [];
     var row = { turn: GM.turn || 0, stage: def.stage, stageId: def.id, deltas: {} };
 
+    // 各级后果只走真有的那条线，不在这里再扣一遍（11-09 同志定）：
+    // - 二级欠俸：俸禄真欠发了，记低俸腐败、在任官员离心——欠俸没有别的线管，留在这里。
+    // - 三级举债：借款的利息和副作用借时已算（takeLoanBySource）；原先这里再扣皇威 2。
+    // - 四级加派：加派的民怨和地方浮收加派时已算（Actions.extraTax）；原先这里再扣民心 4、皇威 3，没加派也扣。
+    // - 五级欠饷：军心只在各军欠饷那条线上扣（tm-military applyPayArrearsPressure）；原先这里全军再扣士气 6、补给 4、民心 3。
+    // - 六级赈济断裂：灾荒的后果归天灾那条线（未赈的灾拖得久、饥荒、流民）；原先这里给天下各区一律加民变 5、扣民心 6。
+    // - 七级财政崩溃：原先扣皇权 8、皇威 10、民心 8、外藩观感 10，各区民变加 8——都不对应世上发生的哪件事。
     if (def.stage === 1) {
       row.deltas.credit = -3;
       GM.guoku.fiscalCredit = clamp(safe(GM.guoku.fiscalCredit, 70) - 3, 0, 100);
@@ -912,78 +1105,39 @@
         if (ch && ch.alive !== false && typeof ch.loyalty === 'number' && ch.officialTitle) ch.loyalty = clamp(ch.loyalty - 1, 0, 100);
       });
       row.deltas.lowSalaryCorruption = 6;
-    } else if (def.stage === 3) {
-      GM.guoku.debtPressure = safe(GM.guoku.debtPressure, 0) + 0.12;
-      _adjustAuthorityIndex('huangwei', -2);
-      row.deltas.debtPressure = 0.12;
-      row.deltas.huangwei = -2;
-    } else if (def.stage === 4) {
-      _adjustAuthorityIndex('minxin', -4);
-      _adjustAuthorityIndex('huangwei', -3);
-      if (!GM.guoku.extraTaxPressure) GM.guoku.extraTaxPressure = 0;
-      GM.guoku.extraTaxPressure += 0.08;
-      row.deltas.minxin = -4;
-      row.deltas.huangwei = -3;
-    } else if (def.stage === 5) {
-      if (GM.military && typeof GM.military.morale === 'number') GM.military.morale = clamp(GM.military.morale - 8, 0, 100);
-      (GM.armies || []).forEach(function(army) {
-        if (!army) return;
-        if (typeof army.morale === 'number') army.morale = clamp(army.morale - 6, 0, 100);
-        if (typeof army.supply === 'number') army.supply = clamp(army.supply - 4, 0, 100);
-      });
-      _adjustAuthorityIndex('minxin', -3);
-      row.deltas.armyMorale = -6;
-      row.deltas.minxin = -3;
-    } else if (def.stage === 6) {
-      (GM.regions || []).forEach(function(r) {
-        if (r && typeof r.unrest === 'number') r.unrest = clamp(r.unrest + 5, 0, 100);
-      });
-      _adjustAuthorityIndex('minxin', -6);
-      row.deltas.regionalUnrest = 5;
-      row.deltas.minxin = -6;
-    } else if (def.stage === 7) {
-      _adjustAuthorityIndex('huangquan', -8);
-      _adjustAuthorityIndex('huangwei', -10);
-      _adjustAuthorityIndex('minxin', -8);
-      if (GM.huangwei && GM.huangwei.subDims && GM.huangwei.subDims.foreign) {
-        GM.huangwei.subDims.foreign.value = clamp(GM.huangwei.subDims.foreign.value - 10, 0, 100);
-      }
-      (GM.regions || []).forEach(function(r) {
-        if (r && typeof r.unrest === 'number') r.unrest = clamp(r.unrest + 8, 0, 100);
-      });
-      row.deltas.huangquan = -8;
-      row.deltas.huangwei = -10;
-      row.deltas.minxin = -8;
     }
 
     b.effects.ledger.push(row);
     if (b.effects.ledger.length > 80) b.effects.ledger.splice(0, b.effects.ledger.length - 80);
   }
 
-  function _setBankruptcyStage(g, nextStage) {
+  // 本次危机里真发生、还没报过的那几级：记一笔、报一次、按级起后果（后果一局只起一次，见 appliedStageIds）。
+  // 没发生的级不报不扣——天启空转时帑廪亏空、军饷欠发，却没欠俸、没借钱、没加派，就只报一、五两级。
+  function _announceBankruptcyFacts(b, facts) {
+    if (!Array.isArray(b.episodeStageIds)) b.episodeStageIds = [];
+    for (var s = 1; s <= 7; s++) {
+      if (!facts[s]) continue;
+      var def = _bankruptcyStageDef(s);
+      if (b.episodeStageIds.indexOf(def.id) >= 0) continue;
+      b.episodeStageIds.push(def.id);
+      _pushBankruptcyHistory(b, def, 'advance');
+      _applyBankruptcyStageEffects(def);
+      if (typeof addEB === 'function') addEB('朝代', def.event, { credibility: 'high' });
+    }
+  }
+
+  // 级别照本期账上的事实定：事实好转（如本月军饷发足了）就往回落，不再只升不降。
+  function _setBankruptcyStage(g, nextStage, facts) {
     var b = _ensureBankruptcyState(g);
     nextStage = Math.max(0, Math.min(7, Math.round(nextStage || 0)));
     var oldStage = Math.max(0, Math.min(7, b.stage || 0));
-    if (nextStage > oldStage) {
-      for (var s = oldStage + 1; s <= nextStage; s++) {
-        var def = _bankruptcyStageDef(s);
-        b.stage = s;
-        b.stageId = def.id;
-        b.stageName = def.name;
-        b.active = true;
-        _pushBankruptcyHistory(b, def, 'advance');
-        _applyBankruptcyStageEffects(def);
-        if (typeof addEB === 'function') addEB('朝代', def.event, { credibility: 'high' });
-      }
-    } else if (nextStage < oldStage) {
-      var def2 = nextStage > 0 ? _bankruptcyStageDef(nextStage) : null;
-      b.stage = nextStage;
-      b.stageId = def2 ? def2.id : 'stable';
-      b.stageName = def2 ? def2.name : '财政平稳';
-      b.active = nextStage > 0;
-      _pushBankruptcyHistory(b, def2, 'recover');
-      if (!b.active && typeof addEB === 'function') addEB('朝代', '帑廪渐充，财政危机解除', { credibility: 'high' });
-    }
+    var def = nextStage > 0 ? _bankruptcyStageDef(nextStage) : null;
+    b.stage = nextStage;
+    b.stageId = def ? def.id : 'stable';
+    b.stageName = def ? def.name : '财政平稳';
+    b.active = nextStage > 0;
+    if (nextStage < oldStage) _pushBankruptcyHistory(b, def, 'recover');
+    if (facts && nextStage > 0) _announceBankruptcyFacts(b, facts);
     return b;
   }
 
@@ -993,34 +1147,32 @@
     mr = (typeof mr === 'number' && isFinite(mr) && mr > 0) ? mr : 1;
     var b = _ensureBankruptcyState(g);
     var annual = Math.max(1, safe(g.annualIncome, safe(g.monthlyIncome, 80000) * 12));
-    var inCrisis = (g.balance || 0) < 0 || (g.ledgers && g.ledgers.money && g.ledgers.money.deficit > 0);
+    // 「待诏给付」的旧欠（开局欠饷等，manualSettlement）不算：它只能由诏令清结、自动还款不碰（见 _manualDeficit），
+    // 算进来就又成了「一次欠账=永久危机、破产链升满不解」（07-04 审查定过的病）。天启开局九百九十九万两欠饷全是待诏，
+    // 破产链从第一个月起逐月升级、第八个月必到「财政崩溃」，库里有钱也停不下（11-09 核）。
+    // 这笔欠饷的后果走军队欠饷那条线（欠饷月数、军心、兵变）。
+    var led = g.ledgers && g.ledgers.money;
+    var owed = led ? Math.max(0, safe(led.deficit, 0) - _manualDeficit(led)) : 0;
+    var facts = _bankruptcyFacts(g, owed);
 
-    if (inCrisis) {
+    if (facts[1]) {
       b.recoveryMonths = 0;
       b.consecutiveMonths = (b.consecutiveMonths || 0) + mr;
-      b.severity = Math.max(b.severity || 0, Math.abs(Math.min(0, g.balance || 0)) / annual);
-      var nextStage = _bankruptcyTargetStage(g, b);
-      _setBankruptcyStage(g, nextStage);
-      if (b.consecutiveMonths > 6 && Math.random() < 0.05 * mr) triggerMutinyOrFamine();
+      // 亏空＝库存为负或新欠（库里不再扣成负数，欠下的记在欠项里），面板「亏空超几成年入」照这个
+      b.severity = Math.max(b.severity || 0, Math.max(Math.abs(Math.min(0, g.balance || 0)), owed) / annual);
+      _setBankruptcyStage(g, _bankruptcyTargetStage(facts), facts);
     } else {
       b.recoveryMonths = (b.recoveryMonths || 0) + mr;
       b.consecutiveMonths = Math.max(0, (b.consecutiveMonths || 0) - mr * 1.5);
       b.severity = Math.max(0, (b.severity || 0) - 0.12 * mr);
-      if ((b.stage || 0) > 0) _setBankruptcyStage(g, Math.max(0, (b.stage || 0) - Math.max(1, Math.floor(b.recoveryMonths || 1))));
-      if ((b.stage || 0) <= 0) b.active = false;
+      if ((b.stage || 0) > 0) _setBankruptcyStage(g, 0);
+      // 连着三个月不在危机里，这一场才算过去，再亏空时各级重新报；只回升一两个月不算，免得库底上下晃时反复报同几级。
+      if ((b.recoveryMonths || 0) >= 3 && b.episodeStageIds.length) {
+        b.episodeStageIds = [];
+        if (typeof addEB === 'function') addEB('朝代', '帑廪渐充，财政危机解除', { credibility: 'high' });
+      }
     }
     return b;
-  }
-
-  function triggerMutinyOrFamine() {
-    if (GM.activeWars && GM.activeWars.length > 0) {
-      if (typeof addEB === 'function') addEB('军事', '军饷断绝，兵变四起', { credibility: 'high' });
-      _mxApply(-10, '军饷断绝，兵变四起');
-    }
-    if (GM.activeDisasters && GM.activeDisasters.length > 0) {
-      if (typeof addEB === 'function') addEB('朝代', '赈济不继，饥民暴起', { credibility: 'high' });
-      _mxApply(-15, '赈济不继，饥民暴起', 'disasterRelief');
-    }
   }
 
   // ═════════════════════════════════════════════════════════════
@@ -1046,7 +1198,7 @@
     t = Math.round(t);
     return Math.max(1, Math.min(12, t || 1));
   }
-  // ═══ 天时·灾异推演(2026-07-07·flag disasterSimEnabled 默认关)：环境状态自生天灾 ═══
+  // ═══ 天时·灾异推演(2026-07-07·默认开启·disasterSimEnabled 可关闭)：环境状态自生天灾 ═══
   //   此前 GM.activeDisasters 唯一生产者=AI 叙事一致性补录(apply)——天灾是否发生取决于 LLM 本回合
   //   是否恰好叙及，而非游戏自身环境。此发生器读 climatePhase(小冰河)/nationalLoad/region.disasterLevel
   //   (区域准灾上卷·双轨互认)·确定性 hash 掷灾(不触全局 rng 序列·同局同回合同果·存档重载不漂)·
@@ -1058,10 +1210,30 @@
     return (h % 100000) / 100000;
   }
   function _dsimRegions() {
-    var rs = GM.regions;
-    if (Array.isArray(rs)) return rs.filter(Boolean);
-    if (rs && typeof rs === 'object') return Object.keys(rs).map(function (k) { var o = rs[k]; if (o && typeof o === 'object') { if (!o.id) o.id = k; return o; } return null; }).filter(Boolean);
-    return [];
+    var rs = GM.regions || {}, p = (typeof P !== 'undefined' && P) || {};
+    var info = GM.playerInfo || p.playerInfo || {}, refs = ['player'];
+    [GM.startContext && GM.startContext.playerFactionId, GM.playerFactionId, GM.playerFaction, GM.playerFactionName, info.factionId, info.factionName].forEach(function (v) { if (v) refs.push(String(v)); });
+    (GM.facs || []).forEach(function (f) {
+      if (f && (f.isPlayer || refs.indexOf(String(f.id || '')) >= 0 || refs.indexOf(String(f.name || '')) >= 0)) {
+        if (f.id) refs.push(String(f.id)); if (f.name) refs.push(String(f.name));
+      }
+    });
+    function rows(value) { return Array.isArray(value) ? value.filter(Boolean) : value && typeof value === 'object' ? Object.keys(value).map(function (key) { var row = value[key]; return row && typeof row === 'object' ? { id: row.id || key, name: row.name, disasterLevel: row.disasterLevel, _source: row } : null; }).filter(Boolean) : []; }
+    var legacy = rows(rs), tree = GM.adminHierarchy || {}, top = Array.isArray(tree.divisions) ? tree.divisions : [];
+    refs.some(function (key) { var branch = tree[key]; var list = Array.isArray(branch) ? branch : branch && branch.divisions; if (!top.length && Array.isArray(list) && list.length) { top = list; return true; } return false; });
+    var mapRows = GM.mapData && GM.mapData.regions;
+    mapRows = Array.isArray(mapRows) ? mapRows : [];
+    function regionalSignal(r) {
+      var old = legacy.find(function (row) { return (r.id && row.id === r.id) || (r.name && (row.name === r.name || row.id === r.name)); });
+      var src = old ? (old._source || old) : r;
+      return { id: r.id, name: r.name || (old && old.name) || r.id, disasterLevel: typeof src.disasterLevel === 'number' ? src.disasterLevel : 0, _source: src };
+    }
+    if (top.length) return top.filter(Boolean).map(regionalSignal);
+    if (mapRows.length) return mapRows.filter(function (r) {
+      var owner = r && (r.currentOwner || r.owner || r.factionId || r.factionName || r.ownerName);
+      return r && (!owner || refs.indexOf(String(owner)) >= 0);
+    }).map(regionalSignal);
+    return legacy;
   }
   function _dsimMonth() {
     try { if (typeof calcDateFromTurn === 'function') { var d = calcDateFromTurn(GM.turn || 0); if (d && d.month) return d.month; } } catch (_) {}
@@ -1084,7 +1256,7 @@
   function simulateDisasterGenesis() {
     if (typeof GM === 'undefined' || !GM) return null;
     var _pc = (typeof P !== 'undefined' && P && P.conf) || {};
-    if (_pc.disasterSimEnabled !== true) return null;              // flag 默认关(设置·玩法机制深化)
+    if (_pc.disasterSimEnabled === false) return null;             // 默认开启，保留显式关闭。
     var now = GM.turn || 0;
     if (!Array.isArray(GM.activeDisasters)) GM.activeDisasters = [];
     var simActive = GM.activeDisasters.filter(function (d) { return d && d._simGen; }).length;
@@ -1127,7 +1299,7 @@
     GM._lastSimDisasterTurn = now;
     // 区域准灾释放：上卷成真灾后该区灾级回落(避免同区连环加权)
     if (regionBoost > 0 && regs.length) {
-      regs.forEach(function (r) { if (String(r.name || r.id || '') === regionName) r.disasterLevel = Math.max(0, (r.disasterLevel || 0) * 0.4); });
+      regs.forEach(function (r) { if (String(r.name || r.id || '') === regionName) { var source = r._source || r; source.disasterLevel = Math.max(0, (r.disasterLevel || 0) * 0.4); } });
     }
     if (typeof addEB === 'function') {
       try { addEB('朝代', regionName + '·' + _disasterCatCN(cat) + '起（' + ({ minor: '轻', moderate: '中', severe: '重' })[severity] + '）——' + (E.climatePhase === 'little_ice_age' ? '天时严酷，' : '') + '有司当速议赈济', { credibility: 'high' }); } catch (_e) {}
@@ -1165,7 +1337,7 @@
   // 每回合一次：到期灾害出队(已赈灾者寿命减半·更快平息)·返回平息数。治本"永不消除"。
   function tickDisasters() {
     if (typeof GM === 'undefined' || !GM) return 0;
-    try { simulateDisasterGenesis(); } catch (_eg) {}   // 天时·灾异推演(flag 内自检·默认关零行为·新灾当回合即入派生信号)
+    try { simulateDisasterGenesis(); } catch (_eg) {}   // 天时·灾异推演(显式关闭时跳过发生器·新灾当回合即入派生信号)
     if (!Array.isArray(GM.activeDisasters) || !GM.activeDisasters.length) { _syncDisasterSignals([]); return 0; }  // 无灾:清陈旧派生信号(原早返回致 disasterLevel 永不归零)
     var now = GM.turn || 0, kept = [], passed = 0;
     GM.activeDisasters.forEach(function(d) {
@@ -1183,12 +1355,59 @@
     return passed;
   }
 
+  // 剧本写在区划上的灾（division.disaster，如天启陕西大饥荒）不在在册天灾 GM.activeDisasters 里，原先开仓数不到它：
+  //   赈陕西被当「无灾空赈」，民心回升减半、流民不复业，民变判定（tm-revolt-cases.js）也读不到「在赈」。
+  //   开仓时一并记「已赈」与回合（_relieved、_reliefTurn）。这类灾剧本不设期限，过几回合可再赈；同一回合只算一次。
+  //   只管玩家一方的区划；指定了地方的，按区划名（去府州卫等后缀）、编号或灾情里列的受灾子区划认。
+  function _divBaseName(name) {
+    var s = String(name == null ? '' : name).trim();
+    var b = s.replace(/(承宣布政使司|布政使司|都指挥使司|府|州|卫|镇)$/, '');
+    return b.length >= 2 ? b : s;
+  }
+  function _reliefScenarioDisasters(scale, region) {
+    var ah = GM.adminHierarchy && GM.adminHierarchy.player;
+    var tops = ah && (ah.divisions || ah.children);
+    if (!Array.isArray(tops)) return 0;
+    var turn = GM.turn || 0, want = String(region == null ? '' : region).trim(), wantBase = _divBaseName(want), n = 0;
+    function hit(node, d) {
+      if (scale === 'national' || !want) return true;
+      if (node.id === want || node.name === want || _divBaseName(node.name) === wantBase) return true;
+      return (Array.isArray(d.affectedSubDivisions) ? d.affectedSubDivisions : []).some(function (s) { return _divBaseName(s) === wantBase; });
+    }
+    (function walk(list) {
+      list.forEach(function (node) {
+        if (!node || typeof node !== 'object') return;
+        var d = node.disaster;
+        if (d && typeof d === 'object' && d.active !== false && hit(node, d) && d._reliefTurn !== turn) {
+          d._relieved = true; d._reliefTurn = turn; n++;
+        }
+        var kids = node.children || node.divisions || node.subs;
+        if (Array.isArray(kids)) walk(kids);
+      });
+    })(tops);
+    return n;
+  }
+
+  // 赈款实到而非下单时才济灾。不走开仓扣银和放粮增益，也不波及相邻地区。
+  function receiveRelief(order) {
+    if(!order||!order.toRegion||order.purpose!=='disaster_relief'||!(order.deliveredAmount>0))return;
+    var area=_divBaseName(order.regionName);
+    (Array.isArray(GM.activeDisasters)?GM.activeDisasters:[]).forEach(function(d){
+      if(d&&!d._relieved&&d.active!==false&&(d.regionId===order.toRegion||d.region===order.toRegion||
+          !d.regionId&&area&&_divBaseName(d.region)===area)){
+        d._relieved=true;d._reliefTurn=GM.turn||0;
+      }
+    });
+    _reliefScenarioDisasters('regional',order.toRegion);
+  }
+
   var Actions = {
     // 加派（临时提高税率）
     extraTax: function(rate) {
+      if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.actionSupport(GM);
       ensureGuokuModel();
       var g = GM.guoku;
-      rate = clamp(rate || 0.3, 0, 1.0);
+      rate = clamp(finiteNumberOr(rate, 0.3), 0, 1.0);
       g.emergency.extraTax.active = true;
       g.emergency.extraTax.rate = rate;
       // 立即效果：腐败+（地方乘机浮收）
@@ -1203,6 +1422,7 @@
 
     // 开仓放粮（紧急赈济）·region 可选(国赈全境/指定区赈该区/未指定赈全部在灾)
     openGranary: function(scale, region) {
+      if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.actionSupport(GM);
       ensureGuokuModel();
       var g = GM.guoku;
       scale = scale || 'regional';
@@ -1219,6 +1439,7 @@
           if (hit && !d._relieved) { d._relieved = true; d._reliefTurn = GM.turn || 0; relieved++; }
         });
       }
+      relieved += _reliefScenarioDisasters(scale, region);   // 剧本写在区划上的灾也是在灾（见上）
       GM._grainReleaseTurn = GM.turn || 0;   // 放粮入市信号→updatePriceIndex 平抑粮价指数(央地平粜同写此信号)
       // 民心回升：有灾可赈按 scale·无灾空赈减半(避免无灾刷民心)
       var minxinGain = scale === 'national' ? 15 :
@@ -1241,7 +1462,7 @@
             _hj.mouths = (Number(_hj.mouths) || 0) + resettled; // 守恒回编户
           }
         }
-      } catch (_zhE) {}
+      } catch (_zhE) { try { window.TM && TM.errors && TM.errors.captureSilent(_zhE, 'guoku:relief-taohu'); } catch (_) {} }
       if (typeof addEB === 'function') addEB('朝代', '开仓赈济（' + scale + '）' + (relieved ? '·赈 ' + relieved + ' 处灾情' : '') + (resettled ? '·流民复业 ' + resettled : ''), { credibility: 'high' });
       return { success: true, relieved: relieved, resettled: resettled };
     },
@@ -1250,8 +1471,8 @@
     takeLoan: function(amount, term) {
       ensureGuokuModel();
       var g = GM.guoku;
-      amount = amount || 200000;
-      term = term || 12;  // 默认12月
+      amount = finiteNumberOr(amount, 200000);
+      term = finiteNumberOr(term, 12);  // 默认12月
       g.balance += amount;
       g.emergency.loan.active = true;
       g.emergency.loan.amount = amount;
@@ -1267,8 +1488,8 @@
     // 裁冗员（节流）
     cutOfficials: function(percent) {
       ensureGuokuModel();
-      percent = percent || 0.1;  // 默认裁 10%
-      if (!GM.totalOfficials) GM.totalOfficials = 500;
+      percent = finiteNumberOr(percent, 0.1);  // 默认裁 10%
+      if (typeof GM.totalOfficials !== 'number' || !Number.isFinite(GM.totalOfficials)) GM.totalOfficials = 500;
       var cut = Math.floor(GM.totalOfficials * percent);
       GM.totalOfficials -= cut;
       // 皇权代价（官员离心）
@@ -1288,10 +1509,10 @@
     // 减赋（长线惠民）
     reduceTax: function(percent) {
       ensureGuokuModel();
-      percent = percent || 0.2;
+      percent = finiteNumberOr(percent, 0.2);
       // 通过调整 taxRateMultiplier
       if (!GM.hukou) GM.hukou = {};
-      GM.hukou.taxRateMultiplier = (GM.hukou.taxRateMultiplier || 1) * (1 - percent);
+      GM.hukou.taxRateMultiplier = finiteNumberOr(GM.hukou.taxRateMultiplier, 1) * (1 - percent);
       _mxApply(percent * 30, '减税' + Math.round(percent*100) + '%·民困得纾', 'taxation');
       if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangwei) {
         global.AuthorityEngines.adjustHuangwei('benevolence', percent * 8, '减赋施仁');
@@ -1303,7 +1524,7 @@
     // 发行纸币（历代险招）
     issuePaperCurrency: function(amount) {
       ensureGuokuModel();
-      amount = amount || 500000;
+      amount = finiteNumberOr(amount, 500000);
       GM.guoku.balance += amount;
       // 立即后果：通胀、皇威损
       if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangwei) {
@@ -1328,8 +1549,13 @@
 
     // 提取最近 12 月数据汇总
     var recent = g.history.monthly.slice(-12);
-    var totalIn = 0, totalOut = 0;
-    recent.forEach(function(m) { totalIn += m.income || 0; totalOut += m.expense || 0; });
+    var totalIn = 0, totalOut = 0, resourceTotals={},coveredDays=0;
+    if(unifiedFiscalActive()){
+      var remaining=360;
+      g.history.monthly.slice().reverse().some(function(m){var days=Math.max(.001,Number(m.periodDays)||30),take=Math.min(days,remaining),share=take/days;
+        totalIn+=(Number(m.periodIncome)||0)*share;totalOut+=(Number(m.periodExpense)||0)*share;remaining-=take;coveredDays+=take;
+        ['money','grain','cloth'].forEach(function(k){if(!resourceTotals[k])resourceTotals[k]={income:0,expense:0};var r=(m.resources||{})[k]||{};resourceTotals[k].income+=(Number(r.income)||0)*share;resourceTotals[k].expense+=(Number(r.expense)||0)*share;});return remaining<=0;});
+    }else recent.forEach(function(m) { totalIn += m.income || 0; totalOut += m.expense || 0; });
 
     var archive = {
       year: year,
@@ -1337,6 +1563,8 @@
       totalExpense: totalOut,
       netChange: totalIn - totalOut,
       finalBalance: g.balance,
+      periodDays: unifiedFiscalActive()?coveredDays:360,
+      resources: resourceTotals,
       sources: Object.assign({}, g.sources),
       expenses: Object.assign({}, g.expenses),
       bankruptcyMonths: g.bankruptcy.consecutiveMonths,
@@ -1346,11 +1574,12 @@
         cloth: g.ledgers.cloth.stock
       }
     };
-    g.history.yearly.push(archive);
+    var priorYear=g.history.yearly[g.history.yearly.length-1];
+    if(unifiedFiscalActive()&&priorYear&&priorYear.year===year)g.history.yearly[g.history.yearly.length-1]=archive;else g.history.yearly.push(archive); // arch-ok: 本库归档写口按年替换同一本决算。
     if (g.history.yearly.length > 40) g.history.yearly = g.history.yearly.slice(-40);
     if (typeof addEB === 'function') {
       var status = archive.netChange >= 0 ? '岁有余' : '岁亏';
-      addEB('朝代', year + '年度决算：' + status + Math.round(Math.abs(archive.netChange)/10000) + '万两', {
+      addEB('朝代', year + '年度决算：' + status + Math.round(Math.abs(archive.netChange)/10000) + '万' + ((g.unit&&g.unit.money)||'两'), {
         credibility: 'high'
       });
     }
@@ -1442,6 +1671,45 @@
       if (go.monthlyExpense !== undefined) GM.guoku.monthlyExpense = go.monthlyExpense;
       if (go.annualIncome !== undefined)  GM.guoku.annualIncome = go.annualIncome;
     }
+    // 兼容·2026-08 玩家剧本事故：案卷/国师常把财政写进 fiscalConfig.{treasury,monthlyIncome,monthlyExpense}
+    // 或 guoku.{money,grain,库存折贯,常平仓石}——这些键此前零读者 → 作者国库/月入设定全灭（开局退回朝代默认）。
+    // 归一为兜底：显式 initialMoney/balance/monthly*Estimate 仍优先；月入月支依旧只是占位（真值由 CascadeTax 活算覆盖）。
+    if (scenarioOverride) {
+      var _goC = scenarioOverride.guoku || {};
+      var _fcC = scenarioOverride.fiscalConfig || {};
+      var _pickFiscalNum = function () { for (var _i = 0; _i < arguments.length; _i++) { var _raw = arguments[_i]; if (_raw === null || _raw === undefined || (typeof _raw === 'string' && _raw.trim() === '')) continue; var _v = Number(_raw); if (isFinite(_v) && _v >= 0) return _v; } return null; };
+      if (_goC.initialMoney === undefined && _goC.balance === undefined) {
+        var _legacyStock = _pickFiscalNum(_goC.money, _goC['库存折贯'], _fcC.treasury);
+        if (_legacyStock !== null) { GM.guoku.balance = _legacyStock; GM.guoku.ledgers.money.stock = _legacyStock; } // arch-ok：本函数即 guoku 模型初始化写口（与上方剧本覆盖块同类）
+      }
+      if (_goC.initialGrain === undefined) {
+        var _legacyGrain = _pickFiscalNum(_goC.grain, _goC['常平仓石']);
+        if (_legacyGrain !== null) { GM.guoku.ledgers.grain.stock = _legacyGrain; GM.guoku.grain = _legacyGrain; } // arch-ok：guoku 初始化写口
+      }
+      if (_goC.initialCloth === undefined) {
+        var _legacyCloth = _pickFiscalNum(_goC.cloth);
+        if (_legacyCloth !== null) { GM.guoku.ledgers.cloth.stock = _legacyCloth; GM.guoku.cloth = _legacyCloth; } // arch-ok：guoku 初始化写口
+      }
+      var _hasIncEst = !!(_goC.monthlyIncomeEstimate && _goC.monthlyIncomeEstimate.money != null);
+      if (!_hasIncEst && _goC.monthlyIncome === undefined && !(typeof GM !== 'undefined' && GM && GM._lastCascadeSummary)) {
+        var _legacyInc = _pickFiscalNum(_fcC.monthlyIncome);
+        if (_legacyInc !== null) GM.guoku.monthlyIncome = _legacyInc; // arch-ok：guoku 初始化写口
+      }
+      var _hasExpEst = !!(_goC.monthlyExpenseEstimate && _goC.monthlyExpenseEstimate.money != null);
+      if (!_hasExpEst && _goC.monthlyExpense === undefined) {
+        var _legacyExp = _pickFiscalNum(_fcC.monthlyExpense);
+        if (_legacyExp !== null) GM.guoku.monthlyExpense = _legacyExp; // arch-ok：guoku 初始化写口
+      }
+    }
+    if (unifiedFiscalActive()) {
+      var account=GM.guoku, meta=scenarioOverride&&scenarioOverride.guoku||{};
+      ['displayName','accountScope','custodyNote'].forEach(function(k){if(meta[k]!=null)account[k]=meta[k];}); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      account.turnIncome=0;account.turnExpense=0;account.lastDelta=0; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      account.monthlyIncome=0;account.monthlyExpense=0;account.annualIncome=0; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      ['money','grain','cloth'].forEach(function(k){var led=account.ledgers[k];led.thisTurnIn=0;led.thisTurnOut=0;led.sources={};led.sinks={};});
+    }
+    // 初始化是完整快照边界：不能等下一次财政结算才让顶栏/下游读到同一库存。
+    GM.guoku.money = GM.guoku.ledgers.money.stock; // arch-ok canonical guoku initialization owns scalar mirrors
     return { dynasty: dynasty, phase: phase, multiplier: mult };
   }
 
@@ -1451,6 +1719,7 @@
   // ═════════════════════════════════════════════════════════════
 
   function applyTyrantFiscalDistortion(mr) {
+    if (unifiedFiscalActive()) return; // ReportedView carries misleading reports; no phantom resource stock.
     if (!GM.huangwei || !GM.guoku) return;
     if (GM.huangwei.index < 90) return;
     var monthlyIncome = GM.guoku.monthlyIncome || 0;
@@ -1465,6 +1734,7 @@
   }
 
   function applyTaxMinxinFeedback(mr) {
+    if (unifiedFiscalActive()) return; // Local tax/role burdens consume assessed taxes; the legacy cash-per-capita heuristic is a different model.
     if (!GM.minxin || !GM.guoku) return;
     var g = GM.guoku;
     var overCollect = (GM.fiscal && GM.fiscal.floatingCollectionRate) || 0;
@@ -1491,13 +1761,14 @@
     if (GM.mapData && GM.mapData.cities) {
       return Object.keys(GM.mapData.cities).map(function(cid) {
         var c = GM.mapData.cities[cid];
-        return { id: cid, name: c.name || cid, population: c.population || 0 };
+      return { id: cid, name: c.name || cid, population: finiteNumberOr(c.population, 0) };
       });
     }
     return [{ id: 'national', name: '全境', population: safe((GM.hukou||{}).registeredTotal, 1e7) }];
   }
 
   function updateRegionalAccounts(mr, totalMonthlyIncome, totalMonthlyExpense) {
+    if(unifiedFiscalActive())return; // Local publicTreasury/fiscal ledgers are authoritative; do not create population-apportioned shadow stocks.
     if (!GM.guoku.byRegion) GM.guoku.byRegion = {};
     if (GM.adminHierarchy && GM._lastCascadeTurn === GM.turn) {
       var seen = {};
@@ -1528,10 +1799,10 @@
     }
     var regions = getRegions();
     var totalPop = 0;
-    regions.forEach(function(r) { totalPop += r.population || 1; });
-    if (totalPop === 0) totalPop = 1;
+    regions.forEach(function(r) { totalPop += Math.max(0, finiteNumberOr(r.population, 0)); });
+    var equalShare = totalPop <= 0 ? (1 / Math.max(1, regions.length)) : 0;
     regions.forEach(function(r) {
-      var share = (r.population || 1) / totalPop;
+      var share = totalPop > 0 ? Math.max(0, finiteNumberOr(r.population, 0)) / totalPop : equalShare;
       if (!GM.guoku.byRegion[r.id]) {
         GM.guoku.byRegion[r.id] = {
           name: r.name,
@@ -1558,7 +1829,8 @@
   function updateGrainClothFlow(mr) {
     var g = GM.guoku;
     if (!g.ledgers) return;
-    if (GM._lastCascadeTurn === GM.turn) {
+    // 结算在 GM.turn++ 之后，cascade 记的是上一回合（同 monthlySettle 的 2026-06-11 修法）；只认本回合时，真账之外又按老公式多跑一遍粮布
+    if (GM._lastCascadeTurn === GM.turn || GM._lastCascadeTurn === GM.turn - 1 || unifiedFiscalActive()) {
       var grainL = g.ledgers.grain, clothL = g.ledgers.cloth;
       if (grainL) {
         grainL.history = grainL.history || [];
@@ -1683,7 +1955,7 @@
           var found = -(GM.hukou.estimatedHidden || 0) * eff.hiddenHouseholdDelta;
           GM.hukou.registeredTotal += Math.floor(found);
         }
-        if (eff.populationGrowthBonus && GM.hukou) GM.hukou.growthBonus = (GM.hukou.growthBonus || 0) + eff.populationGrowthBonus;
+        if (eff.populationGrowthBonus && GM.hukou) GM.hukou.growthBonus = finiteNumberOr(GM.hukou.growthBonus, 0) + eff.populationGrowthBonus;
         if (eff.minxinDelta) _mxApply(eff.minxinDelta, '财政改革奏效及民');
         if (eff.huangweiDelta && GM.huangwei) {
           if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangwei) {
@@ -1704,7 +1976,7 @@
     if (!GM.prices) GM.prices = { grain:1.0, cloth:1.0, general:1.0 };
     var g = GM.guoku;
     var grainStock = (g.ledgers.grain && g.ledgers.grain.stock) || 0;
-    var annualNeed = ((GM.hukou || {}).registeredTotal || 1e7) * 0.6;
+    var annualNeed = finiteNumberOr((GM.hukou || {}).registeredTotal, 1e7) * 0.6;
     var stockRatio = grainStock / Math.max(1, annualNeed);
     var stockFactor = stockRatio < 0.3 ? 1.8 : stockRatio < 0.6 ? 1.3 : stockRatio < 1.0 ? 1.0 : 0.9;
     var inflationFactor = 1.0;
@@ -1741,15 +2013,14 @@
     var prompt = '你是财政辅政大臣。玩家颁下诏令："' + decreeText + '"。请' + hint + '。以 JSON 回复：{"amount":数值, "reason":"短解释"}。只输出 JSON。';
     try {
       var resp = await callAI(prompt, 200);
-      var m = (resp || '').match(/\{[\s\S]*\}/);
-      if (!m) return null;
-      return JSON.parse(m[0]);
+      var parsed = (typeof robustParseJSON === 'function') ? robustParseJSON(resp || '') : JSON.parse(resp || '');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     } catch(e) { console.warn('[guoku] aiParseFiscalDecree:', e.message); return null; }
   }
 
   var MintingActions = {
     lightCoining: function(reduction) {
-      reduction = reduction || 0.2;
+      reduction = finiteNumberOr(reduction, 0.2);
       var g = GM.guoku;
       var boost = (g.monthlyIncome || 0) * 3 * reduction;
       g.balance += boost;
@@ -1793,8 +2064,22 @@
     var _wrappedSources = {};
     Object.keys(_origSources).forEach(function(key) {
       _wrappedSources[key] = function() {
-        var cfg = ((typeof P !== 'undefined' && P.fiscalConfig) || (GM.fiscalConfig) || {}).taxesEnabled;
-        if (cfg && cfg[key] === false) return 0;
+        var declared = declaredProductionForecast();
+        if (declared) {
+          var items = [], total = 0; // 标签归类与征税过滤共用 FiscalStatement.taxCategory（2026-10-17·新税表分支经 CascadeTax 必有 FiscalStatement）
+          declared.regions.forEach(function(r) { r.taxes.forEach(function(t) {
+            var category = global.FiscalStatement.taxCategory(t.sourceTag);
+            if (category === key && t.resource === 'money') { total += t.central; items.push({id:t.id,name:t.name,amount:t.central,note:'现行税表年度上解预计'}); }
+          }); });
+          var grouped = {};
+          items.forEach(function(t) { if (!grouped[t.id]) grouped[t.id] = Object.assign({},t,{amount:0}); grouped[t.id].amount += t.amount; });
+          _setSubs(key, Object.keys(grouped).map(function(id) { return grouped[id]; }));
+          return total;
+        }
+        var cfg = (sourceFiscalConfig() || GM.fiscalConfig || {}).taxesEnabled;
+        // 2026-10-17：布尔开关与整理后的作者标记同认；有财政引擎时用它的分层开关，与征税过滤同一套，空的上层配置不再遮住下层（复审 F9）
+        var switches = global.FiscalEngine && global.FiscalEngine.authorTaxSwitches ? global.FiscalEngine.authorTaxSwitches(GM) : (global.FiscalStatement && global.FiscalStatement.taxSwitches ? global.FiscalStatement.taxSwitches((GM.fiscalConfig || {}).taxesEnabled, global.FiscalStatement.taxSwitches(cfg)) : (cfg || {})); // 无财政引擎时按 P / 旧配置 → GM 两层合并，与 getFiscalConfig 同序
+        if (switches[key] === false) return 0;
         var val = _origSources[key]() || 0;
         var mults = (GM.guoku && GM.guoku.sourceMultipliers) || {};
         if (mults[key] !== undefined) val *= mults[key];
@@ -1822,7 +2107,7 @@
     var _origJunxiang = Expenses.junxiang;
     Expenses.junxiang = function() {
       var base = _origJunxiang() || 0;
-      var mult = (GM.guoku && GM.guoku._militaryCostMultiplier) || 1;
+      var mult = finiteNumberOr(GM.guoku && GM.guoku._militaryCostMultiplier, 1);
       return base * mult;
     };
   })();
@@ -1977,32 +2262,40 @@
 
   async function aiFiscalAdvisor() {
     if (!isAIAvailable()) return { available: false, analysis: _ruleBasedFiscalAdvisor() };
-    var g = GM.guoku || {}, n = GM.neitang || {};
+    var g = global.FiscalEngine.readAccountStatement({game:GM,account:GM.guoku,scope:'central'}).account, n = global.FiscalEngine.readAccountStatement({game:GM,account:GM.neitang,scope:'internal'}).account;
+    var unit=g.unit||{money:'两',grain:'石',cloth:'匹'};
     var reform = (g.ongoingReforms || []).map(function(o) { return (FISCAL_REFORMS[o.id] || {}).name; }).join('、') || '无';
     var completed = (g.completedReforms || []).map(function(id) { return (FISCAL_REFORMS[id] || {}).name; }).join('、') || '无';
     var cabal = ((GM.corruption || {}).entrenchedFactions || []).map(function(f) { return f.name; }).join('、') || '无';
     var prompt = '你扮演户部尚书，为陛下参议财政大计。以奏疏体（200 字内，文言雅训），分析三项：1) 帑廪现况断言（岁有余/岁亏/危殆）2) 当务之急：加派/开仓/借贷/减赋/裁员/发钞/改革，择一二。3) 副作用预警。\n\n当前时局：'
-      + '\n- 帑廪 ' + Math.round(g.balance || 0) + ' 两（年入 ' + Math.round(g.annualIncome || 0) + '）'
+      + '\n- 帑廪 ' + Math.round(g.money != null ? g.money : g.balance || 0) + unit.money + '（年入 ' + Math.round(g.annualIncome || 0) + '）'
       + '\n- 月入 ' + Math.round(g.monthlyIncome || 0) + '，月支 ' + Math.round(g.monthlyExpense || 0)
-      + '\n- 实征率 ' + Math.round((g.actualTaxRate || 1) * 100) + '%'
-      + '\n- 内帑 ' + Math.round(n.balance || 0) + ' 两'
-      + '\n- 皇权 ' + Math.round((GM.huangquan || {}).index || 50) + '，皇威 ' + Math.round((GM.huangwei || {}).index || 50)
-      + '\n- 民心 ' + Math.round((GM.minxin || {}).trueIndex || 50)
-      + '\n- 粮价 ' + (((GM.prices || {}).grain) || 1).toFixed(2) + ' ×'
+      + '\n- 实征率 ' + Math.round(finiteNumberOr(g.actualTaxRate, 1) * 100) + '%'
+      + '\n- 内帑 ' + Math.round(n.money != null ? n.money : n.balance || 0) + unit.money
+      + '\n- 皇权 ' + Math.round(finiteNumberOr((GM.huangquan || {}).index, 50)) + '，皇威 ' + Math.round(finiteNumberOr((GM.huangwei || {}).index, 50))
+      + '\n- 民心 ' + Math.round(finiteNumberOr((GM.minxin || {}).trueIndex, 50))
+      + '\n- 粮价 ' + finiteNumberOr((GM.prices || {}).grain, 1).toFixed(2) + ' ×'
       + '\n- 施行中改革：' + reform + '；已完成：' + completed
       + '\n- 腐败集团：' + cabal
       + '\n- 破产：' + (g.bankruptcy && g.bankruptcy.active ? '已连续 ' + Math.round(g.bankruptcy.consecutiveMonths || 0) + ' 月' : '否')
       + '\n\n直接输出奏疏（"臣户部尚书某某谨奏……"），不含解释。';
+    prompt+='\n本期'+g.turnDays+'日；'+(g.flowBasis==='forecast'?'以下为预算，尚未实收实支':'以下为账册记载')+'。钱粮布分别计量，不自动折钱。国库岁支分类：'+JSON.stringify(g.expenses||{})+'；内帑岁支分类：'+JSON.stringify(n.expenses||{})+'。库存与预算区分，跨库转拨不是新增税收。';
     try { var text = await callAI(prompt, 600); return { available: true, analysis: (text || '').trim() }; }
     catch(e) { console.warn('[guoku] aiFiscalAdvisor:', e.message); return { available: false, analysis: _ruleBasedFiscalAdvisor(), error: e.message }; }
   }
 
   function _ruleBasedFiscalAdvisor() {
+    if (unifiedFiscalActive()) {
+      var b=global.CascadeTax.previewBudget({game:GM,faction:'player',turnDays:30}), gk=GM.guoku||{}, parts=[];
+      if (!b) return '臣请先令有司具呈征支全册，再议筹画。';
+      ['money','grain','cloth'].forEach(function(k){var income=b.totals.central[k]||0,expense=b.expenses.central[k]||0,unit=b.period.unit[k],name=k==='money'?'钱':k==='grain'?'粮':'帛';parts.push(name+'月拟入'+Math.round(income)+unit+'，拟支'+Math.round(expense)+unit+'，'+(income>=expense?'可余':'尚缺')+Math.round(Math.abs(income-expense))+unit);});
+      return '臣据现行征支册计，'+parts.join('；')+'。款物未到，不可先作见储。请先核欠支与转运缓急，宫中、军储及百司各守支给凭由；如须加征或移用，俟明诏再行。';
+    }
     var g = GM.guoku || {};
-    var balance = g.balance || 0, annual = g.annualIncome || 1;
-    var h = (GM.huangquan || {}).index || 50;
-    var m = (GM.minxin || {}).trueIndex || 50;
-    var grainPrice = ((GM.prices || {}).grain) || 1;
+    var balance = finiteNumberOr(g.balance, 0), annual = finiteNumberOr(g.annualIncome, 1);
+    var h = finiteNumberOr((GM.huangquan || {}).index, 50);
+    var m = finiteNumberOr((GM.minxin || {}).trueIndex, 50);
+    var grainPrice = finiteNumberOr((GM.prices || {}).grain, 1);
     var lines = [];
     if (g.bankruptcy && g.bankruptcy.active) lines.push('【断言】帑廪已破，' + Math.round(g.bankruptcy.consecutiveMonths || 0) + ' 月连亏，危殆。');
     else if (balance < annual * 0.2) lines.push('【断言】帑廪不足年入二成，近于危境。');
@@ -2032,7 +2325,7 @@
   // ═════════════════════════════════════════════════════════════
 
   function calcCustomTaxes() {
-    var cfg = ((typeof P !== 'undefined' && P.fiscalConfig) || {}).customTaxes;
+    var cfg = (sourceFiscalConfig() || {}).customTaxes;
     if (!Array.isArray(cfg) || cfg.length === 0) return {};
     var results = {};
     cfg.forEach(function(tax) {
@@ -2040,11 +2333,11 @@
       var val = 0;
       var regTotal = safe((GM.hukou || {}).registeredTotal, 1e7);
       try {
-        if (tax.formulaType === 'perCapita') val = regTotal * (tax.rate || 0.01);
+        if (tax.formulaType === 'perCapita') val = regTotal * finiteNumberOr(tax.rate, 0.01);
         else if (tax.formulaType === 'flat') val = tax.amount || 0;
         else if (tax.formulaType === 'percent') {
           var baseVal = tax.base === 'commerce' ? regTotal * 0.1 : tax.base === 'land' ? regTotal * 0.05 : regTotal;
-          val = baseVal * (tax.rate || 0.01);
+          val = baseVal * finiteNumberOr(tax.rate, 0.01);
         }
       } catch(e) { val = 0; }
       results[tax.id] = { amount: val, name: tax.name || tax.id };
@@ -2057,6 +2350,7 @@
     var _origQita = Sources.qita;
     Sources.qita = function() {
       var base = _origQita() || 0;
+      if (GM.fiscalConfig && GM.fiscalConfig.productionTaxVersion) return base; // customTaxes 已在共用税表中计过
       var custom = calcCustomTaxes();
       var total = base;
       for (var k in custom) total += custom[k].amount;
@@ -2071,7 +2365,7 @@
     if (typeof getCurrentYear === 'function') return getCurrentYear();
     var dpv = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
     var baseYear = (typeof P !== 'undefined' && P.time && typeof P.time.year === 'number') ? P.time.year : 0;
-    return baseYear + Math.floor(Math.max(0, (GM.turn || 1) - 1) * dpv / 365);
+    return baseYear + Math.floor(Math.max(0, (GM.turn || 1) - 1) * dpv / (unifiedFiscalActive() ? 360 : 365));
   }
   function _getYearCum(direction) {
     if (!GM.neitang._transferYearCum) GM.neitang._transferYearCum = {};
@@ -2093,7 +2387,8 @@
   // p6 inline·NeitangEngine wraps (条件 if NeitangEngine 已加载)
   if (typeof NeitangEngine !== 'undefined' && NeitangEngine.Actions) {
     var _origTransferIn = NeitangEngine.Actions.transferFromGuoku;
-    NeitangEngine.Actions.transferFromGuoku = function(amount) {
+    NeitangEngine.Actions.transferFromGuoku = function(amount, options) {
+      if (unifiedFiscalActive()) return _origTransferIn.call(this, amount, options);
       var rules = (GM.neitang && GM.neitang.neicangRules) || {};
       var limits = (rules.transferLimits || {}).guokuToNeicang || {};
       if (limits.maxPerTransfer && amount > limits.maxPerTransfer) {
@@ -2110,7 +2405,8 @@
       return r;
     };
     var _origRescue = NeitangEngine.Actions.rescueGuoku;
-    NeitangEngine.Actions.rescueGuoku = function(amount) {
+    NeitangEngine.Actions.rescueGuoku = function(amount, options) {
+      if (unifiedFiscalActive()) return _origRescue.call(this, amount, options);
       var rules = (GM.neitang && GM.neitang.neicangRules) || {};
       var limits = (rules.transferLimits || {}).neicangToGuoku || {};
       if (limits.maxPerTransfer && amount > limits.maxPerTransfer) {
@@ -2129,6 +2425,8 @@
   }
 
   function processFixedDeductions(mr) {
+    // Unified budgets settle named recurring expenses and transfers through the fiscal owner.
+    if (unifiedFiscalActive()) return;
     if (!GM.neitang || !GM.neitang.neicangRules) return;
     var deds = GM.neitang.neicangRules.fixedDeductions;
     if (!Array.isArray(deds) || deds.length === 0) return;
@@ -2185,7 +2483,7 @@
     var srcLines = [];
     var srcLabels = { tianfu:'田赋', dingshui:'丁税', caoliang:'漕粮', yanlizhuan:'专卖', shipaiShui:'市舶', quanShui:'榷税', juanNa:'捐纳', qita:'其他' };
     for (var k in sources) srcLines.push((srcLabels[k]||k) + ' ' + Math.round(sources[k]||0));
-    var prompt = '你扮演户部左侍郎，奏疏体（200 字内）为陛下分析税种结构并建议：\n- 本岁各税：' + srcLines.join('，') + '\n- 民心 ' + Math.round((GM.minxin||{}).trueIndex || 50) + '，粮价 ' + (((GM.prices||{}).grain)||1).toFixed(2) + '倍\n- 改革：' + (((g.completedReforms||[]).length ? '已' : '未') + '行大改') + '\n\n请指出当今税制弊端（如税种单一/重农轻商/丁税过重等），并建议增减/改革。直接输出奏疏。';
+    var prompt = '你扮演户部左侍郎，奏疏体（200 字内）为陛下分析税种结构并建议：\n- 本岁各税：' + srcLines.join('，') + '\n- 民心 ' + Math.round(finiteNumberOr((GM.minxin||{}).trueIndex, 50)) + '，粮价 ' + finiteNumberOr((GM.prices||{}).grain, 1).toFixed(2) + '倍\n- 改革：' + (((g.completedReforms||[]).length ? '已' : '未') + '行大改') + '\n\n请指出当今税制弊端（如税种单一/重农轻商/丁税过重等），并建议增减/改革。直接输出奏疏。';
     try { var text = await callAI(prompt, 500); return { available: true, analysis: (text || '').trim() }; }
     catch(e) { return { available: false, analysis: _ruleTaxAdvisor(), error: e.message }; }
   }
@@ -2225,28 +2523,59 @@
   // 清偿旧欠：库有余则按月偿还 ledgers.money.deficit（欠俸/欠饷累欠）。
   // deficit 此前全仓只进不出——一次欠账=永久 inCrisis·破产链棘轮升满永不解除(2026-07-04 审查定罪)。
   // 节奏：每月最多偿 月入25%×mr·且不动用库藏最后一成(留缓冲)·清讫发邸报。
+  // 「待诏给付」的旧欠（开局欠饷等，manualSettlement）只能由诏令清结，自动还款不碰，统一预算结算同此口径。
+  // 原先连它一起还：天启开局九百九十九万两欠饷全是待诏，每期被自动还掉三万多；晚唐那笔还完总数归零，明细还挂着
+  function _manualDeficit(led) {
+    var d = (led && led.deficitDetails) || {};
+    return Object.keys(d).reduce(function(n, c) { return n + (d[c] || []).filter(function(r) { return r && r.manualSettlement === true; }).reduce(function(s, r) { return s + Math.max(0, safe(r.amount, 0)); }, 0); }, 0);
+  }
+  // 这一期能还多少：预估和结算共用
+  function _repayDeficitAmount(available, monthlyIncome, mr) {
+    var led = GM.guoku && GM.guoku.ledgers && GM.guoku.ledgers.money;
+    var owed = led ? Math.max(0, safe(led.deficit, 0) - _manualDeficit(led)) : 0;
+    var avail = Math.max(0, safe(available, 0));
+    if (!owed || avail <= 0) return 0;
+    var monthly = Math.max(0, safe(monthlyIncome, 0));
+    var cap = monthly > 0 ? monthly * 0.25 * mr : avail * 0.25;
+    return Math.max(0, Math.round(Math.min(owed, avail * 0.9, cap)));
+  }
   function _repayDeficit(mr) {
     var g = GM.guoku;
     var led = g && g.ledgers && g.ledgers.money;
     if (!led) return 0;
     var owed = Math.max(0, safe(led.deficit, 0));
-    if (!owed) return 0;
-    var avail = Math.max(0, safe(g.balance, 0));
-    if (avail <= 0) return 0;
-    var monthly = Math.max(0, safe(g.monthlyIncome, 0));
-    var cap = monthly > 0 ? monthly * 0.25 * mr : avail * 0.25;
-    var pay = Math.round(Math.min(owed, avail * 0.9, cap));
+    var pay = _repayDeficitAmount(g.balance, g.monthlyIncome, mr);
     if (pay <= 0) return 0;
     led.stock = Math.max(0, safe(led.stock, 0) - pay);
+    // 三处库存一起改：原先只改 balance，下一次对账见 money 还是旧数，就把这笔当「外部调整」退回库里，旧债等于白清
     g.balance = led.stock;
+    g.money = led.stock; // arch-ok: 国库结算写口同步本库现银镜像。
     led.deficit = Math.round(Math.max(0, owed - pay));
+    if (global.FiscalStatement && global.FiscalStatement.repayDeficits) global.FiscalStatement.repayDeficits(led, pay, {excludeManual:true});
     if (!led.sinks) led.sinks = {};
     led.sinks['清偿旧欠'] = safe(led.sinks['清偿旧欠'], 0) + pay;
+    led.thisTurnOut = safe(led.thisTurnOut, 0) + pay;
+    // 统一预算的册子按凭据列细目：不记这条，结账后「其他」里只剩一笔「其余其他凭据」
+    if (unifiedFiscalActive() && global.FiscalStatement && global.FiscalStatement.recordFlow) global.FiscalStatement.recordFlow(led, 'central', 'out', '清偿旧欠', 'repayDeficit', '清偿旧欠', pay);
+    var arrears = global.TM && global.TM.MilitaryArrears;
+    if (arrears && arrears.syncVariables) arrears.syncVariables(GM);
     if (led.deficit === 0 && typeof addEB === 'function') addEB('财政', '累年积欠清讫，帑藏归于常度', { credibility: 'high' });
     return pay;
   }
+  // 统一预算结账时才发生、预算条目里没有的支出：清偿旧欠（tick 里 _repayDeficit 还，同一个算法）。
+  // 只并进预估，不然开局说盈、结完却亏。开局拨存各署库待支钱物是期初分割，不算支出，不进这里（见 TM.PublicTreasury.getOpeningAllocations）
+  function pendingOutflows(G, budget) {
+    var led = G && G.guoku && G.guoku.ledgers && G.guoku.ledgers.money;
+    if (G !== GM || !budget || !led || !global.FiscalStatement || !global.FiscalStatement.budgetFlows) return null;
+    var flow = global.FiscalStatement.budgetFlows(budget, 'central').money, days = safe(budget.period && budget.period.days, 30) || 30;
+    var service = global.TM && global.TM.PublicTreasury, opening = service && service.getOpeningAllocations ? service.getOpeningAllocations({game:G}) : null;
+    var held = opening && opening.declared ? safe(opening.pending.guoku.money, 0) : 0;
+    var repay = _repayDeficitAmount(safe(led.stock, safe(G.guoku.balance, 0)) - held + flow.income - flow.expense, flow.income * 30 / days, days / 30);
+    return repay > 0 ? {central:{money:[{key:'qingchang', id:'repayDeficit', name:'清偿旧欠', amount:repay}]}} : null;
+  }
 
   function tick(context) {
+    if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.tick(GM, context, 'public');
     ensureGuokuModel();
     var mr = (context && context._monthRatio) || getMonthRatio();
     if (context) context._guokuMonthRatio = mr;
@@ -2283,12 +2612,18 @@
   // ═════════════════════════════════════════════════════════════
 
   global.GuokuEngine = {
+    openingFiscalPending: openingFiscalPending,
+    previewOpeningFiscal: previewOpeningFiscal,
+    finishOpeningFiscal: finishOpeningFiscal,
+    pendingOutflows: pendingOutflows,
     tick: tick,
+    syncBattleCasualtyBonus: syncBattleCasualtyBonus,
     ensureModel: ensureGuokuModel,
     getMonthRatio: getMonthRatio,
     Sources: Sources,
     Expenses: Expenses,
     Actions: Actions,
+    receiveRelief: receiveRelief,
     tickDisasters: tickDisasters,
     simulateDisasterGenesis: simulateDisasterGenesis,
     computeTaxFlow: computeTaxFlow,

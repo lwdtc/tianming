@@ -70,17 +70,26 @@
       rate -= lag;
       parts.push('驿路阻滞 −' + Math.round(lag * 100) + '%（驿站 ' + (isFinite(post) ? post : '—') + ' · 道路 ' + (isFinite(road) ? road : '—') + '）');
     }
+    // 省道履职单列上官修正，不覆写地方原有执行率底数。
+    var effects = typeof window !== 'undefined' && window.TM && window.TM.CircuitGovernorEffects;
+    var governor = typeof GM !== 'undefined' && GM && GM.circuitGovernance && GM.circuitGovernance.byLeaf[div.id];
+    if (effects && effects.enabled() && governor && Number.isFinite(governor.exec)) {
+      rate += governor.exec;
+      parts.push('上官修正 ' + (governor.exec >= 0 ? '+' : '−') + Math.abs(governor.exec * 100).toFixed(1) + '%（' + (governor.holder || '出缺') + '·距驻地 ' + governor.days + ' 日' + (governor.estimated ? '·估程' : '') + '）');
+    }
     rate = clamp(rate, 0.3, 1);
     return { rate: round2(rate), parts: parts };
   }
 
   // ── ② 逃隐户税基折减：逃户全免、隐户六成不纳（荫庇下仍有些许浮收），封顶 35% ──
+  //   从乱（民变裹挟去的人，populationDetail.rebels，民变重做·民2a 起）同逃户，一粒不纳——民2a 把人从逃户挪进从乱，
+  //   这里原先只认逃户，一州起事反倒多收了（民2c 补）。
   function fleeTaxPenalty(div) {
     if (!div) return 0;
     var pd = div.populationDetail || {};
     var mouths = num(pd.mouths, num(typeof div.population === 'number' ? div.population : 0, 0));
     if (mouths <= 0) return 0;
-    var fled = Math.max(0, num(pd.fugitives, 0)) + Math.max(0, num(pd.hiddenCount, 0)) * 0.6;
+    var fled = Math.max(0, num(pd.fugitives, 0)) + Math.max(0, num(pd.rebels, 0)) + Math.max(0, num(pd.hiddenCount, 0)) * 0.6;
     if (fled <= 0) return 0;
     return round2(Math.min(0.35, fled / mouths));
   }
@@ -95,28 +104,66 @@
     return 1;
   }
 
-  // ── ③ 募兵硬上限：按驻地兵源池（硬链引擎 md.availableRecruits）封顶；
-  //      池缺数据时回退 丁口×12%×七折；全无数据返回 null（不可归因则不拦） ──
-  function findDivisionByName(P, name) {
-    if (!P || !P.adminHierarchy || !name) return null;
-    var key = String(name).trim();
-    if (!key) return null;
-    var hit = null;
-    Object.keys(P.adminHierarchy).forEach(function (fk) {
-      var fh = P.adminHierarchy[fk];
-      if (!fh || !fh.divisions) return;
+  // ── 认区划（2026-11-17 精确认名，行动结算稿 3.4 节）──
+  //   G 传游戏里那份（GM）。区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）。
+  //   ① 编号或全名正好相等的，只有一个就认它；名字带间隔点的（晚唐「京兆府·长安」、天启「皮岛·原账分项」），
+  //      点前那段也算全名，同样要只有一个（晚唐两个「陆奥·…」，写「陆奥」就认不到）；
+  //   ② 没有的话，去掉行政后缀再比（AI 写「陕西」认「陕西布政使司」、写「延安」认「延安府」），也要只有一个才认；
+  //   认出两个以上（「大同」→ 大同府、大同县）或一个都没有，就算认不到，候选名交给调用方写进回执。
+  //   原先名字互相包含就算、先碰到哪个算哪个：「陕西」会认到第一个名字里带「陕西」的区划，状态挂错地方。
+  //   去掉后缀剩一个字的不认（「山」不认山西、山东）。
+  var ADMIN_SUFFIXES = ['承宣布政使司', '行都指挥使司', '都指挥使司', '布政使司', '宣慰使司', '宣抚使司', '安抚使司',
+    '长官司', '布政司', '宣慰司', '宣抚司', '安抚司', '都司', '省', '府', '州', '县', '厅', '卫', '所', '镇', '军', '路', '监'];
+  function stripAdminSuffix(s) {
+    s = String(s == null ? '' : s).trim();
+    for (var i = 0; i < ADMIN_SUFFIXES.length; i += 1) {
+      var suf = ADMIN_SUFFIXES[i];
+      if (s.length > suf.length && s.slice(-suf.length) === suf) return s.slice(0, -suf.length);
+    }
+    return s;
+  }
+  function eachDivision(G, fn) {
+    var seen = typeof Set !== 'undefined' ? new Set() : null;
+    Object.keys(G.adminHierarchy).forEach(function (fk) {
+      var fh = G.adminHierarchy[fk];
+      if (!fh || !Array.isArray(fh.divisions)) return;
       (function walk(ds) {
         ds.forEach(function (d) {
-          if (!d || hit) return;
-          var dn = String(d.name || '').trim();
-          if (dn && (dn === key || dn.indexOf(key) >= 0 || key.indexOf(dn) >= 0)) hit = d;
-          var kids = d.children || d.divisions;
-          if (kids && kids.length && !hit) walk(kids);
+          if (!d || typeof d !== 'object') return;
+          if (seen) { if (seen.has(d)) return; seen.add(d); }
+          fn(d);
+          if (Array.isArray(d.children) && d.children.length) walk(d.children);
+          if (Array.isArray(d.divisions) && d.divisions.length) walk(d.divisions);
         });
       })(fh.divisions);
     });
-    return hit;
   }
+  function resolveDivision(G, name) {
+    var out = { div: null, candidates: [] };
+    if (!G || !G.adminHierarchy || typeof G.adminHierarchy !== 'object' || name == null) return out;
+    var key = String(name).trim();
+    if (!key) return out;
+    var sk = stripAdminSuffix(key);
+    var byId = [], byName = [], byHead = [], bySuffix = [], near = [];
+    eachDivision(G, function (d) {
+      var dn = String(d.name || '').trim();
+      if (d.id != null && String(d.id) === key) byId.push(d);
+      if (!dn) return;
+      var head = /[·・]/.test(dn) ? dn.split(/[·・]/)[0].trim() : '';
+      if (dn === key) byName.push(d);
+      else if (head && head === key) byHead.push(d);
+      else if (sk.length >= 2 && (stripAdminSuffix(dn) === sk || (head && stripAdminSuffix(head) === sk))) bySuffix.push(d);
+      else if (near.length < 5 && Math.min(dn.length, key.length) >= 2 && (dn.indexOf(key) >= 0 || key.indexOf(dn) >= 0)) near.push(dn);
+    });
+    var pick = byId.length ? byId : (byName.length ? byName : (byHead.length ? byHead : bySuffix));
+    if (pick.length === 1) { out.div = pick[0]; return out; }
+    out.candidates = (pick.length ? pick.map(function (d) { return String(d.name || d.id || ''); }) : near).slice(0, 5);
+    return out;
+  }
+  function findDivisionByName(G, name) { return resolveDivision(G, name).div; }
+
+  // ── ③ 募兵硬上限：按驻地兵源池（硬链引擎 md.availableRecruits）封顶；
+  //      池缺数据时回退 丁口×12%×七折；全无数据返回 null（不可归因则不拦） ──
   function recruitCap(div) {
     if (!div) return null;
     var md = div.militaryDetail || {};
@@ -130,7 +177,7 @@
   function capRecruitDelta(GM, P, locationName, delta) {
     delta = Math.round(num(delta, 0));
     if (delta <= 0) return null;
-    var div = findDivisionByName(P, locationName);
+    var div = findDivisionByName(GM, locationName);
     if (!div) return null;
     var cap = recruitCap(div);
     if (cap === null) return null;
@@ -161,9 +208,9 @@
   // ── ④ 每回合确定性步：重税之地民心叶账缓跌（挂 endturn-core·aggregate 之前） ──
   function tick(GM, P) {
     var stat = { taxedRegions: 0, minxinDeducted: 0 };
-    if (!GM || !P || !P.adminHierarchy) return stat;
-    Object.keys(P.adminHierarchy).forEach(function (fk) {
-      var fh = P.adminHierarchy[fk];
+    if (!GM || !GM.adminHierarchy) return stat;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+    Object.keys(GM.adminHierarchy).forEach(function (fk) {
+      var fh = GM.adminHierarchy[fk];
       if (!fh || !fh.divisions) return;
       (function walk(ds) {
         ds.forEach(function (div) {
@@ -199,6 +246,8 @@
     recruitCap: recruitCap,
     capRecruitDelta: capRecruitDelta,
     findDivisionByName: findDivisionByName,
+    resolveDivision: resolveDivision,
+    stripAdminSuffix: stripAdminSuffix,
     ledgerPush: ledgerPush,
     tick: tick
   };

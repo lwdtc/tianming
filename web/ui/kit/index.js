@@ -1,0 +1,11 @@
+// 界面器物总口：页面只从这里取器物。
+export { installOrnaments } from './ornaments.js';
+export { loadFonts, sealCanvas, fitGlyph } from './brush.js';
+export { qiPanel, zhiPanel, panelTitle, gold, rule } from './components/panels.js';
+export { pai, yapai, yapaiOff, tag, btn, qianzi, wadang, sealButton, kaiguan, chi, shu, qian } from './components/controls.js';
+export { zhang, pin, zhou, faceDot, keben, jian } from './components/records.js';
+export { duzhi, shizhang } from './components/readout.js';
+export { juan, openScrolls, closeScrolls, closeSideScrolls } from './components/juan.js';
+export { tiao, installTiao } from './components/tiao.js';
+export { clock, lipai } from './components/clock.js';
+export { kewei } from './components/kewei.js';

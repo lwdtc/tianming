@@ -10,7 +10,7 @@
 // Exports: 76 _cc3_* functions·主入口 _cc3_open·_cc3_createModal·_cc3_close 等
 // Used by: tm-chaoyi.js (_cy_pickMode 'changchao' → _cc3_open)
 // Side effects: DOM modal (cc3-*)·CSS dynamic load (tm-chaoyi-changchao.css)·CY 状态·GM
-// Test: web/scripts/smoke-chaoyi-v3.js (56 assertions)·boot-smoke·render-smoke
+// Test: web/scripts/smoke-chaoyi-v3.js (56 assertions)·smoke-boot-chain·smoke-render-panels
 // Notes: Phase 3 (2026-05-03) 5→4 文件·原 tm-chaoyi-v3.js·rename → changchao·_cc2 prompts 已入 chaoyi.js
 // 姊妹·tm-chaoyi.js·tm-chaoyi-tinyi.js·tm-chaoyi-yuqian.js
 //
@@ -56,13 +56,14 @@ const state = {
 // 工具
 // ═══════════════════════════════════════════════
 function $(id) { return document.getElementById(id); }
-function escHtml(s) { return String(s||'').replace(/[<>&"']/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":"&#39;"}[c])); }
+// 本模块私有转义（可单独装载的预览/测试用）；正式游戏全站 escHtml 由 tm-utils.js 唯一提供。
+function _ccEscHtml(s) { return String(s||'').replace(/[<>&"']/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":"&#39;"}[c])); }
 function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 function avatarHtml(name, opts = {}) {
   const ch = CHARS[name] || { initial: name.slice(0, 1), class: 'east' };
   const cls = ch.class === 'wu' ? 'wu' : ch.class === 'kdao' ? 'koudao' : '';
-  return `<div class="cy-bubble-avatar ${cls}${ch.portrait ? ' has-img' : ''}">${ch.portrait ? '<img class="cy-bubble-avatar-img" src="'+escHtml(ch.portrait)+'" loading="lazy" decoding="async">' : escHtml(ch.initial || name.slice(0, 1))}</div>`;
+  return `<div class="cy-bubble-avatar ${cls}${ch.portrait ? ' has-img' : ''}">${ch.portrait ? '<img class="cy-bubble-avatar-img" src="'+_ccEscHtml(ch.portrait)+'" loading="lazy" decoding="async">' : _ccEscHtml(ch.initial || name.slice(0, 1))}</div>`;
 }
 
 // 2026-06·出班者立绘放大焦点（左殿堂·随发言切换·谁奏对则谁立绘）
@@ -71,9 +72,9 @@ function _cc3_setPresenter(name) {
   if (!el || !name) return;
   var ch = CHARS[name] || {};
   var pic = ch.portrait
-    ? '<img class="cc-pres-img" src="' + escHtml(ch.portrait) + '" loading="lazy">'
-    : '<div class="cc-pres-ph">' + escHtml(String(name).charAt(0)) + '</div>';
-  el.innerHTML = '<div class="cc-pres-pic">' + pic + '</div><div class="cc-pres-info"><div class="cc-pres-nm">' + escHtml(name) + '</div><div class="cc-pres-rl">' + escHtml(ch.title || '') + ' · 出班奏对</div></div>';
+    ? '<img class="cc-pres-img" src="' + _ccEscHtml(ch.portrait) + '" loading="lazy">'
+    : '<div class="cc-pres-ph">' + _ccEscHtml(String(name).charAt(0)) + '</div>';
+  el.innerHTML = '<div class="cc-pres-pic">' + pic + '</div><div class="cc-pres-info"><div class="cc-pres-nm">' + _ccEscHtml(name) + '</div><div class="cc-pres-rl">' + _ccEscHtml(ch.title || '') + ' · 出班奏对</div></div>';
   el.classList.add('active');
 }
 
@@ -89,8 +90,8 @@ function _cc3_renderAgendaList() {
     var stt = i < cur ? 'done' : (i === cur ? 'cur' : 'wait');
     var icon = stt === 'done' ? '✓' : (stt === 'cur' ? '●' : '○');
     var tags = '';
-    if (it.tags && it.tags.length) { for (var t = 0; t < Math.min(2, it.tags.length); t++) tags += '<span class="cc-ag-tag">' + escHtml(it.tags[t]) + '</span>'; }
-    h += '<div class="cc-ag-item ' + stt + '"><span class="cc-ag-st">' + icon + '</span><span class="cc-ag-ti">' + escHtml(it.title || it.presenter || '议题') + '</span><span class="cc-ag-tags">' + tags + '</span></div>';
+    if (it.tags && it.tags.length) { for (var t = 0; t < Math.min(2, it.tags.length); t++) tags += '<span class="cc-ag-tag">' + _ccEscHtml(it.tags[t]) + '</span>'; }
+    h += '<div class="cc-ag-item ' + stt + '"><span class="cc-ag-st">' + icon + '</span><span class="cc-ag-ti">' + _ccEscHtml(it.title || it.presenter || '议题') + '</span><span class="cc-ag-tags">' + tags + '</span></div>';
   }
   h += '</div>';
   el.innerHTML = h;
@@ -106,16 +107,16 @@ function addBubble(opts) {
     const sysCls = opts.sysKind ? (' ' + opts.sysKind) : '';
     inner = `<div class="cy-bubble-content"><div class="cy-bubble-text${sysCls}">${opts.text}</div></div>`;
   } else if (opts.kind === 'player') {
-    inner = `<div class="cy-bubble-content"><div class="cy-bubble-meta">${(typeof _sovereignAddressTerm === 'function' ? _sovereignAddressTerm(typeof GM !== 'undefined' ? GM : null) : '陛下')}</div><div class="cy-bubble-text">${escHtml(opts.text)}</div></div>`;
+    inner = `<div class="cy-bubble-content"><div class="cy-bubble-meta">${(typeof _sovereignAddressTerm === 'function' ? _sovereignAddressTerm(typeof GM !== 'undefined' ? GM : null) : '陛下')}</div><div class="cy-bubble-text">${_ccEscHtml(opts.text)}</div></div>`;
   } else {
     const ch = CHARS[opts.name] || {};
     const stance = opts.stance ? `<span class="stance stance-${opts.stance}">${stanceLbl(opts.stance)}</span>` : '';
     const itemType = opts.itemType ? `<span class="type-badge t-${opts.itemType}">${typeLbl(opts.itemType)}</span>` : '';
-    const meta = `${escHtml(opts.name)} · ${escHtml(ch.title || '')}${itemType}${stance}`;
+    const meta = `${_ccEscHtml(opts.name)} · ${_ccEscHtml(ch.title || '')}${itemType}${stance}`;
     const urgTag = opts.urgent ? '<span class="urg-tag">⚡ 急</span>' : '';
     const detailCls = opts.detail ? (' detail' + (opts.itemType ? ' type-' + opts.itemType : '')) : '';
     const urgCls = opts.urgent ? ' urgent' : '';
-    inner = `${avatarHtml(opts.name)}<div class="cy-bubble-content"><div class="cy-bubble-meta">${meta}</div><div class="cy-bubble-text${detailCls}${urgCls}">${urgTag}${escHtml(opts.text)}</div></div>`;
+    inner = `${avatarHtml(opts.name)}<div class="cy-bubble-content"><div class="cy-bubble-meta">${meta}</div><div class="cy-bubble-text${detailCls}${urgCls}">${urgTag}${_ccEscHtml(opts.text)}</div></div>`;
   }
   row.innerHTML = inner;
   main.appendChild(row);
@@ -1489,14 +1490,6 @@ function generateNpcReplyMock(name, item, playerText, stance, intent, isMentione
 // ═══════════════════════════════════════════════
 // AI 接入·OpenAI 兼容协议·复用主项目 localStorage.tm_api
 // ═══════════════════════════════════════════════
-function getAIConfig() {
-  let cfg = {};
-  try { cfg = JSON.parse(localStorage.getItem('tm_api') || '{}'); } catch(_){}
-  return { key: cfg.key || '', url: cfg.url || '', model: cfg.model || '' };
-}
-function saveAIConfig(cfg) {
-  try { localStorage.setItem('tm_api', JSON.stringify(cfg)); } catch(_){}
-}
 // v3 重写：aiEnabled 直接看 P.ai（v2 主项目已配 API）
 function aiEnabled() {
   return _cc3_aiEnabled();
@@ -1562,25 +1555,36 @@ function buildNpcPrompt(name, item, playerText, stance, intent, isMentioned) {
     }
   } catch (_) {}
 
-  let p = '你是 ' + name + '·身份「' + officialTitle + '」·派系「' + (ch.faction || gmCh && gmCh.faction || '中立') + '」·品级 ' + (ch.rank || '?') + '。\n';
-  if (personality) p += '性格：' + personality + '\n';
-  const stats = [];
-  if (loyalty != null) stats.push('忠诚 ' + loyalty);
-  if (integrity != null) stats.push('清廉 ' + integrity);
-  if (ambition != null) stats.push('野心 ' + ambition);
-  if (stats.length) p += '能力数值：' + stats.join(' · ') + '\n';
-  if (family) p += '家世：' + (typeof family === 'string' ? family : '世家出身') + '\n';
-  if (stance2Player) p += '对陛下：' + stance2Player + '\n';
-  if (relationLine) p += relationLine + '\n';
-  if (memorySnippet) p += '【近期记忆】\n' + memorySnippet + '\n';
-  // v2·PromptComposer·注入 phase 6 字段·让 cc3 NPC 真用 aiPersonaText / recognitionState
-  if (typeof TM !== 'undefined' && TM.PromptComposer && gmCh) {
-    try {
-      const _aiP = TM.PromptComposer.buildAiPersonaText(gmCh);
-      if (_aiP) p += _aiP;
-      const _rec = TM.PromptComposer.buildRecognitionState(gmCh);
-      if (_rec) p += _rec;
-    } catch(_) {}
+  // 人2：开着「人物统一底子」时，他是谁读全游戏同一份（tm-person.js 精简档：人格核、人设长文、处境、记忆、承诺野心），
+  //   这里只留常朝场合的：朝班品级、对陛下。关着时照旧，提示词逐字不变。
+  const _personOn = !!(typeof TM !== 'undefined' && TM.Person && TM.Person.on() && gmCh);
+  let p;
+  if (_personOn) {
+    p = '你是 ' + name + '，今日在常朝上奏对。\n' + TM.Person.brief(gmCh, { occasion: 'changchao', detail: 'brief', topic: item && item.title });
+    p += '【朝班】品级 ' + (gmCh.rankLevel != null ? gmCh.rankLevel : (ch.rank || '?')) + '\n';
+    if (stance2Player) p += '对陛下：' + stance2Player + '\n';
+    if (relationLine) p += relationLine + '\n';
+  } else {
+    p = '你是 ' + name + '·身份「' + officialTitle + '」·派系「' + (gmCh && (gmCh.factionId || gmCh.faction) || ch.faction || '中立') + '」·品级 ' + (gmCh && gmCh.rankLevel != null ? gmCh.rankLevel : (ch.rank || '?')) + '。\n';
+    if (personality) p += '性格：' + personality + '\n';
+    const stats = [];
+    if (loyalty != null) stats.push('忠诚 ' + loyalty);
+    if (integrity != null) stats.push('清廉 ' + integrity);
+    if (ambition != null) stats.push('野心 ' + ambition);
+    if (stats.length) p += '能力数值：' + stats.join(' · ') + '\n';
+    if (family) p += '家世：' + (typeof family === 'string' ? family : '世家出身') + '\n';
+    if (stance2Player) p += '对陛下：' + stance2Player + '\n';
+    if (relationLine) p += relationLine + '\n';
+    if (memorySnippet) p += '【近期记忆】\n' + memorySnippet + '\n';
+    // v2·PromptComposer·注入 phase 6 字段·让 cc3 NPC 真用 aiPersonaText / recognitionState
+    if (typeof TM !== 'undefined' && TM.PromptComposer && gmCh) {
+      try {
+        const _aiP = TM.PromptComposer.buildAiPersonaText(gmCh);
+        if (_aiP) p += _aiP;
+        const _rec = TM.PromptComposer.buildRecognitionState(gmCh);
+        if (_rec) p += _rec;
+      } catch(_) {}
+    }
   }
   // v7.1·F4b·言官 attribution 注入·若 ch 是言官·补 mentor/cohort/strength prompt 块
   if (typeof _kjYanguanPromptHint === 'function' && gmCh) {
@@ -1640,7 +1644,7 @@ function buildNpcPrompt(name, item, playerText, stance, intent, isMentioned) {
   // 字数走 v2 朝议字数设置
   const wordHint = (typeof _aiDialogueWordHint === 'function') ? _aiDialogueWordHint('cy') : '约 50-120 字';
   p += '要求：\n';
-  p += '· 半文言·朝堂奏对体·「臣……」开头·体现你的性格（' + (personality || '一般文官') + '）\n';
+  p += _personOn ? '· 半文言·朝堂奏对体·「臣……」开头·合乎上面所写你的性情与口吻\n' : '· 半文言·朝堂奏对体·「臣……」开头·体现你的性格（' + (personality || '一般文官') + '）\n';
   p += '· 字数' + wordHint + '·一句话足矣·不超过两句\n';
   p += '· 立场鲜明·体现派系倾向与品级口吻\n';
   p += '· 紧扣陛下话的具体内容（不要空泛附和"陛下圣明"）\n';
@@ -1654,65 +1658,11 @@ function buildNpcPrompt(name, item, playerText, stance, intent, isMentioned) {
       // 扫描源：早朝正议题(item.title/detail) + 陛下方才所言(playerText)·发言人 name 作种子恒入
       var _ccTopic = ((item && item.title) || '') + ' ' + ((item && (item.detail || item.content)) || '') + ' ' + (playerText || '');
       var _ccMentioned = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_ccTopic, name ? [name] : [], 10) : (name ? [name] : []);
-      p += _buildTemporalConstraint(gmCh, { mentionedNames: _ccMentioned });
+      p += _buildTemporalConstraint(gmCh, { mentionedNames: _ccMentioned, topic: _ccTopic });
     } catch (_) {}
   }
 
   return p;
-}
-
-function showAIConfigModal() {
-  const cfg = getAIConfig();
-  const m = document.createElement('div');
-  m.className = 'cy-input-modal';
-  m.innerHTML = `
-    <div class="cy-input-modal-card" style="width:min(520px,90vw);">
-      <h3>AI 配置 · OpenAI 兼容协议（与主游戏共享）</h3>
-      <div class="hint">配置存于 localStorage.tm_api · 主游戏配过此处自动读出 · 改动也会回写</div>
-      <div style="font-size:12px;color:var(--ink-500);margin-bottom:4px;">API URL（如 https://api.openai.com/v1·或自定义代理）</div>
-      <input id="ai-cfg-url" type="text" value="${escHtml(cfg.url)}" placeholder="https://api.openai.com/v1" />
-      <div style="font-size:12px;color:var(--ink-500);margin-bottom:4px;">API Key</div>
-      <input id="ai-cfg-key" type="password" value="${escHtml(cfg.key)}" placeholder="sk-..." />
-      <div style="font-size:12px;color:var(--ink-500);margin-bottom:4px;">模型名（如 gpt-4o-mini / claude-sonnet-4-5 / deepseek-chat 等）</div>
-      <input id="ai-cfg-model" type="text" value="${escHtml(cfg.model || 'gpt-4o-mini')}" placeholder="gpt-4o-mini" />
-      <div style="font-size:12px;color:var(--ink-300);margin:8px 0;">注：CORS 限制下·部分官方端点（含 Anthropic）需经代理。已知可直连：兼容 OpenAI 协议的国产 API（DeepSeek/智谱/月之暗面等）和大多数代理端点。</div>
-      <div class="row">
-        <button class="cy-btn muted" id="ai-cfg-cancel">取消</button>
-        <button class="cy-btn" id="ai-cfg-test">⚡ 测试调用</button>
-        <button class="cy-btn primary" id="ai-cfg-save">保存</button>
-      </div>
-      <div id="ai-cfg-result" style="font-size:12px;color:var(--ink-500);margin-top:8px;min-height:18px;"></div>
-    </div>
-  `;
-  $('cy-stage').appendChild(m);
-  $('ai-cfg-cancel').onclick = () => m.remove();
-  $('ai-cfg-save').onclick = () => {
-    saveAIConfig({
-      url: $('ai-cfg-url').value.trim(),
-      key: $('ai-cfg-key').value.trim(),
-      model: $('ai-cfg-model').value.trim() || 'gpt-4o-mini'
-    });
-    setAiStatus('已保存');
-    m.remove();
-  };
-  $('ai-cfg-test').onclick = async () => {
-    const tmpCfg = {
-      url: $('ai-cfg-url').value.trim(),
-      key: $('ai-cfg-key').value.trim(),
-      model: $('ai-cfg-model').value.trim() || 'gpt-4o-mini'
-    };
-    saveAIConfig(tmpCfg);
-    $('ai-cfg-result').textContent = '调用中…';
-    $('ai-cfg-result').style.color = 'var(--ink-500)';
-    try {
-      const r = await callAIPreview('请用半文言一句话（不超过 30 字）回答：「君何以治国？」');
-      $('ai-cfg-result').style.color = 'var(--celadon-400)';
-      $('ai-cfg-result').textContent = '✓ 调用成功：' + (r || '').slice(0, 100);
-    } catch (e) {
-      $('ai-cfg-result').style.color = 'var(--vermillion-300)';
-      $('ai-cfg-result').textContent = '✗ 失败：' + (e.message || e).slice(0, 200);
-    }
-  };
 }
 
 function pickResponder(item, exclude) {
@@ -1788,6 +1738,10 @@ function setActions(html) {
   if (!el) return;
   el.innerHTML = html;
 }
+// 决断一下，签立刻收掉：否则反应、写账这几秒里再按一下，同一事决两次，议程序号多跳一格、下一事被跳过
+function holdActions() {
+  setActions('<span style="color:var(--ink-500);font-size:var(--text-xs);">承旨……</span>');
+}
 
 function setPhase(label, hint) {
   var lbl = $('cy-phase-label'); if (lbl) lbl.textContent = label;
@@ -1852,9 +1806,9 @@ function updateTimeOfDay() {
 function renderBench() {
   const east = [], west = [], kdao = [];
   Object.entries(CHARS).forEach(([name, ch]) => {
-    const html = `<div class="bench-avatar${ch.absent ? ' absent' : ''}" title="${escHtml(name)}·${escHtml(ch.title)}${ch.absent ? ' ('+escHtml(ch.absent)+')' : ''}" data-name="${escHtml(name)}">
-      <div class="bench-avatar-circle ${ch.class === 'wu' ? 'wu' : ch.class === 'kdao' ? 'koudao' : ''}${ch.absent ? ' absent' : ''}${ch.portrait ? ' has-img' : ''}">${ch.portrait ? '<img class="bench-avatar-img" src="'+escHtml(ch.portrait)+'" loading="lazy" decoding="async">' : escHtml(ch.initial)}</div>
-      <div class="bench-avatar-name">${escHtml(name)}</div>
+    const html = `<div class="bench-avatar${ch.absent ? ' absent' : ''}" title="${_ccEscHtml(name)}·${_ccEscHtml(ch.title)}${ch.absent ? ' ('+_ccEscHtml(ch.absent)+')' : ''}" data-name="${_ccEscHtml(name)}">
+      <div class="bench-avatar-circle ${ch.class === 'wu' ? 'wu' : ch.class === 'kdao' ? 'koudao' : ''}${ch.absent ? ' absent' : ''}${ch.portrait ? ' has-img' : ''}">${ch.portrait ? '<img class="bench-avatar-img" src="'+_ccEscHtml(ch.portrait)+'" loading="lazy" decoding="async">' : _ccEscHtml(ch.initial)}</div>
+      <div class="bench-avatar-name">${_ccEscHtml(name)}</div>
     </div>`;
     if (ch.class === 'kdao') kdao.push(html);
     else if (ch.class === 'wu') west.push(html);
@@ -1888,6 +1842,7 @@ async function runOpening() {
   setPhase('【鸣 鞭】', '百官入班候旨');
   setActions('<span style="color:var(--ink-500);font-size:12px;">入殿仪礼中……</span>');
   await delay(1300);
+  if (!$('cy-stage')) return; // 入殿仪礼中退朝了：老舞台已拆
   $('cy-ceremony').style.display = 'none';
 
   // ── 鸣鞭三响（视觉化·CSS 动画总时长 ~1.2s） ──
@@ -1915,7 +1870,7 @@ async function runOpening() {
     roster.className = 'absent-roster';
     let html = '<span class="lbl">〔 缺 朝 〕</span>';
     state.absents.forEach(a => {
-      html += '<span class="name">' + escHtml(a.name) + '</span><span style="color:var(--ink-300);font-size:12px;">（' + escHtml(a.reason) + '）</span>';
+      html += '<span class="name">' + _ccEscHtml(a.name) + '</span><span style="color:var(--ink-300);font-size:12px;">（' + _ccEscHtml(a.reason) + '）</span>';
     });
     roster.innerHTML = html;
     main.appendChild(roster);
@@ -1951,6 +1906,8 @@ async function runOpening() {
 }
 
 async function runNextItem() {
+  state._settling = null; // 上一事已了（state 跨场复用，这里一并清上一场的）
+  if (!$('cy-stage')) return; // 中途退朝：流程到此为止（否则后面每一事都撞上已拆的舞台，被当议程异常一路跳到收尾）
   try { _cc3_renderAgendaList(); } catch(_) {}
   console.log('[cc3] runNextItem·idx=' + state.currentIdx + '·AGENDA.length=' + AGENDA.length);
   if (state.currentIdx >= AGENDA.length) {
@@ -1997,12 +1954,13 @@ async function runAnnounce() {
   setPhase('【启 奏】' + (item.urgency === 'urgent' ? ' · 急 奏' : ''), '官员请奏 · 陛下定夺');
   await delay(400);
 
+  if (!$('cy-stage')) return; // 已退朝
   // ── 急奏特殊处理：先弹"此为急奏 陛下是否先听？"卡片 ──
   if (item.urgency === 'urgent') {
     const main = $('cy-stage-main');
     const card = document.createElement('div');
     card.className = 'urgent-card';
-    card.innerHTML = `<span class="urgent-mark">⚡ 急 奏</span><span class="urgent-text">${escHtml(item.presenter)} · ${escHtml(item.dept || '')} · 「${escHtml(item.title)}」 · 须陛下即决</span>`;
+    card.innerHTML = `<span class="urgent-mark">⚡ 急 奏</span><span class="urgent-text">${_ccEscHtml(item.presenter)} · ${_ccEscHtml(item.dept || '')} · 「${_ccEscHtml(item.title)}」 · 须陛下即决</span>`;
     main.appendChild(card);
     main.scrollTop = main.scrollHeight;
     await delay(700);
@@ -2024,6 +1982,8 @@ async function runAnnounce() {
 
 async function onAnnounceChoice(choice) {
   const item = AGENDA[state.currentIdx];
+  if (!item) return; // 议程已尽
+  holdActions(); // 免议、改日双击同样会多跳一格
   if (choice === 'proceed') {
     addBubble({ kind: 'player', text: '奏来。' });
     await delay(300);
@@ -2101,6 +2061,7 @@ function classifyForStrict(reactor) {
 }
 
 async function runDetail() {
+  if (!$('cy-stage')) return; // 已退朝
   const item = AGENDA[state.currentIdx];
   state.phase = 'detail';
   state._strictQueue = null;  // 每条议程开始重置
@@ -2226,7 +2187,7 @@ function showDetailActions() {
     queueBtnHtml = `
       <button class="cy-btn" style="border-color:var(--celadon-400);color:var(--celadon-400);" onclick="toggleStrictQueuePopover()">📋 请奏 ${liveQueue.length} 人 ▼</button>
       <div class="cy-popover" id="strict-queue-popover">
-        ${liveQueue.map((q, idx) => `<button class="cy-popover-item" onclick="letStrictSpeaker(${queue.indexOf(q)})">${escHtml(q.name)} <span class="hint">${stanceLbl(q.stance)}</span></button>`).join('')}
+        ${liveQueue.map((q, idx) => `<button class="cy-popover-item" onclick="letStrictSpeaker(${queue.indexOf(q)})">${_ccEscHtml(q.name)} <span class="hint">${stanceLbl(q.stance)}</span></button>`).join('')}
         <div class="cy-popover-divider"></div>
         <button class="cy-popover-item" onclick="letAllStrictSpeakers()">一并准予 <span class="hint">${liveQueue.length} 人续奏</span></button>
         <button class="cy-popover-item" onclick="dismissStrictQueue()">免诸卿之言 <span class="hint">直入决断</span></button>
@@ -2259,6 +2220,9 @@ function toggleMorePopover() {
 
 async function doAction(action, extra) {
   const item = AGENDA[state.currentIdx];
+  if (!item) return; // 议程已尽
+  if (state._settling === state.currentIdx) return; // 这一事正在写账
+  holdActions();
   // 如有议论高争议 + 玩家直接决断（非议论后），则进议论
   if ((action === 'approve' || action === 'reject') && item.controversial > 5 && state.phase !== 'debate' && item.debate && item.debate.length > 0) {
     return runDebate();
@@ -2266,7 +2230,25 @@ async function doAction(action, extra) {
   return finalizeAction(action, extra);
 }
 
+// 决断入口：同一事只决一次（连按、金口再说一遍都不重决）；写账时抛错就把签还回去，别卡在「承旨」
 async function finalizeAction(action, extra) {
+  const idx = state.currentIdx;
+  if (!AGENDA[idx]) return; // 议程已尽
+  if (state._settling === idx) return;
+  state._settling = idx;
+  holdActions();
+  try {
+    return await _cc3_settleAction(action, extra);
+  } catch (e) {
+    if (!$('cy-stage') || state.currentIdx !== idx) throw e; // 已退朝，或已走到下一事：不是这一事的账
+    console.error('[cc3] 决断写账抛错·item idx=' + idx, e);
+    state._settling = null;
+    addBubble({ kind: 'system', sysKind: 'warn', text: '（此事未能入账，请再决一次。' + (e && e.message || e) + '）' });
+    if (state.phase === 'debate') showDebateActions(); else showDetailActions();
+  }
+}
+
+async function _cc3_settleAction(action, extra) {
   const item = AGENDA[state.currentIdx];
   const labels = {
     approve: '准奏', reject: '驳奏', hold: '留中',

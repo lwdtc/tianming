@@ -3,7 +3,7 @@
 //
 //  owner 宪法：「实体化≠模板化——身份与行为必须 AI 演绎·确定性只配兜底账本」。
 //  党派此前是纯数值傀儡：partyDynamics(helpers §perturn·seq25) 每回合只产一句描述串进
-//  GM._partyDynamics·唯一消费=prompt 叙事段·零数值后果。本层照 tm-revolt-inference.js 范式
+//  GM._partyDynamics·唯一消费=prompt 叙事段·零数值后果。本层照旧民变演绎层（tm-revolt-inference.js，11-21 删）范式
 //  把党派升成一等演员——AI 为各党立身份(纲领/处世/图谋/底线)、逐回合决断自主行动。
 //
 //  两条 AI 通道（皆随 partyInferenceEnabled 默认 ON·AI 缺席时确定性模板兜底=双轨）：
@@ -59,8 +59,21 @@
       G._chronicle.push({ turn: G.turn || 0, date: G._gameDate || '', type: '党争', text: text, tags: ['党派', 'AI演绎'] });
     } catch (_) {}
   }
-  function _aiOn() {
-    try { return typeof global.callAI === 'function'; } catch (_) { return false; }
+  function _partyTier() {
+    return typeof global._useSecondaryTier === 'function' && global._useSecondaryTier() ? 'secondary' : undefined;
+  }
+  function _aiOn(tier) {
+    try {
+      if (typeof global.callAI !== 'function') return false;
+      var hasTierFn = typeof global._getAITier === 'function';
+      var hasPAi = !!(global.P && global.P.ai && typeof global.P.ai === 'object');
+      if (!hasTierFn && !hasPAi) return true;
+      var resolvedTier = arguments.length > 0 ? tier : _partyTier();
+      var cfg = hasTierFn ? global._getAITier(resolvedTier) : global.P.ai;
+      if (!cfg || typeof cfg !== 'object') return false;
+      return typeof cfg.key === 'string' && !!cfg.key.trim() &&
+        typeof cfg.url === 'string' && !!cfg.url.trim();
+    } catch (_) { return false; }
   }
   function enabled() {
     try { return !(global.P && global.P.conf && global.P.conf.partyInferenceEnabled === false); }
@@ -443,11 +456,11 @@
 
   async function tickInference(G) {
     G = G || global.GM;
-    if (!G) return null;
+    if (!G || !enabled()) return null;
+    if (!_aiOn()) return activeParties(G).length ? _forgeTemplates(G) : null;
     var turn = G.turn || 0;
     // 幂等闸下沉·所有入口(pipeline/job/外部直调)共用同一闸·先查后置(与 _revoltInferTurn 同范式)
     if (G._partyInferTurn === turn) return null;
-    if (!enabled() || !_aiOn()) return null;
     var parties = activePartiesCapped(G);   // 党数封顶·top influence
     if (!parties.length) return null;
     G._partyInferTurn = turn;   // arch-ok 党派演绎回合戳·先查后置
@@ -456,7 +469,7 @@
     } catch (_eI) {}
     try {
       var resp = await global.callAI(_buildTickPrompt(G, parties), 1600,
-        null, (typeof global._useSecondaryTier === 'function' && global._useSecondaryTier()) ? 'secondary' : undefined, { id: 'party-inference' });
+        null, _partyTier(), { id: 'party-inference' });
       var text = (resp && typeof resp === 'object') ? (resp.text || resp.content || '') : String(resp || '');
       var j = (typeof global.robustParseJSON === 'function') ? global.robustParseJSON(text) : JSON.parse(text);
       return _applyActions(G, j);

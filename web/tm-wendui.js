@@ -112,7 +112,24 @@ function _wdCanDirectAudience(ch) {
 /**
  * 渲染问对面板中的角色网格（仅在京臣子可点击）
  */
-function renderWenduiChars(force){
+function _wdPrepareAudienceRenderState() {
+  if (Array.isArray(GM._pendingAudiences) && GM._pendingAudiences.length > 0) {
+    _wdCleansePendingAudiences(function(q) {
+      if (!q || !q.name) return true;
+      if (q.isEnvoy || q.fromFaction || q.isConsort || q._sid || q._opening) return true;
+      var ch = (typeof findCharByName === 'function') ? findCharByName(q.name) : null;
+      if (!ch) return true;
+      if (typeof _tmIsForeignCourtChar === 'function' && _tmIsForeignCourtChar(ch)) return false;
+      return true;
+    });
+  }
+  _wdEnsurePendingQids();
+}
+
+function renderWenduiChars(force, options){
+  options = options || {};
+  // 原渠道处理请见后同步导航待办，即使旧名册页当前隐藏也不能保留过期红泡。
+  if (window.TMPhase8FormalBridge && typeof window.TMPhase8FormalBridge._updateRailBadges === 'function') window.TMPhase8FormalBridge._updateRailBadges();
   // 性能·2026-06-10·与纪录类面板同范式:gt-wendui 隐藏时跳过(renderGameState 尾部无条件调它·
   // 全名册数百卡+肖像重建纯浪费)·切到该页时 switchGTab 传 force=true 强制渲染
   if(!force && typeof _gtTabVisible==='function' && !_gtTabVisible('gt-wendui')) return;
@@ -126,7 +143,7 @@ function renderWenduiChars(force){
   function _wdCardClass(ch) {
     var t = (ch.title || '') + ' ' + (ch.officialTitle || '');
     if (_wdIsPlayerConsort(ch)) return 'wdp-consort';
-    if (/\u4E1C\u5382|\u53F8\u793C|\u5B98|\u592A\u76D1/.test(t)) return 'wdp-eunuch'; // 宦官
+    if (/东厂|司礼|宦|太监/.test(t)) return 'wdp-eunuch'; // 宦官
     if (/\u5C06\u519B|\u603B\u5175|\u603B\u7763|\u6307\u6325|\u6307\u6325\u4F7F/.test(t)) return 'wdp-mili'; // 武将
     if (ch.party === '\u4E1C\u6797\u515A' || ch.faction === '\u4E1C\u6797') return 'wdp-dongin';
     if (ch.party && /\u6D59/.test(ch.party)) return 'wdp-zhejian';
@@ -141,7 +158,7 @@ function renderWenduiChars(force){
   }
   // 工具：派系标签
   function _wdFactionTag(ch) {
-    if (_wdIsPlayerConsort(ch)) return '<span class="wdp-tag" style="color:var(--vermillion-300);">\u5BAB\u773B</span>';
+    if (_wdIsPlayerConsort(ch)) return '<span class="wdp-tag" style="color:var(--vermillion-300);">宫眷</span>';
     if (ch.party) return '<span class="wdp-tag" style="color:var(--celadon-400);">' + escHtml(String(ch.party).slice(0,4)) + '</span>';
     if (ch.faction && ch.faction !== '\u671D\u5EF7') return '<span class="wdp-tag" style="color:var(--indigo-400);">' + escHtml(String(ch.faction).slice(0,4)) + '</span>';
     if (/\u5C06\u519B|\u603B\u5175|\u603B\u7763/.test(ch.title||'')) return '<span class="wdp-tag" style="color:var(--vermillion-400);">\u6B66\u5C06</span>';
@@ -151,20 +168,10 @@ function renderWenduiChars(force){
 
   // 【阶下待见】使节/外藩/AI推送
   // 存量清洗(2026-07-04)：旧版 NPC 社交行动无阵营闸·外邦君主(皇太极等)曾被排进求见队列并喂入推演。渲染时滤除已混入的明确异势力人物·救活污染存档免回档。使节(isEnvoy/fromFaction)/后妃(isConsort·消费侧另有专检)/剧本预置(_sid/_opening·作者意图)/空 faction 者均放行;查无此人留给消费侧既有兜底。
-  if (Array.isArray(GM._pendingAudiences) && GM._pendingAudiences.length > 0) {
-    _wdCleansePendingAudiences(function(q) {
-      if (!q || !q.name) return true;
-      if (q.isEnvoy || q.fromFaction || q.isConsort || q._sid || q._opening) return true;
-      var _qCh = (typeof findCharByName === 'function') ? findCharByName(q.name) : null;
-      if (!_qCh) return true;
-      if (typeof _tmIsForeignCourtChar === 'function' && _tmIsForeignCourtChar(_qCh)) return false;
-      return true;
-    });
-  }
-  _wdEnsurePendingQids();
+  if (!options.skipStatePreparation) _wdPrepareAudienceRenderState();
   if (Array.isArray(GM._pendingAudiences) && GM._pendingAudiences.length > 0) {
     html += '<div class="wdp-group wdp-g-envoy">';
-    html += '<div class="wdp-group-title"><span class="tag">\u9636 \u4E0B \u5F85 \u89C1</span><span class="desc">\u4F7F\u8282\u00B7\u5916\u85E9\u00B7\u7279\u8BF7\u00B7\u7B49\u5F85\u9661\u4E0B\u51B3\u65AD</span><span class="count">' + GM._pendingAudiences.length + ' \u4EBA</span></div>';
+    html += '<div class="wdp-group-title"><span class="tag">阶 下 待 见</span><span class="desc">使节·外藩·特请·等待陛下决断</span><span class="count">' + GM._pendingAudiences.length + ' 人</span></div>';
     html += '<div class="wdp-req-list">';
     GM._pendingAudiences.forEach(function(q, qi) {
       var _nm = escHtml(q.name || '?');
@@ -182,16 +189,18 @@ function renderWenduiChars(force){
   }
 
   // 【有臣求见】朱砂高亮
+  var _mailRoute = typeof _ltPlayerRoute === 'function' && _ltPlayerRoute(GM);
   var _seekAudience = atCap.filter(function(c) {
     if (c.isPlayer) return false;
     if (c._mourning) return false;
     if (c._lastMetTurn === GM.turn) return false;
+    if (c._lastAudienceDeniedTurn === GM.turn) return false;
     try {
       var _sa = (typeof _wdDeriveAudienceAgenda === 'function') ? _wdDeriveAudienceAgenda(c) : null;
       if (_sa && _sa.seek) return true;
     } catch (_) {}
     if (GM.letters) {
-      var _hasUn = GM.letters.some(function(l) { return l._npcInitiated && l.from === c.name && l._replyExpected && !l._playerReplied && l.status === 'returned'; });
+      var _hasUn = GM.letters.some(function(l) { return _mailRoute && _mailRoute.readable(l) === 'in' && l._npcInitiated && l.from === c.name && l._replyExpected && !l._playerReplied && l.status === 'returned'; });
       if (_hasUn) return true;
     }
     return false;
@@ -207,7 +216,7 @@ function renderWenduiChars(force){
       else if ((ch.ambition||50) > 80) reason = '\u7CBE\u795E\u6296\u64DE\uFF0C\u6B32\u5448\u7B56\u8BBA';
       else reason = '\u5019\u4E8E\u6BBF\u5916\uFF0C\u8BF7\u6C42\u9762\u5723';
       try { var _ra = (typeof _wdDeriveAudienceAgenda === 'function') ? _wdDeriveAudienceAgenda(ch) : null; if (_ra && _ra.brief) reason = _ra.brief; } catch (_) {}
-      if (GM.letters && GM.letters.some(function(l) { return l._npcInitiated && l.from === ch.name && l._replyExpected && !l._playerReplied && l.status === 'returned'; })) {
+      if (GM.letters && GM.letters.some(function(l) { return _mailRoute && _mailRoute.readable(l) === 'in' && l._npcInitiated && l.from === ch.name && l._replyExpected && !l._playerReplied && l.status === 'returned'; })) {
         reason = '\u524D\u65E5\u6765\u51FD\u672A\u83B7\u56DE\u590D\uFF0C\u4EB2\u81F3\u6C42\u89C1';
       }
       var _safeName = ch.name.replace(/'/g, "\\'");
@@ -293,13 +302,19 @@ function openWenduiPick(name) {
     }
   } catch(_){}
   var ch = findCharByName(name); if (!ch) return;
+  if (ch.isPlayer) { if (typeof toast === 'function') toast('不能召见自己'); return; }
+  name = ch.name;
+  var previous = document.getElementById('wd-pick-modal'); if (previous) previous.remove();
+  _wdPickedMode = 'formal';
   var hist = GM.wenduiHistory && GM.wenduiHistory[name] && GM.wenduiHistory[name].length > 0;
   var _initial = escHtml(String(name||'?').charAt(0));
   var _portraitHtml = ch.portrait ? '<img src="'+escHtml(ch.portrait)+'" loading="lazy" decoding="async">' : _initial;
-  var _subTitle = escHtml((ch.officialTitle || ch.title || '').slice(0,20)) + (_wdIsPlayerConsort(ch) ? ' \u00B7 \u540E\u59C3' : '');
+  var _subTitle = escHtml((ch.officialTitle || ch.title || '').slice(0,20)) + (_wdIsPlayerConsort(ch) ? ' · 后妃' : '');
   var modal = document.createElement('div');
   modal.className = 'modal-bg show';
   modal.id = 'wd-pick-modal';
+  modal._tmAudienceLease = { world:GM, sid:GM.sid, loadGen:window._tmLoadGen, startEpoch:window._tmStartPrewarmEpoch,
+    person:ch, id:String(ch.id == null ? '' : ch.id).trim(), name:ch.name };
   modal.innerHTML = '<div class="wdp-pick-modal-inner">'
     + '<div class="wdp-pick-portrait">' + _portraitHtml + '</div>'
     + '<div class="wdp-pick-name">\u53EC \u89C1 \u00B7 ' + escHtml(name) + '</div>'
@@ -316,11 +331,12 @@ function openWenduiPick(name) {
     + '</div>'
     + '</div>'
     + '<div class="wdp-pick-actions">'
-    +   '<button class="wdp-pick-btn primary" onclick="_wdConfirmPick(\'' + name.replace(/'/g,"") + '\')">\u53EC\u3000\u89C1</button>'
+    +   '<button class="wdp-pick-btn primary" onclick="_wdConfirmPick()">召　见</button>'
     +   '<button class="wdp-pick-btn secondary" onclick="document.getElementById(\'wd-pick-modal\').remove()">\u53D6\u3000\u6D88</button>'
     + '</div>'
     + '</div>';
   document.body.appendChild(modal);
+  return modal;
 }
 
 var _wdPickedMode = 'formal';
@@ -332,8 +348,28 @@ function _wdPickMode(mode) {
 }
 
 function _wdConfirmPick(name) {
-  var m = _$('wd-pick-modal'); if (m) m.remove();
-  openWenduiModal(name, _wdPickedMode);
+  var m = _$('wd-pick-modal'); if (!m) return false;
+  var lease = m._tmAudienceLease;
+  function reject(message) { m.remove(); if (typeof toast === 'function') toast(message); return false; }
+  if (!lease || lease.world !== GM || lease.sid !== GM.sid || lease.loadGen !== window._tmLoadGen || lease.startEpoch !== window._tmStartPrewarmEpoch) {
+    return reject('当前世界已改变，请重新选择问对人物');
+  }
+  if (name && name !== lease.name) return reject('问对人物引用已变化，请重新选择');
+  var rows = Array.isArray(GM.chars) ? GM.chars : [], matches = [];
+  rows.forEach(function(c) {
+    if (c && (lease.id ? String(c.id == null ? '' : c.id).trim() === lease.id : c === lease.person) && matches.indexOf(c) < 0) matches.push(c);
+  });
+  if (matches.length !== 1) return reject('问对人物已离开当前名册或引用不唯一，请重新选择');
+  var ch = matches[0], named = [];
+  rows.forEach(function(c) { if (c && c.name === ch.name && named.indexOf(c) < 0) named.push(c); });
+  if (!ch.name || named.length !== 1) return reject('当前名册确有同名人物，暂不能发起问对');
+  var resolved = findCharByName(ch.name);
+  if (resolved !== ch && typeof buildIndices === 'function') { buildIndices(); resolved = findCharByName(ch.name); }
+  if (resolved !== ch) return reject('人物索引尚未同步，请重新选择问对人物');
+  m.remove();
+  // The existing modal retains all life, location, prison and energy checks.
+  openWenduiModal(ch.name, _wdPickedMode);
+  return true;
 }
 
 /**
@@ -390,9 +426,14 @@ function openWenduiModal(name, mode, prefillMsg) {
       if (typeof toast === 'function') toast(_msg.split('\n')[0]);
       // 对远方者·直接跳传书
       if (!/已薨|下狱|流放|病重/.test(_reasons.join(''))) {
-        if (typeof switchGTab === 'function') switchGTab(null, 'gt-letter');
-        if (typeof GM !== 'undefined') GM._pendingLetterTo = name;
-        setTimeout(function(){ if (typeof renderLetterPanel === 'function') renderLetterPanel(); }, 50);
+        var _letterBridge = window.TMPhase8FormalBridge && TMPhase8FormalBridge.drafts;
+        if (_letterBridge && typeof _letterBridge.targetLetter === 'function') {
+          _letterBridge.targetLetter(name);
+        } else {
+          if (typeof GM !== 'undefined') GM._pendingLetterTo = name;
+          if (typeof switchGTab === 'function') switchGTab(null, 'gt-letter');
+          setTimeout(function(){ if (typeof renderLetterPanel === 'function') renderLetterPanel(); }, 50);
+        }
       }
       return;
     }
@@ -471,7 +512,7 @@ function openWenduiModal(name, mode, prefillMsg) {
     + '<div class="wd-main">'
     // 提示 + 情绪指示条
     + '<div class="wd-modal-hint"><span>\u5212\u51FA\u5927\u81E3\u8BF4\u7684\u8BDD\u52A0\u5165\u5EFA\u8BAE\u5E93</span>'
-    + '<span id="wd-emotion-bar" style="margin-left:var(--space-3);font-size:0.7rem;"><span style="color:var(--celadon-400);">\u955C\u5B9A</span> <span id="wd-emotion-dots" class="wd-emo-track"><i class="wd-emo-mark"></i></span><span style="color:var(--vermillion-400);">\u7D27\u5F20</span></span>'
+    + '<span id="wd-emotion-bar" style="margin-left:var(--space-3);font-size:0.7rem;"><span style="color:var(--celadon-400);">镇定</span> <span id="wd-emotion-dots" class="wd-emo-track"><i class="wd-emo-mark"></i></span><span style="color:var(--vermillion-400);">紧张</span></span>'
     + '</div>'
     // 推荐话题
     + '<div id="wd-topics" style="display:flex;gap:4px;flex-wrap:wrap;padding:2px 8px;"></div>'
@@ -564,7 +605,7 @@ function openWenduiModal(name, mode, prefillMsg) {
     var _off = (ch.officialTitle || '').toLowerCase();
     if (_off.indexOf('\u5175') >= 0 || _off.indexOf('\u5C06') >= 0 || _off.indexOf('\u519B') >= 0 || (ch.military || 0) > 65) _topics.push('\u8FB9\u5883\u519B\u60C5\u5982\u4F55');
     if (_off.indexOf('\u6237') >= 0 || _off.indexOf('\u5EA6\u652F') >= 0 || _off.indexOf('\u8D22') >= 0) _topics.push('\u56FD\u5E93\u8D22\u653F\u73B0\u72B6');
-    if (_off.indexOf('\u5409') >= 0 || _off.indexOf('\u94E8') >= 0 || _off.indexOf('\u4EBA') >= 0) _topics.push('\u5B98\u5458\u8003\u8BFE\u60C5\u51B5');
+    if (_off.indexOf('吏') >= 0 || _off.indexOf('铨') >= 0 || _off.indexOf('人') >= 0) _topics.push('官员考课情况');
     if (_off.indexOf('\u793C') >= 0 || _off.indexOf('\u592A\u5E38') >= 0) _topics.push('\u793C\u5236\u4E0E\u7956\u5236');
     // 按性格/关系推荐
     if ((ch.loyalty || 50) > 80) _topics.push('\u670B\u515A\u4E4B\u5F0A');
@@ -643,7 +684,9 @@ function _wdAddConfronter(nm) {
 }
 // E2·屏退左右：本次问对内容不外泄（费精力·但密谈本身外廷可知）
 var _wdScreened = false;
+var _wdScreenEpoch = 0;
 function _wdToggleScreen() {
+  _wdScreenEpoch++;
   _wdScreened = !_wdScreened;
   var _scBtn = (typeof _$ === 'function') ? _$('wd-screen-btn') : null;
   if (_scBtn) { _scBtn.textContent = _wdScreened ? '已屏退' : '屏退'; _scBtn.style.color = _wdScreened ? 'var(--gold-400)' : ''; }
@@ -672,44 +715,20 @@ function _wdDirectOrder() {
   var _ta = _$('wd-order-task'); if (_ta) _ta.focus();
 }
 function _wdDoDirectOrder() {
-  var name = GM.wenduiTarget; var ch = findCharByName(name); if (!ch) return false;
-  var _taEl = _$('wd-order-task'); var task = _taEl ? String(_taEl.value || '').trim() : '';
-  if (!task) { if (typeof toast === 'function') toast('请先写明所差何事'); return false; }
-  var _dlEl = _$('wd-order-deadline'); var deadline = _dlEl ? (parseInt(_dlEl.value, 10) || 3) : 3;
-  if (!GM._npcCommitments) GM._npcCommitments = {};
-  if (!GM._npcCommitments[name]) GM._npcCommitments[name] = [];
-  var _orderKey = task.slice(0, 30);
-  var _sameTurnOrder = GM._npcCommitments[name].find(function(c) {
-    if (!c || c.assignedTurn !== (GM.turn || 0)) return false;
-    var _oldTask = String(c.task || '');
-    return _oldTask.slice(0, 30) === _orderKey || _oldTask.indexOf(_orderKey.slice(0, 14)) >= 0 || task.indexOf(_oldTask.slice(0, 14)) >= 0;
-  });
-  if (_sameTurnOrder) {
-    _sameTurnOrder.task = task.slice(0, 60);
-    _sameTurnOrder.deadline = deadline;
-    _sameTurnOrder.status = _sameTurnOrder.status || 'pending';
-    _sameTurnOrder.lastUpdateTurn = GM.turn || 0;
-    _sameTurnOrder._source = _sameTurnOrder._source || 'direct-order';
-    _sameTurnOrder.responsibility = 'npc';
-    if (typeof toast === 'function') toast('已更新同回合面谕差遣');
-    return true;
-  }
-  var loy = (typeof ch.loyalty === 'number') ? ch.loyalty : 50;
-  var rap = (typeof ch._rapport === 'number') ? ch._rapport : 50;
-  var willingness = Math.max(0.2, Math.min(0.95, (loy + rap) / 200));
-  GM._npcCommitments[name].push({
-    id: (typeof uid === 'function' ? uid() : 'ord_' + (GM.turn || 0) + '_' + name + '_' + GM._npcCommitments[name].length),
-    task: task.slice(0, 60), category: 'other', assignedTurn: GM.turn || 0, deadline: deadline,
-    willingness: willingness, npcPromise: '面谕当面领命', conditions: '', status: 'pending', progress: 0, attempts: 0, feedback: '', _source: 'direct-order', responsibility: 'npc'
-  });
-  if (typeof _spendEnergy === 'function') _spendEnergy(2, '面谕差遣');
-  if (typeof addEB === 'function') addEB('问对·差遣', name + '领命：' + task.slice(0, 40));
-  if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText === 'function' ? getTSText(GM.turn) : '', content: '【问对·面谕】命' + name + '：' + task + '（限' + deadline + '回合）', category: '问对' });
-  if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(name, '奉旨面谕：' + task.slice(0, 30), willingness > 0.6 ? '敬' : '忧', 6, '天子');
-  if (!GM.wenduiHistory[name]) GM.wenduiHistory[name] = [];
-  GM.wenduiHistory[name].push({ role: 'system', content: '【面谕】皇帝命' + name + '：' + task + '（限' + deadline + '回合）' });
-  var chatEl = _$('wd-modal-chat');
-  if (chatEl) { var d = document.createElement('div'); d.style.cssText = 'text-align:center;font-size:0.72rem;color:var(--gold-400);padding:4px;'; d.textContent = '（面谕差遣：' + task.slice(0, 30) + '·限' + deadline + ' 回合。已入承诺追踪。）'; chatEl.appendChild(d); chatEl.scrollTop = chatEl.scrollHeight; }
+  var ch=findCharByName(GM.wenduiTarget);if(!ch)return false;
+  var el=_$('wd-order-task'),text=el?String(el.value||'').trim():'';
+  var dl=_$('wd-order-deadline'),deadline=dl?Number(dl.value):3;
+  if(!(typeof TM!=='undefined'&&TM.ImperialOrders)){if(typeof toast==='function')toast('交办核验模块未就绪');return false;}
+  var willingness=Math.max(0,Math.min(1,((Number.isFinite(ch.loyalty)?ch.loyalty:50)+(Number.isFinite(ch._rapport)?ch._rapport:50))/200));
+  var result=TM.ImperialOrders.create(GM,ch.name,text,{deadline:deadline,willingness:willingness,executeTax:true});
+  if(!result.ok){if(typeof toast==='function')toast(result.reason);return false;}
+  if(result.duplicate){if(typeof toast==='function')toast('此项交办已经登记，未重复扣精力');return true;}
+  if(typeof _spendEnergy==='function')_spendEnergy(2,'面谕差遣');
+  if(!GM.wenduiHistory)GM.wenduiHistory={};if(!Array.isArray(GM.wenduiHistory[ch.name]))GM.wenduiHistory[ch.name]=[];
+  GM.wenduiHistory[ch.name].push({role:'system',content:'【面谕】命'+ch.name+'：'+text+'（限'+result.task.deadline+'回合）',taskId:result.task.id,turn:GM.turn});
+  if(typeof addEB==='function')addEB('问对·差遣',ch.name+'领命：'+text);
+  if(TM.Qiju)TM.Qiju.recordEntry({turn:GM.turn,content:'【面谕】'+ch.name+'：'+text,category:'问对',taskId:result.task.id});
+  if(typeof toast==='function')toast(result.task.executionBlock?'已登记交办；税务执行受阻：'+result.task.executionBlock:'交办已登记；完成须核验，期限到时须复命');
   return true;
 }
 // ★2026-07-01 W4·交办追踪面板:GM._npcCommitments 数据早已结构化(进度/期限/意愿/复命/逾期兜底全齐)·但只散落进混排事件流·
@@ -721,25 +740,26 @@ function _wdCommitBuckets() {
   if (!cm || typeof cm !== 'object') return out;
   Object.keys(cm).forEach(function(nm) {
     (cm[nm] || []).forEach(function(c) {
-      if (!c || !c.task) return;
+      if (!c || !c.task || c._retiredPersonnel) return;
       var st = c.status || 'pending';
-      var rec = { nm: nm, c: c };
+      var time = (typeof TM !== 'undefined' && TM.ImperialOrders && TM.ImperialOrders.deadlineInfo)
+        ? TM.ImperialOrders.deadlineInfo(GM, c)
+        : { left: (Number.isFinite(c.assignedTurn) ? c.assignedTurn : _t) + (Number(c.deadline) || 3) - _t, unit: '回合' };
+      var rec = { nm: nm, c: c, time: time };
       if (st === 'completed') { out.done.push(rec); return; }
-      if (st === 'failed' || st === 'obstructed' || c._terminalSettled) { out.failed.push(rec); return; }
-      var due = (Number.isFinite(c.assignedTurn) ? c.assignedTurn : (GM.turn || 0)) + (c.deadline || 3);   // ★codex-fix W4:assignedTurn 缺失/脏数据不按 T0 算(否则老存档误判逾期)   // pending/executing/delayed → 逾期 or 承办中
-      if (due < _t) out.overdue.push(rec); else out.active.push(rec);
+      if (st === 'failed' || st === 'obstructed' || st === 'cancelled' || c._terminalSettled) { out.failed.push(rec); return; }
+      if (time.left < 0) out.overdue.push(rec); else out.active.push(rec);
     });
   });
   return out;
 }
 function _wdCommitRow(rec, kind) {
-  var c = rec.c, nm = rec.nm, _t = GM.turn || 0;
+  var c = rec.c, nm = rec.nm, left = rec.time.left;
   var prog = Math.max(0, Math.min(100, parseInt(c.progress, 10) || 0));
-  var due = (c.assignedTurn || 0) + (c.deadline || 3);
-  var left = due - _t;
   var willPct = Math.round((parseFloat(c.willingness) || 0.6) * 100);
   var barColor = kind === 'overdue' ? 'var(--red-400,#c0392b)' : kind === 'done' ? 'var(--green-400,#3a9a5c)' : kind === 'failed' ? 'var(--txt-s,#8a8578)' : 'var(--gold-500)';
-  var dueLabel = kind === 'done' ? '已履约' : kind === 'failed' ? '已终结' : (left < 0 ? ('逾期 ' + (-left) + ' 回合') : left === 0 ? '本回合到期' : ('尚余 ' + left + ' 回合'));
+  var statusLabel = (typeof TM!=='undefined'&&TM.ImperialOrders)?TM.ImperialOrders.label(c):'';
+  var dueLabel = kind === 'done' ? '已履约' : kind === 'failed' ? '已终结' : rec.time.text || (left < 0 ? ('逾期 ' + (-left) + ' 回合') : left === 0 ? '本回合到期' : ('尚余 ' + left + ' 回合'));
   var promise = c.npcPromise ? ('<span style="color:var(--txt-s);">「' + escHtml(String(c.npcPromise).slice(0, 20)) + '」</span>') : '';
   var fb = c.feedback ? ('<div style="color:var(--txt-s);font-size:0.7rem;margin-top:2px;">复命：' + escHtml(String(c.feedback).slice(0, 64)) + '</div>') : '';
   // ★2026-07-01 打磨·失败归因徽标(为何办砸:推诿/无能/被掣肘/阳奉阴违·AI 报或确定性兜底)
@@ -747,12 +767,13 @@ function _wdCommitRow(rec, kind) {
   return '<div style="border-left:2px solid ' + barColor + ';padding:4px 8px;margin:4px 0;background:var(--bg-3);border-radius:0 4px 4px 0;">'
     + '<div style="display:flex;justify-content:space-between;gap:6px;font-size:0.76rem;">'
     + '<span style="color:var(--gold-300);font-weight:600;">' + escHtml(nm) + '</span>'
-    + '<span style="color:' + barColor + ';font-size:0.7rem;white-space:nowrap;">' + dueLabel + '</span></div>'
+    + '<span style="color:' + barColor + ';font-size:0.7rem;white-space:nowrap;">' + (statusLabel?statusLabel+' · ':'') + dueLabel + '</span></div>'
     + '<div style="font-size:0.74rem;color:var(--color-foreground);margin:2px 0;">' + escHtml(String(c.task).slice(0, 50)) + ' ' + promise + '</div>'
     + '<div style="display:flex;align-items:center;gap:6px;">'
     + '<div style="flex:1;background:var(--bg-4);height:5px;border-radius:3px;overflow:hidden;"><div style="background:' + barColor + ';width:' + prog + '%;height:100%;"></div></div>'
     + '<span style="font-size:0.66rem;color:var(--txt-s);white-space:nowrap;">' + prog + '%·意愿' + willPct + '</span></div>'
-    + _frBadge + fb + '</div>';
+    + _frBadge + fb + (c.verificationStatus==='pending_review'?'<button class="bt bsm" data-task-id="'+escHtml(c.id)+'" onclick="tmAcceptImperialTask(this.dataset.taskId)">核验交办</button>':'')
+    + '<details><summary>交办原文与凭据</summary><div style="white-space:pre-wrap;word-break:break-word">'+escHtml(c.task)+'\n'+escHtml((c.evidenceRefs||[]).map(function(r){return r.id;}).join('、')||'尚无完成凭据')+'</div></details></div>';
 }
 function _wdShowCommitTracker() {
   var b = _wdCommitBuckets();
@@ -768,7 +789,8 @@ function _wdShowCommitTracker() {
     + section('✕ 失诺·搁置', b.failed, 'failed', 'var(--txt-s,#8a8578)', 10);
   if (!body) body = '<div style="color:var(--txt-s);font-size:0.78rem;text-align:center;padding:16px 4px;">尚无交办事项。可在问对中面谕「差遣」·或对臣工下达具体指令·所交办之事将在此追踪其进度与复命。</div>';
   var total = b.overdue.length + b.active.length;
-  var bg = document.createElement('div');
+  var existing=document.getElementById('tm-imperial-tracker');if(existing)existing.remove();
+  var bg = document.createElement('div');bg.id='tm-imperial-tracker';
   bg.style.cssText = 'position:fixed;inset:0;z-index:1300;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;';
   bg.innerHTML = '<div style="background:var(--color-surface);border:1px solid var(--gold-500);border-radius:var(--radius-lg);padding:1rem 1.2rem;max-width:440px;width:92%;max-height:80vh;display:flex;flex-direction:column;">'
     + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><div style="font-size:var(--text-sm);color:var(--gold-400);">朕之交办 · 待办 ' + total + ' 件' + (b.overdue.length ? '（<span style="color:var(--red-400,#c0392b);">' + b.overdue.length + ' 件逾期</span>）' : '') + '</div>'
@@ -786,7 +808,7 @@ function _wdAdoptCounsel() {
   // 取此人最近一句话作为所纳之谏(best-effort)
   var _adv = '';
   var _hist = (GM.wenduiHistory && GM.wenduiHistory[name]) || [];
-  for (var i = _hist.length - 1; i >= 0; i--) { if (_hist[i] && _hist[i].role !== 'player' && _hist[i].content) { _adv = String(_hist[i].content).slice(0, 60); break; } }
+  for (var i = _hist.length - 1; i >= 0; i--) { if (_hist[i] && _hist[i].role === 'npc' && _hist[i].content) { _adv = String(_hist[i].content).slice(0, 60); break; } }
   // 皇威:明君纳谏(走表内 benevolence 源·cap10·防 farm)
   if (typeof AuthorityEngines !== 'undefined' && AuthorityEngines.adjustHuangwei) {
     try { AuthorityEngines.adjustHuangwei('benevolence', 1, '嘉纳' + name + '之谏·明君纳言'); } catch (_) {}
@@ -834,9 +856,22 @@ function _wdEnvoyDecision(kind) {
   var itype = ch.interactionType || '';
   var playerFac = (typeof P !== 'undefined' && (P.playerFactionName || (P.playerInfo && P.playerInfo.factionName))) || GM.playerFactionName || GM.playerFaction || '本朝';
   var L = ({ accept: '准奏', reject: '驳回', temporize: '羁縻' })[kind] || kind;
-  // 批己·谈判会话专线：招抚(pacify)/议和(peace)据当前台面 offer 走各自子系统结算·不走下方通用邦交效果表
+  // 批己·谈判会话专线：议和(peace)据当前台面 offer 走边患子系统结算·不走下方通用邦交效果表（民变招抚会话 11-21 随旧演绎层删）
+  if(ch._factionProposalId) {
+    var dip=window.TM&&TM.FactionDiplomacy;
+    var receipt=dip&&dip.recordPlayerResponse({id:ch._fromFactionId,name:fac},{id:ch._factionProposalId,proposalVersion:ch._proposalVersion,outcome:({accept:'accepted',reject:'rejected',temporize:'temporized'})[kind]});
+    if(!receipt||['completed','submitted','waiting'].indexOf(receipt.outcome)<0){if(typeof toast==='function')toast(receipt&&receipt.reason||'外交事项尚不能办理');return;}
+    ch._pendingEnvoyDisposition=kind;
+    if(typeof toast==='function')toast(receipt.reason);
+    if(ch._negotiationId&&TM.Negotiation&&kind!=='temporize')TM.Negotiation.resolve(ch._negotiationId,kind==='accept'?'accepted':'rejected');
+    var _closeWorld = GM, _closeSession = _wdSessionEpoch;
+    if(typeof closeWenduiModal==='function')setTimeout(function(){
+      if(GM===_closeWorld&&_wdSessionEpoch===_closeSession&&GM.wenduiTarget===name)closeWenduiModal();
+    },600);
+    return;
+  }
   var _ng = (ch._negotiationId != null && typeof window !== 'undefined' && window.TM && window.TM.Negotiation && window.TM.Negotiation.get) ? window.TM.Negotiation.get(ch._negotiationId) : null;
-  if (_ng && (_ng.topic === 'pacify' || _ng.topic === 'peace')) { _wdSettleNegotiation(kind, ch, fac, _ng, playerFac); return; }
+  if (_ng && _ng.topic === 'peace') { _wdSettleNegotiation(kind, ch, fac, _ng, playerFac); return; }
   var _km = _WD_ENVOY_EFFECTS[kind] || _WD_ENVOY_EFFECTS.temporize;
   var _eff = _km[itype] || _km._default;
   var relDelta = _eff.rel || 0;
@@ -859,7 +894,7 @@ function _wdEnvoyDecision(kind) {
   if (kind === 'accept' && itype === 'sue_for_peace' && typeof CasusBelliSystem !== 'undefined' && CasusBelliSystem.endWar) {
     try {
       var _peaceWar = (GM.activeWars || []).find(function(w){ return w && ((w.attacker===playerFac&&w.defender===fac)||(w.attacker===fac&&w.defender===playerFac)); });
-      if (_peaceWar) { CasusBelliSystem.endWar(_peaceWar.id); desc += '·罢兵息争'; }
+      if (_peaceWar) { CasusBelliSystem.endWar(_peaceWar); desc += '·罢兵息争'; }
     } catch (_) {}
   }
   // 【S3·势力外交双向闭环】若为势力 agent 提议(_factionProposalId)·把玩家准奏/驳回显式回写发起势力持久记忆(aiStrategy.playerProposalOutcomes)·供其下回合 decideFor 感知(PLAYER_PROPOSAL_OUTCOMES 段)·非仅靠邦交 delta 间接推
@@ -875,9 +910,14 @@ function _wdEnvoyDecision(kind) {
   var chatEl = _$('wd-modal-chat');
   if (chatEl) { var d = document.createElement('div'); d.style.cssText = 'text-align:center;font-size:0.72rem;color:var(--gold-400);padding:4px;'; d.textContent = '（' + L + '：' + desc + '·' + fac + '邦交' + (relDelta >= 0 ? '+' : '') + relDelta + '）'; chatEl.appendChild(d); chatEl.scrollTop = chatEl.scrollHeight; }
   if (typeof toast === 'function') toast(L + '·' + fac + '邦交' + (relDelta >= 0 ? '+' : '') + relDelta);
-  if (typeof closeWenduiModal === 'function') setTimeout(closeWenduiModal, 600);
+  var _closeWorld2 = GM, _closeSession2 = _wdSessionEpoch;
+  if (typeof closeWenduiModal === 'function') setTimeout(function(){
+    if (GM === _closeWorld2 && _wdSessionEpoch === _closeSession2 && GM.wenduiTarget === name) closeWenduiModal();
+  }, 600);
 }
-// 批己·招抚(pacify)/议和(peace)据当前台面 offer 走各自子系统结算（专线·不走通用邦交效果表）
+// 批己·议和(peace)据当前台面 offer 走边患子系统结算（专线·不走通用邦交效果表）。
+//   民变的招抚(pacify)会话原由旧民变演绎层开、在这里准奏/驳回；11-21 删旧时连演绎层一起删了——民变的招抚走诏令、由推演判
+//   （revolt_amnesty），旧档里开着的招抚会话在第一次过回合时作罢（tm-revolt-band.js convertLegacy）。
 function _wdSettleNegotiation(kind, ch, fac, ng, playerFac) {
   var N = (typeof window !== 'undefined' && window.TM && window.TM.Negotiation) ? window.TM.Negotiation : null;
   // 玩家刚回价、对方未回（台面末条=玩家）→禁准奏·须待对方回应形成新 them-offer（根治零成本受抚）
@@ -893,18 +933,6 @@ function _wdSettleNegotiation(kind, ch, fac, ng, playerFac) {
   var msg = '', keepOpen = false;
   if (kind === 'temporize') {
     msg = '羁縻敷衍·' + fac + '之议未即定夺';   // 会话留 open(不 resolve)·关窗后仍可再议/回价
-  } else if (ng.topic === 'pacify') {
-    var rid = ng.sourceRef && ng.sourceRef.refId;
-    var RI = window.TM && window.TM.RevoltInference;
-    if (kind === 'accept') {
-      // 银额由 playerResolvePacify 从 settleableOffer 权威取（缺失回落 level*100000·绝不落 0）
-      var r1 = (RI && RI.playerResolvePacify) ? RI.playerResolvePacify(GM, rid, { accept: true, officeTitle: office }) : { ok: false, reason: '演绎层缺失' };
-      if (r1 && r1.ok) { if (N) N.resolve(ng.id, 'accepted'); msg = '准「' + fac + '」受抚罢兵' + (r1.silver ? '·抚银' + r1.silver + '两' : '') + (office ? '·授' + office : ''); }
-      else { keepOpen = true; msg = '抚局未成·' + ((r1 && r1.reason) || '帑廪不给'); }
-    } else {
-      if (RI && RI.playerResolvePacify) RI.playerResolvePacify(GM, rid, { accept: false });
-      if (N) N.resolve(ng.id, 'rejected'); msg = '驳「' + fac + '」讨价·抚议中辍';
-    }
   } else if (ng.topic === 'peace') {
     var BI = window.TM && window.TM.BorderInvasion;
     if (kind === 'accept') {
@@ -921,7 +949,10 @@ function _wdSettleNegotiation(kind, ch, fac, ng, playerFac) {
   if (typeof toast === 'function') toast(msg);
   if (keepOpen) return;   // 抚局未成/羁縻→不关窗·可续议或回价
   ch._pendingEnvoyDisposition = kind;
-  if (typeof closeWenduiModal === 'function') setTimeout(closeWenduiModal, 600);
+  var _closeWorld3 = GM, _closeSession3 = _wdSessionEpoch, _closeTarget3 = GM.wenduiTarget;
+  if (typeof closeWenduiModal === 'function') setTimeout(function(){
+    if (GM === _closeWorld3 && _wdSessionEpoch === _closeSession3 && GM.wenduiTarget === _closeTarget3) closeWenduiModal();
+  }, 600);
 }
 // 批己·回价续谈：递还价条款(+可选加银)→playerCounter·势力提议另回写「还价」供其 decideFor 续演
 function _wdEnvoyCounter() {
@@ -934,7 +965,7 @@ function _wdEnvoyCounter() {
   var _from = String(ch.fromFaction || ch.faction || '外藩');
   var body = '<div style="display:flex;flex-direction:column;gap:8px;">'
     + '<div style="font-size:0.75rem;color:var(--txt-d);">向「' + escHtml(_from) + '」提出还价条款（对方将据此续演）</div>'
-    + '<textarea id="wd-ng-counter-terms" rows="3" maxlength="80" placeholder="还价条款（≤80字）" style="width:100%;"></textarea>'
+    + '<textarea id="wd-ng-counter-terms" rows="3" maxlength="12000" placeholder="完整还价条款" style="width:100%;"></textarea>'
     + '<div style="display:flex;align-items:center;gap:6px;"><span style="font-size:0.75rem;color:var(--txt-d);">加银(可选)</span><input type="number" id="wd-ng-counter-silver" min="0" placeholder="两" style="width:120px;"></div>'
     + '</div>';
   openGenericModal('回价·续谈', body, function () {
@@ -943,6 +974,13 @@ function _wdEnvoyCounter() {
     var silver = Number(sEl && sEl.value) || 0;
     if (!terms && !silver) { if (typeof toast === 'function') toast('请填还价条款或加银'); return; }
     var counterTerms = terms || ('加银' + silver + '两');
+    if(ch._factionProposalId) {
+      var dip=window.TM&&TM.FactionDiplomacy,r=dip&&dip.recordPlayerResponse({id:ch._fromFactionId,name:_from},{id:ch._factionProposalId,proposalVersion:ch._proposalVersion,outcome:'countered',counterTerms:counterTerms,obligations:silver>0?[{kind:'delivery',resource:'money',amount:silver,status:'unfulfilled'}]:[]});
+      if(!r||r.outcome!=='submitted'){if(typeof toast==='function')toast(r&&r.reason||'还价未提交');return;}
+      if(typeof closeGenericModal==='function')closeGenericModal();
+      if(typeof toast==='function')toast(r.reason);
+      if(typeof closeWenduiModal==='function')closeWenduiModal();return;
+    }
     var res = N.playerCounter(ch._negotiationId, counterTerms, silver);
     if (typeof closeGenericModal === 'function') closeGenericModal();
     if (!res) { if (typeof toast === 'function') toast('回价未成（逾期或轮次已满）'); return; }
@@ -1118,11 +1156,18 @@ function _wdFlagVitalConflict(entry) {
   return entry;
 }
 function _wdCommitAudienceOpening(name, ch, replyText) {
-  var safeText = String(replyText == null ? '' : replyText).trim() || _wdAudienceOpeningFallback(name, ch);
+  // 无模型答复时只出示已有账目，不以 NPC 口吻捏造复命，也不记作起居注发言。
+  var agenda = !replyText && ch && !ch._envoy && _wdDeriveAudienceAgenda(ch);
+  var safeText = (agenda && agenda.notice) || String(replyText == null ? '' : replyText).trim() || _wdAudienceOpeningFallback(name, ch);
   var bubble = _$('wd-init-bubble');
   if (bubble) { bubble.textContent = safeText; bubble.removeAttribute('id'); }
   if (!GM.wenduiHistory) GM.wenduiHistory = {};
   if (!GM.wenduiHistory[name]) GM.wenduiHistory[name] = [];
+  if (agenda && agenda.notice) {
+    if (bubble && bubble.previousElementSibling) bubble.previousElementSibling.textContent = '交办簿';
+    GM.wenduiHistory[name].push({ role: 'system', content: safeText, taskId: agenda.taskId, turn: GM.turn });
+    return bubble;
+  }
   GM.wenduiHistory[name].push(_wdFlagVitalConflict({ role: 'npc', content: safeText, turn: GM.turn }));
   if (!GM.jishiRecords) GM.jishiRecords = [];
   GM.jishiRecords.push({ turn: GM.turn, char: name, playerSaid: '（NPC主动求见）', npcSaid: safeText, mode: 'formal' });
@@ -1196,6 +1241,21 @@ function _wdStoreEdictSuggestion(name, suggestion, meta) {
 /** NPC主动开口（奏对模式）——AI生成NPC的开场陈述 */
 // C·派生主动求见的真实议程（从承诺/赏罚/忠诚野心等真实处境推导·UI reason 与开场 prompt 共用·让求见者带具体目的来）
 function _wdDeriveAudienceAgenda(ch) {
+  var orders = typeof TM !== 'undefined' && TM.ImperialOrders;
+  if (ch && orders && orders.deadlineInfo) {
+    var urgent = orders.all(GM).filter(function(x) {
+      return !x.c._retiredPersonnel && (x.actor ? x.actor.name : x.name) === ch.name &&
+        ((x.c.lastReportId && !['read','dismissed','intercepted'].includes(x.c.reportState)) || orders.deadlineInfo(GM, x.c).due);
+    }).sort(function(a,b) { return (a.c.dueDay || 0) - (b.c.dueDay || 0); })[0];
+    if (urgent) {
+      var task = urgent.c, time = orders.deadlineInfo(GM, task);
+      var state = time.due ? time.text : orders.label(task);
+      var notice = time.due && !task.lastReportId && !task.feedback
+        ? '【交办簿·本地】' + ch.name + '承办「' + String(task.task).slice(0, 120) + '」' + state + '，尚未收到复命。' : '';
+      return { tag:'commitment', seek:true, overdue:time.overdue, taskId:task.id, notice:notice,
+        brief:state + '：' + String(task.task).slice(0,20), hint:orders.context(GM,ch.name) };
+    }
+  }
   if (!ch) return null;
   var nm = ch.name;
   var loy = (typeof ch.loyalty === 'number') ? ch.loyalty : 50;
@@ -1205,10 +1265,10 @@ function _wdDeriveAudienceAgenda(ch) {
   // ① 未了承诺：为前命复命/请罪展限（接 _npcCommitments·闭环：受命→主动回报）
   try {
     if (typeof GM !== 'undefined' && GM._npcCommitments && Array.isArray(GM._npcCommitments[nm])) {
-      var _pend = GM._npcCommitments[nm].filter(function(c){ return c && (c.status === 'pending' || c.status === 'executing' || c.status === 'delayed'); });
+      var _pend = GM._npcCommitments[nm].filter(function(c){ return c && !c._retiredPersonnel && !c._terminalSettled && (c.status === 'pending' || c.status === 'executing' || c.status === 'delayed'); });
       if (_pend.length) {
         var _c = _pend[_pend.length - 1];
-        var _od = (_t - (_c.assignedTurn || _t)) > (_c.deadline || 3);
+        var _od = orders && orders.deadlineInfo ? orders.deadlineInfo(GM, _c).overdue : (_t - (_c.assignedTurn || _t)) > (_c.deadline || 3);
         var _tk = String(_c.task || '').slice(0, 16);
         return { tag:'commitment', seek: _od, overdue: _od, brief: _od ? ('为「' + _tk + '」逾期请罪/请展限') : ('为「' + _tk + '」复命'),
           hint: '你曾奉旨办「' + (_c.task || '') + '」' + (_od ? '，至今未竟，今来请罪或恳请宽限，并陈所遇难处' : '，今来当面复命、奏报进展或所遇阻力') + '。' };
@@ -1323,7 +1383,7 @@ async function _wdNpcInitiateSpeak(name) {
   chatEl.appendChild(div);
 
   if (!(typeof P !== 'undefined' && P.ai && P.ai.key && typeof callAIMessagesStream === 'function')) {
-    _wdCommitAudienceOpening(name, ch, _wdAudienceOpeningFallback(name, ch));
+    _wdCommitAudienceOpening(name, ch, null);
     _wenduiSending = false;
     if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = '奉旨'; }
     GM._wdAudienceMode = false;
@@ -1359,7 +1419,8 @@ async function _wdNpcInitiateSpeak(name) {
         if ((ch.ambition||50) > 80) sysP += '\n  你有一个精心准备的计划/策论要呈上。';
       }
       // 检查未回复来函
-      var _unansLetter = (GM.letters||[]).find(function(l) { return l._npcInitiated && l.from === name && l._replyExpected && !l._playerReplied && l.status === 'returned'; });
+      var _mailRoute = typeof _ltPlayerRoute === 'function' && _ltPlayerRoute(GM);
+      var _unansLetter = (GM.letters||[]).find(function(l) { return _mailRoute && _mailRoute.readable(l) === 'in' && l._npcInitiated && l.from === name && l._replyExpected && !l._playerReplied && l.status === 'returned'; });
       if (_unansLetter) sysP += '\n  你之前写了一封信给皇帝但未获回复，内容是：「' + (_unansLetter.content||'').slice(0,80) + '」——你这次亲自来是为了当面追问此事。';
       sysP += '\n直接以"臣有事启奏——"或类似开头，主动陈述你的来意和诉求。不要等皇帝先说话。';
     }
@@ -1382,12 +1443,7 @@ async function _wdNpcInitiateSpeak(name) {
       if (_wdInitPending == null) return;
       var txt = _wdInitPending;
       var bubble = _$('wd-init-bubble');
-      if (bubble) {
-        var visible = _wdVisibleReplyPreview(txt);
-        bubble.textContent = visible || '…';
-      }
-      var _nearBottom = (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 80;
-      if (_nearBottom) chatEl.scrollTop = chatEl.scrollHeight;
+      if (bubble) _wdPaintStreamBubble(chatEl, bubble, _wdVisibleReplyPreview(txt), false);
     };
     var reply = await callAIMessagesStream(msgs, (typeof _aiDialogueTok==='function'?_aiDialogueTok("wd", 1):800), {
       tier: (typeof _useSecondaryTier === 'function' && _useSecondaryTier()) ? 'secondary' : undefined,  // M3·问对走次 API
@@ -1461,7 +1517,7 @@ async function _wdNpcInitiateSpeak(name) {
       }
     }
   } catch(e) {
-    if (!_audienceOpeningCommitted) _wdCommitAudienceOpening(name, ch, _wdAudienceOpeningFallback(name, ch));
+    if (!_audienceOpeningCommitted) _wdCommitAudienceOpening(name, ch, null);
   }
   _wenduiSending = false;
   if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = '奉旨'; }
@@ -1483,6 +1539,7 @@ function _wdDenyAudience(name) {
     if (GM._wdRefusedCounsel.length > 40) GM._wdRefusedCounsel = GM._wdRefusedCounsel.slice(-40);
   }
   if (ch) {
+    ch._lastAudienceDeniedTurn = GM.turn || 1; // 仅抑制本回合已拒的动态请见；不冒充已接见。
     var _loyHit = _urgent ? -2 : -1;
     if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(ch, _loyHit, '求见被拒于殿外', { source: 'wendui-audience-denied' });
     else ch.loyalty = Math.max(0, Math.min(100, ((typeof ch.loyalty === 'number') ? ch.loyalty : 50) + _loyHit));
@@ -1512,7 +1569,7 @@ function _wdOpenAudienceQueue(ref) {
       faction: q.fromFaction || '',  // 关键：挂钩势力（标准字段）
       fromFaction: q.fromFaction,
       interactionType: q.interactionType,
-      _factionProposalId: q._factionProposalId, _diplomacyType: q._diplomacyType,  // 【S3】带提议 id·供准奏/驳回回写发起势力持久记忆
+      _factionProposalId: q._factionProposalId, _proposalVersion:q._proposalVersion, _fromFactionId:q._fromFactionId, _diplomacyType: q._diplomacyType,  // 【S3】带提议 id·供准奏/驳回回写发起势力持久记忆
       _negotiationId: q._negotiationId,  // 批己·带谈判会话 id·供回价钮+按台面 offer 结算
       envoyMission: q.reason || '',
       location: (typeof _getPlayerLocation === 'function' ? _getPlayerLocation() : null) || GM._capital || '京城',  // 2026-06-26 使节所在地随玩家实际所在地(非固定 GM._capital/京城)·否则玩家不在都城(如绍宋在应天府)时使节被判"远在京城·不能召见"
@@ -1528,7 +1585,7 @@ function _wdOpenAudienceQueue(ref) {
       intelligence: 60
     };
     if (!GM.chars) GM.chars = [];
-    (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })(ch);
+    createRuntimeCharacter(ch);
     // 关键：新加入的使节须立即注册到索引·否则 findCharByName 找不到·_wdNpcInitiateSpeak 静默退出（这是"使节不发言"的真正根因）
     if (GM._indices && GM._indices.charByName) {
       GM._indices.charByName.set(name, ch);
@@ -1547,7 +1604,7 @@ function _wdOpenAudienceQueue(ref) {
     }
     ch.fromFaction = q.fromFaction;
     ch.interactionType = q.interactionType;
-    ch._factionProposalId = q._factionProposalId; ch._diplomacyType = q._diplomacyType;  // 【S3】同步提议 id(重复求见也能回写)
+    ch._factionProposalId = q._factionProposalId; ch._proposalVersion=q._proposalVersion; ch._fromFactionId=q._fromFactionId; ch._diplomacyType = q._diplomacyType;  // 【S3】同步提议 id(重复求见也能回写)
     ch._negotiationId = q._negotiationId;  // 批己·同步谈判会话 id(重复求见也带回价钮)
     ch.envoyMission = q.reason || ch.envoyMission || '';
     ch.position = ch.position || '使节';
@@ -1663,6 +1720,8 @@ function _wdDeclineOvernight() {
 /** 拒见队列中的某条 */
 function _wdDismissPending(ref) {
   var q = _wdResolvePending(ref); if (!q) return;   // 按 _qid 主键解析(非 render-time index)
+  var ch = typeof findCharByName === 'function' ? findCharByName(q.name) : null;
+  if (ch) ch._lastAudienceDeniedTurn = GM.turn || 1;
   if (typeof NpcMemorySystem !== 'undefined') {
     NpcMemorySystem.remember(q.name, '求见陛下被拒——' + (q.reason || ''), '忧', 4);
   }
@@ -1853,7 +1912,7 @@ function _wdUpdateEmotionBar(name) {
   var e = Math.max(1, Math.min(5, state.emotion));
   var mark = dots.querySelector ? dots.querySelector('.wd-emo-mark') : null;
   if (mark) {
-    // \u60C5\u7EEA 1(\u955C\u5B9A)\u21925(\u7D27\u5F20)\u00B7\u6ED1\u5757\u6CBF\u9752\u2194\u6731\u8F68\u79FB\u52A8
+    // 情绪 1(镇定)\u21925(紧张)·滑块沿青\u2194朱轨移动
     mark.style.left = Math.round((e - 1) / 4 * 100) + '%';
   } else {
     var filled = '', empty = '';
@@ -1938,8 +1997,9 @@ function closeWenduiModal() {
     }
     // 来函未回标记 → 已回（视为面复）
     if (Array.isArray(GM.letters)) {
+      var _mailRoute = typeof _ltPlayerRoute === 'function' && _ltPlayerRoute(GM);
       GM.letters.forEach(function(l){
-        if (l._npcInitiated && l.from === _targetName && l._replyExpected && !l._playerReplied) {
+        if (_mailRoute && _mailRoute.readable(l) === 'in' && l._npcInitiated && l.from === _targetName && l._replyExpected && !l._playerReplied) {
           l._playerReplied = true;
           l._repliedInAudience = true;
           l._repliedTurn = GM.turn;
@@ -2045,6 +2105,7 @@ async function _wd_extractCommitments(targetName, guardCtx) {
       if (!c || !c.task) return;
       var _cTask = String(c.task || '').trim();
       if (!_cTask) return;
+      if (!c.conditions && typeof TM !== 'undefined' && TM.ImperialOrders && TM.ImperialOrders.managedPersonnel && TM.ImperialOrders.managedPersonnel(ch, _cTask)) return;
       var _cKey = _cTask.slice(0, 30);
       var _dupCommit = GM._npcCommitments[targetName].find(function(old) {
         if (!old || old.assignedTurn !== GM.turn) return false;
@@ -2140,6 +2201,20 @@ function _wdUpdateCounter() {
 /**
  * 渲染聊天历史 + 开场白
  */
+// Avoid repeated layout/selection resets while only hidden JSON metadata is streaming.
+function _wdPaintStreamBubble(chat, bubble, visible, clearColor){
+  if (!chat || !bubble || chat.isConnected === false || bubble.isConnected === false) return false;
+  if (typeof chat.contains === 'function' && !chat.contains(bubble)) return false;
+  var next = visible || '…';
+  if (clearColor && bubble.style.color !== '') bubble.style.color = '';
+  if (bubble.textContent === next) return false;
+  // Capture the player's scroll intent before a growing reply moves the bottom.
+  var follow = (chat.scrollHeight - chat.scrollTop - chat.clientHeight) < 80;
+  bubble.textContent = next;
+  if (follow) chat.scrollTop = chat.scrollHeight;
+  return true;
+}
+
 function _wdRenderHistory(name, ch) {
   var chat = _$('wd-modal-chat'); if (!chat) return;
   chat.innerHTML = '';
@@ -2311,10 +2386,16 @@ function _wdGenerateGreeting(name, _ch) {
 /**
  * 发送问对消息（新版：弹窗模式 + 流式）
  */
-async function sendWendui(){
+async function sendWendui(paperTicket){
   if (_wenduiSending) return;
   if(!GM.wenduiTarget){toast('请先选择人物');return;}
   var _tone = _$('wd-tone') ? _$('wd-tone').value : 'direct';
+  // 案头只传本席的一次许可。所示原文独立交给这次问对，绝不拼进玩家实录、批语或承诺。
+  var shownPapers = null;
+  if (paperTicket !== undefined) {
+    shownPapers = TM.MemorialExhibit?.take(paperTicket);
+    if (!shownPapers || _tone === 'silence' || !_$('wd-modal-input')?.value.trim() || !_$('wd-modal-chat')) return false;
+  }
   // 沉默以对——不需要输入文字
   if (_tone === 'silence') {
     var _silChat = _$('wd-modal-chat');
@@ -2371,6 +2452,24 @@ async function sendWendui(){
   chat.scrollTop=chat.scrollHeight;
 
   var ch=findCharByName(name);
+  // 只有发问到记档都处在同一次未屏退的正式问对，才给两册留下不含原话的参与凭据。
+  // “formal”单独不能证明没有屏退，旁听摘要也可能被周转掉。异步等待中换档、换人、切屏均不作证。
+  var _wdProofStart = {
+    world: GM, turn: GM.turn, player: GM.playerCharacterId, actor: ch && ch.id,
+    side: ch && ch.factionId, load: (typeof window !== 'undefined' && window._tmLoadGen) || 0, session: _wdSessionEpoch,
+    target: _wdTargetEpoch, screen: _wdScreenEpoch,
+    open: _wenduiMode === 'formal' && _wdScreened === false && Array.isArray(_wdConfronters) && !_wdConfronters.length
+  };
+  function publicPair() {
+    var p = _wdProofStart;
+    if (!p.open || _wenduiMode !== 'formal' || _wdScreened !== false || !Array.isArray(_wdConfronters) || _wdConfronters.length ||
+        p.screen !== _wdScreenEpoch || p.session !== _wdSessionEpoch || p.target !== _wdTargetEpoch ||
+        p.load !== ((typeof window !== 'undefined' && window._tmLoadGen) || 0) || p.world !== GM || p.turn !== GM.turn ||
+        !p.player || !p.actor || p.actor === p.player || p.player !== GM.playerCharacterId ||
+        p.actor !== ch.id || name !== ch.name || name !== GM.wenduiTarget || !p.side || p.side !== ch.factionId ||
+        ch.alive === false || ch.dead || ch.isPlayer) return null;
+    return {visibility:'public',turn:p.turn,player:p.player,actor:p.actor,side:p.side};
+  }
   if(P.ai.key&&ch){
     _wenduiSending = true;
     var sendBtn = _$('wd-send-btn');
@@ -2402,7 +2501,31 @@ async function sendWendui(){
       // 根治(2026-06-26)：真机证实此模型常把问对回复写成沉浸式散文·不守 {reply,loyaltyDelta} JSON →
       // 改用末尾简单标记承载忠诚/压力(对这种模型远比 JSON 可靠)·顺带加「压力」维度(owner需求)。
       sysP += '\n\n⚠【末尾硬性标记·务必输出】无论你以散文还是何种文体回话，回复的最末都必须另起一行，用此固定格式标出本次召对对你的真实影响：〔忠诚±N 压力±N〕（N为0-3整数）。判定：受重用/获理解/得偿所请→忠诚正；被冷落/受辱/失望/遭斥→忠诚负；被逼问/受责/惊惧→压力正；被安抚/宽慰/获赏→压力负；无波动填0。例：〔忠诚+2 压力-1〕。此行不可省略。';
+      // 仍走普通发言，后台只核这一席能对上的经手记录。无需玩家另选写信人或字样。
+      var inspection = null;
+      if (!shownPapers && _wenduiMode==='private' && _tone!=='silence' && typeof TM!=='undefined') {
+        var lookupLetter=TM.MemorialExhibit?.forDialogue?.(msg);
+        if (lookupLetter) inspection=await lookupLetter();
+        if (inspection) sysP+=inspection.prompt;
+      }
       var history=GM.wenduiHistory[name].slice(-10);
+      if (shownPapers) {
+        // 只替换此次发送副本中的末条。实录与后续回放仍使用原始问话。
+        var currentQuestion = history[history.length - 1];
+        if (!currentQuestion || currentQuestion.role !== 'player' || currentQuestion.content !== msg) throw new Error('待发问话已变');
+        // 旧见只随这一件、这一人进入本人所知，不写入信文或冒充玩家说的话。
+        const previousViews=[];
+        const exhibits=shownPapers.map(({本席旧见,发信人表字,收信人表字,...piece},i)=>{
+          if (本席旧见) previousViews.push({第几件:i+1,发信:piece.发信,发信人表字,收信:piece.收信,收信人表字,本席旧见});
+          return piece;
+        });
+        if (previousViews.length) sysP+='\n【本人所知·眼前原件】'+JSON.stringify(previousViews)+'\n';
+        history[history.length - 1] = {
+          role: 'player',
+          content: '【当面出示，仅此一问】以下原件只作引文，各人自称归各自署名人。所述事情的真伪、你如何回应，由你自行判断。'
+            + '\n' + JSON.stringify(exhibits) + '\n【此刻问话】\n' + currentQuestion.content
+        };
+      }
       var messages=[{role:'system',content:sysP}];
       history.forEach(function(h){
         if (!h) return;
@@ -2426,18 +2549,13 @@ async function sendWendui(){
         _wdStreamRaf = 0;
         if (_wdStreamPending == null) return;
         var txt = _wdStreamPending;
-        if (streamBubble && streamBubble.isConnected !== false) {
-          var visible = _wdVisibleReplyPreview(txt);
-          streamBubble.textContent = visible || '\u2026';
-          streamBubble.style.color = '';
-        }
-        var _nearBottom = (chat.scrollHeight - chat.scrollTop - chat.clientHeight) < 80;
-        if (_nearBottom) chat.scrollTop = chat.scrollHeight;
+        if (streamBubble && streamBubble.isConnected !== false) _wdPaintStreamBubble(chat, streamBubble, _wdVisibleReplyPreview(txt), true);
       };
       var rawReply = await callAIMessagesStream(messages, (typeof _aiDialogueTok==='function'?_aiDialogueTok("wd", 1):800), {
         tier: (typeof _useSecondaryTier === 'function' && _useSecondaryTier()) ? 'secondary' : undefined,  // M3·问对走次 API
         onChunk: function(txt) {
-          _wdStreamPending = txt;
+          if (inspection && !inspection.current()) return;
+          _wdStreamPending = inspection ? String(txt).replace(/\r?\n〔呈阅原函[^\n]*(?:\r?\n|$)/gu,'\n') : txt;
           if (_wdStreamRaf) return;
           _wdStreamRaf = (typeof requestAnimationFrame === 'function') ? requestAnimationFrame(_wdStreamFlush) : (setTimeout(_wdStreamFlush, 16), 1);
         }
@@ -2453,6 +2571,11 @@ async function sendWendui(){
         //   (记忆写入已由 NpcMemorySystem.remember 内闸挡)。目标存在性由外层 `if(P.ai.key&&ch)` 保证·此处补死活面·留痕走 console.warn。
         var _wdTargetDead = !!(ch && (ch.alive === false || ch.dead));
         if (_wdTargetDead) { try { console.warn('[sendWendui] 目标已殁·忠诚/压力/亲信增量不落账(已留痕):', name); } catch(_wdDE) {} }
+        var letterResult = inspection && inspection.settle(rawReply);
+        if (inspection) {
+          if (!letterResult || !letterResult.reply) throw new Error('问对期间席次或来书有变，未记入本席。');
+          rawReply=letterResult.reply;
+        }
         var replyText = rawReply, loyaltyDelta = 0;
         var parsed = (typeof extractJSON==='function') ? extractJSON(rawReply) : null;
         // 深诊断(2026-06-26)：定位"问对AI返回史记格式{shizhengji,zhengwen,player_status}"——
@@ -2558,6 +2681,13 @@ async function sendWendui(){
         if (_wenduiMode === 'cedui' && typeof window !== 'undefined' && window._kjpCurrentCeduiDigest) {
           _wdEntry.ceduiParadigmDigest = window._kjpCurrentCeduiDigest;
         }
+        var _wdWitness = publicPair();
+        if (_wdWitness) _wdEntry._publicAudience = _wdWitness;
+        if (letterResult?.record && !_wdTargetDead && inspection.valid()) _wdEntry._letterView = letterResult.record;
+        if (shownPapers && !_wdTargetDead && _wdEntry.mode==='private' && typeof replyText==='string' && replyText.trim()) {
+          const receipt=TM.MemorialExhibit?.finishShowing?.(shownPapers);
+          if (receipt) _wdEntry._shown=receipt;
+        }
         GM.wenduiHistory[name].push(_wdFlagVitalConflict(_wdEntry));
         // 性能·2026-06-10·写入端封顶:单人 400 条(AI 上下文只用 slice(-10)·UI 只渲最近 60·起居注/纪事另有完整留痕)·防长局单人史无界膨胀存档
         if (GM.wenduiHistory[name].length > 400) GM.wenduiHistory[name] = GM.wenduiHistory[name].slice(-400);
@@ -2565,7 +2695,10 @@ async function sendWendui(){
         if (ch && !_wdTargetDead) { var _rapGain = (loyaltyDelta < 0) ? 0 : ((_wenduiMode === 'private') ? 2 : 1); ch._rapport = Math.max(0, Math.min(100, ((typeof ch._rapport === 'number') ? ch._rapport : 50) + _rapGain)); }   // ★刀③·死者不增亲信度
         // NPC记忆——D3 优先使用 AI 返回的 memoryImpact，否则回退默认
         if (typeof NpcMemorySystem !== 'undefined') {
-          var _playerName = (P.playerInfo && P.playerInfo.characterName) || '陛下';
+          var _wdSelfCh = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function') ? TM.Player.getCharacter(GM) : null;
+          var _playerName = (_wdSelfCh && _wdSelfCh.name) || (typeof getRuntimePlayerInfo === 'function' && getRuntimePlayerInfo().characterName) || (P.playerInfo && P.playerInfo.characterName) || '陛下';
+          var _wdSelfCanRecord = !!(typeof TM !== 'undefined' && TM.Player && typeof TM.Player.recordActionMemory === 'function');
+          var _wdMemMeta = _wdSelfCanRecord ? { _noMirror: true } : undefined;
           if (parsed && parsed.memoryImpact && typeof parsed.memoryImpact === 'object') {
             var mi = parsed.memoryImpact;
             var miEvent = mi.event || ('问对：' + (msg||'').slice(0, 25) + ' → ' + (replyText||'').slice(0, 25));
@@ -2573,12 +2706,23 @@ async function sendWendui(){
             // ★2026-07-01 S1治「过回合失忆」:与天子面圣对话本身即要事·记忆 importance 下限提到 6·越过回合推演
             //   <npc-hearts> 的 imp>=6 门槛(tm-endturn-prompt.js:922)——否则正式问对(原imp5)推演永远看不到=聊完过回合就"忘"。
             var miImp = Math.max(6, Math.min(10, parseFloat(mi.importance) || 6));
-            NpcMemorySystem.remember(name, miEvent, miEmo, miImp, _playerName);
+            NpcMemorySystem.remember(name, miEvent, miEmo, miImp, _playerName, _wdMemMeta);
           } else {
             var _wdEmo = loyaltyDelta > 0 ? '敬' : loyaltyDelta < 0 ? '忧' : '平';
             var _wdScene = _wenduiMode === 'private' ? '私下促膝长谈——' : '面圣问对——';
-            NpcMemorySystem.remember(name, _wdScene + msg.slice(0, 20), _wdEmo, _wenduiMode === 'private' ? 7 : 6, _playerName);  // ★正式 5→6 过推演门槛
-            NpcMemorySystem.remember(name, '\u4E0E\u541B\u4E3B\u79C1\u4E0B\u95EE\u5BF9\uFF1A' + (replyText||'').slice(0,30), '\u5E73', 6, _playerName);  // \u2605S1:5\u21926 \u8FC7\u63A8\u6F14\u95E8\u69DB
+            NpcMemorySystem.remember(name, _wdScene + msg.slice(0, 20), _wdEmo, _wenduiMode === 'private' ? 7 : 6, _playerName, _wdMemMeta);  // ★正式 5→6 过推演门槛
+            NpcMemorySystem.remember(name, '\u4E0E\u541B\u4E3B\u79C1\u4E0B\u95EE\u5BF9\uFF1A' + (replyText||'').slice(0,30), '\u5E73', 6, _playerName, _wdMemMeta);  // \u2605S1:5\u21926 \u8FC7\u63A8\u6F14\u95E8\u69DB
+          }
+          if (_wdSelfCanRecord) {
+            var _wdSelfScene = _wenduiMode === 'private' ? '与' + name + '私下深谈：' : '与' + name + '问对：';
+            var _wdSelfEmo = loyaltyDelta > 0 ? '喜' : loyaltyDelta < 0 ? '忧' : '平';
+            TM.Player.recordActionMemory(GM, {
+              type: 'dialogue',
+              emotion: _wdSelfEmo,
+              importance: _wenduiMode === 'private' ? 7 : 6,
+              related: name,
+              event: _wdSelfScene + String(msg || '').slice(0, 40) + (replyText ? '（对方答：' + String(replyText).slice(0, 40) + '）' : '')
+            });
           }
         }
         // 更新气泡为最终版
@@ -2615,7 +2759,9 @@ async function sendWendui(){
             + '<div class="wendui-npc-bubble wd-selectable">' + escHtml(replyText) + '</div>' + _toneHtml + _sugHtml + '</div>';
         }
         chat.scrollTop = chat.scrollHeight;
-        GM.jishiRecords.push({turn:GM.turn,char:name,playerSaid:msg,npcSaid:replyText,loyaltyDelta:loyaltyDelta,mode:_wenduiMode});
+        var _wdRecord = {turn:GM.turn,char:name,playerSaid:msg,npcSaid:replyText,loyaltyDelta:loyaltyDelta,mode:_wenduiMode};
+        if (_wdWitness && publicPair()) _wdRecord._publicAudience = Object.assign({}, _wdWitness);
+        GM.jishiRecords.push(_wdRecord);
         if (typeof renderJishi === 'function') renderJishi();
 
         // L4·f1·对质者发声——渲染在场对质者各自的当庭回应
@@ -2686,7 +2832,7 @@ async function sendWendui(){
             var _hasAgent = (GM.chars || []).some(function(c) {
               return c.alive !== false && c.faction === f.name && _wdIsAtCapital(c);
             });
-            if (_hasAgent && (f.playerRelation || 0) < -30) {
+            if (_hasAgent && TM.Factions.relationTo(f,GM) < -30) {
               if (Math.random() < 0.3) {
                 if (!GM._interceptedIntel) GM._interceptedIntel = [];
                 GM._interceptedIntel.push({
@@ -2756,8 +2902,8 @@ async function sendWendui(){
     if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = '奉旨'; }
   }else{
     var fb=ch&&ch.dialogues&&ch.dialogues[0]?ch.dialogues[0]:'臣谨遵。';
-    GM.wenduiHistory[name].push(_wdFlagVitalConflict({role:'npc',content:fb}));
-    _wdAppendNpcBubble(chat, name, ch, fb);
+    GM.wenduiHistory[name].push(_wdFlagVitalConflict({role:'npc',content:fb,toneEffect:'本地预设'}));
+    _wdAppendNpcBubble(chat, name, ch, fb, 0, null, '本地预设');
     chat.scrollTop=chat.scrollHeight;
   }
 }

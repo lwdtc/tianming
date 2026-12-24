@@ -30,7 +30,7 @@
  *   §E·EconomyGapFill·* (12 项补完入口) + global.EconomyCore.formulaEstimateWealth (Codex R10·原 §J)
  *
  * Used by: tm-game-loop·tm-endturn-systems·tm-var-drawers·tm-fiscal-engine (经济基础读取)·smoke-engine-phase0·smoke-influence-groups
- * Test: verify-all 35/35·influence-groups (91 assertions)·class-engine (78)·smoke-engine-phase0 (21)
+ * Test: influence-groups (91 assertions)·class-engine (78)·smoke-engine-phase0 (21)
  */
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -158,7 +158,7 @@
     { id:'ken_huang',     name:'垦荒（慎）',  effect:{ farmlandBoost:+0.05 },         cost:{ money:40000 }, risk:{ deforestation:+0.01 } },
     { id:'yu_huang',      name:'育皇林',      scarReduce:{ biodiversityLoss:0.01 },   cost:{ money:25000 } },
     { id:'jing_wei',      name:'净渭清畿',    scarReduce:{ urbanSewageOverload:0.03 },cost:{ money:50000 } },
-    { id:'migration_relief', name:'迁民减压', scarReduce:{ soilErosion:0.045, deforestation:0.03, urbanSewageOverload:0.02 }, effect:{ migrateShare:0.10, loadRelief:0.10 }, cost:{ money:120000, grain:60000 }, duration:36 },
+    { id:'migration_relief', name:'迁民减压', scarReduce:{ soilErosion:0.045, deforestation:0.03, urbanSewageOverload:0.02 }, effect:{ migrateShare:0.10, loadRelief:0.10, receiverLoadThreshold:1.0 }, cost:{ money:120000, grain:60000 }, duration:36 },
     { id:'tech_investment', name:'技术投入', scarReduce:{ waterTableDrop:0.012, riverSilting:0.012, soilFertilityLoss:0.008 }, effect:{ techBoost:{ irrigation:0.25, agriculture:0.15, fertilizer:0.12, toolImprovement:0.10 }, carryingBoost:0.03 }, cost:{ money:160000 }, duration:36 },
     { id:'disaster_recovery', name:'灾后恢复', scarReduce:{ soilErosion:0.035, riverSilting:0.025, soilFertilityLoss:0.035, salinization:0.018 }, effect:{ arableRestore:0.08, soilFertilityBoost:0.05, disasterRecovery:0.18 }, cost:{ money:140000, grain:50000 }, duration:30 }
   ];
@@ -174,34 +174,46 @@
       if (!G.environment.byRegion) G.environment.byRegion = {};
       if (!G.environment.crisisHistory) G.environment.crisisHistory = [];
       if (!G.environment.historicalScarMap) G.environment.historicalScarMap = [];
+      // 旧档的技术时代是按剧本名猜的（见 _inferTechEra），读档时按朝代字段重认一次。
+      if (sc && G.environment.techEraRule !== ENV_TECH_ERA_RULE) {
+        G.environment.techEra = _inferTechEra(sc); // arch-ok: 环境引擎本体重认本子树的技术时代（旧规则认错朝代）
+        G.environment.techEraRule = ENV_TECH_ERA_RULE; // arch-ok: 同上·记下已按新规则认过
+      }
       return;
     }
 
     var config = (sc && sc.environmentConfig) || {};
-    var regions = (G.regions || []);
-
+    // GM.regions 官方剧本都是空的：剧本按顶级区划编号给了 initialCarrying（晚唐四十五道）就按这些编号建，整合桥建省环境时并进去；原先什么都不建，作者给的森林、耕地、初始疤痕从没生效。
+    var regions = (G.regions && G.regions.length) ? G.regions : Object.keys((config.initialCarrying && config.initialCarrying.byRegion) || {}).map(function(id) { return { id: id }; });
     G.environment = {
       _inited: true,
       nationalCarrying: { farmland: 0, water: 0, fuel: 0, housing: 0, sanitation: 0 },
       nationalLoad: 0.5,
       ecoDebt: 0,
-      byRegion: _initRegions(regions, config),
+      byRegion: {}, // 等下面技术时代定了再建：建时就标定，要按本朝的算式（原先在这里建，技术时代还没定，一律按唐算）
       climatePhase: (config.climateTimeline && config.climateTimeline[0]) || 'normal',
       historicalScarMap: [],
       crisisHistory: [],
       techEra: _inferTechEra(sc),
+      techEraRule: ENV_TECH_ERA_RULE,
       activePolicies: [] // 正在推行的政策列表
     };
-
+    G.environment.byRegion = _initRegions(regions, config);
     _recomputeNationalCarrying();
   }
 
+  // 技术时代先按剧本的朝代字段认（dynasty，其次 era），都认不出再看剧本名。
+  // 旧写法只看剧本名：绍宋名里有「亳州明道宫」被认成明，天启名里没有朝代字落到默认的唐。
+  var ENV_TECH_ERA_RULE = 2;
   function _inferTechEra(sc) {
     if (!sc) return '唐';
-    var name = (sc.name || sc.dynasty || '').toString();
     var eras = ['先秦','汉','唐','宋','元','明','清'];
-    for (var i = eras.length - 1; i >= 0; i--) {
-      if (name.indexOf(eras[i]) >= 0) return eras[i];
+    var texts = [sc.dynasty, sc.era, sc.name];
+    for (var t = 0; t < texts.length; t++) {
+      var text = texts[t] == null ? '' : String(texts[t]);
+      for (var i = eras.length - 1; i >= 0; i--) {
+        if (text && text.indexOf(eras[i]) >= 0) return eras[i];
+      }
     }
     return '唐';
   }
@@ -214,22 +226,22 @@
       var customScars = (config.initialScars && config.initialScars.byRegion && config.initialScars.byRegion[r.id]) || {};
       out[r.id] = {
         carrying: {
-          farmlandSupport: custom.farmlandSupport || 1000000,
-          waterSupport:    custom.waterSupport    || 1500000,
-          fuelSupport:     custom.fuelSupport     || 800000,
-          housingSupport:  custom.housingSupport  || 1200000,
-          sanitationSupport: custom.sanitationSupport || 1000000
+          farmlandSupport: _envFiniteNumber(custom.farmlandSupport, 1000000),
+          waterSupport:    _envFiniteNumber(custom.waterSupport, 1500000),
+          fuelSupport:     _envFiniteNumber(custom.fuelSupport, 800000),
+          housingSupport:  _envFiniteNumber(custom.housingSupport, 1200000),
+          sanitationSupport: _envFiniteNumber(custom.sanitationSupport, 1000000)
         },
         carryingMax: 0,
         ecoScars: _defaultScars(customScars),
         currentLoad: 0.5,
         overloadYears: 0,
-        forestArea: custom.forestArea || 500000,
-        coalReserve: custom.coalReserve || 0,
-        aquiferLevel: custom.aquiferLevel || 1.0,
-        riverFlow: custom.riverFlow || 1.0,
-        arableArea: custom.arableArea || 500000,
-        soilFertility: custom.soilFertility || 0.85,
+        forestArea: _envFiniteNumber(custom.forestArea, 500000),
+        coalReserve: _envFiniteNumber(custom.coalReserve, 0),
+        aquiferLevel: _envFiniteNumber(custom.aquiferLevel, 1.0),
+        riverFlow: _envFiniteNumber(custom.riverFlow, 1.0),
+        arableArea: _envFiniteNumber(custom.arableArea, 500000),
+        soilFertility: _envFiniteNumber(custom.soilFertility, 0.85),
         techLevel: Object.assign({ agriculture: 1, irrigation: 1, fertilizer: 1, seedSelection: 1, toolImprovement: 1 }, custom.techLevel || {})
       };
       _recomputeRegionCarrying(r.id, out[r.id]);
@@ -243,52 +255,301 @@
     return s;
   }
 
-  function _recomputeRegionCarrying(rid, reg) {
-    // 1) 土地支撑
+  function _envFiniteNumber(value, fallback) {
+    if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return fallback;
+    var n = Number(value);
+    return isFinite(n) ? n : fallback;
+  }
+
+  function _envNodeChildren(node) {
+    if (!node || typeof node !== 'object') return [];
+    var fields = ['children', 'divisions', 'subdivisions', 'subs', 'items'];
+    for (var i = 0; i < fields.length; i++) {
+      var children = node[fields[i]];
+      if (Array.isArray(children) && children.length) return children;
+    }
+    return [];
+  }
+
+  function _collectEnvLeaves(node, out) {
+    if (!node || typeof node !== 'object') return;
+    var children = _envNodeChildren(node);
+    if (!children.length) {
+      out.push(node);
+      return;
+    }
+    children.forEach(function(child) { _collectEnvLeaves(child, out); });
+  }
+
+  function _envRegionAliases(node) {
+    return [node && node.id, node && node.name, node && node.mapRegionId, node && node.regionId]
+      .filter(function(value) { return value !== undefined && value !== null && String(value).trim() !== ''; })
+      .map(function(value) { return String(value); });
+  }
+
+  function _envPlayerTopLevel() {
     var G = global.GM;
-    var techEra = G.environment ? G.environment.techEra : '唐';
-    var yieldMult = _getTechEraMult('agriculture', techEra, 'yieldMult') || 1.0;
-    var irrigMult = _getTechEraMult('irrigation', techEra, 'capMult') || 1.0;
-    var seedMult = _getTechEraMult('seedSelection', techEra, 'yieldMult') || 1.0;
-    var farmland = (reg.arableArea || 500000) * (reg.soilFertility || 0.85) * yieldMult * seedMult * irrigMult
-                   - (reg.ecoScars.salinization || 0) * 200000
-                   - (reg.ecoScars.soilErosion || 0) * 150000;
-    reg.carrying.farmlandSupport = Math.max(100000, farmland);
-    // 2) 水
-    var water = (reg.aquiferLevel || 1.0) * 1500000 * (reg.riverFlow || 1.0)
-                - (reg.ecoScars.waterTableDrop || 0) * 300000
-                - (reg.ecoScars.riverSilting || 0) * 200000;
-    reg.carrying.waterSupport = Math.max(100000, water);
-    // 3) 燃料
-    var fuel = (reg.forestArea || 500000) * 1.5 + (reg.coalReserve || 0) * 3
-               - (reg.ecoScars.deforestation || 0) * 400000;
-    reg.carrying.fuelSupport = Math.max(50000, fuel);
-    // 4) 住房
-    reg.carrying.housingSupport = (reg.mouths || 1200000) * 1.1; // 简化估算
-    // 5) 卫生
-    var sani = 1000000 - (reg.ecoScars.urbanSewageOverload || 0) * 500000;
-    reg.carrying.sanitationSupport = Math.max(100000, sani);
+    if (!G || !G.adminHierarchy) return [];
+    if (global.IntegrationBridge && typeof global.IntegrationBridge.getTopLevelDivisions === 'function') {
+      var bridged = global.IntegrationBridge.getTopLevelDivisions(G.adminHierarchy, 'player');
+      if (Array.isArray(bridged) && bridged.length) return bridged;
+    }
+    var hierarchy = G.adminHierarchy;
+    if (Array.isArray(hierarchy.divisions)) return hierarchy.divisions;
+    var branch = hierarchy.player;
+    if (!branch) {
+      var wanted = [G.playerFactionId, G._playerFactionId, G.factionId]
+        .filter(function(value) { return value !== undefined && value !== null; })
+        .map(String);
+      Object.keys(hierarchy).some(function(key) {
+        var candidate = hierarchy[key];
+        if (!candidate || (!Array.isArray(candidate) && !Array.isArray(candidate.divisions))) return false;
+        if (candidate.isPlayer || wanted.indexOf(String(key)) >= 0 || wanted.indexOf(String(candidate.factionId || '')) >= 0) {
+          branch = candidate;
+          return true;
+        }
+        return false;
+      });
+    }
+    if (Array.isArray(branch)) return branch;
+    return branch && Array.isArray(branch.divisions) ? branch.divisions : [];
+  }
 
-    reg.carryingMax = Math.min(
-      reg.carrying.farmlandSupport,
-      reg.carrying.waterSupport,
-      reg.carrying.fuelSupport,
-      reg.carrying.housingSupport,
-      reg.carrying.sanitationSupport
-    );
+  // 环境仍以顶级省/路为单位；人口已是叶级真值。所有跨系统读取先解析
+  // “环境省 → 子叶级地区”，再聚合真实人口，禁止用固定默认人口兜底。
+  function _environmentPopulationScope(rid) {
+    var G = global.GM;
+    var population = G && G.population || {};
+    var byLeaf = population.byLeafRegion || population.byRegion || {};
+    var byProvince = population.byProvince || {};
+    var wanted = String(rid == null ? '' : rid);
+    var top = _envPlayerTopLevel();
+    var ids = top.filter(function(node) { return node && node.id != null && String(node.id) === wanted; });
+    var named = top.filter(function(node) { return _envRegionAliases(node).indexOf(wanted) >= 0; });
+    if (ids.length > 1 || !ids.length && !byLeaf[wanted] && named.length > 1) return { ok:false, reason:'environment-region-ambiguous', rows:[], leafIds:[], mouths:0 };
+    var owner = ids.length === 1 ? ids[0] : (!byLeaf[wanted] && named.length === 1 ? named[0] : null);
+    var leaves = [];
+    if (owner) _collectEnvLeaves(owner, leaves);
+    if (!leaves.length && byLeaf[wanted]) {
+      leaves.push({ id:wanted, name:wanted, populationDetail:byLeaf[wanted] });
+    }
+    var rows = [];
+    var seen = {};
+    leaves.forEach(function(leaf, index) {
+      var id = String(leaf.id || leaf.name || leaf.mapRegionId || leaf.regionId || ('env-leaf-' + index));
+      if (seen[id]) return;
+      seen[id] = true;
+      var detail = leaf.populationDetail && typeof leaf.populationDetail === 'object'
+        ? leaf.populationDetail
+        : (byLeaf[id] && typeof byLeaf[id] === 'object' ? byLeaf[id]
+          : (leaf.population && typeof leaf.population === 'object' ? leaf.population : null));
+      if (!detail) return;
+      rows.push({ id:id, leaf:leaf, detail:detail, mouths:Math.max(0, Math.round(_envFiniteNumber(detail.mouths, 0))) });
+    });
+    var mouths = rows.reduce(function(sum, row) { return sum + row.mouths; }, 0);
+    var provinceRow = byProvince[wanted];
+    var directRow = byLeaf[wanted];
+    var fallbackRow = provinceRow && typeof provinceRow === 'object' ? provinceRow
+      : (directRow && typeof directRow === 'object' ? directRow : null);
+    if (!rows.length && fallbackRow) mouths = Math.max(0, Math.round(_envFiniteNumber(fallbackRow.mouths, 0)));
+    return {
+      ok: rows.length > 0 || !!fallbackRow,
+      regionId:wanted,
+      owner:owner,
+      rows:rows,
+      leafIds:rows.map(function(row) { return row.id; }),
+      mouths:mouths,
+      fallbackRow:fallbackRow
+    };
+  }
 
-    // 加载比
-    var pop = global.GM.population && global.GM.population.byRegion && global.GM.population.byRegion[rid];
-    var popCount = pop ? pop.mouths : 1000000;
-    reg.currentLoad = popCount / Math.max(1, reg.carryingMax);
+  function _allocateEnvironmentLoss(total, rows) {
+    total = Math.max(0, Math.round(Number(total) || 0));
+    var weights = rows.map(function(row) { return Math.max(0, Number(row.mouths) || 0); });
+    var weightTotal = weights.reduce(function(sum, value) { return sum + value; }, 0);
+    var out = rows.map(function() { return 0; });
+    if (!total || !rows.length || !weightTotal) return out;
+    total = Math.min(total, weightTotal);
+    var ranked = [];
+    var assigned = 0;
+    rows.forEach(function(row, index) {
+      var quota = total * weights[index] / weightTotal;
+      out[index] = Math.min(weights[index], Math.floor(quota));
+      assigned += out[index];
+      ranked.push({ index:index, fraction:quota - Math.floor(quota) });
+    });
+    ranked.sort(function(a, b) { return b.fraction - a.fraction || a.index - b.index; });
+    for (var remaining = total - assigned, cursor = 0; remaining > 0; cursor = (cursor + 1) % ranked.length) {
+      var idx = ranked[cursor].index;
+      if (out[idx] >= weights[idx]) continue;
+      out[idx]++;
+      remaining--;
+    }
+    return out;
+  }
+
+  function _applyEnvironmentPopulationLoss(rid, mouths, cause) {
+    if (!global.HujiEngine || typeof global.HujiEngine.applyPopulationLoss !== 'function') {
+      return { ok:false, reason:'population-ledger-unavailable', mouths:0 };
+    }
+    var scope = rid ? _environmentPopulationScope(rid) : null;
+    if (rid && (!scope || !scope.ok)) return { ok:false, reason:'environment-population-scope-not-found', mouths:0 };
+    var requested = Math.max(0, Math.round(Number(mouths) || 0));
+    if (!requested) return { ok:true, mouths:0, regionIds:scope ? scope.leafIds.slice() : [] };
+    if (scope && scope.rows.length) {
+      var allocations = _allocateEnvironmentLoss(requested, scope.rows);
+      var applied = 0, canBatch = typeof global.HujiEngine.flushPopulationLossBatch === 'function';
+      var groups = canBatch && typeof global.HujiEngine.factionLeafGroups === 'function' ? global.HujiEngine.factionLeafGroups(global.GM) : null;
+      try {
+        for (var i = 0; i < scope.rows.length; i++) {
+          if (!allocations[i]) continue;
+          var result = global.HujiEngine.applyPopulationLoss({ cause:String(cause || 'environment'), factionScope:"player", regionId:scope.rows[i].id, mouths:allocations[i], deferSummary:canBatch, _groups:groups });
+          if (!result || result.ok === false || Number(result.mouths) !== allocations[i]) {
+            return { ok:false, reason:String(result && result.reason || 'population-loss-incomplete'), mouths:applied };
+          }
+          applied += Number(result.mouths) || 0;
+        }
+      } finally { if (canBatch && applied > 0) global.HujiEngine.flushPopulationLossBatch(groups); }
+      return { ok:applied === Math.min(requested, scope.mouths), mouths:applied, regionIds:scope.leafIds.slice(), reason:applied === Math.min(requested, scope.mouths) ? '' : 'population-loss-incomplete' };
+    }
+    if (rid) return { ok:false, reason:'environment-leaf-population-not-found', mouths:0 };
+    var legacy = global.HujiEngine.applyPopulationLoss({ cause:String(cause || 'environment'), mouths:requested });
+    return legacy || { ok:false, reason:'population-loss-unavailable', mouths:0 };
+  }
+
+  function _activeEnvironmentLoadRelief(rid) {
+    var E = global.GM && global.GM.environment;
+    var policies = E && Array.isArray(E.activePolicies) ? E.activePolicies : [];
+    return policies.reduce(function(total, active) {
+      if (!active || (active.regionId !== 'all' && String(active.regionId || '') !== String(rid))) return total;
+      var policy = ENV_POLICIES.find(function(candidate) { return candidate.id === active.id; });
+      var raw = policy && policy.effect && policy.effect.loadRelief;
+      if (raw == null) return total;
+      var amount = Number(raw);
+      if (!isFinite(amount) || amount < 0) throw new Error('环境政策负载缓解值无效: ' + String(active.id || 'unknown'));
+      return total + amount;
+    }, 0);
+  }
+
+  // ── 省一级承载上限以剧本标定为准 ──────────────────────────────────
+  // 官方剧本每州都给了上限 carryingCapacity.historicalCap（单位是口，户籍引擎算州负荷也用它），省的上限取辖下各州之和。
+  // 旧写法拿下面算式里「耕地五十万、水一百五十万、柴七十五万」这类不分省大小的常数当上限：三百万口的路被算成
+  // 只养得活七十五万，绍宋、天启开局大半省份「崩溃」，每省再按全国扣一次民心，两回合民心见底。
+  // 第一次标定时定下规则（reg.carryingCalibration）：有州给了上限 → 取各州之和，个别没给的州按它第一次有人时的人口、
+  //   负荷 0.8 立一个固定上限；州都没给、省给了 → 用省的；都没给、但省上有本引擎自己的耕地面积等实数
+  //   （剧本 initialCarrying 或测试直接给的）→ 照旧按算式算绝对数（explicit-model）。
+  // 除 explicit-model 外，算式连同疤痕、技术只作相对增减：上限 × 现在耕地/水/柴薪/卫生四项最小值 ÷ 标定时最小值；住房只作展示、不进上限（进了负荷永不低于 0.91）。
+  // 省另给了负荷（carryingCapacity.currentLoad）就照它开局（同志 11-08 定）：头一次标定把上限折成「开局人口 ÷ 该负荷」（authoredScale）。
+  //   天启各州上限是按人口 ÷0.71 配的，省却另给了负荷（陕西 1.32、河南 1.05、山西 0.98，小冰期旱荒在里头，余省 0.85）；绍宋、晚唐两者相同。
+  var ENV_UNCALIBRATED_START_LOAD = 0.8;
+
+  function _envLeafCalibratedCap(node) {
+    if (!node || typeof node !== 'object') return 0;
+    // 取法与户籍引擎（tm-huji-engine.js _syncLeafPopulationMirrors）一致：数值型 environment.carrying 优先，其次 historicalCap。
+    var env = node.environment && typeof node.environment === 'object' ? node.environment : null;
+    var direct = env ? Number(env.carrying) : NaN;
+    if (isFinite(direct) && direct > 0) return direct;
+    var cc = node.carryingCapacity;
+    var cap = Number(cc && typeof cc === 'object' ? cc.historicalCap : cc);
+    return isFinite(cap) && cap > 0 ? cap : 0;
+  }
+
+  // 耕地、水、柴薪、卫生四项（住房随人口，另算）
+  function _envModelSupports(reg, techEra) {
+    var scars = reg.ecoScars || {};
+    var yieldMult = _envFiniteNumber(_getTechEraMult('agriculture', techEra, 'yieldMult'), 1.0);
+    var irrigMult = _envFiniteNumber(_getTechEraMult('irrigation', techEra, 'capMult'), 1.0);
+    var seedMult = _envFiniteNumber(_getTechEraMult('seedSelection', techEra, 'yieldMult'), 1.0);
+    var farmland = _envFiniteNumber(reg.arableArea, 500000) * _envFiniteNumber(reg.soilFertility, 0.85) * yieldMult * seedMult * irrigMult
+                   - (scars.salinization || 0) * 200000
+                   - (scars.soilErosion || 0) * 150000;
+    var water = _envFiniteNumber(reg.aquiferLevel, 1.0) * 1500000 * _envFiniteNumber(reg.riverFlow, 1.0)
+                - (scars.waterTableDrop || 0) * 300000
+                - (scars.riverSilting || 0) * 200000;
+    var forest = _envFiniteNumber(reg.forestArea, 500000); // 森林退化按本省森林的比例扣：默认五十万时同旧（疤痕每一成扣四万）；旧写法不分林大小一律扣四十万×疤痕，林小的道几年就扣到地板
+    var fuel = forest * (1.5 - 0.8 * (scars.deforestation || 0)) + _envFiniteNumber(reg.coalReserve, 0) * 3;
+    var sani = 1000000 - (scars.urbanSewageOverload || 0) * 500000;
+    return { farmland: Math.max(100000, farmland), water: Math.max(100000, water),
+             fuel: Math.max(50000, fuel), sanitation: Math.max(100000, sani) };
+  }
+
+  function _envCarryingCalibration(reg, scope) {
+    var calib = reg.carryingCalibration;
+    if (calib && typeof calib === 'object' && (calib.rule === 'calibrated' || calib.rule === 'explicit-model')) return calib;
+    var hasLeafCap = (scope.rows || []).some(function(row) { return _envLeafCalibratedCap(row.leaf) > 0; });
+    var explicitModel = isFinite(_envFiniteNumber(reg.arableArea, NaN));
+    var rule = (hasLeafCap || _envLeafCalibratedCap(scope.owner) > 0 || !explicitModel) ? 'calibrated' : 'explicit-model';
+    reg.carryingCalibration = { rule: rule, turn: Number(global.GM && global.GM.turn) || 0, modelBase: 0, anchors: {} };
+    return reg.carryingCalibration;
+  }
+
+  function _envCalibratedCap(scope, calib) {
+    var anchors = calib.anchors && typeof calib.anchors === 'object' ? calib.anchors : (calib.anchors = {});
+    var total = 0, covered = 0, uncovered = [];
+    (scope.rows || []).forEach(function(row) {
+      var cap = _envLeafCalibratedCap(row.leaf);
+      if (cap > 0) { total += cap; covered++; } else uncovered.push(row);
+    });
+    var own = covered ? 0 : _envLeafCalibratedCap(scope.owner);
+    if (own > 0) return own;
+    uncovered.forEach(function(row) {
+      var anchor = Number(anchors[row.id]);
+      if (!(anchor > 0)) {
+        if (!(row.mouths > 0)) return; // 没人的州先不立，等有人了再按那时的人口立
+        anchor = anchors[row.id] = Math.round(row.mouths / ENV_UNCALIBRATED_START_LOAD);
+      }
+      total += anchor;
+    });
+    if (total > 0) return total;
+    var whole = Number(anchors.__province);
+    if (!(whole > 0) && scope.mouths > 0) whole = anchors.__province = Math.round(scope.mouths / ENV_UNCALIBRATED_START_LOAD);
+    return whole > 0 ? whole : 1;
+  }
+
+  function _recomputeRegionCarrying(rid, reg, options) {
+    var G = global.GM;
+    if (!reg.carrying || typeof reg.carrying !== 'object') reg.carrying = {};
+    if (!reg.ecoScars || typeof reg.ecoScars !== 'object') reg.ecoScars = {};
+    var scope = _environmentPopulationScope(rid);
+    var popCount = scope.mouths;
+    var model = _envModelSupports(reg, G.environment ? G.environment.techEra : '唐');
+    var calib = _envCarryingCalibration(reg, scope);
+    var scale = 1;
+    if (calib.rule !== 'explicit-model') {
+      if (!(Number(calib.modelBase) > 0)) calib.modelBase = Math.min(model.farmland, model.water, model.fuel, model.sanitation);
+      var cap = _envCalibratedCap(scope, calib);
+      if (calib.authoredScale == null) { var aLoad = Number(((scope.owner || {}).carryingCapacity || {}).currentLoad); calib.authoredScale = aLoad > 0 && scope.mouths > 0 && cap > 1 ? scope.mouths / cap / aLoad : 1; }
+      cap *= calib.authoredScale;
+      calib.cap = Math.round(cap);
+      scale = cap / calib.modelBase;
+    }
+    reg.carrying.farmlandSupport = model.farmland * scale;
+    reg.carrying.waterSupport = model.water * scale;
+    reg.carrying.fuelSupport = model.fuel * scale;
+    reg.carrying.sanitationSupport = model.sanitation * scale;
+    reg.carrying.housingSupport = Math.max(0, popCount * 1.1); // 人口口径与省辖叶级合计一致
+    reg.carryingMax = Math.min(reg.carrying.farmlandSupport, reg.carrying.waterSupport, reg.carrying.fuelSupport, reg.carrying.sanitationSupport);
+    if (calib.rule === 'explicit-model') reg.carryingMax = Math.min(reg.carryingMax, reg.carrying.housingSupport);
+
+    // currentLoad 是派生值。持续政策通过明确的缓解量作用于派生负载，
+    // 而不是先写 currentLoad、再被本函数立即覆盖。
+    var physicalLoad = popCount / Math.max(1, reg.carryingMax);
+    var additionalRelief = options && options.additionalLoadRelief != null
+      ? Number(options.additionalLoadRelief)
+      : 0;
+    if (!isFinite(additionalRelief) || additionalRelief < 0) throw new Error('环境政策即时负载缓解值无效');
+    var relief = _activeEnvironmentLoadRelief(rid) + additionalRelief;
+    reg.physicalLoad = physicalLoad;
+    reg.effectiveLoadRelief = relief;
+    reg.currentLoad = Math.max(0, physicalLoad - relief);
   }
 
   function _getTechEraMult(tech, era, key) {
     var levels = TECH_TIERS[tech] && TECH_TIERS[tech].levels;
     if (!levels) return 1.0;
-    var lv = levels.find(function(l) { return l.era === era; });
-    if (!lv) lv = levels[levels.length - 1];
-    return lv[key] || 1.0;
+    var eraOrder = ['先秦','汉','唐','宋','元','明','清'], at = eraOrder.indexOf(era); // 本朝这项没有一级就取此前最近一级（原先落到表尾：唐的选种取了清的 1.25、比宋还高，元一律取清）
+    var lv = levels.filter(function(l) { return at >= 0 && eraOrder.indexOf(l.era) <= at; }).pop() || (at >= 0 ? levels[0] : levels[levels.length - 1]);
+    return _envFiniteNumber(lv[key], 1.0);
   }
 
   function _recomputeNationalCarrying() {
@@ -319,9 +580,13 @@
     var G = global.GM;
     Object.keys(E.byRegion).forEach(function(rid) {
       var reg = E.byRegion[rid];
-      var pop = G.population && G.population.byRegion && G.population.byRegion[rid];
-      var popCount = pop ? pop.mouths : 500000;
-      var load = reg.currentLoad || 0.5;
+      var populationScope = _environmentPopulationScope(rid);
+      if (!populationScope.ok) throw new Error('环境地区无法解析人口层级: ' + rid);
+      // 整合桥按剧本建的省环境对象没有过载年数这一项，undefined 加数得 NaN，此后一直是 NaN。
+      if (!reg.ecoScars || typeof reg.ecoScars !== 'object') reg.ecoScars = {};
+      reg.overloadYears = _envFiniteNumber(reg.overloadYears, 0);
+      var popCount = populationScope.mouths;
+      var load = _envFiniteNumber(reg.currentLoad, 0.5);
       // 过载加速疤痕
       var overloadMult = Math.max(1.0, load);
       // 森林退化（按人口烧柴）
@@ -332,10 +597,15 @@
       reg.ecoScars.waterTableDrop = Math.min(1, (reg.ecoScars.waterTableDrop || 0) + 0.0002 * overloadMult * mr);
       // 河道淤积
       reg.ecoScars.riverSilting = Math.min(1, (reg.ecoScars.riverSilting || 0) + 0.0002 * mr);
-      // 地力衰退（按技术）
-      var fertDecay = _getTechEraMult('fertilizer', E.techEra, 'fertilityDecay') || 0.03;
-      reg.ecoScars.soilFertilityLoss = Math.min(1, (reg.ecoScars.soilFertilityLoss || 0) + fertDecay / 12 * mr);
-      reg.soilFertility = Math.max(0.3, reg.soilFertility - fertDecay / 12 * mr);
+      // 地力（同志 11-08 定）：过载才按技术衰退，负荷不到九成按一半的速度慢慢恢复、回到原有地力为止，其间不动。
+      // 旧写法不论负荷每年无条件降 2~3%：耕地成卡口，地力损伤到 0.5 闹饥荒，绍宋约 20 年、天启 25 年、晚唐 17 年后各处都闹。
+      var currentFertility = _envFiniteNumber(reg.soilFertility, 0.85);
+      if (reg._soilFertilityBase == null) reg._soilFertilityBase = Math.min(1, currentFertility + (reg.ecoScars.soilFertilityLoss || 0)); // 旧档：现地力 + 已损 ≈ 原有
+      var fertStep = _envFiniteNumber(_getTechEraMult('fertilizer', E.techEra, 'fertilityDecay'), 0.03) / 12 * mr;
+      fertStep = load > 1.0 ? -fertStep : (load < 0.9 ? fertStep / 2 : 0);
+      reg.ecoScars.soilFertilityLoss = Math.max(0, Math.min(1, (reg.ecoScars.soilFertilityLoss || 0) - fertStep));
+      reg.soilFertility = fertStep < 0 ? Math.max(currentFertility >= 0.3 ? 0.3 : 0, currentFertility + fertStep)
+        : Math.min(Math.max(reg._soilFertilityBase, currentFertility), currentFertility + fertStep);
       // 盐碱化（灌溉过度）
       reg.ecoScars.salinization = Math.min(1, (reg.ecoScars.salinization || 0) + 0.0001 * overloadMult * mr);
       // 沙漠化（干旱+过伐）
@@ -360,9 +630,6 @@
             reg.ecoScars[sk] = Math.max(0, reg.ecoScars[sk] - policy.scarReduce[sk] * mr / 12);
           });
         }
-        if (policy && policy.effect && policy.effect.loadRelief) {
-          reg.currentLoad = Math.max(0.05, (reg.currentLoad || 0.5) - policy.effect.loadRelief * mr / 24);
-        }
       });
       _recomputeRegionCarrying(rid, reg);
     });
@@ -373,37 +640,78 @@
   //  Ⅲ 过载多级反馈
   // ═══════════════════════════════════════════════════════════════════
 
+  function _envPlayerLeafMouths() {
+    var population = global.GM && global.GM.population || {};
+    var byLeaf = population.byLeafRegion || population.byRegion || {};
+    return Object.keys(byLeaf).reduce(function(sum, id) {
+      var row = byLeaf[id];
+      return sum + Math.max(0, _envFiniteNumber(row && row.mouths, 0));
+    }, 0);
+  }
+
+  // 过载伤民心只伤本省：按本省各州逐一记进民心账本，每州都吃足这一笔。
+  // 账本「来源累计」里记的是折成全国的量（本省人口占全国的比重 × 这一笔）：旧写法每个过载省都按全国扣一次
+  // （二十个省过载就是全国 −10），还和别的旧入口共用一份 −20 的累计额度，几个月就把额度耗光、此后饥荒不再伤民心。
+  function _envOverloadMinxin(rid, scope, perLeafDelta, level, nationalMouths) {
+    var G = global.GM;
+    var ledger = global.TM && global.TM.MinxinLedger;
+    if (!ledger || typeof ledger.recordAndApply !== 'function' || !perLeafDelta) return false;
+    var rows = (scope.rows || []).filter(function(row) { return row.mouths > 0; });
+    if (!rows.length) return false;
+    var share = nationalMouths > 0 ? Math.min(1, scope.mouths / nationalMouths) : 1;
+    var equivalent = Math.round(perLeafDelta * share * 100) / 100;
+    if (!equivalent) equivalent = perLeafDelta < 0 ? -0.01 : 0.01; // 账本按两位小数记，再小就被抹成零、整笔不落
+    var name = scope.owner && scope.owner.name ? String(scope.owner.name) : String(rid);
+    ledger.recordAndApply(G, {
+      sourceSystem: 'environment-overload',
+      kind: 'environmentOverload',
+      deltaTrue: equivalent,
+      targetRegions: rows.map(function(row) { return { region: row.id, weight: 1, deltaTrue: perLeafDelta, exact: true }; }), // 精确认州，免得按「包含」连扣别州
+      intensity: level >= 3 ? 0.8 : 0.5,
+      confidence: 0.9,
+      reason: name + (level >= 3 ? '人口远超地力所能养，生计崩坏' : '人口超出地力所能养，乡里饥馑')
+    }, { source: 'environment-overload', turn: G.turn, deferFinalize: true });
+    return true;
+  }
+
   function _tickOverloadFeedback(ctx, mr) {
     var E = global.GM.environment;
     if (!E) return;
     var G = global.GM;
+    var nationalMouths = null;
+    var minxinWritten = false;
     Object.keys(E.byRegion).forEach(function(rid) {
       var reg = E.byRegion[rid];
-      var load = reg.currentLoad || 0.5;
+      var load = _envFiniteNumber(reg.currentLoad, 0.5);
       if (load < 1.0) return;
       // 级别 1: 1.0-1.2 压力
       // 级别 2: 1.2-1.5 饥荒
       // 级别 3: >1.5 崩溃
       var level = load < 1.2 ? 1 : load < 1.5 ? 2 : 3;
-      var pop = G.population && G.population.byRegion && G.population.byRegion[rid];
-      if (!pop) return;
+      var scope = _environmentPopulationScope(rid);
+      if (!scope.ok && scope.reason) { var ambiguous = new Error('环境人口范围无法唯一确定：' + scope.reason); ambiguous.code = scope.reason; throw ambiguous; }
+      if (!scope.ok || scope.mouths <= 0) return;
+      var deathRate = level === 1 ? 0.002 : level === 2 ? 0.008 : 0.02;
+      var deaths = Math.min(scope.mouths, Math.max(0, Math.round(scope.mouths * deathRate * mr / 12)));
+      var mortality = _applyEnvironmentPopulationLoss(rid, deaths, 'environment-overload:' + String(level));
+      if (!mortality || mortality.ok === false) throw new Error('环境过载人口损失落账失败: ' + String(mortality && mortality.reason || 'unknown'));
       if (level === 1) {
-        pop.yearlyDeaths = (pop.yearlyDeaths || 0) + pop.mouths * 0.002 * mr / 12;
-        pop.mouths = Math.max(10000, pop.mouths - pop.mouths * 0.002 * mr / 12);
-      } else if (level === 2) {
-        pop.yearlyDeaths = (pop.yearlyDeaths || 0) + pop.mouths * 0.008 * mr / 12;
-        pop.mouths = Math.max(10000, pop.mouths - pop.mouths * 0.008 * mr / 12);
-        var region = (G.regions || []).find(function(r) { return r.id === rid; });
-        if (region) region.unrest = Math.min(100, (region.unrest || 30) + 3 * mr);
-        if (global._adjAuthority) global._adjAuthority('minxin', -0.2 * mr);
+        // 轻度压力仅兑现对应死亡率；不得落入三级崩溃的社会惩罚。
       } else {
-        pop.yearlyDeaths = (pop.yearlyDeaths || 0) + pop.mouths * 0.02 * mr / 12;
-        pop.mouths = Math.max(10000, pop.mouths - pop.mouths * 0.02 * mr / 12);
-        var region2 = (G.regions || []).find(function(r) { return r.id === rid; });
-        if (region2) { region2.unrest = Math.min(100, (region2.unrest || 30) + 8 * mr); region2.disasterLevel = Math.min(1, (region2.disasterLevel || 0) + 0.05 * mr); }
-        if (global._adjAuthority) global._adjAuthority('minxin', -0.5 * mr);
+        if (nationalMouths === null) nationalMouths = _envPlayerLeafMouths();
+        if (level === 2) {
+          var region = (G.regions || []).find(function(r) { return r.id === rid; });
+          if (region) region.unrest = Math.min(100, _envFiniteNumber(region.unrest, 30) + 3 * mr);
+          if (_envOverloadMinxin(rid, scope, -0.2 * mr, level, nationalMouths)) minxinWritten = true;
+        } else {
+          var region2 = (G.regions || []).find(function(r) { return r.id === rid; });
+          if (region2) { region2.unrest = Math.min(100, _envFiniteNumber(region2.unrest, 30) + 8 * mr); region2.disasterLevel = Math.min(1, _envFiniteNumber(region2.disasterLevel, 0) + 0.05 * mr); }
+          if (_envOverloadMinxin(rid, scope, -0.5 * mr, level, nationalMouths)) minxinWritten = true;
+        }
       }
     });
+    var ledger = global.TM && global.TM.MinxinLedger;
+    if (minxinWritten && ledger && typeof ledger.finalizeBatch === 'function') ledger.finalizeBatch(G, { source: 'environment-overload' });
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -443,35 +751,37 @@
 
   function _triggerCrisis(ev, rid) {
     var E = global.GM.environment;
-    E.crisisHistory.push({ id: ev.id, name: ev.name, turn: global.GM.turn, regionId: rid || 'national', severity: ev.severity });
-    if (E.crisisHistory.length > 60) E.crisisHistory.splice(0, E.crisisHistory.length - 60);
-    // 效果
+    // 先完成所有玩法效果，再写入危机历史。人口落账失败时不得留下
+    // “史书说死了人、叶级账本却没有变化”的半危机记录。
     if (ev.effect) {
       var ef = ev.effect;
       if (ef.deathRate) {
         var P = global.GM.population;
-        if (P) {
-          var target = rid && P.byRegion[rid] ? P.byRegion[rid] : P.national;
-          var deaths = Math.round(target.mouths * ef.deathRate);
-          target.mouths = Math.max(10000, target.mouths - deaths);
-          if (P.national !== target) P.national.mouths = Math.max(10000, P.national.mouths - deaths);
-        }
+        if (!P) throw new Error('环境危机人口账本不可用');
+        var targetMouths = rid ? _environmentPopulationScope(rid).mouths : _envFiniteNumber(P.national && P.national.mouths, 0);
+        var deaths = Math.round(Math.max(0, targetMouths) * ef.deathRate);
+        var mortality = _applyEnvironmentPopulationLoss(rid || '', deaths, 'environment-crisis:' + String(ev.id || 'unknown'));
+        if (!mortality || mortality.ok === false) throw new Error('环境危机人口损失落账失败: ' + String(mortality && mortality.reason || 'unknown'));
       }
       if (ef.unrest) {
         var G = global.GM;
         if (rid) {
           var reg = (G.regions || []).find(function(r) { return r.id === rid; });
-          if (reg) reg.unrest = Math.min(100, (reg.unrest || 30) + ef.unrest);
+          if (reg) reg.unrest = Math.min(100, _envFiniteNumber(reg.unrest, 30) + ef.unrest);
         } else {
           if (typeof G.unrest === 'number') G.unrest = Math.min(100, G.unrest + ef.unrest / 2);
         }
       }
       if (ef.farmlandLoss) {
         if (rid && E.byRegion[rid]) {
-          E.byRegion[rid].arableArea *= (1 - ef.farmlandLoss);
+          // 省环境对象可能没有耕地面积这一项；直接 *= 会得 NaN，算承载时又被当成缺省值，等于没毁田。
+          var lossRegion = E.byRegion[rid];
+          lossRegion.arableArea = _envFiniteNumber(lossRegion.arableArea, 500000) * (1 - ef.farmlandLoss);
         }
       }
     }
+    E.crisisHistory.push({ id: ev.id, name: ev.name, turn: global.GM.turn, regionId: rid || 'national', severity: ev.severity });
+    if (E.crisisHistory.length > 60) E.crisisHistory.splice(0, E.crisisHistory.length - 60);
     if (global.addEB) global.addEB('环境', ev.name + (rid ? '（' + rid + '）' : '') + ' · ' + ev.severity);
   }
 
@@ -483,19 +793,8 @@
     var E = global.GM && global.GM.environment;
     if (!E || !E.byRegion) return [];
     if (regionId && regionId !== 'all' && E.byRegion[regionId]) return [regionId];
-    return Object.keys(E.byRegion);
-  }
-
-  function _findEnvReceivingRegion(fromId) {
-    var E = global.GM && global.GM.environment;
-    if (!E || !E.byRegion) return null;
-    var best = null;
-    Object.keys(E.byRegion).forEach(function(rid) {
-      if (rid === fromId) return;
-      var reg = E.byRegion[rid] || {};
-      if (!best || (reg.currentLoad || 0.5) < (E.byRegion[best].currentLoad || 0.5)) best = rid;
-    });
-    return best;
+    if (regionId && regionId !== 'all') return [];
+    return Object.keys(E.byRegion).sort();
   }
 
   function _pushEnvPolicyHistory(entry) {
@@ -506,35 +805,435 @@
     if (E.policyHistory.length > 120) E.policyHistory.splice(0, E.policyHistory.length - 120);
   }
 
+  function _migrationLeafExplicitCapacity(row) {
+    var sources = [
+      row && row.leaf && row.leaf.environment,
+      row && row.leaf,
+      row && row.detail
+    ];
+    for (var i = 0; i < sources.length; i++) {
+      var source = sources[i];
+      if (!source || !Object.prototype.hasOwnProperty.call(source, 'carryingMax')) continue;
+      var capacity = Number(source.carryingMax);
+      if (!isFinite(capacity) || capacity < 0) throw new Error('迁民减压叶级承载力无效: ' + String(row && row.id || 'unknown'));
+      return capacity;
+    }
+    return null;
+  }
+
+  function _allocateExactMigrationLimits(total, rows) {
+    var limit = Math.max(0, Math.floor(total));
+    var weights = rows.map(function(row) {
+      var weight = Number(row.capacityWeight);
+      if (!isFinite(weight) || weight < 0) throw new Error('迁民减压叶级容量权重无效: ' + String(row.id));
+      return weight;
+    });
+    var weightTotal = weights.reduce(function(sum, weight) { return sum + weight; }, 0);
+    if (!limit || !weightTotal) return rows.map(function() { return 0; });
+    var assigned = 0;
+    var ranked = rows.map(function(row, index) {
+      var quota = limit * weights[index] / weightTotal;
+      var floor = Math.floor(quota);
+      assigned += floor;
+      return { index:index, value:floor, remainder:quota - floor, id:String(row.id) };
+    });
+    ranked.slice().sort(function(a, b) {
+      return b.remainder - a.remainder || a.id.localeCompare(b.id);
+    }).slice(0, limit - assigned).forEach(function(item) {
+      ranked[item.index].value += 1;
+    });
+    return ranked.map(function(item) { return item.value; });
+  }
+
+  function _prepareReceiverLeafCapacity(row, threshold) {
+    if (row.leafCapacityThreshold === threshold) return row;
+    var leaves = row.leafRows || [];
+    if (!leaves.length) throw new Error('迁民减压缺少接纳叶级地区: ' + String(row.regionId));
+    var provinceCapacity = Number(row.fixedCarryingMax);
+    if (!isFinite(provinceCapacity) || provinceCapacity <= 0) throw new Error('迁民减压省级承载力无效: ' + String(row.regionId));
+    var explicitRows = leaves.filter(function(leaf) { return leaf.explicitCarryingMax != null; });
+    var explicitTotal = explicitRows.reduce(function(sum, leaf) { return sum + leaf.explicitCarryingMax; }, 0);
+    var allExplicit = explicitRows.length === leaves.length;
+    var physicalTotal = provinceCapacity;
+
+    if (allExplicit) {
+      physicalTotal = Math.min(provinceCapacity, explicitTotal);
+      leaves.forEach(function(leaf) { leaf.capacityWeight = leaf.explicitCarryingMax; });
+    } else if (explicitTotal >= provinceCapacity) {
+      leaves.forEach(function(leaf) {
+        leaf.capacityWeight = leaf.explicitCarryingMax == null ? 0 : leaf.explicitCarryingMax;
+      });
+    } else {
+      var unspecified = leaves.filter(function(leaf) { return leaf.explicitCarryingMax == null; });
+      var remainingCapacity = provinceCapacity - explicitTotal;
+      var fallbackWeightTotal = unspecified.reduce(function(sum, leaf) {
+        return sum + Math.max(1, leaf.mouths);
+      }, 0);
+      leaves.forEach(function(leaf) {
+        leaf.capacityWeight = leaf.explicitCarryingMax == null
+          ? remainingCapacity * Math.max(1, leaf.mouths) / fallbackWeightTotal
+          : leaf.explicitCarryingMax;
+      });
+    }
+
+    var safeTotal = Math.floor(physicalTotal * threshold);
+    var safeLimits = _allocateExactMigrationLimits(safeTotal, leaves);
+    leaves.forEach(function(leaf, index) {
+      leaf.safeMouthLimit = safeLimits[index];
+      leaf.projectedMouths = leaf.mouths;
+      leaf.plannedIncoming = 0;
+      leaf.projectedLoad = leaf.capacityWeight > 0
+        ? leaf.projectedMouths / leaf.capacityWeight
+        : (leaf.projectedMouths > 0 ? Number.MAX_VALUE : 0);
+    });
+    row.leafCapacityThreshold = threshold;
+    return row;
+  }
+
+  function _receiverLeafCapacity(row) {
+    return (row.leafRows || []).reduce(function(total, leaf) {
+      return total + Math.max(0, leaf.safeMouthLimit - leaf.projectedMouths);
+    }, 0);
+  }
+
+  function _allocateReceiverLeafMouths(receiver, mouths) {
+    var remaining = Math.max(0, Math.round(mouths));
+    if (_receiverLeafCapacity(receiver) < remaining) throw new Error('迁民减压叶级接纳容量不足: ' + String(receiver.regionId));
+    var allocations = {};
+    while (remaining > 0) {
+      var available = receiver.leafRows.filter(function(leaf) {
+        return leaf.safeMouthLimit > leaf.projectedMouths;
+      }).sort(function(a, b) {
+        return a.projectedLoad - b.projectedLoad
+          || a.plannedIncoming - b.plannedIncoming
+          || String(a.id).localeCompare(String(b.id));
+      });
+      if (!available.length) throw new Error('迁民减压叶级接纳容量不足: ' + String(receiver.regionId));
+      var target = available[0];
+      var capacity = target.safeMouthLimit - target.projectedMouths;
+      var nextLoad = available[1] ? available[1].projectedLoad : receiver.leafCapacityThreshold;
+      var toNextLoad = target.capacityWeight > 0
+        ? Math.floor(nextLoad * target.capacityWeight - target.projectedMouths)
+        : 0;
+      var batch = toNextLoad > 0
+        ? Math.min(remaining, capacity, toNextLoad)
+        : Math.min(remaining, capacity, Math.ceil(remaining / available.length));
+      if (batch <= 0) throw new Error('迁民减压叶级规划无法推进: ' + String(receiver.regionId));
+      allocations[target.id] = (allocations[target.id] || 0) + batch;
+      target.projectedMouths += batch;
+      target.plannedIncoming += batch;
+      target.projectedLoad = target.capacityWeight > 0
+        ? target.projectedMouths / target.capacityWeight
+        : Number.MAX_VALUE;
+      remaining -= batch;
+    }
+    return Object.keys(allocations).sort().map(function(targetId) {
+      return { targetLeafRegionId:targetId, mouths:allocations[targetId] };
+    });
+  }
+
+  function _snapshotEnvironmentMigrationRows() {
+    var E = global.GM && global.GM.environment;
+    if (!E || !E.byRegion) return [];
+    return Object.keys(E.byRegion).sort().map(function(rid) {
+      var reg = E.byRegion[rid];
+      var scope = _environmentPopulationScope(rid);
+      if (!scope.ok || !scope.leafIds.length) {
+        throw new Error('环境政策地区无法解析人口层级: ' + rid);
+      }
+      var carrying = reg && reg.carrying || {};
+      var fixedSupports = ['farmlandSupport', 'waterSupport', 'fuelSupport', 'sanitationSupport'].map(function(key) {
+        return _envFiniteNumber(carrying[key], NaN);
+      });
+      if (fixedSupports.some(function(value) { return !isFinite(value) || value <= 0; })) {
+        throw new Error('迁民减压承载力无效: ' + rid);
+      }
+      var scopeMouths = Number(scope.mouths);
+      var currentLoad = Number(reg && reg.currentLoad);
+      var currentCarryingMax = Number(reg && reg.carryingMax);
+      if (!isFinite(scopeMouths) || scopeMouths < 0 || !isFinite(currentLoad) || currentLoad < 0
+          || !isFinite(currentCarryingMax) || currentCarryingMax <= 0) {
+        throw new Error('迁民减压人口或负载账本无效: ' + rid);
+      }
+      var mouths = Math.round(scopeMouths);
+      var fixedCarryingMax = Math.min.apply(Math, fixedSupports);
+      return {
+        regionId:rid,
+        currentLoad:currentLoad,
+        mouths:mouths,
+        carryingMax:currentCarryingMax,
+        fixedCarryingMax:fixedCarryingMax,
+        projectedMouths:mouths,
+        projectedCarryingMax:0,
+        projectedLoad:0,
+        plannedIncoming:0,
+        plannedOutgoing:0,
+        leafIds:scope.leafIds.slice(),
+        leafRows:scope.rows.slice().sort(function(a, b) {
+          return String(a.id).localeCompare(String(b.id));
+        }).map(function(row) {
+          return {
+            id:String(row.id),
+            mouths:row.mouths,
+            projectedMouths:row.mouths,
+            plannedIncoming:0,
+            projectedLoad:0,
+            explicitCarryingMax:_migrationLeafExplicitCapacity(row),
+            capacityWeight:0,
+            safeMouthLimit:0
+          };
+        })
+      };
+    });
+  }
+
+  function _migrationReliefSafeLoad(policy) {
+    var config = global.P && global.P.environmentConfig || {};
+    var configured = Object.prototype.hasOwnProperty.call(config, 'migrationReliefMaxLoad')
+      ? config.migrationReliefMaxLoad
+      : (policy && policy.effect && policy.effect.receiverLoadThreshold);
+    if (configured == null || configured === '') configured = 1.0;
+    var threshold = Number(configured);
+    if (!isFinite(threshold) || threshold < (1 / 1.1) || threshold > 2) {
+      throw new Error('迁民减压接纳负载阈值无效');
+    }
+    return threshold;
+  }
+
+  function _refreshProjectedMigrationRow(row) {
+    row.projectedCarryingMax = Math.min(
+      row.fixedCarryingMax,
+      Math.max(1, row.projectedMouths * 1.1)
+    );
+    row.projectedLoad = row.projectedMouths / Math.max(1, row.projectedCarryingMax);
+    return row;
+  }
+
+  function _receiverCapacity(row, threshold) {
+    var maxMouths = Math.floor(row.fixedCarryingMax * threshold);
+    return Math.max(0, maxMouths - row.projectedMouths);
+  }
+
+  function _planEnvironmentMigrations(regionIds, share, allRegions, policy) {
+    var rows = _snapshotEnvironmentMigrationRows().map(_refreshProjectedMigrationRow);
+    var selected = {};
+    (regionIds || []).forEach(function(rid) { selected[String(rid)] = true; });
+    var sources = rows.filter(function(row) { return !!selected[row.regionId]; });
+    var threshold = _migrationReliefSafeLoad(policy);
+    if (rows.length < 2) throw new Error('迁民减压缺少接纳地区');
+    if (allRegions) {
+      sources = sources.filter(function(row) {
+        return row.currentLoad > threshold;
+      });
+    }
+    sources = sources.slice().sort(function(a, b) {
+      return String(a.regionId).localeCompare(String(b.regionId));
+    });
+    var ratio = Number(share);
+    if (!isFinite(ratio) || ratio < 0 || ratio > 1) throw new Error('迁民减压比例无效');
+    var sourceIds = {};
+    sources.forEach(function(source) { sourceIds[source.regionId] = true; });
+    var receivers = rows.filter(function(row) { return !sourceIds[row.regionId]; });
+    if (!receivers.length && sources.length) throw new Error('迁民减压缺少接纳地区');
+    var requested = sources.reduce(function(total, source) {
+      return total + Math.max(0, Math.min(source.mouths, Math.round(source.mouths * ratio)));
+    }, 0);
+    receivers.forEach(function(receiver) { _prepareReceiverLeafCapacity(receiver, threshold); });
+    var capacity = receivers.reduce(function(total, receiver) {
+      return total + Math.min(_receiverCapacity(receiver, threshold), _receiverLeafCapacity(receiver));
+    }, 0);
+    if (capacity < requested) throw new Error('迁民减压接纳容量不足');
+
+    var planByRoute = {};
+    function addRoute(source, receiver, mouths) {
+      var key = source.regionId + '>' + receiver.regionId;
+      if (!planByRoute[key]) {
+        planByRoute[key] = {
+          sourceRegionId:source.regionId,
+          sourceLeafIds:source.leafIds.slice(),
+          targetRegionId:receiver.regionId,
+          targetLeafRegionId:'',
+          targetTransfers:[],
+          mouths:0,
+          safeLoadThreshold:threshold
+        };
+      }
+      var targetTransfers = _allocateReceiverLeafMouths(receiver, mouths);
+      targetTransfers.forEach(function(transfer) {
+        var existing = planByRoute[key].targetTransfers.find(function(row) {
+          return row.targetLeafRegionId === transfer.targetLeafRegionId;
+        });
+        if (existing) existing.mouths += transfer.mouths;
+        else planByRoute[key].targetTransfers.push({
+          targetLeafRegionId:transfer.targetLeafRegionId,
+          mouths:transfer.mouths
+        });
+      });
+      planByRoute[key].targetTransfers.sort(function(a, b) {
+        return String(a.targetLeafRegionId).localeCompare(String(b.targetLeafRegionId));
+      });
+      planByRoute[key].targetLeafRegionId = planByRoute[key].targetTransfers.length
+        ? planByRoute[key].targetTransfers[0].targetLeafRegionId
+        : '';
+      planByRoute[key].mouths += mouths;
+      source.projectedMouths -= mouths;
+      source.plannedOutgoing += mouths;
+      receiver.projectedMouths += mouths;
+      receiver.plannedIncoming += mouths;
+      _refreshProjectedMigrationRow(source);
+      _refreshProjectedMigrationRow(receiver);
+    }
+
+    sources.forEach(function(source) {
+      var remaining = Math.max(0, Math.min(source.mouths, Math.round(source.mouths * ratio)));
+      while (remaining > 0) {
+        var available = receivers.filter(function(receiver) {
+          return _receiverCapacity(receiver, threshold) > 0 && _receiverLeafCapacity(receiver) > 0;
+        }).sort(function(a, b) {
+          return a.projectedLoad - b.projectedLoad
+            || a.plannedIncoming - b.plannedIncoming
+            || String(a.regionId).localeCompare(String(b.regionId));
+        });
+        if (!available.length) throw new Error('迁民减压接纳容量不足');
+        var receiver = available[0];
+        var receiverCapacity = Math.min(_receiverCapacity(receiver, threshold), _receiverLeafCapacity(receiver));
+        var nextLoad = available[1] ? available[1].projectedLoad : threshold;
+        var toNextLoad = Math.floor(nextLoad * receiver.fixedCarryingMax - receiver.projectedMouths);
+        var batch = toNextLoad > 0
+          ? Math.min(remaining, receiverCapacity, toNextLoad)
+          : Math.min(remaining, receiverCapacity, Math.ceil(remaining / available.length));
+        if (batch <= 0) throw new Error('迁民减压规划无法推进');
+        addRoute(source, receiver, batch);
+        remaining -= batch;
+      }
+    });
+    var plan = Object.keys(planByRoute).sort().map(function(key) {
+      var item = planByRoute[key];
+      var source = rows.find(function(row) { return row.regionId === item.sourceRegionId; });
+      var receiver = rows.find(function(row) { return row.regionId === item.targetRegionId; });
+      item.projectedSourceMouths = source.projectedMouths;
+      item.projectedTargetMouths = receiver.projectedMouths;
+      item.projectedTargetLoad = receiver.projectedLoad;
+      item.targetCarryingMax = receiver.projectedCarryingMax;
+      item.plannedIncoming = receiver.plannedIncoming;
+      item.plannedOutgoing = source.plannedOutgoing;
+      return item;
+    });
+    plan.safeLoadThreshold = threshold;
+    plan.projectedRows = rows.map(function(row) {
+      return {
+        regionId:row.regionId,
+        projectedMouths:row.projectedMouths,
+        carryingMax:row.projectedCarryingMax,
+        projectedLoad:row.projectedLoad,
+        plannedIncoming:row.plannedIncoming,
+        plannedOutgoing:row.plannedOutgoing,
+        leafRows:(row.leafRows || []).map(function(leaf) {
+          return {
+            id:leaf.id,
+            projectedMouths:leaf.projectedMouths,
+            plannedIncoming:leaf.plannedIncoming,
+            carryingMax:leaf.capacityWeight,
+            safeMouthLimit:leaf.safeMouthLimit,
+            projectedLoad:leaf.projectedLoad
+          };
+        })
+      };
+    });
+    return plan;
+  }
+
+  function _executeEnvironmentMigrationPlan(plan) {
+    if (!global.HujiEngine || typeof global.HujiEngine.transferPopulation !== 'function') {
+      throw new Error('迁民减压人口账本不可用');
+    }
+    var bySource = {};
+    var affected = {};
+    (plan || []).forEach(function(item) {
+      var transfers = Array.isArray(item.targetTransfers) && item.targetTransfers.length
+        ? item.targetTransfers
+        : [{ targetLeafRegionId:item.targetLeafRegionId, mouths:item.mouths }];
+      if (!bySource[item.sourceRegionId]) {
+        bySource[item.sourceRegionId] = { ok:true, mouths:0, households:0, ding:0, toRegionIds:[], targetRegionIds:[] };
+      }
+      var sourceResult = bySource[item.sourceRegionId];
+      var routeMoved = 0;
+      transfers.forEach(function(transfer) {
+        var result = global.HujiEngine.transferPopulation({
+          sourceRegionIds:item.sourceLeafIds,
+          targetRegionId:transfer.targetLeafRegionId,
+          mouths:transfer.mouths,
+          cause:'environment-policy:migration-relief'
+        });
+        if (!result || result.ok === false) {
+          throw new Error('迁民减压人口落账失败: ' + String(result && result.reason || 'unknown'));
+        }
+        var movedMouths = Number(result.mouths);
+        var movedHouseholds = Number(result.households);
+        var movedDing = Number(result.ding);
+        if (!isFinite(movedMouths) || !isFinite(movedHouseholds) || !isFinite(movedDing)
+            || movedMouths < 0 || movedHouseholds < 0 || movedDing < 0) {
+          throw new Error('迁民减压人口账本返回非法数值');
+        }
+        if (movedMouths !== transfer.mouths) throw new Error('迁民减压人口落账不完整');
+        routeMoved += movedMouths;
+        sourceResult.mouths += movedMouths;
+        sourceResult.households += movedHouseholds;
+        sourceResult.ding += movedDing;
+        if (sourceResult.targetRegionIds.indexOf(result.targetRegionId) < 0) sourceResult.targetRegionIds.push(result.targetRegionId);
+      });
+      if (routeMoved !== item.mouths) throw new Error('迁民减压路线落账不完整');
+      if (sourceResult.toRegionIds.indexOf(item.targetRegionId) < 0) sourceResult.toRegionIds.push(item.targetRegionId);
+      sourceResult.toRegionId = sourceResult.toRegionIds.join(',');
+      sourceResult.targetRegionId = sourceResult.targetRegionIds.join(',');
+      affected[item.sourceRegionId] = true;
+      affected[item.targetRegionId] = true;
+    });
+    return {
+      bySource:bySource,
+      affectedRegionIds:Object.keys(affected).sort(),
+      safeLoadThreshold:plan && plan.safeLoadThreshold,
+      projectedRows:plan && plan.projectedRows || []
+    };
+  }
+
   function _applyPolicyImmediateEffect(policy, policyId, regionId) {
     var G = global.GM;
     var E = G && G.environment;
     if (!G || !E || !E.byRegion || !policy) return { regions: [] };
     var effect = policy.effect || {};
     var summary = { regions: [], migrated: 0, techBoosted: 0, restored: 0 };
-    _envRegionIds(regionId).forEach(function(rid) {
+    var regionIds = _envRegionIds(regionId);
+    var migrationBatch = { bySource:{}, affectedRegionIds:[] };
+    // 第一回合还没过完时，省环境对象还是整合桥按剧本建的样子，没有各项支撑数，迁民规划会报「承载力无效」；
+    // 先把这样的省标定一遍（标定基准也就落在推政策之前，政策的增减不会被吞进基准）。
+    Object.keys(E.byRegion).forEach(function(rid) {
+      var unready = E.byRegion[rid];
+      if (unready && !(unready.carryingCalibration && unready.carryingCalibration.rule)
+          && !isFinite(Number(unready.carrying && unready.carrying.farmlandSupport))) {
+        _recomputeRegionCarrying(rid, unready);
+      }
+    });
+    if (effect.migrateShare) {
+      var migrationPlan = _planEnvironmentMigrations(regionIds, effect.migrateShare, regionId === 'all', policy);
+      migrationBatch = _executeEnvironmentMigrationPlan(migrationPlan);
+    }
+    regionIds.forEach(function(rid) {
       var reg = E.byRegion[rid];
       if (!reg) return;
+      if (!_environmentPopulationScope(rid).ok) throw new Error('环境政策地区无法解析人口层级: ' + rid);
       var row = { regionId: rid };
 
-      if (effect.migrateShare && G.population && G.population.byRegion && G.population.byRegion[rid]) {
-        var pop = G.population.byRegion[rid];
-        var amount = Math.max(0, Math.round((pop.mouths || 0) * effect.migrateShare));
-        var destId = _findEnvReceivingRegion(rid);
-        if (amount > 0 && destId && G.population.byRegion[destId]) {
-          pop.mouths = Math.max(0, (pop.mouths || 0) - amount);
-          pop.households = Math.max(0, Math.round((pop.households || 0) - amount / 5));
-          pop.ding = Math.max(0, Math.round((pop.ding || 0) - amount * 0.3));
-          pop.yearlyNetMigration = (pop.yearlyNetMigration || 0) - amount;
-          var dst = G.population.byRegion[destId];
-          dst.mouths = (dst.mouths || 0) + amount;
-          dst.households = Math.round((dst.households || 0) + amount / 5);
-          dst.ding = Math.round((dst.ding || 0) + amount * 0.3);
-          dst.yearlyNetMigration = (dst.yearlyNetMigration || 0) + amount;
-          row.migrated = amount;
-          row.toRegionId = destId;
-          summary.migrated += amount;
-        }
+      var migration = migrationBatch.bySource[rid];
+      if (migration) {
+        row.migrated = Number(migration.mouths) || 0;
+        row.migratedHouseholds = Number(migration.households) || 0;
+        row.migratedDing = Number(migration.ding) || 0;
+        row.toRegionId = migration.toRegionId || '';
+        row.toLeafRegionId = migration.targetRegionId || '';
+        row.toRegionIds = migration.toRegionIds ? migration.toRegionIds.slice() : [];
+        row.toLeafRegionIds = migration.targetRegionIds ? migration.targetRegionIds.slice() : [];
+        summary.migrated += row.migrated;
       }
 
       if (policy.scarReduce) {
@@ -556,20 +1255,20 @@
       }
 
       if (effect.carryingBoost) {
-        reg.arableArea = (reg.arableArea || 500000) * (1 + effect.carryingBoost);
-        reg.forestArea = (reg.forestArea || 500000) * (1 + effect.carryingBoost / 2);
+        reg.arableArea = _envFiniteNumber(reg.arableArea, 500000) * (1 + effect.carryingBoost);
+        reg.forestArea = _envFiniteNumber(reg.forestArea, 500000) * (1 + effect.carryingBoost / 2);
         row.carryingBoost = effect.carryingBoost;
       }
 
       if (effect.arableRestore) {
-        var beforeArable = reg.arableArea || 500000;
+        var beforeArable = _envFiniteNumber(reg.arableArea, 500000);
         reg.arableArea = beforeArable * (1 + effect.arableRestore);
         row.arableRestored = Math.round(reg.arableArea - beforeArable);
         summary.restored += row.arableRestored;
       }
 
       if (effect.soilFertilityBoost) {
-        reg.soilFertility = Math.min(1.2, (reg.soilFertility || 0.85) + effect.soilFertilityBoost);
+        reg.soilFertility = Math.min(1.2, _envFiniteNumber(reg.soilFertility, 0.85) + effect.soilFertilityBoost);
         row.soilFertilityBoost = effect.soilFertilityBoost;
       }
 
@@ -582,14 +1281,40 @@
         row.disasterRecovery = effect.disasterRecovery;
       }
 
-      if (effect.loadRelief) {
-        reg.currentLoad = Math.max(0.05, (reg.currentLoad || 0.5) - effect.loadRelief);
-        row.loadRelief = effect.loadRelief;
+      if (effect.loadRelief != null) {
+        var loadRelief = Number(effect.loadRelief);
+        if (!isFinite(loadRelief) || loadRelief < 0) throw new Error('环境政策负载缓解值无效');
+        row.loadRelief = loadRelief;
       }
 
-      _recomputeRegionCarrying(rid, reg);
       summary.regions.push(row);
     });
+    var recomputeIds = {};
+    regionIds.concat(migrationBatch.affectedRegionIds || []).forEach(function(rid) {
+      recomputeIds[String(rid)] = true;
+    });
+    var directReliefTargets = {};
+    regionIds.forEach(function(rid) { directReliefTargets[String(rid)] = true; });
+    Object.keys(recomputeIds).sort().forEach(function(rid) {
+      var reg = E.byRegion[rid];
+      if (reg) _recomputeRegionCarrying(rid, reg, {
+        additionalLoadRelief:directReliefTargets[String(rid)] && effect.loadRelief != null
+          ? Number(effect.loadRelief)
+          : 0
+      });
+    });
+    if (effect.migrateShare) {
+      (migrationBatch.projectedRows || []).filter(function(row) { return row.plannedIncoming > 0; }).forEach(function(row) {
+        var finalRegion = E.byRegion[row.regionId];
+        if (!finalRegion || _envFiniteNumber(finalRegion.currentLoad, Infinity) > migrationBatch.safeLoadThreshold + 1e-9) {
+          throw new Error('迁民减压接纳地超过安全负载: ' + row.regionId);
+        }
+      });
+      summary.migrationProjection = {
+        safeLoadThreshold:migrationBatch.safeLoadThreshold,
+        rows:(migrationBatch.projectedRows || []).map(function(row) { return Object.assign({}, row); })
+      };
+    }
     _recomputeNationalCarrying();
     _pushEnvPolicyHistory({
       turn: G.turn || 0,
@@ -602,39 +1327,123 @@
     return summary;
   }
 
+  function _cloneEnvironmentPolicyState(value, seen) {
+    if (typeof global.structuredClone === 'function' && !seen) return global.structuredClone(value);
+    if (value === null || typeof value !== 'object') return value;
+    seen = seen || new WeakMap();
+    if (seen.has(value)) return seen.get(value);
+    var copy = Array.isArray(value) ? [] : {};
+    seen.set(value, copy);
+    Object.keys(value).forEach(function(key) {
+      copy[key] = _cloneEnvironmentPolicyState(value[key], seen);
+    });
+    return copy;
+  }
+
+  function _captureEnvironmentPolicyTransaction(G) {
+    var keys = ['guoku', 'environment', 'population', 'adminHierarchy', 'regions', 'worldPopulationSummary', 'hukou'];
+    var state = {};
+    var present = {};
+    keys.forEach(function(key) {
+      present[key] = Object.prototype.hasOwnProperty.call(G, key);
+      if (present[key]) state[key] = G[key];
+    });
+    return { keys:keys, present:present, state:_cloneEnvironmentPolicyState(state) };
+  }
+
+  function _restoreEnvironmentPolicyTransaction(G, txn) {
+    (txn.keys || []).forEach(function(key) {
+      if (txn.present[key]) G[key] = txn.state[key]; // arch-ok: 环政跨财政/环境/人口失败时恢复局部事务快照
+      else delete G[key]; // arch-ok: 环政局部事务恢复原本不存在的 GM 子树
+    });
+  }
+
+  function _availableGuokuResource(G, kind) {
+    if (!G || !G.guoku) return 0;
+    if (kind === 'money') return Math.max(0, _envFiniteNumber(G.guoku.money, _envFiniteNumber(G.guoku.balance, 0)));
+    return Math.max(0, _envFiniteNumber(G.guoku[kind], 0));
+  }
+
+  function _paymentCoversPolicyCost(payment, cost) {
+    if (!payment || payment.ok === false || !payment.deducted) return false;
+    return ['money', 'grain', 'cloth'].every(function(kind) {
+      var needed = Math.max(0, Number(cost[kind]) || 0);
+      if (!needed) return true;
+      var row = payment.deducted[kind];
+      return !!row && (Number(row.deficit) || 0) <= 0 && (Number(row.deducted) || 0) >= needed;
+    });
+  }
+
   function enactPolicy(policyId, regionId) {
     var policy = ENV_POLICIES.find(function(p) { return p.id === policyId; });
     if (!policy) return { ok: false, reason: 'unknown policy' };
     var E = global.GM.environment;
     if (!E) return { ok: false };
-    if (!Array.isArray(E.activePolicies)) E.activePolicies = [];
-    if (!Array.isArray(E.policyHistory)) E.policyHistory = [];
-    // 扣钱
     var cost = policy.cost || {};
-    if (cost.money && global.GM.guoku && (global.GM.guoku.money || 0) < cost.money) return { ok: false, reason: '帑廪不足' };
-    // 国库支出走 FiscalEngine 真账(2026-07-04 收口)
-    if ((cost.money || cost.grain) && global.FiscalEngine && global.FiscalEngine.spendFromGuoku) {
-      global.FiscalEngine.spendFromGuoku({ money: cost.money || 0, grain: cost.grain || 0 }, '经济政策');
+    var targetRegions = _envRegionIds(regionId || 'all');
+    if (!targetRegions.length) return { ok:false, reason:'环境地区不存在' };
+    var resourceLabels = { money:'帑廪', grain:'粮储', cloth:'布帛' };
+    var resourceKinds = ['money', 'grain', 'cloth'];
+    for (var i = 0; i < resourceKinds.length; i++) {
+      var kind = resourceKinds[i];
+      if ((Number(cost[kind]) || 0) > _availableGuokuResource(global.GM, kind)) {
+        return { ok:false, reason:resourceLabels[kind] + '不足' };
+      }
     }
-    var immediate = _applyPolicyImmediateEffect(policy, policyId, regionId || 'all');
-    // 加入活跃政策（默认持续 24 回合，重点政策可自定）
-    E.activePolicies.push({
-      id: policyId, regionId: regionId || 'all',
-      name: policy.name,
-      startTurn: global.GM.turn || 0, duration: policy.duration || 24,
-      cost: Object.assign({}, cost),
-      immediate: immediate
-    });
-    if (global.addEB) global.addEB('环政', '推行 ' + policy.name + (regionId ? '（' + regionId + '）' : '（全国）'));
-    return { ok: true, policyId: policyId, name: policy.name, regionId: regionId || 'all', immediate: immediate };
+    var hasCost = resourceKinds.some(function(resourceKind) { return (Number(cost[resourceKind]) || 0) > 0; });
+    if (hasCost && (!global.FiscalEngine || typeof global.FiscalEngine.spendFromGuoku !== 'function')) {
+      return { ok:false, reason:'财政账本不可用' };
+    }
+    var txn = null;
+    var outcome;
+    try {
+      txn = _captureEnvironmentPolicyTransaction(global.GM);
+      if (!Array.isArray(E.activePolicies)) E.activePolicies = [];
+      if (!Array.isArray(E.policyHistory)) E.policyHistory = [];
+      if (hasCost) {
+        var payment = global.FiscalEngine.spendFromGuoku({ money:cost.money || 0, grain:cost.grain || 0, cloth:cost.cloth || 0 }, '经济政策');
+        if (!_paymentCoversPolicyCost(payment, cost)) throw new Error('环境政策支付未足额完成');
+      }
+      var immediate = _applyPolicyImmediateEffect(policy, policyId, regionId || 'all');
+      E = global.GM.environment;
+      E.activePolicies.push({
+        id: policyId, regionId: regionId || 'all',
+        name: policy.name,
+        startTurn: global.GM.turn || 0, duration: policy.duration || 24,
+        cost: Object.assign({}, cost),
+        immediate: immediate
+      });
+      outcome = { ok:true, policyId:policyId, name:policy.name, regionId:regionId || 'all', immediate:immediate };
+    } catch (error) {
+      if (txn) _restoreEnvironmentPolicyTransaction(global.GM, txn);
+      if (global.TM && global.TM.errors && typeof global.TM.errors.capture === 'function') global.TM.errors.capture(error, 'env-policy] atomic rollback');
+      return { ok:false, reason:String(error && error.message || error || '环境政策执行失败') };
+    }
+    try {
+      if (global.addEB) global.addEB('环政', '推行 ' + policy.name + (regionId ? '（' + regionId + '）' : '（全国）'));
+    } catch (notificationError) {
+      if (global.TM && global.TM.errors && typeof global.TM.errors.captureSilent === 'function') global.TM.errors.captureSilent(notificationError, 'tm-env-policy-notice');
+    }
+    return outcome;
   }
 
   function _cleanExpiredPolicies(ctx) {
     var E = global.GM.environment;
-    if (!E || !E.activePolicies) return;
+    if (!E || !E.activePolicies) return [];
+    var currentTurn = Number(ctx && ctx.turn);
+    if (!isFinite(currentTurn) || currentTurn < 0) throw new Error('环境政策结算回合无效');
+    var expired = [];
     E.activePolicies = E.activePolicies.filter(function(p) {
-      return (ctx.turn - p.startTurn) < p.duration;
+      var startTurn = Number(p && p.startTurn);
+      var duration = Number(p && p.duration);
+      if (!isFinite(startTurn) || startTurn < 0 || !isFinite(duration) || duration <= 0) {
+        throw new Error('环境政策期限无效: ' + String(p && p.id || 'unknown'));
+      }
+      var active = currentTurn >= startTurn && currentTurn < startTurn + duration;
+      if (!active) expired.push(p);
+      return active;
     });
+    return expired;
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -671,15 +1480,15 @@
     var E = global.GM && global.GM.environment;
     if (!E) return '';
     var lines = ['【环境承载力】'];
-    lines.push('全国加载比：' + (E.nationalLoad * 100).toFixed(0) + '% · 气候：' + E.climatePhase);
-    // 严重疤痕
-    var worstScars = [];
+    var climate = { normal: '常年', little_ice_age: '偏寒', medieval_warm: '偏暖' }[E.climatePhase] || (/[\u4e00-\u9fff]/.test(String(E.climatePhase || '')) ? String(E.climatePhase) : '');  // 只进人物记忆：气候写中文，认不出的英文代号不写（2026-11-09）
+    lines.push('全国加载比：' + (E.nationalLoad * 100).toFixed(0) + '%' + (climate ? ' · 气候：' + climate : ''));
+    var worstScars = [], regionLabel = global.CentralLocalEngine && global.CentralLocalEngine.regionLabel;  // 严重疤痕写区划名（借央地的），查不到名字、只剩编号的不写
     Object.keys(E.byRegion).forEach(function(rid) {
       var reg = E.byRegion[rid];
       SCAR_TYPES.forEach(function(t) {
-        if (reg.ecoScars[t] > 0.5) {
-          worstScars.push(rid + ' ' + SCAR_LABELS[t] + ' ' + (reg.ecoScars[t]*100).toFixed(0) + '%');
-        }
+        if (!(reg.ecoScars[t] > 0.5)) return;
+        var place = regionLabel ? regionLabel(rid) : String(rid);
+        if (/[\u4e00-\u9fff]/.test(place)) worstScars.push(place + ' ' + SCAR_LABELS[t] + ' ' + (reg.ecoScars[t]*100).toFixed(0) + '%');
       });
     });
     if (worstScars.length > 0) lines.push('严重疤痕：' + worstScars.slice(0, 5).join('；'));
@@ -697,6 +1506,17 @@
   //  主 tick
   // ═══════════════════════════════════════════════════════════════════
 
+  function _runEnvironmentStep(label, fn, strict) {
+    try {
+      return fn();
+    } catch (error) {
+      if (global.TM && global.TM.errors && typeof global.TM.errors.capture === 'function') global.TM.errors.capture(error, label);
+      else console.error(label, error);
+      if (strict) throw error;
+      return null;
+    }
+  }
+
   function tick(ctx) {
     ctx = ctx || {};
     if (!global.GM || !global.GM.environment) {
@@ -704,11 +1524,15 @@
       init(sc);
     }
     var mr = ctx.monthRatio || 1;
-    try { _tickScarAccumulation(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'env] scars:') : console.error('[env] scars:', e); }
-    try { _tickOverloadFeedback(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'env] overload:') : console.error('[env] overload:', e); }
-    try { _tickCrisisEvents(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'env] crises:') : console.error('[env] crises:', e); }
-    try { _cleanExpiredPolicies(ctx); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-env-capacity-engine');}catch(_){}}
-    try { _applyMinxinCoupling(mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'env] minxin:') : console.error('[env] minxin:', e); }
+    var strict = ctx.strict === true;
+    // 政策采用 [startTurn, startTurn + duration) 半开区间；必须在疤痕、承载、
+    // 超载和危机读取 activePolicies 前清理，避免到期回合多生效一次。
+    _runEnvironmentStep('env] policies:', function() { return _cleanExpiredPolicies(ctx); }, strict);
+    _runEnvironmentStep('env] scars:', function() { return _tickScarAccumulation(ctx, mr); }, strict);
+    _runEnvironmentStep('env] overload:', function() { return _tickOverloadFeedback(ctx, mr); }, strict);
+    _runEnvironmentStep('env] crises:', function() { return _tickCrisisEvents(ctx, mr); }, strict);
+    _runEnvironmentStep('env] minxin:', function() { return _applyMinxinCoupling(mr); }, strict);
+    return { ok:true };
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -772,7 +1596,19 @@
     return GM.fiscal.peasantBurden[regionId];
   }
 
+  function declaredTaxCollection(){return typeof CascadeTax!=='undefined'&&CascadeTax.isUnified&&CascadeTax.isUnified(GM,'player');}
+  function syncCollectionBurden(){
+    var report=GM.guoku&&GM.guoku.taxCollection;if(!report||!report.period||!report.regions)return null;
+    if(!GM.fiscal)GM.fiscal={};var byRegion={}; // arch-ok: EconFiscalLinkage initializes its derived burden view, not a treasury balance.
+    report.regions.forEach(function(row){
+      var money=row.resources.money,detail=row.collection.money,rates=[];
+      ['money','grain','cloth'].forEach(function(k){var regular=Number(row.resources[k].collectedRevenue)||0,extra=Number(row.collection[k].extraCollected)||0;if(regular>0)rates.push(extra/regular);});
+      byRegion[row.id]={regionId:row.id,period:report.period,flowBasis:'actual',nominal:money.claimedRevenue,regularPaid:money.collectedRevenue,peasantActual:money.collectedRevenue+detail.extraCollected,officialReceived:money.actualRevenue,extraPaid:detail.extraCollected,resources:row.collection,assessments:row.resources,levyLevels:{county:rates.length?Math.max.apply(Math,rates):0,prefecture:0,province:0,landlord:0,converter:0},pocketedByLocal:detail.withheldByAgent.clerk+detail.withheldByAgent.official,pocketedByLandlord:detail.withheldByAgent.power,pocketedByConverter:0,source:'cascade-collection'};
+    });
+    GM.fiscal.peasantBurden=byRegion;return report; // arch-ok: EconFiscalLinkage owns this projection of the canonical collection receipt; no funds are posted here.
+  }
   function calcPeasantBurden(regionId, nominalTax, mr) {
+    if(declaredTaxCollection()){syncCollectionBurden();return ensurePeasantBurden(regionId);}
     mr = mr || 1;
     var b = ensurePeasantBurden(regionId);
     b.nominal = nominalTax;
@@ -842,6 +1678,7 @@
   }
 
   function allocateRegionTax(regionId, nominalTax, mr) {
+    if(declaredTaxCollection())return {localAmt:0,parentAmt:0,centerAmt:0,skipped:'cascade-already-owns-tax-receipts'};
     mr = mr || 1;
     var r = ensureRegionFiscal(regionId);
     var b = calcPeasantBurden(regionId, nominalTax, mr);
@@ -887,41 +1724,84 @@
     if (!GM.transferOrders) GM.transferOrders = [];
   }
 
-  // 玩家诏令 / AI 建议 创建下拨
+  // Resolve existing accounts only. A missing region must not create a shadow
+  // property on an array that disappears when the campaign is saved.
+  function transferDestination(id) {
+    var hierarchy = GM.adminHierarchy || {};
+    var queue = Array.isArray(hierarchy) ? hierarchy.slice() : Object.values(hierarchy);
+    var visited = new Set(), matches = [];
+    while (queue.length) {
+      var node = queue.shift();
+      if (!node || typeof node !== 'object' || visited.has(node)) continue;
+      visited.add(node);
+      if (node.id === id && node.fiscal && node.fiscal.ledgers && node.fiscal.ledgers.money && Number.isFinite(node.fiscal.ledgers.money.stock)) matches.push(node);
+      ['children', 'divisions', 'subs', 'subRegions'].forEach(function(k) { if (Array.isArray(node[k])) queue.push.apply(queue, node[k]); });
+    }
+    if (matches.length > 1) return null;
+    if (matches.length === 1) return { account: matches[0], canonical: false };
+    var canonical = GM.fiscal && GM.fiscal.regions && GM.fiscal.regions[id];
+    if (canonical && canonical.ledgers && Number.isFinite(canonical.ledgers.money)) {
+      return { account: canonical, canonical: true };
+    }
+    var rows = GM.regions;
+    var region = Array.isArray(rows) ? rows.find(function(r) { return r && r.id === id; }) : rows && rows[id];
+    if (region && region.fiscal && region.fiscal.ledgers && region.fiscal.ledgers.money && Number.isFinite(region.fiscal.ledgers.money.stock)) {
+      return { account: region, canonical: false };
+    }
+    return null;
+  }
+
+  function restoreTransferObject(target, saved) {
+    Object.keys(target).forEach(function(k) { if (!Object.prototype.hasOwnProperty.call(saved, k)) delete target[k]; });
+    Object.keys(saved).forEach(function(k) { target[k] = saved[k]; });
+  }
+
+  // 玩家诏令 / AI 建议 创建下拨；先核目标与资金，成功扣款后才发布订单。
   function createTransferOrder(spec) {
-    ensureTransferOrderState();
+    spec = spec || {};
+    var amount = Number(spec.amount), from = spec.fromAccount || 'guoku.money';
+    if (!Number.isFinite(amount) || amount <= 0 || typeof spec.toRegion !== 'string' || !transferDestination(spec.toRegion)) {
+      return { success: false, reason: '调拨金额或目标账本无效' };
+    }
+    if (['guoku.money', 'neitang.money'].indexOf(from) < 0 || (spec.toAccount && spec.toAccount !== 'regional')) {
+      return { success: false, reason: '不支持的调拨账户' };
+    }
+    var source = GM[from.split('.')[0]], api = global.FiscalEngine;
+    var available = source && source.ledgers && source.ledgers.money ? source.ledgers.money.stock : source && (source.money != null ? source.money : source.balance);
+    if (!source || !Number.isFinite(available) || available < amount || !api ||
+        (source.money != null && source.money !== available) || (source.balance != null && source.balance !== available)) {
+      return { success: false, reason: '源账户资金不足、账本不一致或结算器未就绪' };
+    }
+    var months = spec.durationMonths == null ? 3 : Number(spec.durationMonths);
+    if (!Number.isFinite(months) || months <= 0) return { success: false, reason: '调拨期限无效' };
+    var turns = Math.max(1, Math.ceil(typeof global.turnsForMonths === 'function' ? global.turnsForMonths(months) : months));
     var order = {
       id: 'to_' + GM.turn + '_' + Math.random().toString(36).slice(2, 6),
-      fromAccount: spec.fromAccount || 'guoku.money',
-      toRegion:    spec.toRegion || null,
-      toAccount:   spec.toAccount || 'regional',
-      amount:      spec.amount || 0,
-      purpose:     spec.purpose || '赈济',
-      status:      'pending',
-      createTurn:  GM.turn,
-      startTurn:   GM.turn + 1,
-      expectedEndTurn: GM.turn + ((typeof global.turnsForMonths === 'function') ? global.turnsForMonths(spec.durationMonths || 3) : Math.max(1, Math.floor(spec.durationMonths || 3))),
-      deliveredAmount: 0,
-      lossRate:    0  // 运输损耗
+      fromAccount: from, toRegion: spec.toRegion, toAccount: 'regional',
+      amount: amount, purpose: spec.purpose || '赈济', status: 'pending',
+      createTurn: GM.turn, startTurn: GM.turn + 1, expectedEndTurn: GM.turn + turns,
+      deliveredAmount: 0, processedAmount: 0,
+      lostAmount: 0, lossRate: 0  // 运输损耗
     };
-    GM.transferOrders.push(order);
-
-    // 立即扣源
-    if (order.fromAccount === 'guoku.money' && GM.guoku) {
-      if (GM.guoku.balance < order.amount) {
-        order.status = 'failed';
-        order.failReason = '帑廪不足';
-        return { success: false, reason: '帑廪不足' };
+    if (spec.regionName) order.regionName = spec.regionName;
+    var sink = order.purpose === 'disaster_relief' ? '钱款调拨·赈济' : '钱款调拨';
+    var saved = JSON.parse(JSON.stringify(source));
+    try {
+      var payment = from === 'guoku.money'
+        ? api.trySpendFromGuoku({ amounts: { money: amount }, sinkTag: sink, requireFullAmount: true })
+        : api.spendFromNeitang({ money: amount }, sink);
+      var paid = payment && payment.deducted && payment.deducted.money;
+      if (paid && typeof paid === 'object') paid = paid.deducted;
+      if (!payment || !payment.ok || !Number.isFinite(paid) || Math.abs(paid - amount) > 1e-7) throw new Error('未足额扣款');
+      if (order.purpose === 'disaster_relief' && global.FiscalStatement && global.FiscalStatement.recordFlow) {
+        global.FiscalStatement.recordFlow(source.ledgers.money, from === 'guoku.money' ? 'central' : 'internal',
+          'out', sink, order.id, '赈济·' + (order.regionName || order.toRegion), paid);
       }
-      if (typeof FiscalEngine !== 'undefined' && FiscalEngine.spendFromGuoku) FiscalEngine.spendFromGuoku({ money: order.amount }, '银钱调度'); // 收口·走真账
-    } else if (order.fromAccount === 'neitang.money' && GM.neitang) {
-      if (GM.neitang.balance < order.amount) {
-        order.status = 'failed';
-        order.failReason = '内帑不足';
-        return { success: false, reason: '内帑不足' };
-      }
-      if (typeof FiscalEngine !== 'undefined' && FiscalEngine.spendFromNeitang) FiscalEngine.spendFromNeitang({ money: order.amount }, '银钱调度'); // 收口·走真账
-      else GM.neitang.balance -= order.amount; // 沙箱兜底
+      ensureTransferOrderState();
+      GM.transferOrders.push(order);
+    } catch (error) {
+      restoreTransferObject(source, saved);
+      return { success: false, reason: String(error && error.message || error) };
     }
     return { success: true, order: order };
   }
@@ -934,31 +1814,50 @@
         o.status = 'pending';
         return;
       }
-      o.status = 'transit';
-
-      // 按期发放（每回合一份）
-      var totalTurns = Math.max(1, o.expectedEndTurn - o.startTurn);
-      var perTurn = o.amount / totalTurns;
-      // 运输损耗（腐败 + 距离）
-      var corruptionLoss = safe((GM.corruption && GM.corruption.subDepts.provincial || {}).true, 0) / 100 * 0.15;
-      var thisDelivery = perTurn * (1 - corruptionLoss);
-
-      // 交付到目标
-      if (o.toRegion) {
-        var r = ensureRegionFiscal(o.toRegion);
-        r.fiscal.ledgers.money.stock += thisDelivery;
-        r.publicTreasury.balance = r.fiscal.ledgers.money.stock;
-      }
-      o.deliveredAmount += thisDelivery;
-      o.lossRate = corruptionLoss;
-
-      if (GM.turn >= o.expectedEndTurn) {
-        o.status = 'completed';
-        if (typeof addEB === 'function') {
-          addEB('朝代', '拨银毕：' + o.purpose + '（' + Math.round(o.deliveredAmount / 10000) + ' 万两）',
-            { credibility: 'high' });
+      var destination = transferDestination(o.toRegion);
+      if (!destination || !Number.isFinite(o.amount) || o.amount <= 0) return;
+      var totalTurns = Math.max(1, o.expectedEndTurn - o.startTurn + 1);
+      var scheduled = o.amount * clamp((GM.turn - o.startTurn + 1) / totalTurns, 0, 1);
+      // Old saves record net delivery and a loss rate; infer already processed
+      // principal once, without issuing a second copy of delivered funds.
+      var processed = Number.isFinite(o.processedAmount) ? o.processedAmount
+        : Math.min(o.amount, (Number(o.deliveredAmount) || 0) / Math.max(0.01, 1 - clamp(Number(o.lossRate) || 0, 0, 0.99)));
+      var gross = Math.max(0, Math.min(o.amount - processed, scheduled - processed));
+      if (gross <= 1e-8) { if (processed >= o.amount - 1e-8) o.status = 'completed'; return; }
+      var depts = GM.corruption && GM.corruption.subDepts;
+      var corruptionLoss = clamp(Number(depts && depts.provincial && depts.provincial.true) || 0, 0, 100) / 100 * 0.15;
+      var lost = gross * corruptionLoss, thisDelivery = gross - lost;
+      var target = destination.account, before = JSON.parse(JSON.stringify(target)), orderBefore = JSON.parse(JSON.stringify(o));
+      try {
+        if (destination.canonical) {
+          target.ledgers.money += thisDelivery;
+          target.ledgerAudit = target.ledgerAudit || {};
+          var audit = target.ledgerAudit.money = target.ledgerAudit.money || { thisTurnIn: 0, thisTurnOut: 0, sources: {}, sinks: {}, history: [] };
+          audit.thisTurnIn = (Number(audit.thisTurnIn) || 0) + thisDelivery;
+          audit.sources = audit.sources || {};
+          audit.sources['钱款调拨'] = (Number(audit.sources['钱款调拨']) || 0) + thisDelivery;
+        } else {
+          var ledger = target.fiscal.ledgers.money;
+          ledger.stock += thisDelivery;
+          ledger.thisTurnIn = (Number(ledger.thisTurnIn) || 0) + thisDelivery;
+          ledger.sources = ledger.sources || {};
+          ledger.sources['钱款调拨'] = (Number(ledger.sources['钱款调拨']) || 0) + thisDelivery;
+          if (target.publicTreasury && target.publicTreasury.money) {
+            target.publicTreasury.money.stock = (Number(target.publicTreasury.money.stock) || 0) + thisDelivery;
+            target.publicTreasury.money.available = (Number(target.publicTreasury.money.available) || 0) + thisDelivery;
+          } else if (target.publicTreasury) target.publicTreasury.balance = ledger.stock;
         }
+        o.processedAmount = processed + gross;
+        o.lostAmount = (Number.isFinite(o.lostAmount) ? o.lostAmount : Math.max(0, processed - (Number(o.deliveredAmount) || 0))) + lost;
+        o.deliveredAmount = (Number(o.deliveredAmount) || 0) + thisDelivery;
+        o.lossRate = corruptionLoss;
+        o.status = o.processedAmount >= o.amount - 1e-8 ? 'completed' : 'transit';
+      } catch (error) {
+        restoreTransferObject(target, before); restoreTransferObject(o, orderBefore); throw error;
       }
+      if (processed === 0 && thisDelivery > 0 && global.GuokuEngine && global.GuokuEngine.receiveRelief)
+        global.GuokuEngine.receiveRelief(o);
+      if (o.status === 'completed' && typeof addEB === 'function') addEB('财政', '钱款调拨完成：' + o.purpose, { credibility: 'high' });
     });
 
     // 清理超老的 completed/failed（保留最近 30）
@@ -977,6 +1876,11 @@
     var chars = GM.chars || [];
     var totalPaid = 0;
     chars.forEach(function(ch) {
+      if (typeof CharEconEngine !== 'undefined' && CharEconEngine.isDeclaredCharacterEconomy && CharEconEngine.isDeclaredCharacterEconomy(ch)) {
+        var received = CharEconEngine.settleSalaryReceipts(ch);
+        if (received && received.received) totalPaid += received.received.money || 0;
+        return;
+      }
       if (!ch.officialTitle || ch.retired || ch.dead) return;
       if (typeof CharEconEngine === 'undefined') return;
       try {
@@ -1003,7 +1907,9 @@
         if (!paid && GM.guoku && GM.guoku.balance >= salary) {
           // 俸禄双扣修(2026-07-04 审查定罪)：FixedExpense 本回合已按 officeTree 编制从国库总扣过「俸禄」——
           // 此处只记「发放到人」不再二次出账；FixedExpense 未跑的场合才走真账兜底。
-          if (GM._lastFixedExpenseTurn !== GM.turn) {
+          // FixedExpense 在 GM.turn++ 之前结账，这里在之后：连上一回合一起认（同 NeitangEngine._fixedExpenseRan）。
+          // 只认本回合时永远判「未跑」，俸禄扣两遍（绍宋每月多扣 48808 两）
+          if (GM._lastFixedExpenseTurn !== GM.turn && GM._lastFixedExpenseTurn !== GM.turn - 1) {
             if (typeof FiscalEngine !== 'undefined' && FiscalEngine.spendFromGuoku) FiscalEngine.spendFromGuoku({ money: salary }, '俸禄'); // 收口·走真账
           }
           paid = true;
@@ -1034,10 +1940,12 @@
   // ═════════════════════════════════════════════════════════════
 
   function distributeIllicitIncome(mr) {
+    if(declaredTaxCollection())return; // Aggregate collection losses do not identify a named official's personal assets.
     if (typeof CharEconEngine === 'undefined') return;
     if (!GM.corruption) return;
     var chars = GM.chars || [];
     chars.forEach(function(ch) {
+      if (CharEconEngine.isDeclaredCharacterEconomy && CharEconEngine.isDeclaredCharacterEconomy(ch)) return;
       if (!ch.officialTitle || ch.retired || ch.dead) return;
       if ((ch.integrity || 50) > 65) return;  // 清官不贪
       try {
@@ -1141,6 +2049,13 @@
 
   // 民心受百姓负担影响
   function applyBurdenToMinxin(mr) {
+    if(declaredTaxCollection()){
+      var report=syncCollectionBurden();if(!report||report.period.turn!==(GM.turn||0)||GM.fiscal._collectionBurdenTurnKey===report.period.turnKey)return;
+      var rates=[];['money','grain','cloth'].forEach(function(k){var base=Number(report.totals.grossCollected[k])||0;if(base>0)rates.push((Number(report.totals.collection[k].extraCollected)||0)/base);});
+      var pressure=rates.length?Math.max.apply(Math,rates):0;GM.fiscal.extraCollectionPressure=pressure;
+      if(pressure>0&&typeof TM!=='undefined'&&TM.MinxinLedger&&TM.MinxinLedger.recordAndApply){TM.MinxinLedger.recordAndApply(GM,{sourceSystem:'fiscal-collection',kind:'taxation',delta:-pressure*4*report.period.days/30,reason:'正额之外又有征取，民间负担加重'});GM.fiscal._collectionBurdenTurnKey=report.period.turnKey;}
+      return;
+    }
     if (!GM.minxin || !GM.fiscal || !GM.fiscal.peasantBurden) return;
     var burdens = Object.values(GM.fiscal.peasantBurden);
     if (burdens.length === 0) return;
@@ -1398,8 +2313,11 @@
     if (!sc) return null;
     var depth = (sc.adminHierarchy && sc.adminHierarchy.depth) || 3;
     var levelNames = (sc.adminHierarchy && sc.adminHierarchy.levelNames) || ['道','州','县'];
-    var regions = _getRegionsArray(sc);
-    if (!regions.length && global.GM) regions = _getRegionsArray(global.GM);
+    // Levels are runtime bookkeeping, not edits to the reusable scenario template.
+    // An editor inspecting another world must not touch the current live world's tree.
+    var game = global.GM;
+    var regions = game && game.running && game.sid === sc.id ? _getRegionsArray(game) : [];
+    if (!regions.length) regions = _getRegionsArray(sc).map(function(r) { return Object.assign({}, r); });
     // 建立 id → level 映射
     var byId = {};
     regions.forEach(function(r) { if (r && r.id) byId[r.id] = r; });
@@ -1869,9 +2787,21 @@
     var rf = G.fiscal.regions[regionId];
     if (!rf) return { ok: false };
     var region = _getRegionsArray(G).find(function(r) { return r.id === regionId; });
-    var realAmount = Math.min(amount, (rf.ledgers.money || 0) + amount * 0.5); // 最多搜刮到本地留存 + 强拿 50%
-    rf.ledgers.money = Math.max(0, rf.ledgers.money - realAmount);
-    if (G.guoku) G.guoku.money = (G.guoku.money || 0) + realAmount * 0.8; // 20% 损耗
+    var fiscal = global.FiscalEngine;
+    if (!fiscal || typeof fiscal.transferRegionToGuokuAtomic !== 'function') {
+      return { ok: false, code: 'fiscal-engine-unavailable' };
+    }
+    var transfer = fiscal.transferRegionToGuokuAtomic({
+      regionId: regionId,
+      amount: amount,
+      sourceTag: '诏令·地方强征',
+      gameRef: G
+    });
+    if (!transfer || transfer.ok !== true) return transfer || { ok: false, code: 'force-levy-transfer-failed' };
+    var realAmount = Number(transfer.actualAmount || 0);
+    if (!(realAmount > 0)) {
+      return { ok: false, code: 'insufficient-region-funds', requested: Number(amount || 0), available: 0 };
+    }
     // 合规率重挫
     rf.compliance = Math.max(0.05, rf.compliance - 0.2);
     // 连续强征计数
@@ -1891,7 +2821,13 @@
     if (global.EconomyEventBus && typeof global.EconomyEventBus.emit === 'function') {
       global.EconomyEventBus.emit('central_local.force_levy', { regionId: regionId, amount: realAmount, newCompliance: rf.compliance });
     }
-    return { ok: true, actualAmount: realAmount, newCompliance: rf.compliance };
+    return {
+      ok: true,
+      actualAmount: realAmount,
+      requestedAmount: transfer.requested,
+      limitedBySource: !!transfer.limitedBySource,
+      newCompliance: rf.compliance
+    };
   }
 
   /** 每年重置 recent force levy 计数 */

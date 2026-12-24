@@ -5,6 +5,61 @@
   root.TM = root.TM || {};
 
   var ns = root.TM.MemoryRetrieval = root.TM.MemoryRetrieval || {};
+  var _worldIndexCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var _fallbackWorldIndex = [];
+
+  function _perfCount(name, delta) {
+    var perf = root.TM && root.TM.perf;
+    if (perf && typeof perf.count === 'function') perf.count(name, delta == null ? 1 : delta);
+  }
+
+  function _perfSpan(name, fn, metadata) {
+    var perf = root.TM && root.TM.perf;
+    if (perf && typeof perf.withSpan === 'function') return perf.withSpan(name, fn, metadata);
+    return fn();
+  }
+
+  function _worldIndexEntry(GM) {
+    if (!GM || typeof GM !== 'object') return null;
+    if (_worldIndexCache) {
+      var cached = _worldIndexCache.get(GM);
+      if (!cached) {
+        cached = {};
+        _worldIndexCache.set(GM, cached);
+      }
+      return cached;
+    }
+    for (var i = 0; i < _fallbackWorldIndex.length; i++) {
+      if (_fallbackWorldIndex[i].world === GM) return _fallbackWorldIndex[i].entry;
+    }
+    var entry = {};
+    _fallbackWorldIndex.push({ world: GM, entry: entry });
+    if (_fallbackWorldIndex.length > 8) _fallbackWorldIndex.shift();
+    return entry;
+  }
+
+  function _memoryRevision(GM, domain) {
+    if (!GM || typeof GM !== 'object') return 0;
+    var field = domain === 'edges' ? '_memoryEdgeRevision' : '_memoryRevision';
+    var value = Number(GM[field]);
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+  }
+
+  function bumpMemoryRevision(GM, domain) {
+    if (!GM || typeof GM !== 'object') return 0;
+    var field = domain === 'edges' ? '_memoryEdgeRevision' : '_memoryRevision';
+    var next = _memoryRevision(GM, domain) + 1;
+    GM[field] = next; // arch-ok MemoryRetrieval owns the world-scoped compilation revision ledger
+    invalidateCompilationIndex(GM);
+    return next;
+  }
+
+  function invalidateCompilationIndex(GM) {
+    if (GM && _worldIndexCache) _worldIndexCache.delete(GM);
+    if (GM && !_worldIndexCache) {
+      _fallbackWorldIndex = _fallbackWorldIndex.filter(function(row) { return row.world !== GM; });
+    }
+  }
 
   var SOURCE_PRIORITY = {
     hard_state: 1.0,
@@ -41,13 +96,14 @@
   }
 
   function numberOrNull(value) {
+    if (value == null || value === "" || typeof value === "boolean") return null;
     var n = Number(value);
     return isFinite(n) ? n : null;
   }
 
   function textOf(hit) {
     hit = hit || {};
-    return String(hit.text != null ? hit.text : (hit.event != null ? hit.event : (hit.content != null ? hit.content : '')));
+    return String(hit.safeBody != null ? hit.safeBody : (hit.text != null ? hit.text : (hit.event != null ? hit.event : (hit.content != null ? hit.content : ''))));
   }
 
   function sourceOf(hit) {
@@ -138,8 +194,17 @@
   function memoryControlForHit(hit, opts) {
     opts = opts || {};
     var GM = opts.GM || {};
+    var durable = null, store = GM._memoryLongTerm;
+    if (!opts.ignoreDurable) {
+      var entry = _worldIndexEntry(GM);
+      if (entry && entry.longTermStore !== store) {
+        entry.longTermStore = store; entry.longTermControls = Object.create(null);
+        arr(store && store.records).forEach(function(record) { if (record.durableControl) entry.longTermControls[record.id] = record.durableControl; });
+      }
+      durable = hit && hit.durableControl || (entry && entry.longTermControls && hit && entry.longTermControls[hit.id]) || null;
+    }
     var controls = GM._memoryControls;
-    if (!controls) return null;
+    if (!controls) return durable;
     var keys = memoryControlKeys(hit);
     if (Array.isArray(controls)) {
       for (var i = 0; i < controls.length; i++) {
@@ -147,7 +212,7 @@
         var key = item.key || (item.type && item.id ? (item.type + ':' + item.id) : '');
         if (key && keys.indexOf(String(key)) >= 0) return compactMemoryControl(item, key);
       }
-      return null;
+      return durable;
     }
     if (typeof controls === 'object') {
       for (var j = 0; j < keys.length; j++) {
@@ -155,7 +220,7 @@
         if (ctrl) return compactMemoryControl(ctrl, keys[j]);
       }
     }
-    return null;
+    return durable;
   }
 
   function applyMemoryControls(hit, opts) {
@@ -210,20 +275,26 @@
   function audienceSuppressionReason(hit, opts) {
     opts = opts || {};
     hit = hit || {};
-    var audience = String(opts.audience || opts.actorScope || '').toLowerCase();
+    var scope = opts.actorScope || {};
+    if (typeof scope === 'string') scope = { kind: scope };
+    var audience = String(opts.audience || scope.kind || '').toLowerCase();
     if (!audience || audience === 'gm' || audience === 'system' || audience === 'designer') return '';
     var vis = String(hit.visibility || '').toLowerCase();
-    var actorId = String(opts.actorId || opts.actor || '').toLowerCase();
-    var factionId = String(opts.factionId || opts.faction || '').toLowerCase();
+    var actorId = String(opts.actorId || opts.actor || scope.actorId || scope.npcId || scope.id || '').toLowerCase();
+    var factionId = String(opts.factionId || opts.faction || scope.factionId || '').toLowerCase();
     var allowed = lowerList(hit.audience).concat(lowerList(hit.audiences));
+    scopeList(hit.readScope).concat(scopeList(hit.ownerScope)).forEach(function(token) { if (token.indexOf('npc:') === 0 || token.indexOf('faction:') === 0) allowed.push(token.slice(token.indexOf(':') + 1)); });
+    if (hit.ownerId) allowed.push(String(hit.ownerId).toLowerCase());
+    if (vis.indexOf('npc_private:') === 0) { allowed.push(vis.slice(12)); vis = 'npc_private'; }
+    if (vis.indexOf('faction_private:') === 0) { allowed.push(vis.slice(16)); vis = 'faction_private'; }
     if (audience === 'npc') {
       if (vis === 'player_known' || vis === 'player_only' || vis === 'gm_only') return 'audience_scope';
-      if (vis === 'npc_private' && allowed.length && (!actorId || allowed.indexOf(actorId) < 0)) return 'audience_scope';
+      if (vis === 'npc_private' && (!actorId || allowed.indexOf(actorId) < 0)) return 'audience_scope';
       if (vis === 'faction_private') return 'audience_scope';
     }
     if (audience === 'faction') {
       if (vis === 'player_known' || vis === 'player_only' || vis === 'gm_only' || vis === 'npc_private') return 'audience_scope';
-      if (vis === 'faction_private' && allowed.length && (!factionId || allowed.indexOf(factionId) < 0)) return 'audience_scope';
+      if (vis === 'faction_private' && (!factionId || allowed.indexOf(factionId) < 0)) return 'audience_scope';
     }
     if (audience === 'player') {
       if (vis === 'npc_private' || vis === 'faction_private' || vis === 'gm_only') return 'audience_scope';
@@ -231,9 +302,43 @@
     return '';
   }
 
+  function memoryBoundaryReason(hit, opts) {
+    hit = hit || {};
+    opts = opts || {};
+    var gm = opts.GM || {};
+    var states = [hit.status, hit.reviewStatus, hit.factStatus].map(function(s) { return String(s || '').toLowerCase(); });
+    if (states.indexOf('draft') >= 0 || states.indexOf('pending_review') >= 0) return 'pending_review';
+    if (states.indexOf('rejected') >= 0) return 'rejected';
+    if (states.indexOf('quarantine') >= 0 || states.indexOf('quarantined') >= 0) return 'quarantined';
+    if (states.indexOf('deleted') >= 0 || states.indexOf('deleted_tombstone') >= 0 || states.indexOf('redacted') >= 0) return 'deleted';
+    if (hit.active === false) return 'inactive';
+    if (hit.safeBody != null && !String(hit.safeBody).trim()) return 'empty_safe_body';
+    var bindings = [
+      ['worldId', opts.worldId || gm.worldId || gm._worldId || gm.scenarioId || gm.scenarioKey],
+      ['saveId', opts.saveId || gm.saveId || gm._saveId || gm.runId || gm.campaignId || gm._campaignId],
+      ['campaignId', opts.campaignId || gm.campaignId || gm._campaignId],
+      ['timelineId', opts.timelineId || gm.timelineId || gm._timelineId]
+    ];
+    for (var i = 0; i < bindings.length; i++) {
+      var field = bindings[i][0], expected = bindings[i][1];
+      if (expected != null && expected !== '' && hit[field] != null && hit[field] !== '' && String(hit[field]) !== String(expected)) {
+        // Loading forks the timeline: common parent history remains valid up to the fork, never after it.
+        var forkTurn = numberOrNull(gm._forkTurn);
+        var eventTurn = numberOrNull(hit.turn);
+        var learnedTurn = numberOrNull(hit.learnedAtTurn);
+        var parentHistory = field === 'timelineId' && String(expected) === String(gm.timelineId || gm._timelineId || '') && gm._parentTimelineId && String(hit[field]) === String(gm._parentTimelineId)
+          && forkTurn != null && eventTurn != null && eventTurn <= forkTurn && (learnedTurn == null || learnedTurn <= forkTurn);
+        if (!parentHistory) return 'world_scope';
+      }
+    }
+    return '';
+  }
+
   function suppressionReason(hit, opts) {
     opts = opts || {};
     if (!hit) return 'empty';
+    var boundary = memoryBoundaryReason(hit, opts);
+    if (boundary) return boundary;
     var turn = Number(opts.turn || 0);
     var ctrl = memoryControlForHit(hit, opts);
     if (ctrl && ctrl.markedFalse === true) return 'marked_false';
@@ -260,11 +365,14 @@
     opts = opts || {};
     var turn = numberOrNull(opts.turn);
     if (turn == null || opts.includeFuture === true) return '';
+    var eventTurn = numberOrNull(hit.turn);
+    var learnedTurn = numberOrNull(hit.learnedAtTurn);
     var intent = String(opts.intent || 'current_fact').toLowerCase();
     var validFrom = numberOrNull(hit.validFromTurn != null ? hit.validFromTurn : hit.validFrom);
     var validTo = numberOrNull(hit.validToTurn != null ? hit.validToTurn : hit.validTo);
     var expiredAt = numberOrNull(hit.expiredAtTurn != null ? hit.expiredAtTurn : hit.expiredAt);
     if (validFrom != null && turn < validFrom && intent !== 'historical_evidence') return 'not_yet_valid';
+    if ((eventTurn != null && eventTurn > turn) || (learnedTurn != null && learnedTurn > turn)) return 'future_memory';
     if ((validTo != null && turn > validTo) || (expiredAt != null && turn >= expiredAt)) {
       return intent === 'historical_evidence' ? '' : 'expired';
     }
@@ -307,6 +415,9 @@
       type: governanceTypeForHit(hit),
       body: textOf(hit),
       status: hit.status || 'active',
+      reviewStatus: hit.reviewStatus || '',
+      turn: hit.turn,
+      learnedAtTurn: hit.learnedAtTurn,
       authority: governanceAuthorityForHit(hit),
       visibility: visibilityOf(hit),
       factStatus: hit.factStatus || '',
@@ -322,11 +433,17 @@
     opts = opts || {};
     var MG = root.TM && root.TM.MemoryGovernance;
     if (!MG || typeof MG.evaluateEnvelope !== 'function') return '';
+    var actorScope = {};
+    if (opts.actorScope && typeof opts.actorScope === 'object') Object.keys(opts.actorScope).forEach(function(k) { actorScope[k] = opts.actorScope[k]; });
+    actorScope.kind = opts.audience || actorScope.kind || (typeof opts.actorScope === 'string' ? opts.actorScope : '');
+    actorScope.npcId = opts.actorId || opts.actor || actorScope.npcId || actorScope.actorId || actorScope.id || '';
+    actorScope.factionId = opts.factionId || opts.faction || actorScope.factionId || '';
     var evalResult = MG.evaluateEnvelope(governanceEnvFromHit(hit), {
       turn: opts.turn,
+      includeFuture: opts.includeFuture,
       intent: opts.intent || opts.retrievalIntent || 'current_fact',
       requiresAuthority: opts.requiresAuthority,
-      actorScope: opts.actorScope || {}
+      actorScope: actorScope
     });
     if (!evalResult || !evalResult.wouldReject || !Array.isArray(evalResult.reasons) || !evalResult.reasons.length) return '';
     return evalResult.reasons[0].code || 'governance_rejected';
@@ -498,6 +615,23 @@
     return parts.join(' ');
   }
 
+  // 办结不等于废止：诏令按效力仍现行时，照样算作现行法令（tm-edict-efficacy.js）
+  function isSettlementReceipt(e) {
+    var efficacy = root.TM && root.TM.EdictEfficacy;
+    return efficacy && efficacy.isSettlementReceipt && efficacy.isSettlementReceipt(e);
+  }
+
+  function edictInForce(GM, e) {
+    var efficacy = root.TM && root.TM.EdictEfficacy;
+    return !!(efficacy && efficacy.isCurrent(e, Number(GM && GM.turn) || 0));
+  }
+
+  // 皇命表的行是数组，与信封模块共用同一读法（tm-memory-envelope.js imperialEdictRecord）
+  function imperialRow(row) {
+    var envelope = root.TM && root.TM.MemoryEnvelope;
+    return envelope && envelope.imperialEdictRecord ? envelope.imperialEdictRecord(row) : row;
+  }
+
   function activeEdictTexts(GM) {
     var parts = [];
     if (!GM) return parts;
@@ -509,7 +643,7 @@
     }
     if (Array.isArray(GM._edictTracker)) {
       GM._edictTracker.forEach(function(e) {
-        if (!e || !isOpenStatus(e.status || 'pending')) return;
+        if (!e || isSettlementReceipt(e) || !(isOpenStatus(e.status || 'pending') || edictInForce(GM, e))) return;
         parts.push([e.content, e.category, e.assignee, e.target, e.feedback, e.reason].filter(Boolean).join(' '));
       });
     }
@@ -517,6 +651,7 @@
       ? GM._memTables.imperialEdict.rows
       : [];
     rows.forEach(function(row) {
+      row = imperialRow(row);
       if (!row || !isOpenStatus(row.status || row.lifecycle || 'active')) return;
       parts.push([row.title, row.content, row.text, row.assignee, row.target, row.condition, row.notes].filter(Boolean).join(' '));
     });
@@ -598,8 +733,12 @@
       source: source,
       type: env.type || env.kind || '',
       turn: Number(env.turn || 0),
-      text: textOf({ text: env.safeBody || env.body }),
-      safeBody: env.safeBody || '',
+      text: textOf({ text: env.safeBody != null ? env.safeBody : env.body }),
+      safeBody: env.safeBody != null ? env.safeBody : (env.body || ''),
+      reviewStatus: env.reviewStatus || '',
+      campaignId: env.campaignId || '',
+      timelineId: env.timelineId || '',
+      entities: Array.isArray(env.entities) ? env.entities.slice() : [],
       status: env.status || 'active',
       importance: extra.importance != null ? Number(extra.importance) : (source === 'hard_state' ? 10 : (source === 'activeEdict' || source === 'imperialEdict' ? 9 : (source === 'commitment' ? 8 : 5))),
       relevance: source === 'hard_state' ? 0.95 : (source === 'activeEdict' || source === 'imperialEdict' ? 0.9 : 0.75),
@@ -623,6 +762,9 @@
       writeScope: env.writeScope || extra.writeScope || '',
       schemaVersion: env.schemaVersion || '',
       projectionVersion: env.projectionVersion,
+      memoryKind: env.memoryKind || (env.extra && env.extra.memoryKind) || (root.TM.MemoryLongTerm && Object.prototype.hasOwnProperty.call(root.TM.MemoryLongTerm.types, env.type) ? env.type : ""),
+      longTerm: env.longTerm === true,
+      durableControl: env.durableControl || null,
       saveId: env.saveId || '',
       worldId: env.worldId || '',
       ownerKind: env.ownerKind || extra.ownerKind || '',
@@ -672,7 +814,10 @@
     if (!ME || typeof ME.collect !== 'function') return [];
     var edges = allRelationEdges(GM).filter(graphExpansionAllowed);
     if (!edges.length) return [];
-    var envelopes = ME.collect(GM, { turn: opts.turn, sc1q: opts.sc1q });
+    var envelopes = _perfSpan('memory.collect', function() {
+      return ME.collect(GM, { turn: opts.turn, sc1q: opts.sc1q });
+    }, { reason: 'graph-expand' });
+    _perfCount('memory.envelopesProjected', envelopes.length);
     var envRows = envelopes.map(function(env) {
       return { env: env, nodes: envelopeNodes(env) };
     });
@@ -713,7 +858,10 @@
     var ME = root.TM && root.TM.MemoryEnvelope;
     if (!ME || typeof ME.collect !== 'function') return [];
     var out = [];
-    var envelopes = ME.collect(GM, { turn: opts.turn, sc1q: opts.sc1q });
+    var envelopes = _perfSpan('memory.collect', function() {
+      return ME.collect(GM, { turn: opts.turn, sc1q: opts.sc1q });
+    }, { reason: 'priority-hits' });
+    _perfCount('memory.envelopesProjected', envelopes.length);
     envelopes.forEach(function(env) {
       var source = envelopeSource(env);
       if (source !== 'hard_state' &&
@@ -804,14 +952,15 @@
 
     if (Array.isArray(GM._edictTracker)) {
       GM._edictTracker.forEach(function(e, i) {
-        if (!e || !isOpenStatus(e.status)) return;
+        var inForce = !!e && edictInForce(GM, e);
+        if (!e || isSettlementReceipt(e) || !(inForce || isOpenStatus(e.status))) return;
         var text = [e.content, e.category, e.assignee, e.feedback, e.reason].filter(Boolean).join(' ');
         pushPriorityHit(out, q, {
           id: e.id || ('tracked-edict-' + i),
           source: 'activeEdict',
           turn: Number(e.turn || turn || 0),
           text: text,
-          status: e.status || 'pending',
+          status: inForce ? 'active' : (e.status || 'pending'),
           importance: 9,
           relevance: 0.92,
           affects_future: true,
@@ -824,8 +973,10 @@
       ? GM._memTables.imperialEdict.rows
       : [];
     tableRows.forEach(function(row, i) {
+      row = imperialRow(row);
       if (!row || !isOpenStatus(row.status || row.lifecycle || 'active')) return;
       var text = [row.title, row.content, row.text, row.condition, row.notes].filter(Boolean).join(' ');
+      if (!text) return;
       pushPriorityHit(out, q, {
         id: row.id || row.key || ('imperial-edict-' + i),
         source: 'imperialEdict',
@@ -920,18 +1071,21 @@
     var id = hit.id || hit.key || hit.uuid || '';
     var type = hit.type || hit.kind || hit.factStatus || '';
     if (id) return src + ':' + String(type || 'event') + ':id:' + String(id);
-    return src + ':text:' + textOf(hit).replace(/\s+/g, ' ').trim().slice(0, 80);
+    return src + ':text:' + textOf(hit).replace(/\s+/g, ' ').trim();
   }
 
-  function dedupeHits(hits) {
+  function dedupeHits(hits, onDuplicate) {
     if (!Array.isArray(hits)) return [];
-    var seen = {};
-    var seenText = {};
+    var seen = Object.create(null);
+    var seenText = Object.create(null);
     var out = [];
     hits.forEach(function(hit) {
       var key = dedupeKey(hit);
-      var tkey = sourceOf(hit) + ':text:' + textOf(hit).replace(/\s+/g, ' ').trim().slice(0, 80);
-      if (!key || seen[key] || (tkey && seenText[tkey])) return;
+      var tkey = sourceOf(hit) + ':' + String(hit.readScope || hit.ownerScope || '') + ':text:' + textOf(hit).replace(/\s+/g, ' ').trim();
+      if (!key || seen[key] || (tkey && seenText[tkey])) {
+        if (typeof onDuplicate === 'function') onDuplicate(hit);
+        return;
+      }
       seen[key] = true;
       if (tkey) seenText[tkey] = true;
       out.push(hit);
@@ -969,15 +1123,15 @@
     return nodes.map(normalizeNode).filter(Boolean);
   }
 
-  function hitMatchesNode(hit, node) {
+  function _nodesMatchTarget(nodes, node) {
     var target = normalizeNode(node);
     if (!target) return false;
-    return hitNodes(hit).some(function(n) {
+    return arr(nodes).some(function(n) {
       return n === target || (target.length >= 4 && n.indexOf(target) >= 0);
     });
   }
 
-  function allRelationEdges(GM) {
+  function _collectRelationEdges(GM) {
     var edges = [];
     if (!GM) return edges;
     if (Array.isArray(GM._memEdges)) {
@@ -995,45 +1149,217 @@
     return edges;
   }
 
-  function supersededEdgeForHit(hit, opts) {
-    opts = opts || {};
-    if (!hit || !opts.GM) return null;
-    var edges = allRelationEdges(opts.GM).filter(function(e) {
-      return e && e.type === 'supersedes' && e.dst != null;
-    });
-    if (!edges.length) return null;
-    var nodes = hitNodes(hit);
-    for (var i = 0; i < edges.length; i++) {
-      var dst = normalizeNode(edges[i].dst);
-      if (!dst) continue;
-      var matched = nodes.some(function(n) {
-        return n === dst || (dst.length >= 4 && n.indexOf(dst) >= 0);
-      });
-      if (matched) return edges[i];
-    }
-    return null;
+  function _edgeSignature(GM) {
+    return [
+      _memoryRevision(GM, 'edges'),
+      arr(GM && GM._memEdges).length,
+      arr(GM && GM._edictRelations).length
+    ].join(':');
   }
 
-  function contradictionEdgeForHit(hit, candidates, opts) {
-    opts = opts || {};
-    if (!hit || !opts.GM || !Array.isArray(candidates)) return null;
-    var edges = allRelationEdges(opts.GM).filter(function(e) {
-      return e && e.type === 'contradicts' && e.src != null && e.dst != null;
+  function _relationIndex(GM) {
+    if (!GM || typeof GM !== 'object') return { relationEdges: [], signature: 'none' };
+    var entry = _worldIndexEntry(GM);
+    var signature = _edgeSignature(GM);
+    if (entry.relation && entry.relation.signature === signature) return entry.relation;
+    entry.relation = _perfSpan('memory.edgeIndex', function() {
+      _perfCount('memory.edgeTableBuilds', 1);
+      return {
+        campaignId: String(GM._campaignId || GM.campaignId || GM._runId || ''),
+        timelineId: String(GM._timelineId || GM.timelineId || ''),
+        turn: Number(GM.turn || 0),
+        memoryRevision: _memoryRevision(GM, 'memory'),
+        edgeRevision: _memoryRevision(GM, 'edges'),
+        signature: signature,
+        relationEdges: _collectRelationEdges(GM)
+      };
+    }, { edgeRevision: _memoryRevision(GM, 'edges') });
+    return entry.relation;
+  }
+
+  function allRelationEdges(GM) {
+    return _relationIndex(GM).relationEdges;
+  }
+
+  function _eligibleSourcesByThreshold(matches, destinations) {
+    var thresholds = {};
+    destinations.forEach(function(row) {
+      thresholds[String(row.priority)] = { threshold: row.priority, first: null, second: null };
     });
-    if (!edges.length) return null;
-    for (var i = 0; i < edges.length; i++) {
-      var edge = edges[i];
-      if (!hitMatchesNode(hit, edge.dst)) continue;
-      for (var j = 0; j < candidates.length; j++) {
-        var sourceHit = candidates[j];
-        if (sourceHit === hit) continue;
-        if (!hitMatchesNode(sourceHit, edge.src)) continue;
-        if (sourcePriorityOf(sourceHit) >= sourcePriorityOf(hit)) {
-          return { edge: edge, sourceHit: sourceHit };
+    Object.keys(thresholds).forEach(function(key) {
+      var bucket = thresholds[key];
+      for (var i = 0; i < matches.length; i++) {
+        _perfCount('memory.edgeCandidateChecks', 1);
+        if (matches[i].priority < bucket.threshold) continue;
+        if (!bucket.first) bucket.first = matches[i];
+        else {
+          bucket.second = matches[i];
+          break;
         }
       }
+    });
+    return thresholds;
+  }
+
+  function _buildHitRelationIndex(hits, opts) {
+    opts = opts || {};
+    var worldEntry = opts.GM ? _worldIndexEntry(opts.GM) : null;
+    if (worldEntry && !worldEntry.nodeCache && typeof WeakMap === 'function') worldEntry.nodeCache = new WeakMap();
+    var nodeRevision = [
+      _memoryRevision(opts.GM, 'memory'),
+      _memoryRevision(opts.GM, 'edges'),
+      Number(opts.turn || (opts.GM && opts.GM.turn) || 0)
+    ].join(':');
+    var rows = arr(hits).map(function(hit, index) {
+      var signature = [
+        nodeRevision,
+        hit && hit.id,
+        hit && hit.key,
+        hit && hit.uuid,
+        hit && hit.name,
+        hit && hit.title,
+        hit && hit.edictId,
+        hit && hit.sourceId,
+        hit && hit.type,
+        hit && hit.kind,
+        hit && hit.factStatus,
+        textOf(hit).slice(0, 120),
+        arr(hit && hit.sourceRefs).length
+      ].join('|');
+      var cachedNodes = worldEntry && worldEntry.nodeCache && hit && typeof hit === 'object'
+        ? worldEntry.nodeCache.get(hit)
+        : null;
+      var nodes;
+      if (cachedNodes && cachedNodes.signature === signature) {
+        nodes = cachedNodes.nodes;
+      } else {
+        _perfCount('memory.hitNodeBuilds', 1);
+        nodes = hitNodes(hit);
+        if (worldEntry && worldEntry.nodeCache && hit && typeof hit === 'object') {
+          worldEntry.nodeCache.set(hit, { signature: signature, nodes: nodes });
+        }
+      }
+      return {
+        hit: hit,
+        index: index,
+        nodes: nodes,
+        priority: sourcePriorityOf(hit)
+      };
+    });
+    var relation = _relationIndex(opts.GM);
+    var hitsById = Object.create(null);
+    var hitsByNode = Object.create(null);
+    var rowsByNode = Object.create(null);
+    var rowsByGram = Object.create(null);
+    rows.forEach(function(row) {
+      var hitId = String(row.hit && (row.hit.id || row.hit.key || row.hit.uuid || row.hit.sourceId) || ('hit-' + row.index));
+      hitsById[hitId] = row.hit;
+      row.nodes.forEach(function(node) {
+        if (!hitsByNode[node]) hitsByNode[node] = [];
+        hitsByNode[node].push(row.hit);
+        if (!rowsByNode[node]) rowsByNode[node] = [];
+        rowsByNode[node].push(row);
+      });
+    });
+    // Only unresolved legacy/fuzzy targets need a substring index. Stable
+    // exact edges use rowsByNode and allocate no gram buckets at all.
+    var fuzzyTargets = Object.create(null);
+    relation.relationEdges.forEach(function(edge) {
+      if (!edge) return;
+      var type = String(edge.type || '').toLowerCase();
+      if (type !== 'supersedes' && type !== 'contradicts') return;
+      [edge.dst].concat(type === 'contradicts' ? [edge.src] : []).forEach(function(value) {
+        var target = normalizeNode(value);
+        if (target.length >= 4 && !rowsByNode[target]) fuzzyTargets[target] = true;
+      });
+    });
+    var wantedGrams = Object.create(null);
+    Object.keys(fuzzyTargets).forEach(function(target) {
+      for (var at = 0; at <= target.length - 4; at++) wantedGrams[target.slice(at, at + 4)] = true;
+    });
+    if (Object.keys(wantedGrams).length) {
+      rows.forEach(function(row) {
+        var rowGrams = Object.create(null);
+        row.nodes.forEach(function(node) {
+          if (node.length < 4) return;
+          for (var at = 0; at <= node.length - 4; at++) {
+            var gram = node.slice(at, at + 4);
+            if (!wantedGrams[gram] || rowGrams[gram]) continue;
+            rowGrams[gram] = true;
+            if (!rowsByGram[gram]) rowsByGram[gram] = [];
+            rowsByGram[gram].push(row);
+          }
+        });
+      });
     }
-    return null;
+    function rowsMatchingTarget(targetValue) {
+      var target = normalizeNode(targetValue);
+      if (!target) return [];
+      var candidates = [];
+      var seenRows = Object.create(null);
+      function addCandidates(list) {
+        arr(list).forEach(function(row) {
+          if (!row || seenRows[row.index]) return;
+          seenRows[row.index] = true;
+          candidates.push(row);
+        });
+      }
+      addCandidates(rowsByNode[target]);
+      // Stable/exact node identities are authoritative. Substring matching is
+      // only a compatibility fallback for legacy fuzzy relations that have no
+      // exact destination in the current hit set.
+      if (!candidates.length && target.length >= 4) {
+        var smallestBucket = null;
+        for (var gramAt = 0; gramAt <= target.length - 4; gramAt++) {
+          var bucket = rowsByGram[target.slice(gramAt, gramAt + 4)];
+          if (bucket && (!smallestBucket || bucket.length < smallestBucket.length)) smallestBucket = bucket;
+        }
+        addCandidates(smallestBucket);
+      }
+      candidates.sort(function(left, right) { return left.index - right.index; });
+      return candidates.filter(function(row) {
+        _perfCount('memory.edgeCandidateChecks', 1);
+        return _nodesMatchTarget(row.nodes, target);
+      });
+    }
+    var supersededByHit = [];
+    var contradictionByHit = [];
+    relation.relationEdges.forEach(function(edge) {
+      if (!edge) return;
+      var type = String(edge.type || '').toLowerCase();
+      if (type !== 'supersedes' && type !== 'contradicts') return;
+      var destinations = rowsMatchingTarget(edge.dst);
+      var sources = type === 'contradicts' ? rowsMatchingTarget(edge.src) : [];
+      if (type === 'supersedes') {
+        destinations.forEach(function(row) {
+          if (!supersededByHit[row.index]) supersededByHit[row.index] = edge;
+        });
+        return;
+      }
+      var eligibleByThreshold = _eligibleSourcesByThreshold(sources, destinations);
+      destinations.forEach(function(row) {
+        if (contradictionByHit[row.index]) return;
+        var eligible = eligibleByThreshold[String(row.priority)] || {};
+        var source = eligible.first && eligible.first.hit !== row.hit
+          ? eligible.first
+          : eligible.second;
+        if (source) contradictionByHit[row.index] = { edge: edge, sourceHit: source.hit };
+      });
+    });
+    return {
+      campaignId: relation.campaignId,
+      timelineId: relation.timelineId,
+      turn: Number(opts.turn || relation.turn || 0),
+      memoryRevision: relation.memoryRevision,
+      edgeRevision: relation.edgeRevision,
+      envelopes: arr(opts.envelopes),
+      hitsById: hitsById,
+      normalizedNodesByHitId: rows,
+      hitsByNode: hitsByNode,
+      supersededByDestination: supersededByHit,
+      contradictionsByDestination: contradictionByHit,
+      relationEdges: relation.relationEdges
+    };
   }
 
   function cloneHit(hit) {
@@ -1058,50 +1384,54 @@
   }
 
   function rankHitsDetailed(hits, opts) {
-    opts = opts || {};
-    var input = Array.isArray(hits) ? hits : [];
-    var suppressed = [];
-    var visible = [];
-    input.forEach(function(rawHit) {
-      var hit = applyMemoryControls(rawHit, opts);
-      var reason = suppressionReason(hit, opts);
-      if (reason) suppressed.push(compactSuppressed(hit, reason));
-      else visible.push(hit);
-    });
-    var deduped = dedupeHits(visible);
-    var kept = [];
-    deduped.forEach(function(hit) {
-      var edge = supersededEdgeForHit(hit, opts);
-      if (edge) {
-        if (opts.includeSuperseded === true) {
-          var stale = cloneHit(hit);
-          stale.staleStatus = 'superseded';
-          stale.supersededBy = edge.src;
-          stale.edgeReason = edge.reason || '';
-          kept.push(stale);
+    return _perfSpan('memory.rank', function() {
+      opts = opts || {};
+      var input = Array.isArray(hits) ? hits : [];
+      var suppressed = [];
+      var visible = [];
+      input.forEach(function(rawHit) {
+        var hit = applyMemoryControls(rawHit, opts);
+        var reason = suppressionReason(hit, opts);
+        if (reason) suppressed.push(compactSuppressed(hit, reason));
+        else visible.push(hit);
+      });
+      var deduped = dedupeHits(visible, function(hit) { suppressed.push(compactSuppressed(hit, 'duplicate_memory_fact')); });
+      var relationIndex = _buildHitRelationIndex(deduped, opts);
+      var kept = [];
+      deduped.forEach(function(hit, index) {
+        var edge = relationIndex.supersededByDestination[index] || null;
+        if (edge) {
+          if (opts.includeSuperseded === true) {
+            var stale = cloneHit(hit);
+            stale.staleStatus = 'superseded';
+            stale.supersededBy = edge.src;
+            stale.edgeReason = edge.reason || '';
+            kept.push(stale);
+          } else {
+            suppressed.push(compactSuppressed(hit, 'superseded', {
+              by: edge.src,
+              edgeReason: edge.reason
+            }));
+          }
         } else {
-          suppressed.push(compactSuppressed(hit, 'superseded', {
-            by: edge.src,
-            edgeReason: edge.reason
-          }));
+          var conflict = relationIndex.contradictionsByDestination[index] || null;
+          if (conflict) {
+            suppressed.push(compactSuppressed(hit, 'contradicted', {
+              by: conflict.edge.src,
+              edgeReason: conflict.edge.reason
+            }));
+          } else {
+            kept.push(hit);
+          }
         }
-      } else {
-        var conflict = contradictionEdgeForHit(hit, deduped, opts);
-        if (conflict) {
-          suppressed.push(compactSuppressed(hit, 'contradicted', {
-            by: conflict.edge.src,
-            edgeReason: conflict.edge.reason
-          }));
-        } else {
-          kept.push(hit);
-        }
-      }
-    });
-    return {
-      inputCount: input.length,
-      ranked: scoreAndSortHits(kept, opts),
-      suppressed: suppressed
-    };
+      });
+      return {
+        inputCount: input.length,
+        ranked: scoreAndSortHits(kept, opts),
+        suppressed: suppressed,
+        compilationIndex: relationIndex
+      };
+    }, { turn: opts && opts.turn });
   }
 
   function rankHits(hits, opts) {
@@ -1143,7 +1473,9 @@
 
   function packForInjection(recallResults, opts) {
     opts = opts || {};
-    var maxTokens = Number(opts.maxTokens || 0);
+    var hasBudget = opts.maxTokens != null && opts.maxTokens !== '';
+    var numericBudget = Number(opts.maxTokens);
+    var maxTokens = hasBudget ? (Number.isFinite(numericBudget) && numericBudget >= 0 ? Math.floor(numericBudget) : 8192) : 0;
     var groups = Array.isArray(recallResults) ? recallResults : [];
     var flat = [];
     groups.forEach(function(group, gi) {
@@ -1170,6 +1502,35 @@
       kept: [],
       suppressed: []
     };
+
+    var seenRecallIds = Object.create(null), seenRecallFacts = Object.create(null);
+    var recallPolicy = {};
+    Object.keys(opts).forEach(function(k) { recallPolicy[k] = opts[k]; });
+    recallPolicy.intent = opts.intent || 'historical_evidence';
+    diagnostics.duplicates = 0;
+    function duplicateAuthority(item) {
+      var h = item.hit || {}, registry = root.TM && root.TM.MemoryEvidenceRegistry;
+      var rank = h.authorityRank != null ? Number(h.authorityRank) : (registry && registry.getAuthorityRank ? registry.getAuthorityRank(h.authority) : 0);
+      return Number.isFinite(rank) ? rank : 0;
+    }
+    flat = flat.slice().sort(function(a, b) { return duplicateAuthority(b) - duplicateAuthority(a) || sortBudgetItems(a, b); }).filter(function(item) {
+      var hit = item.hit || {};
+      var reason = suppressionReason(hit, recallPolicy);
+      var scope = [hit.worldId, hit.saveId, hit.timelineId, hit.readScope, hit.ownerScope].join('|');
+      var id = hit.id || hit.key || hit.uuid;
+      var idKey = id ? scope + '|id:' + String(id) : '';
+      var factKey = scope + '|' + sourceOf(hit) + '|' + textOf(hit).replace(/\s+/g, ' ').trim();
+      if (!reason && ((idKey && seenRecallIds[idKey]) || seenRecallFacts[factKey])) reason = 'duplicate_memory_fact';
+      if (reason) {
+        var omitted = compactSuppressed(hit, reason, { budgetStage: 'dedupe', cost: item.cost });
+        suppressed.push(omitted); diagnostics.suppressed.push(omitted); diagnostics.dropped++;
+        if (reason === 'duplicate_memory_fact') diagnostics.duplicates++;
+        return false;
+      }
+      if (idKey) seenRecallIds[idKey] = true;
+      seenRecallFacts[factKey] = true;
+      return true;
+    }).sort(function(a, b) { return a.groupIndex - b.groupIndex || a.hitIndex - b.hitIndex; });
 
     function itemKey(item) {
       return item.groupIndex + ':' + item.hitIndex;
@@ -1215,7 +1576,7 @@
       if (!item) return false;
       var key = itemKey(item);
       if (selected[key] || rejected[key]) return false;
-      var canFit = !maxTokens || (used + item.cost <= maxTokens);
+      var canFit = !hasBudget || (used + item.cost <= maxTokens);
       if (canFit) {
         used += item.cost;
         selected[key] = true;
@@ -1351,6 +1712,10 @@
   ns.scoreHit = scoreHit;
   ns.rankHitsDetailed = rankHitsDetailed;
   ns.rankHits = rankHits;
+  ns.bumpRevision = bumpMemoryRevision;
+  ns.invalidateCompilationIndex = invalidateCompilationIndex;
+  ns.relationIndex = _relationIndex;
+  ns.buildCompilationIndex = _buildHitRelationIndex;
   ns.packForInjection = packForInjection;
   ns.turnFocusTerms = turnFocusTerms;
   ns.applyFocusRelevance = applyFocusRelevance;

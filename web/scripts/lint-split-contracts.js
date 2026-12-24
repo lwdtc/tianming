@@ -14,6 +14,8 @@ const ROOT = path.resolve(__dirname, '..');
 
 /** index.html 入口的拆分家族（含 origin 自身·按应有顺序） */
 const CONTRACTS = [
+  ['tm-save-stable-id-migration.js', 'tm-save-world-validation.js', 'tm-save-lifecycle.js'],
+  ['tm-military.js', 'tm-battle-contract.js'], // 新战斗契约扩展须紧邻原写口，同对象注册；军力计算通过同族延迟转发。
   // 第一拆+第八拆(二切)：tm-tinyi-v3 四片
   ['tm-tinyi-v3-persona.js', 'tm-tinyi-v3.js', 'tm-tinyi-v3-edict-personnel.js', 'tm-tinyi-v3-parties.js'],
   // 第二拆：tm-chaoyi-changchao 三片
@@ -50,7 +52,7 @@ const CONTRACTS = [
   ['tm-content-manager.js', 'tm-content-manager-community.js'],
   // 第二十三拆(顶层函数型中段切·保序切割)：tm-ai-infra 模型探测系统 中段切出·model-detect 须【紧随 origin 之后】
   //   经典 <script>(非 module)·顶层 var/function 全局互见·无 bucket；origin 对本片函数引用全在函数体内(运行时·typeof 守卫)·故本片载于 origin 之后安全
-  ['tm-ai-infra.js', 'tm-ai-infra-model-detect.js'],
+  ['tm-ai-infra-json.js', 'tm-ai-infra-retry.js', 'tm-ai-infra.js', 'tm-ai-infra-model-detect.js'],
   // 第二十四拆(IIFE 型·origin-first 双向 bucket)：phase8-formal-rightrail 社会层/阶层党派观测中段(行1359-3113)切出·social 须【紧随 origin 之后】
   //   origin 装载期向 bucket TM.__p8RailParts 导出 5 kept body 函数→social 闭包捕获；social 回填 13 社会层/面板函数→origin 委托 shim(renderers[kind]()/flyout/handler)调用期解析·错序即崩
   ['phase8-formal-rightrail.js', 'phase8-formal-rightrail-social.js'],
@@ -63,17 +65,18 @@ const CONTRACTS = [
   // 第二十七拆(IIFE 型·②a alias/bucket)：phase8-formal-bridge 4 样式注入函数(installStyles/installTopbarExactStyles/installActionEntryExactStyles/installFormalVisibilityStyles)迁出·styles 须在 origin【之前】装载(填 bucket TM.__p8BridgeParts·origin 顶部 alias 回绑)
   //   纯 CSS 注入·零闭包依赖；origin 装载期 installFormalShell 同步调用 installStyles 等·错序即别名 undefined 崩
   ['phase8-formal-bridge-styles.js', 'phase8-formal-bridge.js'],
-  // 第二十二拆(IIFE 型·origin-first 双向 bucket)：tm-ai-change-applier 一致性校验器族(validators)+复核/善后族(reconcile) 两分片须【紧随 origin 之后】按序连续
-  //   origin 装载末尾向 bucket TM.__acaParts 导出 12 个 kept helper→两分片闭包捕获；两分片回填校验/复核函数→origin 32 委托 shim 调用期解析·错序即崩
-  ['tm-ai-change-applier.js', 'tm-ai-change-applier-validators.js', 'tm-ai-change-applier-reconcile.js'],
   // apply解构S2(类③巨石·IIFE 型·origin-first)：tm-endturn-apply writeBack 两端最独立 stage(AP-1 _applyCore_reconcile
   //   + AP-6 _applyPostValidateAssemble)迁出·stages 须【紧随 origin 之后】。origin writeBack 变薄为 dispatcher·
   //   运行时(回合推演调用期)调 ns.stages.<stage>(ctx)——两片装载期不互调仅定义·故 sibling 载于 origin 之后安全
   ['tm-endturn-apply.js', 'tm-endturn-apply-stages.js'],
+  // 第二十八拆(IIFE 型·origin-first bucket·11-12)：tm-fiscal-engine 军饷按户头出账三件(_payArmiesByAccount/_recordArmyPayArrears/_payEarmarkedArmies)迁出·army-pay 须【紧随 origin 之后】
+  //   origin 装载期向 bucket TM.__fiscalParts 导出 deductFromLedger/safeNumber/fiscalRound→army-pay 闭包捕获；army-pay 回填两件函数→origin 转发 shim(fixedCollect)调用期解析·错序即崩
+  ['tm-fiscal-engine.js', 'tm-fiscal-army-pay.js'],
 ];
 
 /** editor.html 入口的拆分家族（编辑器侧巨石） */
 const EDITOR_CONTRACTS = [
+  ['tm-military.js', 'tm-battle-contract.js'],
   // 第十八拆(真 IIFE ui-bucket 范式)：editor-authoring-agent-ui 三片·icons 在 origin【前】(叶子·发布_icon/injectStyles/_TOOL_ICON)
   //   render 在 origin【后】(纯消费·读 ui 共享单例+origin 助手)·origin 反向 shim 委托两侧。preview 双入口同步(未被本 lint 校验)
   ['editor-authoring-agent-ui-icons.js', 'editor-authoring-agent-ui.js', 'editor-authoring-agent-ui-render.js'],

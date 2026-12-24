@@ -48,6 +48,17 @@
     return Math.round(n * 100) / 100;
   }
 
+  // 合规率（compliance）全仓口径是 0..1 的比例：编辑器输入 min0/max1、tm-integration-bridge 与 tm-fiscal-engine._ensureRegionFiscal 按比例读、
+  // 中央地方引擎/审计/册页 ratio01 全按比例算。2026-10-16 根治：下面非统一账本分支曾写成百分数 round2(collection*100)=85，
+  // cascade splitCascadeAmount 拿它直接乘上解额 → 中央岁入放大一百倍（开发群 E.B 自建剧本「回合入三百万变 1.4 亿」真档：叶子 fiscal.compliance=85.57）。
+  // 统一写成比例；旧档里残留的百分数（>1.5 不可能是比例）在此折回。
+  function complianceRatio(v, fallback) {
+    var n = Number(v);
+    if (v === undefined || v === null || v === '' || !isFinite(n)) return fallback;
+    if (n > 1.5) n = n / 100;
+    return Math.round(clamp(n, 0, 1) * 10000) / 10000;
+  }
+
   function textOf(v) {
     if (v === undefined || v === null) return '';
     if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return String(v);
@@ -219,6 +230,13 @@
     var cd = ensureObject(div, 'corveeDetail');
     var truth = getTruth(root, div);
     var corr = localCorruption(root, div);
+    var unified=!!(global.CascadeTax&&global.CascadeTax.isUnified&&global.CascadeTax.isUnified(root,'player'));
+    if(unified){
+      if(!div.fiscal)div.fiscal=Object.assign({},fd);
+      var previous=div._minxinHardLink,base=complianceRatio(div.fiscal.compliance,1); // 旧档百分数先折回比例再加民心变化（2026-10-17·复审 F8：原来 85 先被夹成 1，读侧救不回）
+      var change=previous&&isFinite(Number(previous.truth))?(truth-Number(previous.truth))*0.0072:0;
+      div.fiscal.compliance=fd.compliance=Math.round(clamp(base+change,0,1)*10000)/10000;
+    }
     var factor = taxFactor(div);
     var households = Math.max(1, Number(pd.households) || 1);
     var mouths = Math.max(1, Number(pd.mouths) || Number(div.population) || 1);
@@ -251,13 +269,11 @@
       pd.fugitives = Math.max(0, Math.round((Number(pd.fugitives) || 0) + fugitiveGain));
       div._minxinHardLinkPopulationTurn = turn;
     }
-    fd.claimedRevenue = Math.round(claimed);
-    fd.actualRevenue = actual;
-    fd.remittedToCenter = remitted;
-    fd.retainedBudget = Math.max(0, actual - remitted); // P0-1(2026-06-20): 留用地方=实征-起运·此前漏写致面板「留用地方」恒空
-    fd.skimmingRate = round2(skimming);
-    fd.compliance = round2(collection * 100);
-    fd.minxinCollectionMultiplier = round2(collection);
+    if(!unified){
+      fd.claimedRevenue=Math.round(claimed);fd.actualRevenue=actual;fd.remittedToCenter=remitted;
+      fd.retainedBudget=Math.max(0,actual-remitted);fd.skimmingRate=round2(skimming);fd.compliance=complianceRatio(collection, 1);
+    }
+    fd.minxinCollectionMultiplier=unified?div.fiscal.compliance:round2(collection);
     md.recruitmentEfficiency = round2(recruitmentEfficiency);
     md.availableRecruits = availableRecruits;
     md.draftResistance = round2(draftResistance);
@@ -374,10 +390,13 @@
     try { _stampMagnate(root); } catch (_e) {}
     var leaves = getLeafDivisions(root).filter(function(div) { return div && typeof div === 'object'; });
     var impacts = leaves.map(function(div) { return calcRegion(root, div, { turn: turn }); });
+    var declaredBudget=global.CascadeTax&&global.CascadeTax.isUnified&&global.CascadeTax.isUnified(root,'player')?global.CascadeTax.previewBudget({game:root}):null;
+    if(declaredBudget)impacts.forEach(function(impact){var row=declaredBudget.regions.find(function(r){return r.id===impact.regionId;});if(!row)return;var values=row.resources.money;impact.fiscal=Object.assign({},values,{period:clone(declaredBudget.period),resources:clone(row.resources),collection:clone(row.collection)});impact.collectionMultiplier=values.claimedRevenue>0?values.collectedRevenue/values.claimedRevenue:0;});
     // 守恒归一(2026-07-03)：新分化项(豪强/灾情)单边压实征·会系统性拉低全国总额。
     // 按 claimed 加权把总额校回旧公式水平：K=Σ(claimed·base)/Σ(claimed·next)·夹[0.85,1.18]·
     // 善治省实征高于均值·劣治省低于——只重排不减总。
     var sBase = 0, sNext = 0;
+    if(!declaredBudget){
     leaves.forEach(function (l) {
       var r = l._mxhlRatios; var fd = l.fiscalDetail;
       if (!r || !fd) return;
@@ -391,7 +410,7 @@
         fd.actualRevenue = Math.max(0, Math.round((Number(fd.actualRevenue) || 0) * K));
         fd.remittedToCenter = Math.max(0, Math.round((Number(fd.remittedToCenter) || 0) * K));
         fd.retainedBudget = Math.max(0, fd.actualRevenue - fd.remittedToCenter);
-        if (isFinite(Number(fd.compliance))) fd.compliance = round2(clamp(Number(fd.compliance) * K, 0, 120));
+        if (isFinite(Number(fd.compliance))) fd.compliance = complianceRatio(complianceRatio(fd.compliance, 1) * K, 1);
         if (isFinite(Number(fd.minxinCollectionMultiplier))) fd.minxinCollectionMultiplier = round2(clamp(Number(fd.minxinCollectionMultiplier) * K, 0, 1.2));
       });
       impacts.forEach(function (row) {
@@ -399,6 +418,7 @@
         row.fiscal.actualRevenue = Math.max(0, Math.round((Number(row.fiscal.actualRevenue) || 0) * K));
         row.fiscal.remittedToCenter = Math.max(0, Math.round((Number(row.fiscal.remittedToCenter) || 0) * K));
       });
+    }
     }
     store.turn = turn;
     store.regionImpacts = impacts;

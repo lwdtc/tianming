@@ -69,7 +69,7 @@
     // ──────────────────────────────────────────────
     character_deaths: {
       type: 'array',
-      desc: '让真实在册角色死亡（唯一存亡写口；含玩家→继统裁决或游戏结束）',
+      desc: '让真实在册角色死亡（唯一存亡写口；含玩家→继统裁决或游戏结束）。附characterId稳定ID；同名人物不得仅凭name推断目标',
       requiredSubFields: ['name'],
       consumedBy: ['endturn:9636', 'endturn:14205']
     },
@@ -97,9 +97,9 @@
       desc: '改换门庭——人物叛降/归附/反正/被俘/拥立而改投他势力。**仅当本回合叙事 justify 时用**（兵败出降、principled 归正、城破被俘、获救反正、胁从等），不可无缘无故。元素 {character:人名, newFaction:目标势力名或id, reason:缘由, type:defect(主动叛投)/surrender(兵败降)/return(反正归正)/capture(被俘)/rescue(获救)/coerced(胁从)}',
       consumedBy: ['applier:applyAllegianceChange']
     },
-    faction_updates:          { type: 'array', desc: '势力增量更新', consumedBy: ['applier:1263'] },
+    faction_updates:          { type: 'array', desc: '势力近况等普通字段；身份、外交、战和、盟约和宗藩须用专用命令', consumedBy: ['applier:1263'] },
     faction_events:           { type: 'array', desc: '势力间自主事件（战争/联盟/政变/行军/围城）', consumedBy: ['endturn-ai-infer:sc1c', 'tm-endturn-apply.js:1302'] },
-    faction_relation_changes: { type: 'array', desc: '势力间关系变化（旧模型·扁平 GM.factionRelations 写）' },
+    faction_relation_changes: { type: 'array', desc: '势力间关系变化（与 faction_relation_shift 同一落账口；同事只给一处）' },
     faction_relation_shift:   { type: 'array', desc: '势力关系变化（新模型·走 setFactionRelation mirror·{from,to,relation_delta,new_type,event,reason}）', consumedBy: ['endturn-ai-infer:sc1', 'tm-endturn-apply.js:2423'] },
     // Phase 2 删的 9 字段·deprecated 标记·validator 仍接受·apply 仍读 (concat from sc1b/sc1c)·SC1 不再要求
     // 老存档 + 旧 prompt 模板兼容
@@ -111,7 +111,7 @@
     party_relation_changes: { type: 'array', desc: '党派结盟/交恶（party/target/relation:ally|rival|neutral·对称生效）', requiredSubFields: ['party', 'target'] },
     party_changes: {
       type: 'array',
-      desc: '党派状态修改',
+      desc: '党派状态修改；按 partyId（兼容 id）或唯一原名辨认',
       requiredSubFields: ['name']
     },
     party_updates:   { type: 'array', desc: '党派增量', consumedBy: ['applier:1273'] },
@@ -122,7 +122,7 @@
 
     class_changes: {
       type: 'array',
-      desc: '阶层状态修改，可带 partyOutcomeRef 标注党派胜负来源',
+      desc: '阶层状态修改；按 classId（兼容 id）或唯一原名辨认；可带 partyOutcomeRef',
       requiredSubFields: ['name']
     },
     class_alert_responses: { type: 'array', desc: '阶层临界警报回应', requiredSubFields: ['alertId', 'action'] },
@@ -130,10 +130,12 @@
     reissue_topics: { type: 'array', desc: '建议将留中册议题起复再议', requiredSubFields: ['topic', 'reason'] },
     class_updates: { type: 'array', desc: '阶层增量', consumedBy: ['applier:1283'] },
     class_emerge:  { type: 'array', desc: '新阶层兴起（可选 descriptor:{stratum:上/中/下, economicBase, fiscalStatus:优免/编户/受饷/法外, unrestArchetype:暴烈/撤离/不合作/哗变}·主标可填表外原词·缺则按 economicRole/特权确定性补全）' },
-    roving_actions: { type: 'array', desc: '流寇处置（见【流寇警报】·{id或name, action:suppress剿/pacify抚, force?:剿时投入兵力}·剿耗军饷战损斩首·抚招为编户/军户然开赦贼恶例）' },
     keju_quota_change: { type: 'object', desc: '调科举名额 quotaPerExam（{value 或 delta, reason}·收紧→士林范进怨望↑/放宽→泄压然稀释士绅清流+优免财政代价）' },
     class_revolt:  { type: 'array', desc: '阶层起义' },
     class_dissolve:{ type: 'array', desc: '阶层消亡' },
+
+    // 被俘之人回来（11-22）：落账走 tm-captive-court.js 放还
+    captive_release: { type: 'array', desc: '被俘之人回来（how: ransom赎还/release放还/escape逃归/rescue救回；by 执者；ransom 赎金 {money 银两,grain 粮石,cloth 布匹}；from 赎金出处 guoku 国库/neitang 内帑；to 回到哪）', requiredSubFields: ['name', 'how'] },
 
     // ──────────────────────────────────────────────
     // 军事
@@ -155,7 +157,8 @@
     gongming_grants:  { type: 'array', desc: '功名出身授予（{name, action:menyin门荫/nazi捐纳/junggong军功/lijin吏进/enci特赐进士出身/honor加衔, honor?:庶吉士|科道(action=honor时), tier?, reason}）——奏荫、捐例、录军功、馆选庶吉士落此。异途(捐纳)/越次授清要会招清议' },
     merit_changes:    { type: 'array', desc: '功名(政绩)升降（{name, kind:achievement立功/failure失职, failureType:task_botched办砸/admin_failure地方失政/relief_failure救灾不力/reform_failure改革失败/grave_injustice冤案/delay_military贻误军机/military_defeat败绩/military_rout丧师/corruption_exposed贪腐案发, amount?, reason}）——立大功(平叛/改革成功/赈灾/营造)涨·砸大事按 failureType 减(责任人:战败主帅/改革推动者/救灾督抚)。功名=政绩·政争构陷不减' },
     building_changes: { type: 'array', desc: '建筑变动（build/custom_build/upgrade/destroy，需 territory+type；custom_build 须给 effectsStructured 白名单结构化效果·费效为度）' },
-    region_status_changes: { type: 'array', desc: '地块状态变动（add/remove + region + name + kind:wonder/disaster/event/player + econPct±0.25 + minxinPerTurn±2 + durationTurns≤24·缺省永续）——奇观/天灾/兵燹/丰年/玩家地方善政落此' },
+    building_decisions: { type: 'array', desc: '原诏书营造案逐案裁定：requestId + decision(approve/defer/reject) + reason；引用核议或给 costActual/timeActual/effectsStructured，不另扣同笔造价' },
+    region_status_changes: { type: 'array', desc: '地块状态变动（add/remove + region区划全名 + name + kind:wonder/disaster/event/player + econPct岁入增减比例(至多-1减尽) + minxinPerTurn每回合民心 + durationDays持续日数·缺省长存）——奇观/天灾/兵燹/丰年/玩家地方善政落此' },
     vassal_changes:   { type: 'array', desc: '封臣关系变动（establish/break/change_tribute）' },
 
     // ──────────────────────────────────────────────
@@ -163,7 +166,7 @@
     // ──────────────────────────────────────────────
     office_changes: {
       type: 'array',
-      desc: '官制人事变动（appoint/dismiss/promote/demote/transfer/evaluate/reform）',
+      desc: '官制人事变动（appoint/dismiss/promote/demote/transfer/evaluate/reform）；设立部门用reform+reformDetail:"增设"+dept，不填虚构position；下属部门另填newDept；官职表用positions:[{name,rank,count}]，先建部门/官职后任命。同名部门须deptId或deptPath',
       requiredSubFields: ['action'],
       consumedBy: ['endturn:11115']
     },
@@ -178,7 +181,7 @@
     },
     admin_division_updates: {
       type: 'array',
-      desc: '行政区划树结构变更（add/remove/rename/merge/split/reform/territory_gain/territory_loss）',
+      desc: '行政区划变更（眼下受理 territory_gain/territory_loss，失地写 lostTo；add/remove/rename/merge/split/reform 须接户口账，写口未开）',
       requiredSubFields: ['action'],
       consumedBy: ['endturn:12009']
     },
@@ -206,6 +209,7 @@
       requiredSubFields: ['action'],
       consumedBy: ['endturn:9597']
     },
+    long_term_memory_updates: { type: 'array', desc: 'Source-bound long-term memory candidates; WriteGate only', requiredSubFields: ['kind', 'memory', 'confidence', 'source_refs'], consumedBy: ['MemoryTurnInference.collectPostTurnCandidates'] },
     character_memory_updates: {
       type: 'array',
       desc: 'AI-proposed character memory candidates; WriteGate only, never direct hard state',
@@ -216,7 +220,7 @@
     // ──────────────────────────────────────────────
     // NPC 互动与诏令问责
     // ──────────────────────────────────────────────
-    npc_actions:          { type: 'array', desc: 'NPC 自主行动（兼容旧 prompt；endturn 仍消费）', consumedBy: ['endturn-ai-infer'] },
+    npc_actions:          { type: 'array', desc: 'NPC 自主行动：name/characterId 指行动者，actionId 标识同一行动；兼任须填 positionId 或 appointmentId，power 指此次事务。dutyEvidence={actorId,subjectId,kind:investigation|work|misconduct|leave,status:confirmed|observed|rumor|denied|planned,negated,approved,capacity,delegateId}。调查对象与行为人分开；未经证实、否定和合法休假不算失职；reason 只说明缘由', consumedBy: ['endturn-ai-infer'] },
     npc_interactions:     { type: 'array', desc: 'NPC 之间或 NPC→玩家的主动互动/奏对', consumedBy: ['endturn-ai-infer:sc1b'] },
     npc_letters:          { type: 'array', desc: 'NPC 主动来书/远方奏报', consumedBy: ['endturn-ai-infer:sc1b'] },
     npc_correspondence:   { type: 'array', desc: 'NPC 之间私信/密信', consumedBy: ['endturn-ai-infer:sc1b'] },
@@ -253,7 +257,7 @@
     institutions:       { type: 'array', desc: '制度（旧格式）', consumedBy: ['ai-change-applier'] },
     regions:            { type: 'array', desc: '地区（旧格式）', consumedBy: ['ai-change-applier'] },
     localActions:       { type: 'array', desc: '地方行动（旧格式）', consumedBy: ['ai-change-applier'] },
-    anyPathChanges:     { type: 'array', desc: '运行态 GM 任意路径变更（set/delta/push/merge/delete；拒绝 P.*、内部/原型/死亡/任职/首领/统帅路径）', consumedBy: ['endturn-apply-stages', 'ai-change-applier'] },
+    anyPathChanges:     { type: 'array', desc: '运行态 GM 守护路径变更（set/delta/merge/delete；push 仅限已声明集合 evtLog，armies 转军队领域入口；拒绝 P.*、内部/原型/死亡/任职/首领/统帅路径）', consumedBy: ['endturn-apply-stages', 'ai-change-applier'] },
     geoData:            { type: 'object', desc: '地理推算数据（行军/围城需要）' },
     memorials:          { type: 'array', desc: '奏疏文本' },
     letters:            { type: 'array', desc: 'NPC 主动传书' },
@@ -261,8 +265,48 @@
     bigYearEvent:       { type: 'object', desc: '大事年单事件（兼容命名）·@死字段 零消费·同上' },
 
     // ──────────────────────────────────────────────
+    // 2026-09-18 补登·玩家实测 AI 高频输出但 schema 漏认的字段
+    //   玩家截图 [unknown] 警告刷屏：`turn_summary`/`shizhengji_basis`/`resource_changes`/`faction_ai_outcomes`
+    //   这些字段 prompt 里有引导但 schema 漏认会被误判「AI 幻觉」
+    // ──────────────────────────────────────────────
+    // SC1 已有消费方的正式字段；fortLevel/garrison 只属于 faction_events 的围城参数。
+    relation_changes: { type: 'object', desc: '按原关系键记录增减', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:relation_changes'] },
+    affinity_changes: { type: 'array', desc: '分别按两人在册身份变化亲疏', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:_tmLandAffinityChange'] },
+    goal_updates: { type: 'array', desc: '在册人物目标进展', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:_tmLandGoalUpdate'] },
+    office_aggregate: { type: 'array', desc: '有原官署的聚合员额变更', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:office_aggregate'] },
+    party_agenda_shift: { type: 'array', desc: '党派议程转变', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:_tmLandPartyAgenda'] },
+    revolt_precursor: { type: 'array', desc: '已辨认阶层和地域的民变先兆', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:revolt_precursor'] },
+    revolt_suppress: { type: 'array', desc: '按原民变编号受理剿平', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:revolt_suppress'] },
+    revolt_amnesty: { type: 'array', desc: '按原民变编号受理招抚', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:revolt_amnesty'] },
+    commitment_update: { type: 'array', desc: '交办承诺人自述进展，不等于验收', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:TM.ImperialOrders.updates'] },
+    revolt_transform: { type: 'array', desc: '在册民变处置', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:revolt_transform'] },
+    autonomy_changes: { type: 'array', desc: '区划自治制度的专门命令', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:autonomy_changes'] },
+    palace_changes: { type: 'array', desc: '宫殿管理', producedBy: ['subcall1'], consumedBy: ['tm-endturn-apply:palace_changes'] },
+    edict_relations: { type: 'array', desc: '在册诏令之间的关系', producedBy: ['subcall1'], consumedBy: ['tm-endturn-ai:edict_relations'] },
+    economic_advice: { type: 'string', desc: '财计分析，只读不动账', producedBy: ['subcall1'], consumedBy: ['tm-endturn-followup:sc17'] },
+    turn_summary:         { type: 'string', desc: '本回合总结（SC1 主叙事压缩版）' },
+    shizhengji_basis:     { type: 'string', desc: '时政记参考依据/出处（人物·地点·事件锚点）' },
+    resource_changes:     { type: 'object', desc: '资源调整（人口/财政/物资）·应走 fiscal/population 通道·此字段仅供兼容' },
+    faction_ai_outcomes:  { type: 'array', desc: '势力 AI 推演结果（sc1c 主产字段·含内政/扩张/外交决策）' },
+
+    // ──────────────────────────────────────────────
+    // 2026-09-18 补登·SC1 主提示史记字段 (prompt 已引导·schema 漏认会误判幻觉)
+    //   玩家第二份截图 `player_status` 被标 unknown。这些字段在 sc1 主 prompt 明确点名，
+    //   在 _buildSc1JsonSchema (tm-endturn-ai.js) 里也都是 string 属性，validator 不跟节奏报幻觉。
+    // ──────────────────────────────────────────────
+    player_status:        { type: 'string', desc: '玩家角色当前政治/生存状态（SC1 主提示点名）' },
+    player_inner:         { type: 'string', desc: '玩家角色内心独白·第一人称（SC1 主提示点名）' },
+    szj_title:            { type: 'string', desc: '时政记副标题（sc1d 主产）' },
+    szj_summary:          { type: 'string', desc: '时政记一句话总结（sc1d 主产）' },
+    zhengwen:             { type: 'string', desc: '政文/史臣曰段落（sc1d 可选字段）' },
+    houren_xishuo:        { type: 'string', desc: '后人戏说段（sc2 可选）' },
+    basis_refs:           { type: 'array',  desc: 'sc1d 时政记/实录依据列表（只读追溯，不写事实）' },
+
+    // ──────────────────────────────────────────────
     // 已废弃字段（validator 打 warn 提示迁移）
     // ──────────────────────────────────────────────
+    // 12-07 普查：没有提示词要它、也没人落（原注「SC1 提示明确引导」不实）；罢免照提示词写 office_assignments
+    office_dismissals:    { type: 'array',  desc: '官职罢免/革职（旧名）', deprecated: 'office_assignments（action 填 dismiss）' },
   };
 
   /**
@@ -514,7 +558,11 @@
               type: 'object',
               properties: {
                 action: { type: 'string', enum: ['start','end','battle'], description: '动作：开战/议和/战役' },
-                enemy: { type: 'string', description: '敌方势力名（开战必填）' },
+                attacker: { type: 'string', description: '原攻方势力全名（开战必填，不默认玩家）' },
+                defender: { type: 'string', description: '原守方势力全名（开战必填，不默认玩家）' },
+                casusBelli: { type: 'string', description: '宣战由头（本局编号或名称）' },
+                warId: { type: 'string', description: '收战、战役用现有战号；无唯一战号须点明原攻守双方' },
+                enemy: { type: 'string', description: '旧式敌方名，须能唯一确定一场在战记录' },
                 region: { type: 'string', description: '战场区域' },
                 outcome: { type: 'string', enum: ['victory','defeat','stalemate','peace','surrender'], description: '结果（end/battle 必填）' },
                 casualties: { type: 'number', description: '伤亡人数（可选）' },
@@ -539,11 +587,12 @@
             items: {
               type: 'object',
               properties: {
-                action: { type: 'string', enum: ['start','suppress','appease'], description: '动作：起事/镇压/招抚' },
+                action: { type: 'string', enum: ['start','suppress','appease'], description: '动作：起事/平定（已剿平）/招抚（已受抚）' },
                 region: { type: 'string', description: '发生地（如 陕西、山东）' },
                 leader: { type: 'string', description: '首领姓名（可选）' },
                 scale: { type: 'number', description: '规模（人数）' },
-                reason: { type: 'string', description: '原因（不超过30字）' }
+                reason: { type: 'string', description: '原因（不超过30字）' },
+                leaderFate: { type: 'string', enum: ['captured','killed','escaped'], description: '平定时首领下场：被擒/伏诛/脱身（可选；不写当脱身）' }
               },
               required: ['action','region']
             }

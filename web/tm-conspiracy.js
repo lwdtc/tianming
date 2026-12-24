@@ -213,6 +213,21 @@
     }
   }
 
+  // 立案时锁定指向的人。后续即使换了玩家或发生继位，也不重绑旧案。
+  function _coupSeat(G) {
+    var player = global.TM && global.TM.Player;
+    if (player && typeof player.getCharacter === 'function') return player.getCharacter(G);
+    var seats = (G.chars || []).filter(function (c) { return c && c.isPlayer === true; });
+    return seats.length === 1 ? seats[0] : null;
+  }
+  function _openPlot(G, plot) {
+    if (plot.kind === 'coup') {
+      var seat = _coupSeat(G);
+      if (seat && seat.name === plot.target && seat.id != null && String(seat.id).trim()) plot.targetId = seat.id;
+    }
+    G._activePlots.push(plot);
+  }
+
   // ─── 萌发新阴谋 ───
   function _spawn(G, rng, monthRatio) {
     if (G._activePlots.length >= CFG.maxActivePlots) return;
@@ -264,7 +279,7 @@
         reason = '志大而怨望·潜结死党';
       }
 
-      G._activePlots.push({
+      _openPlot(G, {
         id: 'plot_' + (G.turn || 0) + '_' + _hash(ch.name + '|' + (G.turn || 0)).toString(36),
         ringleader: ch.name,
         target: target,
@@ -336,7 +351,19 @@
   }
 
   // ─── 结算单条阴谋·返回 true 表示已了结(从活跃表移除) ───
+  function _institutionalPalacePlot(G,plot) {
+    if(!plot||plot.kind!=='palace_coup')return false;
+    var pm=G&&G.huangquan&&G.huangquan.powerMinister;
+    return !!(pm&&pm.mode==='institutional')||!!(global.AuthorityEngines&&global.AuthorityEngines.powerMinisterMode&&global.AuthorityEngines.powerMinisterMode(G)==='institutional');
+  }
+  function _deferPalaceResolution(G,plot,reason) {
+    reason=reason||'宫中动向尚须具实查核，废立与拿问不得仅凭疑势定案';
+    if(!plot._resolutionPending)plot._resolutionPending={turn:G.turn||0,reason:reason};
+    return {ok:false,applied:false,requiresResolution:true,reason:reason};
+  }
+
   function _resolve(G, plot) {
+    if(_institutionalPalacePlot(G,plot)&&(plot._resolutionPending||plot.momentum>=CFG.ripeThreshold||plot.exposure>=CFG.exposeThreshold)){_deferPalaceResolution(G,plot);return false;}
     var throne = _isThronePlot(plot);
     var crimeFail = throne ? 'coup_failed' : 'plot_failed';
     var crimeUncover = throne ? 'coup_failed' : 'plot_uncovered';
@@ -367,7 +394,7 @@
         return false;
       }
       if ((G.turn || 0) - plot._ripeSince >= CFG.ripeTimeout) {
-        if (_resolutionOn()) { _resolveRipe(G, plot); return true; }   // 刀丁4·五级发动出口(引擎定判)；flag OFF 落下方旧自破兜底(零回归)
+        if (_resolutionOn()) { var result=_resolveRipe(G,plot);return !(result&&result.requiresResolution); }   // 刀丁4·五级发动出口(引擎定判)；flag OFF 落下方旧自破兜底(零回归)
         _settle(G, plot, crimeFail, 'failed', '事机不密·迁延败露', false);
         _eb('谋反', plot.ringleader + ' 谋事迁延，机泄事败，终就缚。');
         return true;
@@ -430,7 +457,7 @@
       _narrativePlan: plan,
       _seedReinforcedTurn: G.turn || 0
     };
-    G._activePlots.push(plot);
+    _openPlot(G, plot);
     scheme._seededPlotId = plot.id;
     _eb('暗流', schemer + ' 的密谋已成气候，机杼暗转。');
     return plot;
@@ -443,6 +470,7 @@
     return SEED_UPRISING_RE.test(String(plot._narrativePlan || plot.reason || ''));
   }
   function _resolveRipe(G, plot) {
+    if(_institutionalPalacePlot(G,plot))return _deferPalaceResolution(G,plot);
     // 民变 modifier 优先(plan 含 民/义军/流)→ 交 revolt 实体系统
     if (_isUprisingPlan(plot)) return _resolveUprising(G, plot);
     var kind = plot.kind;
@@ -500,7 +528,8 @@
     var authC = global.AuthorityComplete;
     if (hw < 30 && hq < 40 && authC && typeof authC.powerMinisterEndgame === 'function') {
       // 复用 R1d 废帝(_powerMinisterEndgame·非终局·玩家角色不死则续玩)·勿在此另起弑君终局。
-      authC.powerMinisterEndgame({ name: plot.ringleader, innerCourt: _isInnerCourt(lead) }, 'usurpation', { turn: G.turn || 0 });
+      var result=authC.powerMinisterEndgame({ name: plot.ringleader, innerCourt: _isInnerCourt(lead) }, 'usurpation', { turn: G.turn || 0 });
+      if(result&&result.requiresResolution)return _deferPalaceResolution(G,plot,result.reason);
       _recordConspiracy(G, plot, 'palace_coup', 'succeeded', '宫变废立·' + (_isInnerCourt(lead) ? '挟主' : '禅代') + '得逞', false);
       _eb('国变', plot.ringleader + ' 宫变得逞，废立之局成。');
     } else {
@@ -509,44 +538,95 @@
     }
   }
   // 图谋社稷·目标=玩家：构造 record_conspiracy_events 同形事件·走 apply-stages 同一 sink(P-QAM 门+regicide→adjudicatePlayerDeath)·带 _fromEngine。
+  function _matchesCoupTarget(G, plot) {
+    if ((plot.kind !== 'coup' && plot.kind !== 'regicide') || !plot.target || !plot.ringleader) return false;
+    var seat = _coupSeat(G), chars = G.chars || [];
+    if (!seat || seat.name !== plot.target || seat.dead || seat._dead || seat.alive === false) return false;
+    var ownerId = G.playerCharacterId == null ? '' : String(G.playerCharacterId).trim();
+    if (ownerId && String(seat.id) !== ownerId) return false;
+    var leads = chars.filter(function (c) { return c && c.name === plot.ringleader; });
+    if (leads.length !== 1 || leads[0] === seat || !_alive(leads[0])) return false;
+    if (plot.targetId != null) {
+      return seat.id != null && String(plot.targetId).trim() !== '' && String(plot.targetId) === String(seat.id)
+        && chars.filter(function (c) { return c && String(c.id) === String(seat.id); }).length === 1;
+    }
+    // 无编号的旧案只认唯一原名。若本次继位者与原名相同，不能用名字把前朝旧案转给他。
+    var event = G._successionEvent;
+    if (event && (event.toId ? String(event.toId) === String(seat.id) : event.to === seat.name)
+        && !(plot.startTurn > event.turn)) return false;
+    return chars.filter(function (c) { return c && c.name === plot.target; }).length === 1;
+  }
   function _resolveCoupOnPlayer(G, plot) {
-    var playerNm = _playerName(G);
+    if (!_matchesCoupTarget(G, plot)) {
+      return _deferPalaceResolution(G, plot, '原案主谋或目标与在册身份未能核合，不能转指继位者');
+    }
+    // 已交本人决策的局，保存的意向不是本期行动。只接受当场对人、对案的一次性签认。
+    if (plot._resolutionPending || (G._npcActionState && G._npcActionState.courtAgency)) {
+      var channel = global.TM && global.TM.NPC && global.TM.NPC.CrownRecord;
+      if (!channel || typeof channel.take !== 'function' || channel.take(G, plot) !== true)
+        return _deferPalaceResolution(G, plot, '本期未核得可执行的当事人行动，仍待查实');
+    }
     var ev = {
       action: 'regicide', outcome: 'succeeded',
-      instigator: plot.ringleader, target: playerNm || plot.target || '',
+      instigator: plot.ringleader, target: plot.target, targetId: plot.targetId,
       conspirators: (plot.conspirators || []).slice(),
       reason: String(plot._narrativePlan || plot.reason || '逆谋弑君').slice(0, 60)
     };
     var sink = global.TM && global.TM.Endturn && global.TM.Endturn.AI && global.TM.Endturn.AI.apply;
     if (sink && typeof sink._applyOneConspiracyEvent === 'function') {
-      sink._applyOneConspiracyEvent(ev, { fromEngine: true });   // 抽公共函数两处调·君威盛→未遂下狱·君威衰→裁决器定生死
+      if (sink._applyOneConspiracyEvent(ev, { fromEngine: true }) === false)
+        return _deferPalaceResolution(G, plot, '原案未通过裁决前的身份核验');
     } else {
       _settle(G, plot, 'coup_failed', 'suppressed', 'sink 缺失兜底·未遂下狱', true);
     }
     _eb('谋反', plot.ringleader + ' 谋逆至期，图穷匕见（引擎发动·交裁决器定生死）。');
   }
-  // 涉民变：ClassMinxinBridge 播种候选 + 主谋交 revolt 实体系统当渠帅候选(revoltEntityEnabled 默认 ON·身份行为交 AI 演绎)。
+  // 涉民变（谋划里有聚众一类的字）：同志 11-21 删旧第 3 问定「甲」——看主谋是什么人：
+  //   当得了民变首领的（不在任、不领官军、不是宗室），在他所在的州当一股民变起：走民变案点名起事的口子
+  //   （TM.RevoltCases.riseFromAI：首领就是他，人数出自户口，军由 tm-revolt-band.js 立，打下城再成势）；
+  //   在任官员、将帅、宗室，在他所在的那一州据州自立（TM.RevoltBand.secede：州和他的军随他走，朝廷宣战，官职出缺）；
+  //   在京的、所在落不到本朝州县的、别家的人：事泄出奔（同兵变出奔：人走、记一笔，不生民变）。
+  //   原先在主谋所在地塞一股三级旧式民变、靠旧三件套落成固定九千兵义军的写法，随删旧去掉。
+  function _captureErr(e, where) {
+    try { if (global.TM && global.TM.errors && typeof global.TM.errors.captureSilent === 'function') global.TM.errors.captureSilent(e, where); }
+    catch (_) { /* 记错本身失败：只是少一条错误记录 */ }
+  }
+  function _remember(name, text, emo, imp) {
+    try { if (typeof global.NpcMemorySystem !== 'undefined' && global.NpcMemorySystem.remember) global.NpcMemorySystem.remember(name, text, emo, imp, ''); }
+    catch (e) { _captureErr(e, 'conspiracy.remember'); }
+  }
   function _resolveUprising(G, plot) {
-    var lead = _findChar(G, plot.ringleader);
+    var lead = _findChar(G, plot.ringleader), where = String((lead && lead.location) || '');
+    var plan = String(plot._narrativePlan || plot.reason || '').slice(0, 40);
     try {
       var bridge = global.TM && global.TM.ClassMinxinBridge;
       if (bridge && typeof bridge.spawnUprisingCandidates === 'function') bridge.spawnUprisingCandidates(G, { turn: G.turn || 0, source: 'conspiracy_' + plot.ringleader });
     } catch (_) {}
-    try {
-      var _r2On = !(global.P && global.P.conf && global.P.conf.revoltEntityEnabled === false);
-      if (_r2On && G.minxin) {
-        if (!Array.isArray(G.minxin.revolts)) G.minxin.revolts = [];
-        var region = (lead && lead.location) || '畿辅';
-        G.minxin.revolts.push({ id: 'revolt_consp_' + (G.turn || 0) + '_' + _hash(plot.ringleader + '|' + (G.turn || 0)).toString(36), turn: G.turn || 0, region: region, scale: 'medium', level: 3, status: 'ongoing', leader: plot.ringleader, _fromConspiracy: true });
-        if (G.minxin.revolts.length > 30) G.minxin.revolts = G.minxin.revolts.slice(-30);
-        if (lead) { lead._joinedRevolt = true; lead._revoltLeaderCandidate = true; }
-        _eb('民变', plot.ringleader + ' 揭竿聚众，啸聚为乱，自号渠帅。');
-      } else {
-        _eb('民变', plot.ringleader + ' 煽动流民，乱象已萌。');
+    var RC = global.TM && global.TM.RevoltCases, RB = global.TM && global.TM.RevoltBand, rise = null, sec = null;
+    if (lead && _alive(lead) && where && RC && typeof RC.riseFromAI === 'function') {
+      try { rise = RC.riseFromAI(G, { by: 'conspiracy', region: where, leaderName: plot.ringleader, reason: plan || '密谋聚众' }); }
+      catch (e) { rise = null; _captureErr(e, 'conspiracy.uprising.rise'); }
+    }
+    if (rise && (rise.landed || rise.already)) {
+      _remember(plot.ringleader, '密谋聚众，起事于' + (rise.region || where), '决', 7);
+      _recordConspiracy(G, plot, 'uprising', 'succeeded', '聚众起事于' + (rise.region || where) + (rise.already ? '·并入原有一股' : ''), false);
+      return;
+    }
+    if (rise && (rise.leaderKind === 'office' || rise.leaderKind === 'royal') && RB && typeof RB.secede === 'function') {
+      try { sec = RB.secede(G, lead, { leaf: rise.leaf, cause: plan, by: 'conspiracy' }); }
+      catch (e) { sec = null; _captureErr(e, 'conspiracy.uprising.secede'); }
+      if (sec && sec.ok) {
+        _recordConspiracy(G, plot, 'secession', 'succeeded', '据' + sec.city.name + '自立·号「' + sec.faction.name + '」', false);
+        return;
       }
-    } catch (_) {}
-    try { if (typeof global.NpcMemorySystem !== 'undefined' && global.NpcMemorySystem.remember) global.NpcMemorySystem.remember(plot.ringleader, '举义聚众为乱', '平', 7, ''); } catch (_) {}
-    _recordConspiracy(G, plot, 'uprising', 'succeeded', '聚众举义·入民变渠帅候选', false);
+    }
+    // 事泄出奔（同兵变出奔那条）
+    if (lead) { lead._fled = true; lead._missing = true; lead._fledTurn = G.turn || 0; lead._fledReason = '聚众事泄·出奔'; }
+    var inCapital = !!(sec && sec.why === '在京');
+    _eb('谋反', plot.ringleader + ' 谋聚众为乱而事泄，' + (inCapital ? '身在京师无从举事，' : '') + '遂出奔，亡命江湖。');
+    _remember(plot.ringleader, '聚众事泄·流亡', '惧', 8);
+    var why = sec && sec.why ? sec.why : (rise && rise.why ? rise.why : '');
+    _recordConspiracy(G, plot, 'uprising', 'failed', '聚众事泄·主谋出奔' + (why ? '（' + String(why).slice(0, 30) + '）' : ''), false);
   }
 
   // ─── 主入口:每回合 tick ───
@@ -605,6 +685,7 @@
 
   function _kindCN(k) { return ({ coup: '图谋社稷', regicide: '弑君', palace_coup: '宫变', mutiny: '兵变', plot: '构陷政敌' })[k] || '阴谋'; }
   function _heatCN(p) {
+    if(p._resolutionPending)return '尚待查实';
     if (p.stage === 'ripe') return '将发';
     if (p.momentum >= 70) return '酝酿已深';
     if (p.momentum >= 40) return '渐成气候';
@@ -625,9 +706,11 @@
     G = G || _G();
     var plots = activePlots(G);
     if (!plots.length) return '';
-    var brew = plots.filter(function (p) { return p.stage !== 'ripe'; });
-    var ripe = plots.filter(function (p) { return p.stage === 'ripe'; });
+    var pending=plots.filter(function(p){return p._resolutionPending;}),brew = plots.filter(function (p) { return !p._resolutionPending&&p.stage !== 'ripe'; });
+    var ripe = plots.filter(function (p) { return !p._resolutionPending&&p.stage === 'ripe'; });
     var s = '【密谋·暗流】朝中暗流涌动（机械引擎逐回合推演·密谋值满100将发、败露满100则事泄就擒·请据火候在叙事中呼应·勿凭空另起重复阴谋）：\n';
+    if(pending.length)s='【宫中动向与查核】疑势与确证须分，以下未有处分及承办回报者，不得先叙为废立得逞或已被拿问。\n';
+    pending.forEach(function(p){s+='  '+p.ringleader+'所涉宫中动向：'+p._resolutionPending.reason+'。\n';});
     brew.forEach(function (p) {
       s += '  ' + p.ringleader + ' 暗中' + _kindCN(p.kind) + (p.target ? ('（指 ' + p.target + '）') : '') + '·' + _heatCN(p)
         + _plotRuntime(G, p, '同谋')
@@ -704,7 +787,10 @@
       (c.decisions || []).forEach(function (d) { if (d && d.label) parts.push(String(d.label)); });
       (c.transcript || []).forEach(function (t) { if (t && t.text && (t.speaker === player || /陛下|君上|朕|皇帝|主上|圣/.test(String(t.speaker || '')))) parts.push(String(t.text)); });
     });
-    (G.letters || []).forEach(function (l) { if (l && l.sentTurn === turn && l.content && (l.from === '玩家' || l.from === player)) parts.push(String(l.content)); });
+    var route = typeof global._ltPlayerRoute === 'function' && global._ltPlayerRoute(G);
+    (G.letters || []).forEach(function (l) {
+      if (l && l.sentTurn === turn && l.content && (route ? route.action(l) : !l.fromId && !l._npcInitiated && l.from === '玩家')) parts.push(String(l.content));
+    });
     return parts.join('\n');
   }
 
@@ -718,7 +804,9 @@
     try {
       var P = global.P || {};
       var ai = P.ai || {}, conf = P.conf || {};
-      return !!(ai.agencyWatchEnabled || conf.agencyWatchEnabled);
+      if (typeof conf.agencyWatchEnabled === 'boolean') return conf.agencyWatchEnabled;
+      if (typeof ai.agencyWatchEnabled === 'boolean') return ai.agencyWatchEnabled;
+      return true;
     } catch (e) { return false; }
   }
   function _agencyWatch(G) {
@@ -744,7 +832,6 @@
     //   措辞留白(渐炽/将发)不给真值——密探只报行迹·真相要玩家自己穷治。
     activePlots(G).forEach(function (p) {
       if (!p || !p._knownToPlayer || p._agencyReported) return;
-      p._agencyReported = true;
       if (!Array.isArray(G.currentIssues)) return;
       var vague = p.momentum >= 70 ? '事似将发·不可不察' : (p.momentum >= 35 ? '其谋渐炽' : '尚在酝酿');
       G.currentIssues.push({
@@ -753,6 +840,7 @@
         description: '密探侦得：' + p.ringleader + ((p.conspirators && p.conspirators.length) ? ' 与 ' + p.conspirators.length + ' 人过从诡秘' : ' 近来行迹诡秘') + '，' + vague + '。若欲穷治，可下诏命有司查办其人。',
         category: '朝局', status: 'pending', raisedTurn: G.turn || 0, _info: true, _spyReport: true
       });
+      p._agencyReported = true;
     });
     // ─── S3·暗流风闻(2026-07-06·方向五谍报线收官) ───
     //   常侦不止侦阴谋——推演暗流(sc15 hidden_moves·followup 落 GM._recentHiddenMoves 缓冲)亦入密探耳目。
@@ -790,11 +878,18 @@
           if (r && r.k === k && ((G.turn || 0) - (r.turn || 0)) < 8) { dupe = true; break; }
         }
         if (dupe) return;
+        // 旧档可能没有短窗索引，且八回合后未结的同类风闻仍在御案上。
+        var title = '密探风闻 · ' + m.actor + ' 私下有所动作';
+        if (G.currentIssues.some(function(issue) {
+          if (!issue || issue.status !== 'pending' || !issue._spyReport) return false;
+          return issue._spyMoveKey === k || (!issue._spyMoveKey && issue.title === title &&
+            String(issue.description || '').indexOf('迹类「' + c + '」') >= 0);
+        })) return;
         seen.push({ k: k, turn: G.turn || 0 });
         if (seen.length > 24) seen.splice(0, seen.length - 24);
         G.currentIssues.push({
-          id: 'iss_spy_move_' + (G.turn || 0) + '_' + m.actor,
-          title: '密探风闻 · ' + m.actor + ' 私下有所动作',
+          id: 'iss_spy_move_' + (G.turn || 0) + '_' + m.actor + '_' + c, _spyMoveKey: k,
+          title: title,
           description: '密探风闻：' + m.actor + ' 近日行事多避耳目，迹类「' + c + '」，未得实据。若欲穷治，可下诏命有司查办其人。',
           category: '朝局', status: 'pending', raisedTurn: G.turn || 0, _info: true, _spyReport: true
         });

@@ -9,13 +9,23 @@
 // Exports: openChaoyi·closeChaoyi·_cy*·showChaoyiSetup·_cy_pickMode·addCYBubble·_cc2_buildAgendaPrompt·_cc2_fallbackAgenda
 // Used by: tm-chaoyi-changchao.js·tm-chaoyi-tinyi.js·tm-chaoyi-yuqian.js
 // Side effects: DOM modal (chaoyi-modal)·GM._chaoyiCount·CY 状态
-// Test: web/scripts/cc3-smoke.js·boot-smoke·render-smoke
+// Test: web/scripts/smoke-chaoyi-v3.js·smoke-boot-chain·smoke-render-panels
 // Notes: R112 v1·Phase 3 吸 v2 _cc2 prompts (L165+)·v3 changchao 调
 // 姊妹·tm-chaoyi-changchao.js·tm-chaoyi-tinyi.js·tm-chaoyi-yuqian.js
 //
 // R157 章节导航·§1[L20]openChaoyi·§2[L57]_cy*·§3[L83]location·§4[L100]showChaoyiSetup
 //   §5[L126]_cy_pickMode·§6[L142]startChaoyiSession·§7[L144]addCYBubble·§8[L165]_cc2 prompts
 // ============================================================
+
+// NewUI reads these legacy court hosts and invokes their controls programmatically.
+// Mark them before mounting so they stay laid out without taking focus or appearing to AT.
+function _cyMountHost(host) {
+  if (typeof window !== 'undefined' && window.TM_NEW_UI) {
+    host.inert = true;
+    host.setAttribute('aria-hidden', 'true');
+  }
+  document.body.appendChild(host);
+}
 
 function openChaoyi(){
   // 频率计数初始化；具体限制在 _cy_pickMode 按模式判断，御前会议不限。
@@ -37,7 +47,7 @@ function openChaoyi(){
       +'<button class="bt bsm" style="color:var(--vermillion-400);" onclick="_cyAbortChaoyi()" title="立即停止当前发言序列">⏸ 打断</button>'
     +'</div>'
     +'<div id="cy-footer" style="padding:0.6rem 1rem;border-top:1px solid var(--bdr);"></div></div>';
-  document.body.appendChild(modal);
+  _cyMountHost(modal);
   showChaoyiSetup();
 }
 
@@ -102,13 +112,32 @@ function _cyAbortChaoyi(){
   try { if(typeof addCYBubble==='function') addCYBubble('内侍','（陛下拊案——群臣噤声。）', true); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-chaoyi-keju');}catch(_){}}
 }
 
+// 锁定当前朝议/御前会期、主角与读档代数，防止退朝重开或读档后异步回言串台
+function _cyInterjectScope(kind){
+  var room = typeof CY !== 'undefined' ? CY : null;
+  var key = kind === 'yuqian' ? '_yq2' : '_ty2';
+  var sitting = room ? room[key] : null;
+  var world = typeof GM === 'undefined' ? undefined : GM;
+  var actor = world ? world.playerCharacterId : undefined;
+  var gen = typeof window !== 'undefined' ? window._tmLoadGen : undefined;
+  var decision = sitting ? sitting.decision : undefined;
+  return function(){
+    return !!(room && room.open && room === CY && room[key] === sitting &&
+      (sitting ? sitting.decision : undefined) === decision &&
+      (typeof GM === 'undefined' ? undefined : GM) === world &&
+      (world ? world.playerCharacterId : undefined) === actor &&
+      (typeof window !== 'undefined' ? window._tmLoadGen : undefined) === gen);
+  };
+}
+
 /** 共享·玩家插言的 NPC 智能响应器（廷议/御前/任意议事循环通用·令中途插话像常朝一样有的放矢）
  *  选人：点名(话中提到的在场者) > 代词(你/卿→上一发言者) > 相关者(随机 1-2·诸卿则 3)。
  *  opts: { kind:'tinyi'|'yuqian', topic, attendees:[name], stances?:{name:{current}}, lastSpeaker?, round?, max?, noJishi? }
  */
 async function _cyInterjectRespond(playerText, opts){
   opts = opts || {};
-  if(!CY || !CY.open) return;
+  var live = _cyInterjectScope(opts.kind);
+  if(!live() || CY._abortChaoyi) return;
   var attendees = (opts.attendees || []).filter(Boolean);
   if(!attendees.length) return;
   var txt = String(playerText || '');
@@ -134,28 +163,35 @@ async function _cyInterjectRespond(playerText, opts){
   }
   var yuqian = (opts.kind === 'yuqian');
   for(var i = 0; i < responders.length; i++){
-    if(!CY.open || CY._abortChaoyi) break;
+    if(!live() || CY._abortChaoyi) break;
     var nm = responders[i];
     var ch = (typeof findCharByName === 'function') ? findCharByName(nm) : null;
     var stance = (opts.stances && opts.stances[nm] && opts.stances[nm].current) || '';
     var p = '皇帝在' + (yuqian ? '御前密议' : '廷议') + '中发话：「' + txt + '」\n';
     p += '议题：' + (opts.topic || '') + '\n';
-    p += '你扮演' + nm + '（' + ((ch && (ch.officialTitle || ch.title)) || '') + '）' + (stance ? ('，当前立场：' + stance) : '') + '\n';
-    p += '性格：' + ((ch && ch.personality) || '') + '，忠诚' + ((ch && ch.loyalty) || 50) + (ch && ch.party ? ('，党：' + ch.party) : '') + '\n';
+    // 人2：开关开着时读人物统一底子（tm-person.js 精简档）；关着时下面两行逐字不变
+    var _personOn = !!(ch && typeof TM !== 'undefined' && TM.Person && TM.Person.on());
+    if(_personOn){
+      // 此议所持另写一句，免得和人格核里的【立场】（素来的政治立场）混成一个
+      p += '你扮演' + nm + (stance ? ('，此议眼下持「' + stance + '」') : '') + '。\n' + TM.Person.brief(ch, { occasion: yuqian ? 'yuqian' : 'tinyi', detail: 'brief', topic: opts.topic });
+    } else {
+      p += '你扮演' + nm + '（' + ((ch && (ch.officialTitle || ch.title)) || '') + '）' + (stance ? ('，当前立场：' + stance) : '') + '\n';
+      p += '性格：' + ((ch && ch.personality) || '') + '，忠诚' + ((ch && ch.loyalty) || 50) + (ch && ch.party ? ('，党：' + ch.party) : '') + '\n';
+    }
     if(mentioned.indexOf(nm) >= 0) p += '（陛下点名问你，须正面回应，勿顾左右。）\n';
-    p += '请以臣子口吻简短回应陛下此言：可顺旨/进谏/剖白/转圜/重申立场，须切合你的性格' + (stance ? '与立场' : '') + (typeof _aiDialogueWordHint === 'function' ? _aiDialogueWordHint() : '') + '\n';
+    p += '请以臣子口吻简短回应陛下此言：可顺旨/进谏/剖白/转圜/重申立场，须切合' + (_personOn ? '上面所写你的性情与口吻' + (stance ? '，并顾及你此议所持' : '') : '你的性格' + (stance ? '与立场' : '')) + (typeof _aiDialogueWordHint === 'function' ? _aiDialogueWordHint() : '') + '\n';
     p += '返回 JSON：{"newStance":"…(如因此改变立场则填，否则留空)","line":"…"}';
     // 时空约束·扫描源=玩家插话 txt + 议题 opts.topic·响应者 nm 作种子恒入(逐人循环各自 findCharByName(nm) 组 prompt)·防 AI 按史书卒年答「某某已伏诛」(typeof 守卫防加载序)
     if (typeof _buildTemporalConstraint === 'function') {
       try {
         var _ciTopic = String(txt || '') + ' ' + String(opts.topic || '');
         var _ciMentioned = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_ciTopic, [nm], 10) : [nm];
-        p += _buildTemporalConstraint(ch, { mentionedNames: _ciMentioned });
+        p += _buildTemporalConstraint(ch, { mentionedNames: _ciMentioned, topic: _ciTopic });
       } catch (_ciTcE) {}
     }
     try {
       var raw = await callAI(p, (typeof _aiDialogueTok === 'function' ? _aiDialogueTok('cy', 1) : 400), null, (typeof _useSecondaryTier === 'function' && _useSecondaryTier()) ? 'secondary' : undefined);
-      if(!CY || !CY.open || CY._abortChaoyi) return;  // await 期间玩家退朝/打断→勿写已销毁 DOM、勿再续
+      if(!live() || CY._abortChaoyi) return;  // await 期间退朝、换厅或读档→勿写已销毁或新会期 DOM/纪事
       var obj = (typeof extractJSON === 'function') ? extractJSON(raw) : null;
       if(obj && obj.line){
         addCYBubble(nm, '〔回言〕' + escHtml(obj.line), false, true);
@@ -235,10 +271,10 @@ function _cy_jishiAdd(kind, topic, speaker, line, meta) {
 
 /** 获取玩家当前所在地（可能不是京城） */
 function _getPlayerLocation() {
-  if (P.playerInfo && P.playerInfo.characterName) {
-    var pch = findCharByName(P.playerInfo.characterName);
-    if (pch && pch.location) return pch.location;
-  }
+  var pch = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function')
+    ? TM.Player.getCharacter(GM)
+    : (GM.chars || []).find(function(c) { return c && c.isPlayer === true; });
+  if (pch && pch.location) return pch.location;
   return GM._capital || '京城';
 }
 
@@ -815,13 +851,12 @@ function _cc2_collectAgendaSources(opts) {
     });
   });
 
-  var letters = [];
-  if (Array.isArray(g.letters)) letters = letters.concat(g.letters);
-  if (Array.isArray(g._pendingNpcLetters)) letters = letters.concat(g._pendingNpcLetters);
+  // 待入队/在途均非已收来书，不能提前把其内容推上议程。
+  var route = typeof _ltPlayerRoute === 'function' && _ltPlayerRoute(g);
+  var letters = Array.isArray(g.letters) ? g.letters : [];
   letters.filter(function(l) {
-    if (!l) return false;
-    if (l._npcInitiated === false && !l.from) return false;
-    return _cc2_agendaStatusOpen(l.status || 'pending') && !l._cc2AgendaUsed;
+    if (!route || route.readable(l) !== 'in') return false;
+    return (l.status === 'delivered' || _cc2_agendaStatusOpen(l.status || 'pending')) && !l._cc2AgendaUsed;
   }).slice(-5).forEach(function(l) {
     _cc2_pushAgendaSource(out, seen, {
       source: '鸿雁来书',
@@ -875,6 +910,7 @@ function _cc2_collectAgendaSources(opts) {
 
   if (Array.isArray(g.qijuHistory)) {
     g.qijuHistory.slice(0, 6).forEach(function(q) {
+      if (/^【鸿雁传书】/.test(q.content || '')) return; // 旧起居注可能抄有原文；书信只走上面的收件人判定。
       _cc2_pushAgendaSource(out, seen, {
         source: '近事起居',
         title: q.title || _cc2_cleanAgendaText(q.content || q.text || '起居近事', 18),
@@ -1148,10 +1184,14 @@ function _cc2_buildAgendaPrompt() {
     } catch (_) { return ''; }
   };
   var _at = (CY && CY._cc2 && CY._cc2.attendees) || [];
+  // 人2：开关开着时「性:」一栏换成统一底子的名单一行（性情、特质、所求，tm-person.js），关着时逐字不变
+  var _personOn = !!(typeof TM !== 'undefined' && TM.Person && TM.Person.on());
   if (_at.length) {
     p += '【在场官员】\n' + _at.slice(0,20).map(function(a){
       var ch = findCharByName(a.name);
-      return '  ' + a.name + (a.title?'('+a.title+')':'') + (a.faction?' 属'+a.faction:'') + (a.party?' 党'+a.party:'') + (ch&&ch.personality?' 性:'+ch.personality.slice(0,16):'') + _cc2CogCue07(a.name);
+      var _who = (ch && _personOn) ? TM.Person.line(ch, { noName: true, goalMax: 16 }) : '';
+      var _temper = _personOn ? (_who ? '｜' + _who : '') : (ch&&ch.personality?' 性:'+ch.personality.slice(0,16):'');
+      return '  ' + a.name + (a.title?'('+a.title+')':'') + (a.faction?' 属'+a.faction:'') + (a.party?' 党'+a.party:'') + _temper + _cc2CogCue07(a.name);
     }).join('\n') + '\n';
   }
   if (GM._ccHeldItems && GM._ccHeldItems.length) {

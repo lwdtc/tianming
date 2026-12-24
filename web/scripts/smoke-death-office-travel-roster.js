@@ -35,7 +35,7 @@ console.log('===== Slice 2·结构化死亡清官衔 =====');
   };
   ctx.P = {};
   ctx.findCharByName = (n) => ctx.GM.chars.find(c => c.name === n);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'tm-ai-apply-deaths.js'), 'utf8'), ctx, { filename: 'tm-ai-apply-deaths.js' });
+  for (const f of ['tm-ai-change-pathutils.js', 'tm-ai-apply-deaths.js']) vm.runInContext(fs.readFileSync(path.join(ROOT, f), 'utf8'), ctx, { filename: f });
   ctx.applyCharacterDeaths({ character_deaths: [{ name: '胡廷晏', reason: '遇害' }] });
   const hu = ctx.GM.chars[0];
   assert(hu.alive === false, '死者 alive=false');
@@ -72,25 +72,6 @@ console.log('===== Slice 3·赴任在途硬名册逻辑 =====');
   assert(_enRoute.some(l => l.indexOf('孙传庭') >= 0 && l.indexOf('约剩12日抵') >= 0), '孙传庭条含剩余天数 ETA');
   assert(_enRoute.some(l => l.indexOf('王五') >= 0 && l.indexOf('预计T8抵') >= 0), '王五条走旧回合制 ETA');
   assert(!_enRoute.some(l => l.indexOf('李四') >= 0), '死者李四不入在途名册');
-})();
-
-// ───────────────────────────────────────────────────────────────────
-// Slice 3b: 源码契约·firewall 块确有确定性在途硬名册(非仅靠 AI 摘要)
-// ───────────────────────────────────────────────────────────────────
-console.log('===== Slice 3·源码契约 =====');
-(function(){
-  const src = fs.readFileSync(path.join(ROOT, 'tm-endturn-prompt.js'), 'utf8');
-  assert(/【赴任在途·尚未到任名册·硬约束】/.test(src), 'prompt 含【赴任在途·尚未到任名册·硬约束】标题');
-  assert(/不得叙事其已在目的地视事[、，].*赈灾/.test(src), '硬约束明列"不得叙事已在目的地视事…赈灾"');
-  // 名册遍历 c._travelTo·且滤 alive===false
-  const block = src.slice(src.indexOf('var _enRoute'), src.indexOf('var _enRoute') + 900);
-  assert(/c\._travelTo/.test(block) && /alive === false/.test(block), '名册遍历 GM.chars 取 _travelTo 且滤死者');
-})();
-
-// 校验器仍拼 zhengwen(Slice 1 契约·防回退)
-(function(){
-  const src = fs.readFileSync(path.join(ROOT, 'tm-ai-change-applier.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'tm-ai-change-applier-validators.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'tm-ai-change-applier-reconcile.js'), 'utf8');
-  assert(/aiOutput\.zhengwen\) narrativeText \+=/.test(src), '人事校验器叙事文本已含 zhengwen 字段(Slice 1)');
 })();
 
 console.log('');

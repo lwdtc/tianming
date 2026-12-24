@@ -54,7 +54,6 @@
   'use strict';
 
   function _safeNum(v) { return (typeof v === 'number' && isFinite(v)) ? v : 0; }
-  function _clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
   function _isEnabled() {
     if (!global.TM || !global.TM.FactionNpcSettings) return false;
@@ -124,14 +123,11 @@
   }
 
   function _isPlayerFaction(f, playerFactionNames) {
+    if(global.TM&&TM.PoliticalActions&&f)return TM.PoliticalActions.principals(f).length===0;
     return !!(f && (_isMarkedPlayerFaction(f) || _isPlayerFactionName(f.name, playerFactionNames)));
   }
 
-  // 【A·按需取数 S2】prompt 构建模式·默认 'full'(原路径字节不变·零回归)·仅 _buildPromptCore 临时设 'core' 时按核心段过滤(其余 18 段走工具按需取)
-  var _promptBuildMode = 'full';
-  var _CORE_SECTIONS = { OWN_STRATEGIC_MEMORY: 1, ACTIVE_GOALS: 1, ACTION_CANDIDATES: 1, ACTION_CONTRACT: 1, RELATIONS_AND_WARS: 1, FISCAL_CONTEXT: 1, RULER_PSYCHE: 1, WORLD_STATUS: 1, INCOMING_PROPOSALS: 1, PLAYER_PROPOSAL_OUTCOMES: 1 };
   function _pushSection(lines, title, bodyLines) {
-    if (_promptBuildMode === 'core' && !_CORE_SECTIONS[title]) return;  // core 模式只放核心段·full 模式(默认)恒不过滤=零回归
     bodyLines = _arr(bodyLines).filter(function(x){ return !!x; });
     if (bodyLines.length > 0) {
       lines.push('\n[' + title + ']');
@@ -148,7 +144,7 @@
   }
 
   function _ledgerEnabled(opts) {
-    return !!(opts && (opts.source === 'eager' || opts.source === 'in-turn' || opts.source === 'manual'));
+    return true; // every generation path shares the same simulation-turn budget
   }
 
   function _ensureFactionAiTurnLedger(turn) {
@@ -194,10 +190,11 @@
   }
 
   function hasRunThisTurn(facName, turn) {
+    if(global.TM&&TM.PoliticalActions){var current=TM.PoliticalActions.resolve('organization',facName);if(!current)return false;facName=current.id;}
     var ledger = _readLedger(turn);
     if (!ledger || !ledger.runs || !ledger.runs[facName]) return false;
     var row = ledger.runs[facName];
-    return row.status === 'pending' || row.status === 'applied' || row.status === 'failed' || row.status === 'skipped';
+    return ['pending','generated','waiting','submitted','applied','failed','skipped'].indexOf(row.status)>=0;
   }
 
   function countRunsThisTurn(turn) {
@@ -205,7 +202,7 @@
     if (!ledger || !ledger.runs) return 0;
     return Object.keys(ledger.runs).filter(function(name){
       var row = ledger.runs[name];
-      return row && (row.status === 'pending' || row.status === 'applied' || row.status === 'failed' || row.status === 'skipped');
+      return row && ['pending','generated','waiting','submitted','applied','failed','skipped'].indexOf(row.status)>=0;
     }).length;
   }
 
@@ -226,6 +223,7 @@
       turn: runTurn,
       source: opts.source || 'auto'
     };
+    if(global.TM&&TM.NPC&&TM.NPC.ActionLedger)Object.defineProperty(token,'lease',{value:TM.NPC.ActionLedger.capture()});
     ledger.runs[facName] = {
       fac: facName,
       turn: runTurn,
@@ -239,11 +237,11 @@
   }
 
   function _isLedgerTokenStale(token) {
-    return !!(token && token.turn !== _currentTurn());
+    return !!(token && (token.turn !== _currentTurn() || token.lease && !TM.NPC.ActionLedger.current(token.lease)));
   }
 
   function _finishLedgerRun(token, status, reason, diagnostics, extra) {
-    if (!token) return;
+    if (!token || _isLedgerTokenStale(token)) return;
     var ledger = _readLedger(token.turn);
     if (!ledger || !ledger.runs || !ledger.runs[token.fac]) return;
     var row = ledger.runs[token.fac];
@@ -613,7 +611,7 @@
     var P0 = global.P || {};
     var out = [];
     if (G.adminHierarchy && typeof G.adminHierarchy === 'object') out.push({ name: 'GM.adminHierarchy', data: G.adminHierarchy });
-    if (P0.adminHierarchy && typeof P0.adminHierarchy === 'object') out.push({ name: 'P.adminHierarchy', data: P0.adminHierarchy });
+    // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15），剧本库那份不再并读
     return out;
   }
 
@@ -823,7 +821,7 @@
     }).slice(0, 5).forEach(function(w){
       lines.push('  战事 ' + _txt(w.name || w.title || '未名战事', 60) + ' ' + _txt(w.status || w.phase || w, 160));
     });
-    _arr(G.treaties).filter(function(t){ return _txt(t, 260).indexOf(fac.name) >= 0; }).slice(0, 4).forEach(function(t){
+    _arr(G.treaties).filter(function(t){ return global.TreatySystem.isActive(t,G) && _txt(t, 260).indexOf(fac.name) >= 0; }).slice(0, 4).forEach(function(t){
       lines.push('  条约 ' + _txt(t, 180));
     });
     _arr(G.battleHistory).slice(-4).forEach(function(b){
@@ -899,9 +897,9 @@
   }
 
   // S5·营建机宜：本派各地建筑之需(NPC 势力 LLM 自主营建用·借 A4 活字段——边警高宜筑防/官缺重宜兴学/田邑可垦)。
-  //   仅本派叶·降序取需最急者·无需则返空(_pushSection 不注入·零回归)。开关 factionAgentEnabled(势力 agent 总闸)。
+  //   仅本派叶·降序取需最急者·无需则返空(_pushSection 不注入·零回归)。正式势力自主决策。
   function _formatBuildOpportunities(fac) {
-    if (!(global.P && (typeof agentFlagOn === 'function' ? agentFlagOn('factionAgentEnabled') : (global.P.conf && global.P.conf.factionAgentEnabled)))) return [];
+    if (!(global.P)) return [];
     if (!fac || !fac.name) return [];
     var own = _findAdminTreeForFac(fac);
     if (!own || !own.tree) return [];
@@ -1180,6 +1178,11 @@
     return lines;
   }
 
+  function _alliesOf(fac) {
+    var g = global.GM;
+    return g && _arr(g.treaties).length ? global.TreatySystem.alliesOf(fac, g) : [];
+  }
+
   // 段 1·自己的长期战略记忆·读 fac.aiStrategy (action-engine.ensureStrategyV2 写)
   function _formatOwnStrategicMemory(fac) {
     var s = fac && fac.aiStrategy;
@@ -1202,7 +1205,7 @@
     };
     listFmt('objectives', s.objectives, 6);
     listFmt('threats', s.threats, 4);
-    listFmt('alliances', s.alliances, 4);
+    listFmt('alliances', _alliesOf(fac).map(function(f){ return f.name; }), 4);
     listFmt('claims', s.claims, 4);
     listFmt('grudges', s.grudges, 4);
     listFmt('militaryPlans', s.militaryPlans, 3);
@@ -1332,9 +1335,8 @@
       if (Array.isArray(s.militaryPlans) && s.militaryPlans.length) {
         lines.push('     militaryPlans·' + _arr(s.militaryPlans).slice(-3).map(function(x){ return _txt(x, 30); }).join(' / '));
       }
-      if (Array.isArray(s.alliances) && s.alliances.length) {
-        lines.push('     theirAllies·' + _arr(s.alliances).slice(-3).join(' / '));
-      }
+      var theirAllies = _alliesOf(o).map(function(f){ return f.name; });
+      if (theirAllies.length) lines.push('     theirAllies·' + theirAllies.slice(-3).join(' / '));
     });
     lines.push('  ► 用法·若对手 objectives 含本势力名 → 备防或先制·若对手 alliances 含本势力之敌 → 平衡外交·若对手赤字/虚弱 → 趁机施压。');
     return lines;
@@ -1346,7 +1348,7 @@
     if (!fac || !fac.name || !Array.isArray(G.facs)) return [];
     var myName = fac.name;
     var playerNames = _resolvePlayerFactionNames();
-    var myAllies = (fac.aiStrategy && Array.isArray(fac.aiStrategy.alliances)) ? fac.aiStrategy.alliances : [];
+    var myAllies = _alliesOf(fac);
     var candidates = [];
     G.facs.forEach(function(other) {
       if (!other || !other.name || other.name === myName) return;
@@ -1359,11 +1361,8 @@
         if (v >= 50) { score += 80; reasons.push('friendly'); }
         else if (v >= 30) { score += 40; reasons.push('warm'); }
       }
-      if (myAllies.indexOf(other.name) >= 0) { score += 70; reasons.push('declared-ally'); }
+      if (myAllies.indexOf(other) >= 0) { score += 120; reasons.push('declared-ally'); }
       var theirStrategy = other.aiStrategy;
-      if (theirStrategy && Array.isArray(theirStrategy.alliances) && theirStrategy.alliances.indexOf(myName) >= 0) {
-        score += 50; reasons.push('they-ally-me');
-      }
       // 同敌·共有 threats·算 partial ally
       if (fac.aiStrategy && theirStrategy && Array.isArray(fac.aiStrategy.threats) && Array.isArray(theirStrategy.threats)) {
         var sharedThreats = fac.aiStrategy.threats.filter(function(t){ return theirStrategy.threats.indexOf(t) >= 0; });
@@ -1521,7 +1520,9 @@
   // ──────────────────────────────────────────────────────────
   // Build prompt — 拼 fac state·让 LLM 全面理解再决策
   // ──────────────────────────────────────────────────────────
+  var _politicalBindings=new WeakMap();
   function _buildPrompt(fac) {
+    if(global.TM&&TM.PoliticalActions)return TM.PoliticalActions.prompt(fac,_politicalBindings.get(fac));
     var paradigm = (global.TM && global.TM.FactionParadigm) ? global.TM.FactionParadigm.detect(fac.name, fac) : 'generic';
     var era = (global.P && (global.P.scenarioName || (global.P.playerInfo && global.P.playerInfo.era))) || '';
     var turn = (global.GM && global.GM.turn) || 1;
@@ -1564,8 +1565,8 @@
     var extra = [];
     // G1·2026-05-22·智力反喂 3 段·必须在世界态势 / SC16 / 候选目标之前·让 LLM 先看见"自己的过去"再读"当前局面"
     _pushSection(extra, 'OWN_STRATEGIC_MEMORY', _formatOwnStrategicMemory(fac));
-    // ③-S2 前瞻式目标栈（开关 P.conf.factionGoalStackEnabled·默认关·关=本段不注入·prompt 等同现状）
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionGoalStackEnabled') : (P.conf && P.conf.factionGoalStackEnabled)) && global.TM && global.TM.FactionGoalStack && typeof global.TM.FactionGoalStack.formatForPrompt === 'function') {
+    // ③-S2 前瞻式目标栈（正式玩法·长期目标进入推演）
+    if (global.P && global.TM && global.TM.FactionGoalStack && typeof global.TM.FactionGoalStack.formatForPrompt === 'function') {
       try {
         var _goalTxt = global.TM.FactionGoalStack.formatForPrompt(fac);
         if (_goalTxt) _pushSection(extra, 'ACTIVE_GOALS', String(_goalTxt).split('\n').filter(function(x){ return x && x.trim(); }));
@@ -1575,8 +1576,8 @@
     if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('courtDebateEnabled') : (P.conf && P.conf.courtDebateEnabled)) && typeof _formatCourtDebateMemory === 'function') {
       _pushSection(extra, 'COURT_DEBATE_RECENT', _formatCourtDebateMemory());
     }
-    // 【势力 agent 社会·双向外交 S1】注入其他势力向本派提出的外交动议·让其按自己目标/宿怨/姿态回应(开关 factionAgentEnabled·默认关)
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionAgentEnabled') : (P.conf && P.conf.factionAgentEnabled)) && global.TM && global.TM.FactionDiplomacy) {
+    // 【势力 agent 社会·双向外交 S1】注入其他势力向本派提出的外交动议·让其按自己目标/宿怨/姿态回应(正式势力自主行为)
+    if (global.P && global.TM && global.TM.FactionDiplomacy) {
       _pushSection(extra, 'INCOMING_PROPOSALS', global.TM.FactionDiplomacy.formatIncomingProposals(fac, _currentTurn()));
       // 【S3】注入君上(玩家)对本派近期递交之议的答复(已纳/见拒)·让势力据真实结果调整对君策·非仅邦交 delta 间接推
       if (typeof global.TM.FactionDiplomacy.formatPlayerProposalOutcomes === 'function') {
@@ -1634,10 +1635,10 @@
     user += '{\n';
     user += '  "rationale": "主君考量·80-250 字·须含因果链·格式·Phase 1·X (cause: 何故而做)。Phase 2·Y (因 X 后果·或对 X 失败的补救)。Phase 3·Z (后续预防 / 长期承接·可选)。每 phase 必明 action_type + target·若只有一 phase 则只写 Phase 1·不可省略 cause 描述。",\n';
     user += '  "actions": [ ...本回合所有动作·0-8 条·每条按下表填字段 ]';
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionGoalStackEnabled') : (P.conf && P.conf.factionGoalStackEnabled))) {
+    if (global.P) {
       user += ',\n  "goalUpdates": { "advance":[{"id":"<ACTIVE_GOALS 中的目标 id>","stepDone":true,"note":"<本回合进展>"}], "resolve":[{"id":"<目标 id>","status":"achieved|failed|abandoned"}], "newGoals":[{"desc":"<新目标·勿与现有重复>","horizon":"long|short","steps":[{"desc":"<分步>"}],"priority":0}] }';
     }
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionAgentEnabled') : (P.conf && P.conf.factionAgentEnabled))) {
+    if (global.P) {
       user += ',\n  "posture": "本势力当前战略姿态(2-6字·如 扩张/守成/隐忍/结盟/孤立/复仇/观望/决战/称霸)·应随局势演进·若较上回合转变须在 rationale 说明因由"';
       user += ',\n  "proposals": [ {"toFaction":"<目标势力名·可含玩家方>","type":"alliance|nonaggression|deal|joint_action|ultimatum|peace","terms":"<条款·40字>","rationale":"<为何向其提此议·30字>"} ]·0-3 条·仅当确有外交意图主动向他派(或玩家)提议·不必每回合都提';
       user += ',\n  "proposalResponses": [ {"proposalId":"<INCOMING_PROPOSALS 段中该提议的 id·精确回应防同回合多提议错配>","from":"<提议来源势力名>","type":"<提议类型>","decision":"accept|reject|counter","reason":"<按你自己目标/宿怨/姿态权衡·30字>","counterTerms":"<若 counter 才填·还价条款·40字>"} ]·逐条回应 INCOMING_PROPOSALS 段中收到的提议(务必填其 id)·无收到则空数组';
@@ -1652,14 +1653,14 @@
     user += '\n  office_change    {kind:"promote|demote|appoint", target, newPosition(paradigm 头衔), loyaltyDelta:-10至10, reason}';
     user += '\n  fiscal_policy    {resource:"money|grain|cloth", treasuryDelta, incomeDelta, expenseDelta, reason}';
     user += '\n  military_order   {army, order:"change_commander|move|reinforce|train", commander, destination, soldiersDelta, moraleDelta, trainingDelta, reason}';
-    user += '\n  diplomacy        {targetFaction, relationDelta:-100至100, relationType, treaty, durationTurns, reason}';
+    user += '\n  diplomacy        {toFactionId, proposalType, terms, durationTurns, obligations} 仅为提案，双方签署同一版才成约';
     user += '\n  province_policy  {province, policy:"transfer_owner|pacify|extract|reform", ownerFaction, minxinDelta, corruptionDelta, unrestDelta, taxDelta, reason}';
     user += '\n  spy_or_intrigue  {targetFaction, intrigue:"spread_rumor|bribe|sabotage", relationDelta, pressure, reason}';
     user += '\n  rebellion_policy {targetFaction, policy:"incite|sponsor|pacify", support, reason}';
     user += '\n约束: 单轨 actions[]·不要再用 memorials/edict/chaoyi/office 顶层字段 (已废)·所有动作放 actions[]。type/enum 必须用给定值·content 必须中文古文风。';
     user += '\nTARGET RULE: char/army/province/faction names must come from ACTION_CANDIDATES or the visible context above. Prefer concrete actions[] that operationalize SC16_WORLD_DIRECTIVE; do not invent invisible characters or armies.';
     user += '\nLIMITS: actions[] 长度 0-8·宁少勿多·空数组也允许。';
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionGoalStackEnabled') : (P.conf && P.conf.factionGoalStackEnabled))) {
+    if (global.P) {
       user += '\nGOALS: 见 ACTIVE_GOALS 段·连贯推进既有目标(每回合通常 advance 一步)·达成则 resolve·世界剧变才 newGoals(≤1/回合)·goalUpdates.id 必须用 ACTIVE_GOALS 中真实 id·与 actions/rationale 保持一致。';
     }
 
@@ -1771,122 +1772,10 @@
         lastError = (e && e.message) || String(e || 'parse failed');
         failureKind = lastPossibleTruncation ? 'truncated_json' : (/timeout/i.test(lastError) ? 'timeout' : 'call_or_parse');
         try { console.warn('[npc-llm-decision] parse/call failed attempt ' + (i + 1), lastError); } catch(_){}
+        if ((e && (e._aiRetryExhausted || e.message === 'LLM timeout' || (typeof global._aiErrorIsTerminal === 'function' && global._aiErrorIsTerminal(e))))) { attempts = i + 1; break; }
       }
     }
     return { parsed:null, diagnostics:{ kind:failureKind, error:lastError, rawPreview:lastRawPreview, rawLength:lastRawLength, possibleTruncation:lastPossibleTruncation, attempts:attempts, maxTokens:maxTokens } };
-  }
-
-  // ─── 【A·按需取数 S2】tool-calling 决策路径(开关 factionToolDecisionEnabled·默认关·关时本段完全不执行) ───
-  // 核心 prompt(8 核心段+2 外交段)+ 6 工具 → 势力按需查 → 第二轮出决策·返回与 _callLLMDecision **同形** {parsed,diagnostics}(drop-in)·任何缺件/异常/解析失败一律回落原单发(保决策不丢)
-  function _buildPromptCore(fac) {
-    _promptBuildMode = 'core';
-    var p;
-    try { p = _buildPrompt(fac); } finally { _promptBuildMode = 'full'; }  // 同步无 await·set→build→reset 原子·并发安全
-    p.system += '\n\nTOOLS_USAGE: 上面 AI_DECISION_CONTEXT 只含核心情报(战略记忆/目标/可选行动/邦交战事/财政/君主/世界态势)。其余情报(对手心智·朝堂博弈·我方往绩·世界细况·我方家底·历史先例)未给·你可调用工具按需补取。先调你这回合真正需要的工具(最多 4 个·不需要则一个都不调·直接出决策)·拿到后再输出决策 JSON。勿重复查 AI_DECISION_CONTEXT 已有的。';
-    return p;
-  }
-
-  function _factionToolCtx(fac) {
-    var entry = (global.GM && global.GM._facIndex && global.GM._facIndex[fac.name]) || null;
-    var alive = (entry && entry.chars) ? entry.chars.filter(function (c) { return c.alive !== false; }) : [];
-    function _safe(fn) { return function () { try { return fn.apply(null, arguments); } catch (e) { return ''; } }; }
-    return {
-      fac: fac, alive: alive,
-      formatters: {
-        opponentMindModel: _safe(function (f) { return _formatOpponentMindModel(f); }),
-        allyMindModel: _safe(function (f) { return _formatAllyMindModel(f); }),
-        courtDebate: _safe(function () { return (typeof _formatCourtDebateMemory === 'function') ? _formatCourtDebateMemory() : ''; }),
-        worldDirective: _safe(function (f) { return _formatSc16DirectiveForFac(f); }),
-        lastTurnFailures: _safe(function (f) { return _formatLastTurnFailures(f); }),
-        lastTurnCompliance: _safe(function (f) { return _formatLastTurnCompliance(f); }),
-        decisionStyleTrend: _safe(function (f) { return _formatDecisionStyleTrend(f); }),
-        factionTrajectory: _safe(function (f) { return _formatFactionTrajectory(f); }),
-        recentWorld: _safe(function (f) { return _formatRecentWorld(f.name); }),
-        playerRecent: _safe(function () { return _formatPlayerRecent(); }),
-        worldStatus: _safe(function (f) { return _formatWorldStatus(f); }),
-        ownAdminHierarchy: _safe(function (f) { return _formatOwnAdminHierarchy(f); }),
-        militaryContext: _safe(function (f) { return _formatMilitaryContext(f); }),
-        fiscalContext: _safe(function (f) { return _formatFiscalContext(f); }),
-        // 官制 agent 化·query_office 按需取数(返 duties 职责描述·复用 queryOfficeDetail·query 签名同 recall·查当前 GM.officeTree 含玩家本回合任免/拟制改制·不脱节)
-        officeQuery: function (query) {
-          var qod = global.queryOfficeDetail;
-          return (typeof qod === 'function') ? qod(global.GM, String(query || '').trim()) : '';
-        },
-        // 【S3】query-aware·复用②(TM.MemoryAgentTools.exec 'recall_by_term')做真检索·无②/无命中/异常→回落人物记忆(返回 Promise·handle 已 await)
-        recall: function (query, c) {
-          var q = String(query || '').trim();
-          var mat = global.TM && global.TM.MemoryAgentTools;
-          var _fallback = function () { return (typeof _formatCharacterMemory === 'function') ? _formatCharacterMemory(c && c.alive) : ''; };
-          if (!q || !mat || typeof mat.exec !== 'function') return _fallback();
-          return Promise.resolve(mat.exec('recall_by_term', { terms: [q], limit: 6 }, global.GM)).then(function (r) {
-            if (r && r.ok && Array.isArray(r.hits) && r.hits.length) {
-              return r.hits.slice(0, 6).map(function (h) {
-                var t = (h && (h.text || h.summary || h.title || h.content || h.desc)) || '';
-                return '· ' + String(t).slice(0, 120) + (h && h.turn ? ' (T' + h.turn + ')' : '');
-              }).join('\n');
-            }
-            return _fallback();
-          }).catch(_fallback);
-        }
-      }
-    };
-  }
-
-  // 【S3·观测】滚动记录工具路径每次决策的轮数/查询数/工具名(供真机看 A 的实际行为与成本·cap 40)
-  function _recordFacToolStat(facName, rounds, toolCalls, toolNames) {
-    try {
-      var GM = global.GM; if (!GM) return;
-      if (!Array.isArray(GM._factionToolStats)) GM._factionToolStats = [];
-      GM._factionToolStats.push({ turn: _currentTurn(), fac: facName, rounds: rounds, toolCalls: toolCalls, tools: toolNames || [] });
-      if (GM._factionToolStats.length > 40) GM._factionToolStats = GM._factionToolStats.slice(-40);
-    } catch (e) {}
-  }
-
-  async function _decideViaTools(fac, opts) {
-    opts = opts || {};
-    // 缺件兜底：工具基础设施未就绪 → 回落原单发(不因缺件而崩)
-    if (typeof global.callAIWithTools !== 'function' || !(global.TM && global.TM.FactionDecisionTools)) {
-      return _callLLMDecision(_buildPrompt(fac), opts);
-    }
-    var maxTokens = _precisionMaxTokens(opts);
-    var timeoutMs = _safeNum(opts.timeoutMs || (global.P && P.conf && P.conf.npcAiPrecisionTimeoutMs)) || 0;
-    try {
-      var core = _buildPromptCore(fac);
-      var combined = core.system + '\n\n' + core.user;
-      var defs = global.TM.FactionDecisionTools.defs();
-      var ctx = _factionToolCtx(fac);
-      // 第一轮：核心 prompt + 工具(势力自取所需)·【S3】id 供 TokenUsageTracker 按 id 记账
-      var r1 = await _withTimeout(global.callAIWithTools(combined, defs, {
-        maxTok: maxTokens, tier: 'secondary', priority: 'background', maxRetries: 1, timeoutMs: timeoutMs || undefined, allowText: true, id: 'faction_tool:r1'
-      }), timeoutMs);
-      var toolCalls = (r1 && Array.isArray(r1.toolCalls)) ? r1.toolCalls.slice(0, 4) : [];  // 护栏 ≤4/势力
-      if (!toolCalls.length) {
-        // 未查工具 → r1.text 即决策 JSON(简单回合·1 轮即出·更省)
-        var p0 = _parseDecisionJson((r1 && r1.text) || '');
-        if (p0) { _recordFacToolStat(fac.name, 1, 0, []); return { parsed: p0, diagnostics: { kind: 'ok', via: 'tools', rounds: 1, toolCalls: 0, maxTokens: maxTokens } }; }
-        return _callLLMDecision(_buildPrompt(fac), opts);  // 既没查也没给 JSON → 回落原单发
-      }
-      // 执行工具·收集结果(handle 已 async·须 await·注入真 _format*/②recall)
-      var toolResultText = '', _toolNames = [];
-      for (var _ti = 0; _ti < toolCalls.length; _ti++) {
-        var _tc = toolCalls[_ti] || {};
-        if (!_tc.name) continue;
-        var _res = await global.TM.FactionDecisionTools.handle(_tc.name, _tc.input || {}, ctx);
-        toolResultText += '\n\n【工具·' + _tc.name + '】\n' + ((_res && _res.text) || '(无)');
-        _toolNames.push(_tc.name);
-      }
-      // 第二轮：核心 + 工具结果 → 出决策(单发·复用 callAI)·【S3】id 记账
-      var round2 = combined + '\n\n你已按需查得以下补充情报：' + toolResultText + '\n\n现综合全部情报·只返回决策 JSON(格式如上·不要 markdown 不要解释)。';
-      var raw2 = await _withTimeout(global.callAI(round2, maxTokens, null, 'secondary', {
-        priority: 'background', maxRetries: 1, timeoutMs: timeoutMs || undefined, id: 'faction_tool:r2'
-      }), timeoutMs);
-      var p2 = _parseDecisionJson(raw2);
-      if (p2) { _recordFacToolStat(fac.name, 2, _toolNames.length, _toolNames); return { parsed: p2, diagnostics: { kind: 'ok', via: 'tools', rounds: 2, toolCalls: _toolNames.length, maxTokens: maxTokens } }; }
-      return _callLLMDecision(_buildPrompt(fac), opts);  // 第二轮没解析出 → 回落原单发(保决策不丢)
-    } catch (e) {
-      try { console.warn('[npc-llm-decision·tools] fallback to single-shot:', (e && e.message) || e); } catch (_) {}
-      return _callLLMDecision(_buildPrompt(fac), opts);  // 任何异常 → 回落原单发
-    }
   }
 
   var VALID_MEM_TYPES = ['军务','政务','民生','经济','人事','密奏'];
@@ -2001,508 +1890,14 @@
     return actions.filter(function(a){ return CANONICAL_ACTION_TYPES.indexOf(a.type) >= 0; });
   }
 
-  function _bucketActions(actions) {
-    var buckets = {};
-    _arr(actions).forEach(function(a) {
-      if (!a || !a.type) return;
-      if (!buckets[a.type]) buckets[a.type] = [];
-      buckets[a.type].push(a);
-    });
-    return buckets;
-  }
-
-  function _trimLedger(fac) {
-    if (fac && Array.isArray(fac._npcLlmActionLedger) && fac._npcLlmActionLedger.length > 80) {
-      fac._npcLlmActionLedger = fac._npcLlmActionLedger.slice(-80);
-    }
-  }
-
-  function _pushFacTrajectory(fac, key, rec) {
-    if (!fac || !key || !rec) return;
-    if (!Array.isArray(fac[key])) fac[key] = [];
-    fac[key].push(rec);
-    if (fac[key].length > 30) fac[key] = fac[key].slice(-30);
-  }
-
-  function _findArmy(name) {
-    var G = global.GM || {};
-    var key = String(name || '').trim();
-    if (!key || !Array.isArray(G.armies)) return null;
-    return G.armies.find(function(a) {
-      if (!a) return false;
-      return [a.name, a.armyName, a.id, a.unitName, a.title].some(function(v){ return String(v || '').trim() === key; });
-    }) || null;
-  }
-
-  function _armyCommander(army) {
-    if (!army) return '';
-    return String(army.commander || army.commanderName || army.general || army.leader || '').trim();
-  }
-
-  function _syncArmyCommanderAliases(army, commander) {
-    if (!army) return false;
-    commander = String(commander || '').trim();
-    var changed = false;
-    ['commander','commanderName','commanderDisplayName','commander_name','general','generalName','leader','leaderName','chiefCommander','chiefGeneral','mainGeneral'].forEach(function(k) {
-      if (army[k] !== commander) {
-        army[k] = commander;
-        changed = true;
-      }
-    });
-    return changed;
-  }
-
-  function _applyMilitaryOrder(fac, action, turn) {
-    var p = action.payload || {};
-    var armyName = p.army || p.armyName || p.name || p.unitName || p.unit || '';
-    var commander = p.commander || p.commanderName || p.general || p.leader || p.newCommander || p.newGeneral || '';
-    var reason = p.reason || p.rationale || '';
-    var army = _findArmy(armyName);
-    if (!army) return { ok: false, reason: 'army not found', army: armyName };
-    var oldCommander = _armyCommander(army);
-    var usedGlobal = false;
-    if (typeof global.applyAIArmyChange === 'function') {
-      try {
-        var res = global.applyAIArmyChange({
-          name: armyName,
-          commander: commander,
-          destination: p.destination,
-          location: p.location,
-          garrison: p.garrison,
-          reason: reason
-        }, { source: 'faction-npc-llm-action' });
-        usedGlobal = !!(res && res.ok);
-      } catch(_){}
-    }
-    if (!usedGlobal && commander) _syncArmyCommanderAliases(army, commander);
-    if (!usedGlobal) {
-      if (p.destination) army.destination = p.destination;
-      if (p.location || p.garrison) {
-        army.location = p.location || p.garrison;
-        army.garrison = p.garrison || p.location;
-      }
-    }
-    var rec = {
-      id: action.actionId,
-      turn: turn,
-      action: p.order || p.kind || 'military_order',
-      army: army.name || armyName,
-      commanderFrom: oldCommander,
-      commanderTo: commander || _armyCommander(army),
-      reason: reason,
-      _generatedByLlm: true,
-      _decisionId: action.decisionId,
-      _actionId: action.actionId,
-      _actionType: action.type
-    };
-    _pushFacTrajectory(fac, 'npcMilitaryActions', rec);
-    return { ok: true, detail: { army: rec.army, commanderFrom: oldCommander, commanderTo: rec.commanderTo } };
-  }
-
-  function _findRelationRecord(from, to) {
-    var G = global.GM || {};
-    var list = Array.isArray(G.factionRelations) ? G.factionRelations : [];
-    return list.find(function(r){ return r && r.from === from && r.to === to; }) || null;
-  }
-
-  function _upsertRelationRecord(from, to, patch) {
-    var G = global.GM || {};
-    if (!Array.isArray(G.factionRelations)) G.factionRelations = [];
-    var rec = _findRelationRecord(from, to);
-    if (!rec) {
-      rec = { from: from, to: to, type: 'neutral', value: 0, desc: '' };
-      G.factionRelations.push(rec);
-    }
-    if (patch.type != null) rec.type = patch.type;
-    if (patch.value != null) rec.value = _clamp(_safeNum(patch.value), -100, 100);
-    if (patch.desc != null) rec.desc = patch.desc;
-    return rec;
-  }
-
-  function _applyDiplomacy(fac, action, turn) {
-    var p = action.payload || {};
-    var from = p.fromFaction || p.actorFaction || action.faction || (fac && fac.name) || '';
-    var to = p.targetFaction || p.toFaction || p.target || p.to || '';
-    if (!from || !to || from === to) return { ok: false, reason: 'missing faction target' };
-    var delta = _safeNum(p.relationDelta != null ? p.relationDelta : p.delta);
-    var oldRec = _findRelationRecord(from, to) || _findRelationRecord(to, from);
-    var oldValue = oldRec && oldRec.value != null ? _safeNum(oldRec.value) : 0;
-    var nextValue = (p.value != null) ? _clamp(_safeNum(p.value), -100, 100) : _clamp(oldValue + delta, -100, 100);
-    var relType = p.relationType || p.newType || p.status || (oldRec && oldRec.type) || 'neutral';
-    var desc = p.reason || p.event || p.desc || '';
-    if (typeof global.setFactionRelation === 'function') {
-      try { global.setFactionRelation(from, to, { value: nextValue, type: relType, desc: desc }, { mirror: true }); } catch(_){}
-    } else {
-      _upsertRelationRecord(from, to, { value: nextValue, type: relType, desc: desc });
-      _upsertRelationRecord(to, from, { value: nextValue, type: relType, desc: desc });
-    }
-    var rec = {
-      id: action.actionId,
-      turn: turn,
-      from: from,
-      to: to,
-      relationFrom: oldValue,
-      relationTo: nextValue,
-      relationType: relType,
-      reason: desc,
-      _generatedByLlm: true,
-      _decisionId: action.decisionId,
-      _actionId: action.actionId,
-      _actionType: action.type
-    };
-    _pushFacTrajectory(fac, 'npcDiplomacyActions', rec);
-    return { ok: true, detail: { from: from, to: to, relationFrom: oldValue, relationTo: nextValue } };
-  }
-
-  function _applyProvincePolicy(fac, action, turn) {
-    var p = action.payload || {};
-    var province = p.province || p.region || p.division || p.name || '';
-    var owner = p.ownerFaction || p.newOwner || p.targetFaction || p.faction || p.toFaction || '';
-    var reason = p.reason || p.rationale || '';
-    if (!province || !owner) return { ok: false, reason: 'missing province/owner', province: province };
-    var G = global.GM || {};
-    var oldOwner = (G._provinceToFaction && G._provinceToFaction[province])
-      || (G.provinceStats && G.provinceStats[province] && G.provinceStats[province].owner)
-      || '';
-    var changed = false;
-    if (global.TM && global.TM.FactionMembership && typeof global.TM.FactionMembership.assignProvince === 'function') {
-      try { changed = global.TM.FactionMembership.assignProvince(province, owner, { reason: reason || '势力精细推演', silent: true }); } catch(_){}
-    }
-    if (!changed) {
-      if (!G._provinceToFaction) G._provinceToFaction = {};
-      G._provinceToFaction[province] = owner;
-      if (!G.provinceStats) G.provinceStats = {};
-      if (!G.provinceStats[province]) G.provinceStats[province] = {};
-      G.provinceStats[province].owner = owner;
-      if (Array.isArray(G.facs)) {
-        G.facs.forEach(function(f) {
-          if (!f || !f.name) return;
-          if (Array.isArray(f.territories)) f.territories = f.territories.filter(function(x){ return x !== province; });
-          if (Array.isArray(f.provinceIds)) f.provinceIds = f.provinceIds.filter(function(x){ return x !== province; });
-          if (f.name === owner) {
-            if (!Array.isArray(f.territories)) f.territories = [];
-            if (!Array.isArray(f.provinceIds)) f.provinceIds = [];
-            if (f.territories.indexOf(province) < 0) f.territories.push(province);
-            if (f.provinceIds.indexOf(province) < 0) f.provinceIds.push(province);
-          }
-        });
-      }
-      changed = oldOwner !== owner;
-    }
-    var rec = {
-      id: action.actionId,
-      turn: turn,
-      province: province,
-      policy: p.policy || 'transfer_owner',
-      ownerFrom: oldOwner,
-      ownerTo: owner,
-      reason: reason,
-      changed: changed,
-      _generatedByLlm: true,
-      _decisionId: action.decisionId,
-      _actionId: action.actionId,
-      _actionType: action.type
-    };
-    _pushFacTrajectory(fac, 'npcProvincePolicies', rec);
-    return { ok: true, detail: { province: province, ownerFrom: oldOwner, ownerTo: owner } };
-  }
-
-  function _applyFiscalPolicy(fac, action, turn) {
-    var p = action.payload || {};
-    var resource = String(p.resource || p.kind || 'money').trim();
-    if (['money','grain','cloth'].indexOf(resource) < 0) resource = 'money';
-    var delta = p.treasuryDelta != null ? _safeNum(p.treasuryDelta)
-      : p.delta != null ? _safeNum(p.delta)
-      : p.amount != null ? _safeNum(p.amount)
-      : 0;
-    if (!delta || !fac || !fac.treasury || typeof fac.treasury !== 'object') {
-      return { ok: false, reason: 'missing treasury/delta' };
-    }
-    var before = _safeNum(fac.treasury[resource]);
-    fac.treasury[resource] = Math.max(0, before + delta);
-    var rec = {
-      id: action.actionId,
-      turn: turn,
-      resource: resource,
-      delta: delta,
-      from: before,
-      to: fac.treasury[resource],
-      reason: p.reason || p.rationale || '',
-      _generatedByLlm: true,
-      _decisionId: action.decisionId,
-      _actionId: action.actionId,
-      _actionType: action.type
-    };
-    _pushFacTrajectory(fac, 'npcFiscalActions', rec);
-    return { ok: true, detail: { resource: resource, from: before, to: fac.treasury[resource], delta: delta } };
-  }
-
   // ──────────────────────────────────────────────────────────
   // Apply decision·按 schema 改 fac/chars 数据
   // ──────────────────────────────────────────────────────────
-  function _applyDecision(fac, decision, opts) {
-    var engine = _actionEngine();
-    if (engine && typeof engine.applyDecision === 'function') {
-      return engine.applyDecision(fac, decision, opts || {});
-    }
-    // F0·2026-05-22·~260 行 fallback 应已死 (action-engine 在 index.html 中先于 decision 加载)·warn 一次以便回收·下个 sprint 评估删除
-    try { console.warn('[npc-llm-decision] _applyDecision fallback fired·FactionActionEngine missing — please report'); } catch(_){}
-    var turn = (global.GM && global.GM.turn) || 1;
-    var entry = (global.GM && global.GM._facIndex && global.GM._facIndex[fac.name]) || null;
-    var alive = (entry && entry.chars) ? entry.chars.filter(function(c){ return c.alive !== false; }) : [];
-    var ruler = alive.find(function(c){ return _classifyChar(c) === 'ruler'; }) || alive[0];
-
-    var normalizedActions = _normalizeDecisionActions(fac, decision, { turn: turn });
-    var actionBuckets = _bucketActions(normalizedActions);
-    var summary = { memorials: 0, edicts: 0, chaoyi: 0, office: 0, actions: 0, skippedActions: 0 };
-    function nextAction(type) {
-      var list = actionBuckets[type] || [];
-      return list.shift() || _makeAction(_makeDecisionId(fac, turn), turn, fac, type, summary.actions + summary.skippedActions, {});
-    }
-    function recordAction(action, status, detail) {
-      if (!action) return;
-      if (!Array.isArray(fac._npcLlmActionLedger)) fac._npcLlmActionLedger = [];
-      fac._npcLlmActionLedger.push({
-        decisionId: action.decisionId,
-        actionId: action.actionId,
-        type: action.type,
-        turn: turn,
-        status: status || 'applied',
-        detail: detail || null
-      });
-      if (status === 'applied') summary.actions++;
-      else summary.skippedActions++;
-      _trimLedger(fac);
-    }
-
-    // 1. memorials
-    decision.memorials.forEach(function(m, idx){
-      var action = nextAction('memorial');
-      var char = alive.find(function(c){ return c.name === m.from; });
-      if (!char) { recordAction(action, 'skipped', { reason: 'char not found', target: m.from }); return; }  // LLM hallucinated char·skip
-      var loyaltyDelta = _clamp(_safeNum(m.loyaltyDelta), -10, 10);
-      char.loyalty = _clamp(_safeNum(char.loyalty) + loyaltyDelta, 0, 100);
-      if (!Array.isArray(char._memorialMemory)) char._memorialMemory = [];
-      char._memorialMemory.push(turn + ': ' + m.type + '·' + m.rulerDecision);
-      if (char._memorialMemory.length > 10) char._memorialMemory = char._memorialMemory.slice(-10);
-
-      var rec = {
-        id: 'npcm_llm_' + turn + '_' + fac.name + '_' + idx,
-        from: m.from,
-        fromRole: _classifyChar(char),
-        to: ruler ? ruler.name : '',
-        type: m.type,
-        subtype: m.type === '密奏' ? '密折' : '上疏',
-        content: m.content,
-        status: m.rulerDecision,
-        ruling: m.ruling || '',
-        turn: turn,
-        resolvedTurn: turn,
-        impact: { loyaltyDelta: loyaltyDelta, memoryNote: turn + ': ' + m.type + '·' + m.rulerDecision },
-        _generatedByLlm: true,
-        _decisionId: action.decisionId,
-        _actionId: action.actionId,
-        _actionType: action.type
-      };
-      if (!Array.isArray(fac.npcMemorials)) fac.npcMemorials = [];
-      if (fac.npcMemorials.length > 30) fac.npcMemorials = fac.npcMemorials.slice(-30);
-      fac.npcMemorials.push(rec);
-      // Phase H2·LLM 决策也入近事快报
-      if (global.TM && global.TM.FactionNpcNewsBridge) {
-        try { global.TM.FactionNpcNewsBridge.pushMemorial(fac, rec); } catch(_){}
-      }
-      summary.memorials++;
-      recordAction(action, 'applied', { from: m.from, type: m.type });
-    });
-
-    // 2. edict
-    if (decision.edict) {
-      var edictAction = nextAction('edict');
-      var ed = decision.edict;
-      var treasuryDelta = _clamp(_safeNum(ed.treasuryDelta), -1000000, 1000000);
-      if (fac.treasury && typeof fac.treasury === 'object') {
-        fac.treasury.money = Math.max(0, _safeNum(fac.treasury.money) + treasuryDelta);
-      }
-      var loyDeltas = ed.loyaltyDeltas || {};
-      ['court', 'general', 'clan'].forEach(function(role){
-        var d = _clamp(_safeNum(loyDeltas[role]), -15, 15);
-        if (!d) return;
-        alive.forEach(function(c){
-          if (_classifyChar(c) !== role) return;
-          c.loyalty = _clamp(_safeNum(c.loyalty) + d, 0, 100);
-        });
-      });
-      var edictRec = {
-        id: 'npce_llm_' + turn + '_' + fac.name,
-        issuer: ruler ? ruler.name : '',
-        turn: turn,
-        type: ed.type,
-        content: ed.content,
-        trigger: ed.trigger || '',
-        effects: { treasuryDelta: treasuryDelta, loyaltyDeltas: loyDeltas },
-        applied: true,
-        _generatedByLlm: true,
-        _decisionId: edictAction.decisionId,
-        _actionId: edictAction.actionId,
-        _actionType: edictAction.type
-      };
-      if (!Array.isArray(fac.npcEdicts)) fac.npcEdicts = [];
-      if (fac.npcEdicts.length > 30) fac.npcEdicts = fac.npcEdicts.slice(-30);
-      fac.npcEdicts.push(edictRec);
-      if (global.TM && global.TM.FactionNpcNewsBridge) {
-        try { global.TM.FactionNpcNewsBridge.pushEdict(fac, edictRec); } catch(_){}
-      }
-      summary.edicts++;
-      recordAction(edictAction, 'applied', { type: ed.type, treasuryDelta: treasuryDelta });
-    }
-
-    // 3. chaoyi
-    if (decision.chaoyi) {
-      var chaoyiAction = nextAction('court_alignment');
-      var cy = decision.chaoyi;
-      var pid = _clamp(_safeNum(cy.partyImbalanceDelta), -0.3, 0.3);
-      if (fac.derivedHealth && fac.derivedHealth._source) {
-        fac.derivedHealth._source.partyImbalance = _clamp(_safeNum(fac.derivedHealth._source.partyImbalance) + pid, 0, 1);
-      }
-      var lByP = cy.loyaltyDeltaByParty || {};
-      Object.keys(lByP).forEach(function(p){
-        var d = _clamp(_safeNum(lByP[p]), -10, 10);
-        alive.forEach(function(c){
-          if (c.party !== p) return;
-          c.loyalty = _clamp(_safeNum(c.loyalty) + d, 0, 100);
-        });
-      });
-      var cyRec = {
-        id: 'npccy_llm_' + turn + '_' + fac.name,
-        turn: turn,
-        type: cy.type,
-        parties: Object.keys(lByP),
-        participants: [],  // LLM 没指明·留空
-        summary: cy.summary || '',
-        effects: { partyImbalanceDelta: pid, loyaltyDeltaByParty: lByP },
-        _generatedByLlm: true,
-        _decisionId: chaoyiAction.decisionId,
-        _actionId: chaoyiAction.actionId,
-        _actionType: chaoyiAction.type
-      };
-      if (!Array.isArray(fac.npcChaoyi)) fac.npcChaoyi = [];
-      if (fac.npcChaoyi.length > 30) fac.npcChaoyi = fac.npcChaoyi.slice(-30);
-      fac.npcChaoyi.push(cyRec);
-      if (global.TM && global.TM.FactionNpcNewsBridge) {
-        try { global.TM.FactionNpcNewsBridge.pushChaoyi(fac, cyRec); } catch(_){}
-      }
-      summary.chaoyi++;
-      recordAction(chaoyiAction, 'applied', { type: cy.type, partyImbalanceDelta: pid });
-    }
-
-    // 4. office
-    decision.office.forEach(function(o, idx){
-      var officeAction = nextAction('office_change');
-      var char = alive.find(function(c){ return c.name === o.target; });
-      if (!char) { recordAction(officeAction, 'skipped', { reason: 'char not found', target: o.target }); return; }
-      var d = _clamp(_safeNum(o.loyaltyDelta), -15, 15);
-      var posBefore = char.position || char.officialTitle || char.role || char.title || '';
-      var hookResult = null;
-      var appointHook = (typeof global.onAppointment === 'function')
-        ? global.onAppointment
-        : ((global.AIChangeApplier && typeof global.AIChangeApplier.onAppointment === 'function') ? global.AIChangeApplier.onAppointment : null);
-      if (appointHook && o.newPosition) {
-        try { hookResult = appointHook(o.target, o.newPosition, { dept: o.dept || o.deptHint || '' }); } catch(_){}
-      }
-      char.position = o.newPosition || char.officialTitle || posBefore;
-      if (o.newPosition && !char.officialTitle) char.officialTitle = o.newPosition;
-      char.loyalty = _clamp(_safeNum(char.loyalty) + d, 0, 100);
-
-      var rec = {
-        id: 'npco_llm_' + turn + '_' + fac.name + '_' + idx,
-        action: o.kind,
-        target: o.target,
-        ruler: ruler ? ruler.name : '',
-        reason: o.reason || '',
-        effect: { positionFrom: posBefore, positionTo: char.position, loyaltyDelta: d, appointmentHook: !!(hookResult && hookResult.ok), treeUpdated: !!(hookResult && hookResult.treeUpdated) },
-        turn: turn,
-        _generatedByLlm: true,
-        _decisionId: officeAction.decisionId,
-        _actionId: officeAction.actionId,
-        _actionType: officeAction.type
-      };
-      if (!Array.isArray(fac.npcOfficeActions)) fac.npcOfficeActions = [];
-      if (fac.npcOfficeActions.length > 30) fac.npcOfficeActions = fac.npcOfficeActions.slice(-30);
-      fac.npcOfficeActions.push(rec);
-      if (global.TM && global.TM.FactionNpcNewsBridge) {
-        try { global.TM.FactionNpcNewsBridge.pushOffice(fac, rec); } catch(_){}
-      }
-      summary.office++;
-      recordAction(officeAction, 'applied', { target: o.target, kind: o.kind, positionTo: char.position });
-    });
-
-    function applyNativeOfficeChange(localFac, action, localTurn) {
-      var o = action.payload || {};
-      var target = o.target || o.char || o.name || '';
-      var char = alive.find(function(c){ return c.name === target; });
-      if (!char) return { ok: false, reason: 'char not found', target: target };
-      var d = _clamp(_safeNum(o.loyaltyDelta != null ? o.loyaltyDelta : o.loyalty_delta), -15, 15);
-      var posBefore = char.position || char.officialTitle || char.role || char.title || '';
-      var newPosition = o.newPosition || o.position || o.post || o.title || posBefore;
-      var hookResult = null;
-      var appointHook = (typeof global.onAppointment === 'function')
-        ? global.onAppointment
-        : ((global.AIChangeApplier && typeof global.AIChangeApplier.onAppointment === 'function') ? global.AIChangeApplier.onAppointment : null);
-      if (appointHook && newPosition) {
-        try { hookResult = appointHook(target, newPosition, { dept: o.dept || o.deptHint || '' }); } catch(_){}
-      }
-      char.position = newPosition || char.officialTitle || posBefore;
-      if (newPosition && !char.officialTitle) char.officialTitle = newPosition;
-      char.loyalty = _clamp(_safeNum(char.loyalty) + d, 0, 100);
-      var rec = {
-        id: action.actionId,
-        action: o.kind || o.action || 'appoint',
-        target: target,
-        ruler: ruler ? ruler.name : '',
-        reason: o.reason || '',
-        effect: { positionFrom: posBefore, positionTo: char.position, loyaltyDelta: d, appointmentHook: !!(hookResult && hookResult.ok), treeUpdated: !!(hookResult && hookResult.treeUpdated) },
-        turn: localTurn,
-        _generatedByLlm: true,
-        _decisionId: action.decisionId,
-        _actionId: action.actionId,
-        _actionType: action.type
-      };
-      _pushFacTrajectory(localFac, 'npcOfficeActions', rec);
-      return { ok: true, detail: { target: target, positionTo: char.position } };
-    }
-
-    function applyNativeBucket(type, summaryKey, applier) {
-      var list = actionBuckets[type] || [];
-      list.forEach(function(action) {
-        var res = applier(fac, action, turn);
-        if (res && res.ok) {
-          summary[summaryKey] = (summary[summaryKey] || 0) + 1;
-          recordAction(action, 'applied', res.detail || null);
-        } else {
-          recordAction(action, 'skipped', { reason: (res && res.reason) || 'apply failed' });
-        }
-      });
-      actionBuckets[type] = [];
-    }
-
-    // 5. native expanded actions·统一 actions[] 写回
-    applyNativeBucket('office_change', 'office', applyNativeOfficeChange);
-    applyNativeBucket('fiscal_policy', 'fiscalPolicy', _applyFiscalPolicy);
-    applyNativeBucket('military_order', 'military', _applyMilitaryOrder);
-    applyNativeBucket('diplomacy', 'diplomacy', _applyDiplomacy);
-    applyNativeBucket('province_policy', 'provincePolicy', _applyProvincePolicy);
-
-    // 5. rationale·写到 fac._lastLlmRationale
-    if (decision.rationale) fac._lastLlmRationale = { turn: turn, text: decision.rationale };
-
-    return summary;
+  function _applyDecision(fac,decision,opts) {
+    var engine=global.TM&&TM.FactionActionEngine;
+    return engine?engine.applyDecision(fac,decision,opts||{}):{actions:0,skippedActions:1,reason:'political_domain_unavailable'};
   }
 
-  // ──────────────────────────────────────────────────────────
-  // Public API
-  // ──────────────────────────────────────────────────────────
-
-  // 单 fac LLM 决策·async·返回 summary
   // Slice 2·本地启发式兜底·LLM 决策解析彻底失败时据势力当前态势择一保守之策(edict)·免整回合躺平·走同一 applyDecision 管线
   function _buildTemplateFallbackDecision(fac, opts) {
     opts = opts || {};
@@ -2548,85 +1943,38 @@
     return { summary: summary, decisionId: fbId, rationale: decision.rationale };
   }
 
-  async function decideFor(facName, opts) {
-    opts = opts || {};
-    if (!_isEnabled()) return { skipped: true, reason: 'LLM mode off' };
-    if (typeof global.GM === 'undefined') return { skipped: true, reason: 'no GM' };
-    var fac = global.GM.facs.find(function(x){ return x && x.name === facName; });
-    if (!fac) return { skipped: true, reason: 'fac not found' };
-    var playerFacNames = _resolvePlayerFactionNames();
-    if (_isPlayerFaction(fac, playerFacNames)) return { skipped: true, reason: 'player faction' };
-    var ledgerRun = _beginLedgerRun(fac.name, opts);
-    if (!ledgerRun.ok) return { skipped: true, reason: ledgerRun.reason, turn: ledgerRun.turn, currentTurn: ledgerRun.currentTurn };
-    var ledgerToken = ledgerRun.token;
+  async function decideFor(facName,opts) {
+    opts=opts||{};
+    if(!_isEnabled())return {skipped:true,reason:'LLM mode off'};
+    var boundary=global.TM&&TM.PoliticalActions,world=global.GM;
+    if(!boundary||!world)return {skipped:true,reason:'political_boundary_unavailable'};
+    var migration=boundary.migrate(world);if(!migration.ok)return {failed:true,reason:migration.reason};
+    var fac=boundary.resolve('organization',facName,world);
+    if(!fac)return {skipped:true,reason:'unknown_or_ambiguous_faction'};
+    if(_politicalBindings.has(fac))return {skipped:true,reason:'decision_already_pending'};
+    var selected=opts.actorId?{actor:boundary.resolve('character',{id:opts.actorId}),assignment:{positionId:opts.actingPositionId}}:boundary.choose(fac);
+    if(!selected||!selected.actor)return {skipped:true,reason:'representative_unresolved'};
+    if(TM.FactionDiplomacy)TM.FactionDiplomacy.advance();
+    var context=boundary.bind(fac,selected.actor.id,{actingPositionId:opts.actingPositionId||selected.assignment.positionId||selected.assignment.pos&&selected.assignment.pos.id,authorityRef:opts.authorityRef||selected.assignment.authorityRef,source:opts.source||'faction-planner',sourceId:opts.sourceId});
+    if(!context)return {skipped:true,reason:'human_or_invalid_actor'};
+    var ledgerRun=_beginLedgerRun(fac.id,opts);if(!ledgerRun.ok)return {skipped:true,reason:ledgerRun.reason};
+    var token=ledgerRun.token;var boundRun=_readLedger(token.turn).runs[token.fac];boundRun.actorId=context.actorId;boundRun.actingPositionId=context.actingPositionId;boundRun.sourceKind='proposal';_politicalBindings.set(fac,context);
+    try {
 
-    // 【A·按需取数 S2】开关开→工具路径(势力按需取数·2轮)·关→原单发(下两行字节不变·零回归)
-    var callResult;
-    if (global.P && (typeof agentFlagOn === 'function' ? agentFlagOn('factionToolDecisionEnabled') : (P.conf && P.conf.factionToolDecisionEnabled))) {
-      callResult = await _decideViaTools(fac, opts);
-    } else {
-      var prompts = _buildPrompt(fac);
-      callResult = await _callLLMDecision(prompts, opts);
-    }
-    var raw = callResult && callResult.parsed;
-    var callDiagnostics = (callResult && callResult.diagnostics) || null;
-    if (_isLedgerTokenStale(ledgerToken)) {
-      return { skipped: true, reason: 'stale turn', turn: ledgerToken.turn, currentTurn: _currentTurn() };
-    }
-    if (!raw) {
-      var _fbA = _runTemplateFallback(fac, ledgerToken, { turn: (ledgerToken && ledgerToken.turn) || opts.turn || _currentTurn(), source: opts.source });
-      if (_fbA) {
-        _finishLedgerRun(ledgerToken, 'applied', 'template-fallback', null, { templateFallback: true, parseFailed: true, parseFailure: callDiagnostics || { kind: 'parse', error: 'empty parsed decision' } });
-        return { applied: true, templateFallback: true, summary: _fbA.summary, rationale: _fbA.rationale, diagnostics: callDiagnostics };
-      }
-      _finishLedgerRun(ledgerToken, 'failed', 'LLM call/parse failed', callDiagnostics || { kind:'parse', error:'empty parsed decision' });
-      return { skipped: true, reason: 'LLM call/parse failed', fallbackToTemplate: true, diagnostics: callDiagnostics };
-    }
-    var decision = _validateDecision(raw);
-    if (_isLedgerTokenStale(ledgerToken)) {
-      return { skipped: true, reason: 'stale turn', turn: ledgerToken.turn, currentTurn: _currentTurn() };
-    }
-    if (!decision) {
-      var _fbB = _runTemplateFallback(fac, ledgerToken, { turn: (ledgerToken && ledgerToken.turn) || opts.turn || _currentTurn(), source: opts.source });
-      if (_fbB) {
-        _finishLedgerRun(ledgerToken, 'applied', 'template-fallback', null, { templateFallback: true, parseFailed: true, parseFailure: { kind: 'schema', error: 'decision invalid' } });
-        return { applied: true, templateFallback: true, summary: _fbB.summary, rationale: _fbB.rationale };
-      }
-      _finishLedgerRun(ledgerToken, 'failed', 'decision invalid', { kind:'schema', error:'decision invalid', rawPreview:'' });
-      return { skipped: true, reason: 'decision invalid', fallbackToTemplate: true };
-    }
-    var summary = _applyDecision(fac, decision);
-    // ③-S3 闭环：消费 LLM 报告的 goalUpdates·更新前瞻式目标栈（开关 P.conf.factionGoalStackEnabled·默认关）
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionGoalStackEnabled') : (P.conf && P.conf.factionGoalStackEnabled)) && global.TM && global.TM.FactionGoalStack && decision && decision.goalUpdates) {
-      try {
-        var _gu = global.TM.FactionGoalStack.applyUpdates(fac, decision.goalUpdates, _currentTurn());
-        if (summary && typeof summary === 'object') summary.goalUpdates = _gu;
-      } catch (_guE) {}
-    }
-    // 【势力 agent 社会·双向外交 S1】先回应收到的提议(结盟/结怨/还价)·再发起本派新提议(存目标派·跨回合)·开关 factionAgentEnabled·默认关·零额外调用(骑本次决策)
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionAgentEnabled') : (P.conf && P.conf.factionAgentEnabled)) && global.TM && global.TM.FactionDiplomacy && decision) {
-      try {
-        if (Array.isArray(decision.proposalResponses) && decision.proposalResponses.length) global.TM.FactionDiplomacy.applyResponses(fac, decision.proposalResponses, _currentTurn());
-        if (Array.isArray(decision.proposals) && decision.proposals.length) {
-          var _dp = global.TM.FactionDiplomacy.recordProposals(fac.name, decision.proposals, _currentTurn());
-          if (summary && typeof summary === 'object') summary.diplomacy = _dp;
-        }
-      } catch (_dpE) {}
-    }
-    // S5·NPC 自主营建（+完善）：本派据地方之需自主兴造 + 自修半损建筑(骑本次决策·零额外调用·开关 factionAgentEnabled·默认关)。
-    //   新建读 raw.builds(未校验·绕开 validateDecision·同 proposals/goalUpdates)·落本派叶过既有工期 tick·扣本派库银·谍报可观测。
-    if (global.P && (typeof agentFlagOn==='function' ? agentFlagOn('factionAgentEnabled') : (P.conf && P.conf.factionAgentEnabled))) {
-      try {
-        if (raw && Array.isArray(raw.builds) && raw.builds.length) {
-          var _lb = _landFactionBuilds(fac, raw.builds);
-          if (_lb && summary && typeof summary === 'object') summary.builds = _lb;
-        }
-        var _rp = _repairFactionBuildings(fac);                              // 完善·自修半损建筑(闭 S6 损坏循环·独立于本回合是否新建)
-        if (_rp && summary && typeof summary === 'object') summary.repaired = _rp;
-      } catch (_lbE) {}
-    }
-    _finishLedgerRun(ledgerToken, 'applied');
-    return { applied: true, summary: summary, rationale: decision.rationale };
+      // 一次问完（11-11）：原来「LLM 升级」总闸开着时先走「按需取数」（许模型查工具，再带结果问第二次）。政治行动那套接管后，
+      //   工具查回来的都是提示词里已有的同一份「本人」资料，第二轮白多几万 token，这一路撤了。
+      if(opts.refereePlan&&TM.Referee&&TM.Referee.Pending)TM.Referee.Pending.bindPlan(opts.refereePlan,world,context);
+      var callResult=await _callLLMDecision(_buildPrompt(fac),opts);
+      if(!boundary.valid(context)||_isLedgerTokenStale(token)){_finishLedgerRun(token,'skipped','stale world or turn');return {skipped:true,expired:true,reason:'stale world or turn'};}
+      var decision=callResult&&callResult.parsed&&_validateDecision(callResult.parsed);
+      if(!decision){_finishLedgerRun(token,'failed','model_or_schema_failure',callResult&&callResult.diagnostics);return {failed:true,applied:false,reason:'model_or_schema_failure'};}
+      // All wall-clock entry points only plan. The existing simulation writeback consumes the packet.
+      var queued=boundary.defer(context,decision,opts.refereePlan);_finishLedgerRun(token,'generated',queued.reason,null,{generated:1,appliedActions:0});
+      return {generated:true,queued:queued.outcome==='waiting',applied:false,summary:{actions:0,generated:1},rationale:decision.rationale};
+    } catch(e) {
+      if(boundary.valid(context))_finishLedgerRun(token,'failed',e.message,{kind:'generation',error:e.message});
+      return {failed:true,applied:false,reason:e.message};
+    } finally {_politicalBindings.delete(fac);}
   }
 
   // 多 fac 并发·用 action engine 评分优先处理战争/财政/干预后的活跃势力
@@ -2686,6 +2034,7 @@
   }
 
   function _applySc16HardPriorityRows(rows, turn) {
+    if(global.TM&&TM.PoliticalActions)return _arr(rows).slice(); // strategic suggestions do not force actors to follow or receive secret-based priority
     rows = _arr(rows).slice();
     var names = _sc16HardPriorityNames(turn);
     if (!names.length) return rows;
@@ -2751,10 +2100,10 @@
     } catch(_){}
 
     var results = await _mapLimit(npcs, _precisionConcurrency(), function(f){
-      return decideFor(f.name, { source: source, turn: batchTurn }).then(function(r){ return { fac: f.name, result: r }; });
+      return decideFor({id:f.id}, { source: source, turn: batchTurn }).then(function(r){ return { fac: f.name, result: r }; });
     });
     var applied = results.filter(function(r){ return r.result.applied; }).length;
-    return { applied: applied, attempted: npcs.length, results: results };
+    return { applied: applied, generated:results.filter(function(r){return r.result.generated;}).length, attempted: npcs.length, results: results };
   }
 
   function _diagText(obj) {
@@ -2926,12 +2275,12 @@
     } catch(_){}
 
     // Slice 2·turn 级落地率聚合·观测(parseFail/skipped/merged/templateFallback)·消费兜底后 parse 失败不再=整回合躺平
-    var turnAggregate = { turn: turn, runs: 0, applied: 0, failed: 0, parseFail: 0, templateFallback: 0, skippedActions: 0, mergedActions: 0 };
+    var turnAggregate = { turn: turn, runs: 0, generated:0, applied: 0, failed: 0, parseFail: 0, templateFallback: 0, skippedActions: 0, mergedActions: 0 };
     try {
       Object.keys(runs).forEach(function(name) {
         var r = runs[name];
         if (!r || _safeNum(r.turn) !== turn) return;
-        turnAggregate.runs++;
+        turnAggregate.runs++;if(r.status==='generated')turnAggregate.generated++;
         if (r.status === 'applied') turnAggregate.applied++; else if (r.status === 'failed') turnAggregate.failed++;
         if (r.templateFallback) turnAggregate.templateFallback++;
         if (r.parseFailed || (r.status === 'failed' && /parse|truncat|schema|empty|call_or_parse/i.test((r.failure && r.failure.kind) || ''))) turnAggregate.parseFail++;
@@ -2969,8 +2318,6 @@
     decideAll: decideAll,
     getGlobalNpcLlmStatus: getGlobalNpcLlmStatus,
     _buildPrompt: _buildPrompt,
-    _buildPromptCore: _buildPromptCore,   // 【A·S2】测试/观测用·core 模式 prompt(只核心段+工具说明)
-    _decideViaTools: _decideViaTools,     // 【A·S2】测试用·工具决策路径
     buildRecentTrajectoryContextForSc16: buildRecentTrajectoryContextForSc16,
     buildFactionAdminSummaryForSc16: buildFactionAdminSummaryForSc16,
     _formatOwnAdminHierarchy: _formatOwnAdminHierarchy,

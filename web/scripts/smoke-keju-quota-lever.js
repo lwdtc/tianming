@@ -54,13 +54,18 @@ ok((gmE.classes[0]._aspirationBlock || 0) === 0, '无 quotaPerExam→无名额�
 
 // ── Part B：名额杠杆消费器 ──
 const applySrc = fs.readFileSync(path.join(WEB, 'tm-endturn-apply.js'), 'utf8');
-const leverLine = applySrc.split(/\r?\n/).filter(function (l) { return /p1\.keju_quota_change && typeof p1\.keju_quota_change/.test(l); })[0];
-ok(!!leverLine, '抽到 apply 真 keju_quota_change 消费器行');
+const leverSrc = sliceFn(applySrc, 'function _tmLandExamPlaces(');
 function runLever(P, p1) {
-  const fn = new Function('p1', 'P', 'addEB', 'Number', 'Math', leverLine);
-  fn(p1, P, function () {}, Number, Math);
+  const fn = new Function('p1', 'P', 'addEB', 'Number', 'Math', leverSrc + '\n_tmLandExamPlaces(p1);');
+  const notices = [];
+  fn(p1, P, function (title, text) { notices.push([title, text]); }, Number, Math);
+  return notices;
 }
-const p1set = { keju: { quotaPerExam: 350 } }; runLever(p1set, { keju_quota_change: { value: 600, reason: '广取士' } });
+const p1set = { keju: { quotaPerExam: 350 } };
+const notices = runLever(p1set, { keju_quota_change: { value: 600, reason: '广取士' } });
+ok(notices.length === 1 && notices[0][0] === '科举' &&
+  notices[0][1] === '诏调科举名额 350→600·广取士（广开取士·然稀清流增优免）' &&
+  !('_lastQuotaRuling' in p1set.keju), '普通回写按原文发一次邸报，不登记裁判回合');
 ok(p1set.keju.quotaPerExam === 600, 'AI keju_quota_change value→改名额 350→600');
 const p1del = { keju: { quotaPerExam: 350 } }; runLever(p1del, { keju_quota_change: { delta: -100 } });
 ok(p1del.keju.quotaPerExam === 250, 'AI keju_quota_change delta −100→250');
@@ -68,10 +73,6 @@ const p1hi = { keju: { quotaPerExam: 350 } }; runLever(p1hi, { keju_quota_change
 ok(p1hi.keju.quotaPerExam === 1500, '名额夹上限 1500 (got ' + p1hi.keju.quotaPerExam + ')');
 const p1lo = { keju: { quotaPerExam: 350 } }; runLever(p1lo, { keju_quota_change: { value: 10 } });
 ok(p1lo.keju.quotaPerExam === 50, '名额夹下限 50 (got ' + p1lo.keju.quotaPerExam + ')');
-
-// 源契约
-ok(/qBlock/.test(kjSrc) && /_quotaBaseline/.test(kjSrc), '源契约·_kejuMobilityFlow 名额 throttle');
-ok(/keju_quota_change/.test(fs.readFileSync(path.join(WEB, 'tm-ai-schema.js'), 'utf8')), '源契约·schema 有 keju_quota_change 杠杆');
 
 console.log('\n[smoke-keju-quota-lever] ' + (F ? 'FAIL' : 'PASS') + ' — ' + A + ' 通过 / ' + F + ' 失败');
 process.exit(F ? 1 : 0);

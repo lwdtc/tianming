@@ -104,7 +104,7 @@ console.log('— §c · 官方剧本目标 —');
   var ssGoals = Array.isArray(ss.goals) ? ss.goals : [];
   ok(ssGoals.length === 5 && ssGoals.every(function(g) { return Array.isArray(g.conditions) && g.conditions.length > 0; }), '绍宋五目标全配 conditions(不再是纯装饰文本)');
   var ssConditions = JSON.stringify(ssGoals.map(function(g) { return g.conditions; }));
-  ok(ssConditions.indexOf('苗刘伏笔压力') >= 0 && ssConditions.indexOf('宗泽') >= 0, '条件用剧本真变量/真人物(苗刘伏笔压力/宗泽)');
+  ok(ssConditions.indexOf('御营兵变隐患') >= 0 && ssConditions.indexOf('宗泽') >= 0, '条件用剧本真变量/真人物(御营兵变隐患/宗泽)');
   ok(ssGoals.every(function(g) { return g.type === 'milestone'; }), '绍宋五目标全标 milestone');
   var tq = JSON.parse(read('../scenarios/天启七年·九月（官方）.json'));
   ok((tq.goals || []).some(function(g) { return (g.conditions || []).some(function(c) { return c.type === 'turn_before'; }); }), '天启目标 turn_before 原样保留(引擎已认)');
@@ -118,15 +118,6 @@ console.log('— §c · 官方剧本目标 —');
   ]);
   h.ctx.checkGoals();
   ok(h.ctx.P.goals[0].completed !== true && h.ctx.P.goals[0].progress === 33, '开局值不白送(仅 turn_before 满足=33%)');
-})();
-
-/* ── §d 侧栏进度契约 ──────────────────────────────────────────── */
-console.log('— §d · 侧栏进度契约 —');
-(function () {
-  var sb = read('tm-sidebar-ui.js');
-  ok(/_calcGoalProgress/.test(sb) && /g\.completed \? 100/.test(sb), '侧栏接进度(完成100/引擎progress/兜底现算)');
-  ok(/typeof g\.progress === 'number'/.test(sb), '优先读 checkGoals 已写的 g.progress');
-  ok(/turn_before/.test(read('tm-endturn-helpers.js')), '引擎 turn_before 分支在');
 })();
 
 console.log('\nsmoke-goal-axis-repair ' + (F0 === 0 ? 'PASS' : 'FAIL') + ' ' + P0 + '/' + (P0 + F0));

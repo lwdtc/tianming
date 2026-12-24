@@ -99,8 +99,7 @@
         // Try to parse as JSON array
         if (minItems > 0) {
           try {
-            var match = result.match(/\[\s*\{[\s\S]*\]/);
-            var parsed = JSON.parse(match ? match[0] : result);
+            var parsed = extractJSON(result);
             if (Array.isArray(parsed)) {
               // Merge with existing results (avoid duplicates by name)
               parsed.forEach(function(item) {
@@ -385,8 +384,8 @@
         + '- spouse(boolean), spouseRank(\u82E5true\u5219\u586Bempress/consort\u7B49), motherClan(\u5973\u6027\u586B\u6BCD\u65CF)\n'
         + '\u3010\u53F2\u5B9E\u4EBA\u7269\u89C4\u5219\u3011\n'
         + '- type\u5B57\u6BB5\uFF1A\u51E1\u5728\u4E8C\u5341\u56DB\u53F2\u3001\u300A\u8D44\u6CBB\u901A\u9274\u300B\u7B49\u6B63\u53F2\u4E2D\u6709\u8BB0\u8F7D\u7684\u4EBA\u7269\uFF0Ctype\u5FC5\u987B\u4E3A"historical"\u3002\u53EA\u6709\u5B8C\u5168\u865A\u6784\u7684\u624D\u5199"fictional"\u3002\n'
-        + '- bio\u4E2D\u5FC5\u987B\u6CE8\u660E\u53F2\u6599\u6765\u6E90\uFF0C\u5982"\u636E\u300A\u65E7\u5510\u4E66\u00B7\u674E\u9756\u4F20\u300B\u8BB0\u8F7D\uFF0C\u9756\u201C\u5E7C\u800C\u805A\u6562\uFF0C\u597D\u4FA0\u4EFB\u6C14\u201D\u2026"\n'
-        + '- \u5E94\u5305\u542B1-3\u540D\u540E\u5BAB\u5983\u5ABE(spouse=true,\u6709\u5177\u4F53\u6BCD\u65CF)\n'
+        + '- bio中必须注明史料来源，如"据《旧唐书·李靖传》记载，靖“幼而果敢，好侠任气”…"\n'
+        + '- 应包含1-3名后宫妃嫔(spouse=true,有具体母族)\n'
         + (_playerName ? '\u3010\u7981\u6B62\u3011\u4E0D\u5F97\u751F\u6210\u73A9\u5BB6\u89D2\u8272\u201C' + _playerName + '\u201D\u3002' : '');
     }
     else if (target === 'factions') schemaHint = '每个势力必须包含以下全部字段：\n'
@@ -606,14 +605,14 @@
       + '4. 数据参考该朝代史实（如唐代租庸调制、宋代两税法、明代一条鞭法）\n'
       + '5. expression中的数字应参考史实规模（如唐代在册户约900万，宋代岁入约6000万贯）\n'
       + '6. chains数组每条格式："A↑→B↑→C↑"或"A↓→B↓"';
-    else if (target === 'rules') schemaHint = '返回JSON对象{rules:[],warConfig:{},diplomacyConfig:{},schemeConfig:{},eventConstraints:{},chronicleConfig:{}}。\nrules数组每项含 category(base/combat/economy/diplomacy)、name、content。\nwarConfig(可选)：{casusBelliTypes:[{id,name,prestigeCost(0-25),truceMonths(12-60)}]}，根据该朝代的战争惯例定义宣战理由类型。\ndiplomacyConfig(可选)：{treatyTypes:[{id,name,durationMonths,mutual_defense:bool}]}，根据该朝代外交惯例定义条约类型（如和亲/朝贡/互市/会盟等）。\nschemeConfig(可选)：{enabled:true/false,schemeTypes:[{id,name,baseSuccess(0-1),cooldownMonths}]}，根据该朝代宫廷政治定义阴谋类型。\neventConstraints(可选)：{enabled:true,types:[{id,name,maxPerYear,minIntervalMonths,condition}]}，定义可能发生的重大事件类型及频率限制。\nchronicleConfig(可选)：{yearlyEnabled:true,style:"biannian/shilu/jizhuan/jishi/biji",yearlyMinChars:800,yearlyMaxChars:1500}，根据该朝代选择合适的史书仿写风格。';
+    else if (target === 'rules') schemaHint = '返回JSON对象{rules:[],warConfig:{},diplomacyConfig:{},schemeConfig:{},eventConstraints:{},chronicleConfig:{}}。\nrules数组每项含 category(base/combat/economy/diplomacy)、name、content。\nwarConfig(可选)：{casusBelliTypes:[{id,name,truceMonths(12-60)}]}，根据该朝代的战争惯例定义宣战理由类型。\ndiplomacyConfig(可选)：{treatyTypes:[{id,name,durationMonths,mutual_defense:bool}]}，根据该朝代外交惯例定义条约类型（如和亲/朝贡/互市/会盟等）。\nschemeConfig(可选)：{enabled:true/false,schemeTypes:[{id,name,baseSuccess(0-1),cooldownMonths}]}，根据该朝代宫廷政治定义阴谋类型。\neventConstraints(可选)：{enabled:true,types:[{id,name,maxPerYear,minIntervalMonths,condition}]}，定义可能发生的重大事件类型及频率限制。\nchronicleConfig(可选)：{yearlyEnabled:true,style:"biannian/shilu/jizhuan/jishi/biji",yearlyMinChars:800,yearlyMaxChars:1500}，根据该朝代选择合适的史书仿写风格。';
     else if (target === 'events') schemaHint = '每个元素包含 name、type（historical/random/conditional/story/chain之一）、trigger、effect、description 字段';
     else if (target === 'timeline') schemaHint = '每项：name(事件名)、year(时间)、type(past/future)、importance(关键/重要/普通)、description(80字)、linkedChars(关联角色)、linkedFactions(关联势力)。未来事件还需triggerCondition(触发条件)。';
     else if (target === 'map') schemaHint = '返回JSON数组，每项必须有type字段（city/strategic/geo之一）和name字段。city类型还需owner、population、resources、defenses、description、terrain(plains/hills/mountains/forest/desert/grassland/swamp)、passLevel(关隘等级0-5,重要关隘如潼关=5,普通城市=0)、passName(关隘名称,如"潼关""函谷关",无关隘留空)、moneyRatio(钱产出比重,默认3)、grainRatio(粮产出比重,默认7)；strategic类型还需controller、significance、description；geo类型还需climate、description。三种类型各生2-3项，共生成6-9项。重要关隘和战略要地请根据该朝代实际地理标注passLevel。';
     else if (target === 'worldSettings') schemaHint = '返回JSON对象(非数组)：{culture(文化风俗80-150字),weather(气候天象80-150字),religion(宗教信仰80-150字),economy(经济形态80-150字),technology(技术水平80-150字),diplomacy(外交格局80-150字)}。每个字段必须有具体历史细节。';
     else if (target === 'government') schemaHint = '返回部门嵌套树JSON数组，代表该朝代完整官制。每个元素为一个部门，包含：name(部门名)、desc(部门简介)、functions(职能数组，字符串列表)、positions(官职数组，每项含 name/rank/holder/desc/headCount/duties/succession/authority + 深化字段)、subs(子部门数组，结构相同可递归嵌套)。顶层应为3-8个主要部门，每个部门下应有若干官职positions[]和子部门subs[]。positions中每个官职的duties字段必须50字以上详述职责。succession字段表示继任方式(appointment流官/hereditary世袭/examination科举/military军功/recommendation举荐)。authority字段表示权限等级(decision决策/execution执行/advisory咨询/supervision监察)。\n\n【深化字段·必填】每个 position 还需：\n· publicTreasuryInit:{money(银两),grain(米石),cloth(布匹),quotaMoney,quotaGrain,quotaCloth} — 公库初值\n· bindingHint: "region|ministry|military|imperial|" — 公库绑定类型\n· privateIncome:{bonusType(恩赏/冰敬/炭敬/养廉银/职田/火耗/漕规/关规/羡余),bonusNote(合法陋规说明),illicitRisk(low/medium/high)} — 私产/俸外收入\n· powers:{appointment(辟署权),yinBu(荫补),impeach(弹劾),supervise(监察),taxCollect(征税),militaryCommand(调兵)} — 专项权限\n· hooks:{triggerOnLowTreasury,triggerOnUnrest,triggerOnHeavenSign,tenureYears} — 行为钩子\n要求：数值符合该朝代该官职史实；地方大员肥缺 illicitRisk=high；翰林清要职 illicitRisk=low；权限按史实勾选。注意：必须严格按照该朝代实际官制生成，不可套用其他朝代。';
     else if (target === 'adminHierarchy') schemaHint = '返回行政区划嵌套树JSON数组，代表该势力的完整行政层级体系。每个元素为一个行政单位，包含：id(唯一标识，如"div_xxx")、name(行政单位名称)、level(行政级别：country国家/王朝、province省州、prefecture郡府、county县城、district乡镇)、description(该行政单位的描述，50字以内)、dejureOwner(法理控制者势力名,即该地名义上应归属谁)、capitalChildId(首府子行政区ID,仅上级节点需要,指定哪个子节点是治所)、population(人口数字)、prosperity(繁荣度0-100)、terrain(地形)、specialResources(特产)、children(下级行政单位数组，结构相同可递归嵌套)。\n\n【顶级单位深化字段·建议填】顶级（level=province 或首级）单位可选包含：\n· regionType: "normal|jimi|tusi|fanbang|imperial_clan" — 区划类型\n· populationDetail:{households,mouths,ding,fugitives,hiddenCount} — 户口三元\n· baojia:{baoCount,jiaCount,paiCount,registerAccuracy} — 保甲/里甲登记\n· byGender:{male,female,sexRatio}\n· byAge:{old:{count,ratio},ding:{count,ratio},young:{count,ratio}}\n· byEthnicity: 按朝代对应比例 {"汉":0.95,"其他":0.05 或其他族群}\n· byFaith: 按朝代 {"儒":0.3,"佛":0.2,"道":0.15,"民间":0.35} 或其他\n· carryingCapacity:{arable,water,climate,historicalCap,currentLoad,carryingRegime("balanced/overload/famine")} — 承载力\n· minxinLocal(0-100), corruptionLocal(0-100)\n· fiscalDetail:{claimedRevenue,actualRevenue,remittedToCenter,retainedBudget,compliance,skimmingRate,autonomyLevel}\n· publicTreasuryInit:{money,grain,cloth} — 公库初值\n顶层应为2-5个主要行政区，每个行政区下应有若干下级单位。注意：不同朝代行政区划制度差异极大，必须严格按照该朝代实际制度生成，层级名称和结构必须符合历史。dejureOwner应反映该时期各地的法理归属。';
-    else if (target === 'externalForces') schemaHint = '\u6BCF\u4E2A\u5143\u7D20\u5305\u542B name\u3001type(\u90BB\u56FD/\u6E38\u7267/\u6D77\u5916/\u756A\u5C5E)\u3001relation(-100\u523010)\u3001strength(\u5B9E\u529B\u63CF\u8FF0)\u3001territory\u3001leader\u3001attitude(\u53CB\u597D/\u4E2D\u7ACB/\u654C\u5BF9/\u9644\u5EF8)\u3001description \u5B57\u6BB5';
+    else if (target === 'externalForces') schemaHint = '每个元素包含 name、type(邻国/游牧/海外/番属)、relation(-100到10)、strength(实力描述)、territory、leader、attitude(友好/中立/敌对/附庸)、description 字段';
     else if (target === 'relations') schemaHint = '\u6BCF\u4E2A\u5143\u7D20\u5305\u542B name(\u5173\u7CFB\u540D\u79F0)\u3001value(\u5F53\u524D\u503C -100\u5230100)\u3001min\u3001max\u3001description \u5B57\u6BB5';
     else if (target === 'haremConfig') schemaHint = '\u8FD4\u56DEJSON\u5BF9\u8C61\uFF1A{rankSystem:[{id:"empress",name:"\u7687\u540E",level:0},...],succession:"eldest_legitimate"}\u3002rankSystem\u6309\u5C0A\u5351\u6392\u5E8F\uFF0Clevel=0\u6700\u5C0A\u3002\u6839\u636E\u8BE5\u671D\u4EE3\u5B9E\u9645\u540E\u5BAB\u5236\u5EA6\u751F\u6210\u3002';
     else schemaHint = '\u6BCF\u4E2A\u5143\u7D20\u5305\u542B name \u548C description \u5B57\u6BB5';
@@ -969,7 +968,7 @@
       try {
         // 优先处理返回对象（非数组）的目标
         if (target === 'haremConfig') {
-          var hcMatch = raw.match(/\{[\s\S]*\}/);
+          var hcMatch = extractJSONMatch(raw, 'object');
           if (hcMatch) {
             var hcObj = JSON.parse(hcMatch[0]);
             if (hcObj && hcObj.rankSystem) {
@@ -990,7 +989,7 @@
           }
         }
         if (target === 'worldSettings') {
-          var wsMatch = raw.match(/\{[\s\S]*\}/);
+          var wsMatch = extractJSONMatch(raw, 'object');
           if (wsMatch) {
             var wsObj = JSON.parse(wsMatch[0]);
             if (!scriptData.worldSettings) scriptData.worldSettings = {culture:'',weather:'',religion:'',economy:'',technology:'',diplomacy:''};
@@ -1025,17 +1024,9 @@
         }
         // 尝试1：直接解析整个响应
         if (!arr) try { var _p = JSON.parse(cleaned); if (Array.isArray(_p)) arr = _p; else if (typeof _p === 'object') { _rawParsed = _p; for (var _wk in _p) { if (Array.isArray(_p[_wk])) { arr = _p[_wk]; break; } } } } catch(e1) {}
-        // 尝试2：匹配数组模式 [{...}]
-        if (!arr) {
-          var m = cleaned.match(/\[\s*\{[\s\S]*\]/);
-          if (m) try { arr = JSON.parse(m[0]); } catch(e2) {
-            // 尝试修复尾逗号
-            try { arr = JSON.parse(m[0].replace(/,\s*([}\]])/g, '$1')); } catch(e2b){}
-          }
-        }
         // 尝试3：匹配对象模式 {...}（包含子数组）
         if (!arr) {
-          var objMatch = cleaned.match(/\{[\s\S]*\}/);
+          var objMatch = extractJSONMatch(cleaned, 'object');
           if (objMatch) {
             try {
               var obj = JSON.parse(objMatch[0]);
@@ -1052,18 +1043,6 @@
                 for (var wk2 in obj2) { if (Array.isArray(obj2[wk2])) { arr = obj2[wk2]; break; } }
                 if (!arr && obj2.name) arr = [obj2];
               } catch(e3b){}
-            }
-          }
-        }
-        // 尝试4：截断恢复——从最后一个 "}," 前截，重组为完整数组
-        if (!arr) {
-          var truncMatch = cleaned.match(/\[\s*\{[\s\S]*?\}(?:\s*,\s*\{[\s\S]*?\})*/);
-          if (truncMatch) {
-            var truncated = truncMatch[0];
-            var lastValid = truncated.lastIndexOf('}');
-            if (lastValid > 0) {
-              var candidate = truncated.substring(0, lastValid + 1) + ']';
-              try { arr = JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1')); } catch(e4){}
             }
           }
         }
@@ -1479,7 +1458,7 @@
     try {
       showLoading('正在生成玩家势力...');
       var result = await callAIEditor(prompt, 1000);
-      var jsonMatch = result.match(/\{[\s\S]*\}/);
+      var jsonMatch = extractJSONMatch(result, 'object');
       if (!jsonMatch) throw new Error('无法解析AI返回的JSON');
 
       var data = JSON.parse(jsonMatch[0]);
@@ -1591,7 +1570,7 @@
     try {
       showLoading('正在生成玩家角色...');
       var result = await callAIEditor(prompt, 1000);
-      var jsonMatch = result.match(/\{[\s\S]*\}/);
+      var jsonMatch = extractJSONMatch(result, 'object');
       if (!jsonMatch) throw new Error('无法解析AI返回的JSON');
 
       var data = JSON.parse(jsonMatch[0]);
@@ -1692,7 +1671,7 @@
         max_tokens: maxTok || 2000
       });
     }
-    return fetch(endpoint, {method: 'POST', headers: headers, body: body})
+    return (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(endpoint, {method: 'POST', headers: headers, body: body})
       .then(function(r) {
         if (!r.ok) return r.text().then(function(t) {
           throw new Error('HTTP ' + r.status + ': ' + t.slice(0, 200));

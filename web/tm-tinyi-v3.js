@@ -1288,10 +1288,10 @@ function _ty3_buildAccusationMemorialStructured(accuserName, accuserCh, accusedC
   var verdictGrade = meta.verdictGrade || _ty3_impeachmentVerdictGrade(charges, _ty3_partyMetrics(accusedCh.party || ''), inquiryBody, accusedCh);
   var consequenceLadder = Array.isArray(meta.consequenceLadder) ? meta.consequenceLadder.slice() : _ty3_impeachmentConsequenceLadder(verdictGrade);
   var content = '';
-  content += '\u81e3' + accuserNameText + '\u6020\u6162\u5230\u8FBE\uFF0C\u8BF7\u4E0A\u8FBE\u5F39\u52BE\u3002\n';
+  content += '臣' + accuserNameText + '谨奏，请上达弹劾。\n';
   content += '\u4F0F\u5BDF' + (accusedCh.officialTitle || accusedCh.title || '') + accusedCh.name + '\uFF0C';
-  content += '\u7D20\u8457\u58F0\u671B\uFF0C\u800C\u5F80\u6765\u884C\u672A\u80FD\u5F97\u5F53\uFF0C\u5176\u4E8B\u6709\u4E0D\u53EF\u4E0D\u8BE6\u8003\u8005\u3002\n';
-  content += '\u5F84\u5F55\u4E66\u9662\uFF1A' + (inquiryBody.name || 'censorate') + '\u3002\u5B9A\u7B49\uFF1A' + verdictGrade + '\u3002\n';
+  content += '素著声望，而往来行事未能得当，其事有不可不详考者。\n';
+  content += '承审衙门：' + (inquiryBody.name || 'censorate') + '。定等：' + verdictGrade + '。\n';
   content += '\u8BC1\u72B6\u5982\u4E0B\uFF1A\n';
   charges.forEach(function(ch, i) {
     content += '\u5176' + (i + 1) + '\u3001' + ch.name + '\uFF0C\u4E25\u91CD\u4E3A' + (ch.severity || 1);
@@ -1345,7 +1345,7 @@ function _ty3_strifeLabel(value) {
   var v = (typeof value === 'number') ? value :
           (typeof GM.partyStrife === 'number' ? GM.partyStrife : 50);
   if (v <= 20) return { state: '\u671d\u5802\u6e05\u660e', flavor: '\u6d77\u664f\u6cb3\u6e05\u00b7\u767e\u5b98\u540c\u5fc3', tier: 'pristine' };
-  if (v <= 40) return { state: '\u671d\u5c40\u7a33\u5065', flavor: '\u671d\u7ec5\u7a0d\u632f\u00b7\u5c0f\u6709\u9f83\u9f89', tier: 'stable' };
+  if (v <= 40) return { state: '朝局稳健', flavor: '朝纲稍振·小有龃龉', tier: 'stable' };
   if (v <= 60) return { state: '\u515a\u4e89\u5bfb\u5e38', flavor: '\u671d\u5802\u5206\u6b67\u00b7\u6216\u6709\u76f8\u8bbc', tier: 'normal' };
   if (v <= 80) return { state: '\u515a\u4e89\u6fc0\u70c8', flavor: '\u515a\u4e89\u5df2\u70bd\u00b7\u76f8\u4f3a\u653b\u8ba6', tier: 'fierce' };
   return { state: '\u515a\u7978\u6ed4\u5929', flavor: '\u515a\u7978\u5df2\u6210\u00b7\u52bf\u540c\u6c34\u706b', tier: 'catastrophic' };
@@ -1379,7 +1379,8 @@ function _ty3_partyStanceOnTopic(partyName, topicText, topicType) {
   var p = _ty3_getPartyObj(partyName);
   if (!p) return 'neutral';
   var t = (topicText || '').toLowerCase();
-  var stances = (p.policyStance || []).map(function(s){return (s||'').toLowerCase();});
+  // 有的剧本（晚唐）把 policyStance 写成一句话：当一条读，别让 .map 抛错（起议站班整场起不来）
+  var stances = (Array.isArray(p.policyStance) ? p.policyStance : (p.policyStance ? [p.policyStance] : [])).map(function(s){return String(s||'').toLowerCase();});
   // focal_disputes[].topic hit means the party has a stance.
   var disputes = (p.focal_disputes || []);
   for (var i = 0; i < disputes.length; i++) {
@@ -1766,6 +1767,18 @@ function _ty3_markHeldFinalBlocked(item, reason) {
   return item;
 }
 
+// 旧入口可能同步开会。只提上待议册时沿用同一入册动作，不换 CY 也不自动用印。
+function _ty3_queueReissue(topic, payload, nextCount, source) {
+  if (!Array.isArray(GM._pendingTinyiTopics)) GM._pendingTinyiTopics = [];
+  GM._pendingTinyiTopics.push({
+    topic: topic,
+    isReissue: true,
+    reissuePayload: _ty3_clone(payload),
+    reissuedCount: nextCount,
+    source: source || 'ai'
+  });
+}
+
 function _ty3_reissueTopic(topicOrIndex, opts) {
   opts = opts || {};
   if (!Array.isArray(GM._ccHeldItems)) return false;
@@ -1818,14 +1831,7 @@ function _ty3_reissueTopic(topicOrIndex, opts) {
     blockedBy: heldItem.blockedBy || ''
   });
   if (opts.deferOpen) {
-    if (!Array.isArray(GM._pendingTinyiTopics)) GM._pendingTinyiTopics = [];
-    GM._pendingTinyiTopics.push({
-      topic: topic,
-      isReissue: true,
-      reissuePayload: _ty3_clone(CY._ty3),
-      reissuedCount: nextCount,
-      source: opts.source || 'ai'
-    });
+    _ty3_queueReissue(topic, CY._ty3, nextCount, opts.source);
     return true;
   }
   var settleFn = (typeof window !== 'undefined' && typeof window._ty3_settleArchonGrade === 'function') ? window._ty3_settleArchonGrade : _ty3_settleArchonGrade;
@@ -1916,7 +1922,12 @@ function _ty3_paDoPublic(topic, meta) {
   window._ty3_publicMeta = meta;
   // 阶段 1·起议站班(波 2)
   if (typeof _ty3_phase1_openSeating === 'function') {
+    var priorSeating = typeof CY!=='undefined' && CY && CY._ty3;
     _ty3_phase1_openSeating(topic, meta);
+    try {
+      var agenda = window.TM && TM.Referee && TM.Referee.Civic && TM.Referee.Civic.heldReissue;
+      if (agenda && meta==null && CY._ty3 && CY._ty3!==priorSeating) agenda.seated(GM,CY._ty3,topic);
+    } catch (_) { /* 没有明证不自动提议 */ }
   } else if (typeof _ty2_openSetup === 'function') {
     // Fallback to v2 setup if phase 2 functions are unavailable.
     _ty2_openSetup();
@@ -2313,14 +2324,10 @@ function _ty3_renderRegaliaList() {
     var orig = window._cy_pickMode;
     window._cy_pickMode = function(mode) {
       if (mode === 'tinyi') {
-        // v2.6 Slice 0·v3 gate flag·默认 v3 ON (useTinyiV3 != false)·user 主动设 false 才 fallback v2
-        var v3On = !(window.P && window.P.conf && window.P.conf.useTinyiV3 === false);
-        if (v3On) {
-          if (typeof CY !== 'undefined') CY.mode = mode;
-          _ty3_open();
-          return;
-        }
-        // fallback·走 v2 (orig)·v2 path 已加 ChronicleTracker + ClassEngine + partyStrife 集成 (Slice 0.0b)
+        // 廷议正式采用八阶段流程；其他朝议模式仍交给原路由。
+        if (typeof CY !== 'undefined') CY.mode = mode;
+        _ty3_open();
+        return;
       }
       return orig.apply(this, arguments);
     };
@@ -2507,13 +2514,13 @@ function _ty3_phase1_openSeating(topic, meta) {
 
 function _ty3_renderBench(side, label, items, sumInfl) {
   var html = '<div class="ty3-st-bench ty3-st-bench-' + side + '">';
-  html += '<div class="ty3-st-bench-head">' + escHtml(label) + '<span class="ty3-st-bench-count">' + items.length + ' officials, influence ' + sumInfl + '</span></div>';
+  html += '<div class="ty3-st-bench-head">' + escHtml(label) + '<span class="ty3-st-bench-count">' + items.length + '人 · 势' + sumInfl + '</span></div>';
   if (items.length === 0) {
     html += '<div class="ty3-st-bench-empty">（无人）</div>';
   } else {
     var byParty = {};
     items.forEach(function(it) {
-      var key = it.party || 'No Party';
+      var key = it.party || '无党';
       if (!byParty[key]) byParty[key] = [];
       byParty[key].push(it);
     });
@@ -2561,6 +2568,11 @@ function _ty3_phase1_startDebate() {
   };
   // v2.6 polish·init stance·**必含 source: 'init'** + history·防 Slice 3 hybrid 锁 silently 失效 (源 undefined 时 source === 'dims-initial' 假)
   CY._ty3.attendees.forEach(function(n) { CY._ty2.stances[n] = { current: 'neutral', initial: 'neutral', locked: false, confidence: 0, source: 'init', history: [] }; });
+  // 只把本次原公议开席与实际开议生成的对象相连；不由题名补认旧议或密议。
+  try {
+    var admission = window.TM && TM.Referee && TM.Referee.Civic && TM.Referee.Civic.heldReissue;
+    if (admission) admission.opened(GM,CY._ty3,CY._ty2);
+  } catch (_) { /* 未立凭不影响开议 */ }
   CY.phase = 'tinyi3';
   if (typeof showChaoyiSetup === 'function' && !document.getElementById('cy-body')) {
     showChaoyiSetup();

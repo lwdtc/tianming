@@ -13,6 +13,16 @@
     auditEvents: 120
   };
 
+  function bumpEdgeRevision(GM) {
+    var retrieval = root.TM && root.TM.MemoryRetrieval;
+    if (retrieval && typeof retrieval.bumpRevision === 'function') retrieval.bumpRevision(GM, 'edges');
+  }
+
+  function bumpMemoryRevision(GM) {
+    var retrieval = root.TM && root.TM.MemoryRetrieval;
+    if (retrieval && typeof retrieval.bumpRevision === 'function') retrieval.bumpRevision(GM, 'memory');
+  }
+
   function clean(value, maxLen) {
     var s = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
     return maxLen ? s.slice(0, maxLen) : s;
@@ -46,6 +56,7 @@
     candidate = candidate || {};
     var extra = item.extra && typeof item.extra === 'object' && !Array.isArray(item.extra) ? item.extra : {};
     item.extra = extra;
+    ["memoryKind", "campaignId", "timelineId", "validFromTurn", "validToTurn", "expiredAtTurn", "learnedAtTurn"].forEach(function(k) { if (candidate[k] != null) item[k] = candidate[k]; });
     if (candidate.factKey || candidate.stableKey || extra.factKey || extra.stableKey) {
       item.factKey = clean(candidate.factKey || candidate.stableKey || extra.factKey || extra.stableKey, 180);
       item.extra.factKey = item.factKey;
@@ -226,6 +237,7 @@
     pruned += capList(GM._memoryWriteQueue, caps.writeQueue || DEFAULT_CAPS.writeQueue);
     pruned += capList(GM._memoryDraftInbox, caps.draftInbox || DEFAULT_CAPS.draftInbox);
     pruned += capList(GM._memoryQuarantine, caps.quarantine || DEFAULT_CAPS.quarantine);
+    if (root.TM.MemoryLongTerm && root.TM.MemoryLongTerm.capture) root.TM.MemoryLongTerm.capture(GM, GM._memoryAccepted);
     pruned += capAcceptedProtected(GM, GM._memoryAccepted, caps.accepted || DEFAULT_CAPS.accepted);
     pruned += capList(GM._memoryAuditEvents, caps.auditEvents || DEFAULT_CAPS.auditEvents);
     return {
@@ -305,6 +317,7 @@
       source: 'MemoryWriteGate'
     };
     GM._memEdges.push(edge);
+    bumpEdgeRevision(GM);
     var MC = root.TM && root.TM.MemoryControls;
     if (MC && typeof MC.pruneControls === 'function') {
       try { MC.pruneControls(GM, opts); } catch (_) {}
@@ -625,6 +638,7 @@
     GM._memoryAuditEvents.push({ id: item.id, action: 'enqueue', status: item.status, turn: item.enqueuedAtTurn });
     if (item.status === 'active' && item.reviewStatus === 'accepted') flushAccepted(GM, { reviewer: item.reviewedBy || 'system', governanceCooldownTurns: opts && opts.governanceCooldownTurns });
     pruneQueues(GM, opts);
+    bumpMemoryRevision(GM);
     return item;
   }
 
@@ -665,6 +679,7 @@
       items: [item]
     });
     pruneQueues(GM, opts);
+    bumpMemoryRevision(GM);
     return item;
   }
 
@@ -691,6 +706,7 @@
       items: [item]
     });
     pruneQueues(GM, opts);
+    bumpMemoryRevision(GM);
     return item;
   }
 
@@ -737,6 +753,7 @@
         accepted: added,
         items: addedItems
       });
+      bumpMemoryRevision(GM);
     }
     pruneQueues(GM, opts);
     return { added: added, total: GM._memoryAccepted.length };

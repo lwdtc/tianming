@@ -9,23 +9,25 @@
 // ───────────────────────────────────────────
 
 /** 从 GM.chars 构建 CHARS 字典（preview 期望的格式） */
+function _cc3RuntimePlayer() {
+  if (typeof GM === 'undefined' || !GM) return null;
+  if (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function') return TM.Player.getCharacter(GM);
+  return Array.isArray(GM.chars) ? (GM.chars.find(function(ch) { return ch && ch.isPlayer === true; }) || null) : null;
+}
+
 /** 旧档兼容·解析玩家本朝势力名·多源回退 */
 function _cc3_resolvePlayerFaction() {
-  // ① 直接读 P.playerInfo.factionName
-  let pf = (typeof P !== 'undefined' && P.playerInfo && P.playerInfo.factionName) || '';
+  // ① 当前世界玩家角色/运行态 playerInfo（P.playerInfo 仅作初始化模板）
+  const runtimePlayer = _cc3RuntimePlayer();
+  let pf = (runtimePlayer && runtimePlayer.faction)
+    || (typeof GM !== 'undefined' && GM.playerInfo && GM.playerInfo.factionName) || '';
   if (pf) return pf;
-  // ② 兜底：从玩家角色查 faction
-  const pname = (typeof P !== 'undefined' && P.playerInfo && P.playerInfo.characterName) || '';
-  if (pname && typeof GM !== 'undefined' && Array.isArray(GM.chars)) {
-    const pch = GM.chars.find(c => c && (c.name === pname || c.isPlayer));
-    if (pch && pch.faction) return pch.faction;
-  }
-  // ③ 兜底：找 isPlayer 角色
+  // ② 旧档兜底：找唯一 isPlayer 角色
   if (typeof GM !== 'undefined' && Array.isArray(GM.chars)) {
     const pch = GM.chars.find(c => c && c.isPlayer);
     if (pch && pch.faction) return pch.faction;
   }
-  // ④ 兜底：从剧本读
+  // ③ 新局初始化兜底：从剧本模板读
   const sc = (typeof P !== 'undefined' && P.scenario) || {};
   if (sc.playerInfo && sc.playerInfo.factionName) return sc.playerInfo.factionName;
   return '';
@@ -60,7 +62,8 @@ function _cc3_buildSummonablePool() {
   const pool = [];
   if (typeof GM === 'undefined' || !Array.isArray(GM.chars)) return pool;
   const playerFaction = _cc3_resolvePlayerFaction();
-  const playerName = (typeof P !== 'undefined' && P.playerInfo && P.playerInfo.characterName) || '';
+  const playerChar = _cc3RuntimePlayer();
+  const playerName = playerChar ? playerChar.name : '';
   GM.chars.forEach(function(ch) {
     if (!ch || !ch.name || ch.alive === false) return;
     if (ch.isPlayer || (playerName && ch.name === playerName)) return;
@@ -138,7 +141,8 @@ function _cc3_buildCharsFromGM() {
   const chars = (typeof GM !== "undefined" && GM.chars) || [];
   // 玩家本朝势力名（如「明朝廷」）·非本朝者（后金/蒙古/起义军/朝鲜等）不入朝议
   const playerFaction = _cc3_resolvePlayerFaction();
-  const playerName = (typeof P !== 'undefined' && P.playerInfo && P.playerInfo.characterName) || '';
+  const playerChar = _cc3RuntimePlayer();
+  const playerName = playerChar ? playerChar.name : '';
   chars.forEach(function(ch) {
     if (!ch || !ch.name || ch.alive === false) return;
     // 2026-06-11·治「下狱/流放/逃亡后仍参与朝会」：法律上已不在朝者直接不入百官列(不只标 absent·
@@ -597,7 +601,8 @@ function _cc3_fallbackAgenda() {
 function _cc3_buildSystemPromptStable() {
   const sc = (typeof P !== 'undefined' && P.scenario) || {};
   const cfg = (typeof _cc3_getScenarioConfig === 'function') ? _cc3_getScenarioConfig() : {};
-  const playerName = (typeof P !== 'undefined' && P.playerInfo && P.playerInfo.characterName) || '皇帝';
+  const playerChar = _cc3RuntimePlayer();
+  const playerName = (playerChar && playerChar.name) || '皇帝';
   const playerFaction = (typeof _cc3_resolvePlayerFaction === 'function' && _cc3_resolvePlayerFaction()) || '本朝';
   const dynasty = (typeof P !== 'undefined' && P.dynasty) || sc.name || '本朝';
   const style = (typeof P !== 'undefined' && P.conf && P.conf.style) || '文学化';
@@ -614,6 +619,10 @@ function _cc3_buildSystemPromptStable() {
     'light-history': '轻度史实·NPC 大体符合史实·允许合理演绎',
     'yanyi': '演义模式·NPC 性格夸张·允许跨时空发挥'
   };
+  // historical-agency-v21
+  if (window.TM && TM.HistoricalAgency && TM.HistoricalAgency.isPlayerDriven(sc)) {
+    modeMap[gameMode] = TM.HistoricalAgency.modeDescription(gameMode, sc) + TM.HistoricalAgency.promptText(sc);
+  }
   const diffMap = {
     '简单': '·NPC 多顺承·辞令较柔和·阻力较小',
     '普通': '',
@@ -863,37 +872,47 @@ async function _cc3_aiGenReact(name, item, role, onChunk) {
   const stanceLabels = { support:'支持', oppose:'反对', mediate:'折中', neutral:'中立' };
 
   let p = '你扮演 ' + name + '。\n';
-  p += '── 你的档案 ──\n';
-  p += '官职：' + officialTitle + '\n';
-  p += '势力：' + (gmCh && gmCh.faction || ch.faction || '中立') + '·党派：' + (gmCh && gmCh.party || ch.party || '中立') + '\n';
-  if (personality) p += '性格：' + personality + '\n';
-  if (traits)      p += '特质：' + traits + '\n';
-  const stats = [];
-  if (loyalty   != null) stats.push('忠诚 ' + loyalty);
-  if (integrity != null) stats.push('清廉 ' + integrity);
-  if (ambition  != null) stats.push('野心 ' + ambition);
-  if (stats.length) p += '能力：' + stats.join(' · ') + '\n';
-  if (family)        p += '家世：' + (typeof family === 'string' ? family : '世家') + '\n';
-  if (stance2Player) p += '对陛下：' + stance2Player + '\n';
-  if (relationLine)  p += relationLine + '\n';
-  if (memorySnippet) p += '── 你的记忆（影响判断）──\n' + memorySnippet + '\n';
+  // 人2：开着「人物统一底子」时，档案读全游戏同一份（tm-person.js 精简档）；原来这里把 traits 原样拼进来，
+  //   剧本里的 traits 多是定义外的英文代号（ambitious·diligent……），统一底子只写认得出的特质名。关着时照旧。
+  if (typeof TM !== 'undefined' && TM.Person && TM.Person.on() && gmCh) {
+    p += TM.Person.brief(gmCh, { occasion: 'changchao', detail: 'brief', topic: item && item.title });
+    if (stance2Player) p += '对陛下：' + stance2Player + '\n';
+    if (relationLine)  p += relationLine + '\n';
+  } else {
+    p += '── 你的档案 ──\n';
+    p += '官职：' + officialTitle + '\n';
+    p += '势力：' + (gmCh && gmCh.faction || ch.faction || '中立') + '·党派：' + (gmCh && gmCh.party || ch.party || '中立') + '\n';
+    if (personality) p += '性格：' + personality + '\n';
+    if (traits)      p += '特质：' + traits + '\n';
+    const stats = [];
+    if (loyalty   != null) stats.push('忠诚 ' + loyalty);
+    if (integrity != null) stats.push('清廉 ' + integrity);
+    if (ambition  != null) stats.push('野心 ' + ambition);
+    if (stats.length) p += '能力：' + stats.join(' · ') + '\n';
+    if (family)        p += '家世：' + (typeof family === 'string' ? family : '世家') + '\n';
+    if (stance2Player) p += '对陛下：' + stance2Player + '\n';
+    if (relationLine)  p += relationLine + '\n';
+    if (memorySnippet) p += '── 你的记忆（影响判断）──\n' + memorySnippet + '\n';
 
-  // 常朝大改 Slice 1·PromptComposer 注入·跟玩家话回应路径 (L1761) 同 paradigm
-  // 让自发表态路径 (selfReact / debate / debate2 / dissent) 也吃到 aiPersonaText + recognitionState
-  // 而非只读 personality / loyalty / integrity / ambition 等表层字段
-  if (typeof TM !== 'undefined' && TM.PromptComposer && gmCh) {
-    try {
-      const _aiP = TM.PromptComposer.buildAiPersonaText(gmCh);
-      if (_aiP) p += _aiP;
-      const _rec = TM.PromptComposer.buildRecognitionState(gmCh);
-      if (_rec) p += _rec;
-    } catch (_) {}
+    // 常朝大改 Slice 1·PromptComposer 注入·跟玩家话回应路径 (L1761) 同 paradigm
+    // 让自发表态路径 (selfReact / debate / debate2 / dissent) 也吃到 aiPersonaText + recognitionState
+    // 而非只读 personality / loyalty / integrity / ambition 等表层字段
+    if (typeof TM !== 'undefined' && TM.PromptComposer && gmCh) {
+      try {
+        const _aiP = TM.PromptComposer.buildAiPersonaText(gmCh);
+        if (_aiP) p += _aiP;
+        const _rec = TM.PromptComposer.buildRecognitionState(gmCh);
+        if (_rec) p += _rec;
+      } catch (_) {}
+    }
   }
 
   // 【sc07 升级·S3 消费打通】注入 sc07 NPC 认知画像(自我画像/口吻/知与不知/对陛下态度/恩怨/所求/朝局判断/风闻未证)——
   //   让常朝大臣发言据此立体、像本人、守信息不对称。此前朝议完全没接 sc07 认知(docstring 声称是消费方却缺口)。
+  //   人2：开着「人物统一底子」时精简档里已带认知画像（去掉与人格核重复的几行），这里不再另加。
   try {
-    if (typeof getNpcCognitionSnippet === 'function') {
+    const _cogInBrief07 = typeof TM !== 'undefined' && TM.Person && TM.Person.on() && gmCh;
+    if (typeof getNpcCognitionSnippet === 'function' && !_cogInBrief07) {
       const _cogSnip07 = getNpcCognitionSnippet(name);
       if (_cogSnip07) p += _cogSnip07;
     }
@@ -1052,7 +1071,7 @@ async function _cc3_aiGenReact(name, item, role, onChunk) {
   }
 
   // 调用 AI（流式·拆 JSON 中的 line 实时回调）
-  let raw = '';
+  let raw = '', streamed = false;
   const tok = Math.max(600, (typeof _aiDialogueTok === 'function') ? _aiDialogueTok('cy', 1) : 600);
   const signal = (typeof CY !== 'undefined' && CY.abortCtrl) ? CY.abortCtrl.signal : null;
 
@@ -1077,6 +1096,7 @@ async function _cc3_aiGenReact(name, item, role, onChunk) {
           signal: signal,
           tier: 'secondary',
           onChunk: (partial) => {
+            if (partial) streamed = true;
             if (typeof onChunk === 'function') {
               const lineSoFar = extractLineFromPartial(partial);
               if (lineSoFar) onChunk(lineSoFar);
@@ -1085,6 +1105,8 @@ async function _cc3_aiGenReact(name, item, role, onChunk) {
         }
       );
     } catch (e) {
+      if (streamed || (signal && signal.aborted) || (e && (e._aiRetryExhausted || e._tmNativeTransport || e.name === 'AbortError' || e.code === 'AI_ABORTED')) ||
+          (typeof _aiErrorIsTerminal === 'function' && _aiErrorIsTerminal(e))) return null;
       console.warn('[cc3·react] 流式失败·退非流式·', e && e.message);
       try {
         raw = (typeof callAIMessages === 'function')
@@ -1110,9 +1132,8 @@ async function _cc3_aiGenReact(name, item, role, onChunk) {
     return salv;
   }
   try {
-    const m = raw.match(/\{[\s\S]*\}/);
-    if (!m) return _salvageFromRaw();
-    const obj = JSON.parse(m[0]);
+    const obj = (typeof extractJSON === 'function') ? extractJSON(raw) : null;
+    if (!obj) return _salvageFromRaw();
     if (!obj || typeof obj.line !== 'string' || obj.line.length < 6) return _salvageFromRaw();
     const validStances = ['support', 'oppose', 'mediate', 'neutral'];
     const validModes   = ['lead', 'second', 'rebut', 'soften', 'pivot', 'augment'];
@@ -1194,11 +1215,14 @@ async function _cc3_callAI(prompt, onChunk) {
   const tok = (typeof _aiDialogueTok === "function") ? _aiDialogueTok("cy", 1) : 500;
   const signal = (typeof CY !== "undefined" && CY.abortCtrl) ? CY.abortCtrl.signal : null;
   const messages = _cc3_makeMessagesWithSystem(prompt);
+  let streamed = false;
   // 流式优先（有 onChunk 且 callAIMessagesStream 可用）
   if (typeof onChunk === 'function' && typeof callAIMessagesStream === 'function') {
     try {
-      return await callAIMessagesStream(messages, tok, { signal: signal, onChunk: onChunk, tier: 'secondary' });
+      return await callAIMessagesStream(messages, tok, { signal: signal, onChunk: function(partial) { if (partial) streamed = true; onChunk(partial); }, tier: 'secondary' });
     } catch (e) {
+      if (streamed || (signal && signal.aborted) || (e && (e._aiRetryExhausted || e._tmNativeTransport || e.name === 'AbortError' || e.code === 'AI_ABORTED')) ||
+          (typeof _aiErrorIsTerminal === 'function' && _aiErrorIsTerminal(e))) throw e;
       console.warn('[cc3·stream] 流式失败·退非流式·', e && e.message);
     }
   }

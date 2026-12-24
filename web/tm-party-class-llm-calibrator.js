@@ -264,13 +264,13 @@
     };
   }
 
-  function snapshotFaction(faction) {
+  function snapshotFaction(faction,world) {
     return {
       name: factionNameOf(faction),
       id: faction && faction.id,
       strength: faction && faction.strength,
       economy: faction && faction.economy,
-      playerRelation: faction && faction.playerRelation,
+      playerRelation: faction && world && Array.isArray(world.facs) ? TM.Factions.relationTo(faction,world) : null,
       attitude: faction && faction.attitude,
       status: faction && faction.status,
       leader: faction && (faction.leader || faction.ruler || faction.head),
@@ -405,7 +405,10 @@
   function snapshotPlayerOperations(root) {
     root = pickRoot(root);
     var turn = Number(root.turn) || 0;
-    var edictSuggestions = toArray(root._edictSuggestions).filter(function(x) {
+    var rows = toArray(root._edictSuggestions);
+    var edictSuggestions = (global._ltSuggestionRows ? global._ltSuggestionRows(root, rows) : rows.filter(function(x) {
+      return x && x.source !== '鸿雁';
+    })).filter(function(x) {
       return x && x.used !== true;
     }).slice(-8).map(function(x) {
       return {
@@ -444,8 +447,9 @@
         status: m.status || (m.reviewed ? 'reviewed' : 'pending')
       };
     });
+    var route = typeof global._ltPlayerRoute === 'function' && global._ltPlayerRoute(root);
     var recentLetters = toArray(root.letters).filter(function(l) {
-      if (!l) return false;
+      if (!l || !(route ? route.readable(l) : l.status === 'draft' && !l.from && !l.fromId && !l._npcInitiated)) return false;
       var status = String(l.status || l.state || '').toLowerCase();
       var lTurn = Number(l.turn || l.sentTurn || l.createdTurn) || 0;
       return /pending|draft|reply|arrived|unread|wait|travel/.test(status) || !turn || !lTurn || lTurn >= turn - 4;
@@ -455,7 +459,7 @@
         to: l.to || l.receiver || '',
         subject: l.subjectLine || l.subject || l.title || '',
         status: l.status || l.state || '',
-        content: compactPlayerText(l.content || l.text || l.reply || l.suggestion, 180),
+        content: compactPlayerText(l.content || l.text || (l.status === 'returned' && l.reply) || l.suggestion, 180),
         turn: l.turn || l.sentTurn || l.createdTurn || 0
       };
     });
@@ -485,8 +489,8 @@
       classes: getClasses(source).map(function(c) { return snapshotClass(c, source); }).filter(function(x) { return !!x.name; }),
       parties: getParties(source).map(function(p) { return snapshotParty(p, source); }).filter(function(x) { return !!x.name; }),
       legitimacy: (source._legitimacy && typeof source._legitimacy === 'object') ? clone(source._legitimacy) : undefined,
-      fiscalNote: (typeof source.stateTreasury === 'number') ? { stateTreasury: Math.round(source.stateTreasury) } : undefined,
-      factions: getFactions(source).map(snapshotFaction).filter(function(x) { return !!x.name; }),
+      fiscalNote: (global.FiscalEngine && typeof global.FiscalEngine.readFiscalContext === 'function') ? global.FiscalEngine.readFiscalContext({game:source}) : undefined,
+      factions: getFactions(source).map(function(f){ return snapshotFaction(f,source); }).filter(function(x) { return !!x.name; }),
       relations: snapshotRelations(source),
       classCharacterRelations: (TM.ClassCharacterRelations && typeof TM.ClassCharacterRelations.snapshot === 'function')
         ? TM.ClassCharacterRelations.snapshot(source, { limit: 24 })
@@ -518,6 +522,8 @@
       class_updates: [
         { className: 'class name from snapshot', satisfactionDelta: 0, demands: ['该阶层独有的具体诉求(中文)'], unrestDelta: { grievance: 0, petition: 0, strike: 0, revolt: 0 } }
       ],
+      party_create: [{name:'本局形成的新党名',leader:'当前人物名',members:['当前人物名'],ideology:'共同主张',reason:'本局形成依据'}],
+      class_emerge: [{name:'本局新兴阶层名',economicRole:'经济基础',origin:'从何演化',reason:'已发生的结构变化',fromClass:'',populationCount:0}],
       party_updates: [
         { party: 'party name from snapshot', currentAgenda: 'short agenda', shortGoal: 'short goal', cohesionDelta: 0 }
       ],
@@ -537,7 +543,8 @@
     };
     var system = [
       'You calibrate a historical simulation game state.',
-      'Use only faction, party, class, character, and court issue names present in the snapshot.',
+      'For updates and member/leader/origin references use existing snapshot identities. New party and class names are allowed only in party_create and class_emerge.',
+      'When sustained alliances, shared interests or economic changes have produced a new group, return its creation record with concrete evidence. Do not limit the simulation to opening groups. Do not invent one each turn; explain unmet conditions in notes. Population estimates are not new people; omit populationCount unless an existing fromClass and a real reclassification count are known.',
       'Do not create fixed permanent pairings. Infer gradual dynamic changes from current evidence.',
       'Different scenarios may have unrelated factions/classes/parties. Treat all links as runtime evidence that can emerge, cool down, or reverse.',
       'Prefer structuredPlayerSignals and playerOperations when judging the latest player action impact.',
@@ -546,11 +553,11 @@
       'Class-character relation updates should describe who a class treats as spokesperson, patron, broker, suppressor, symbol, or debtor from current evidence only.',
       'Return strict JSON only. No markdown, no prose outside JSON.',
       'Deltas should usually be small: affinity/trust/grievance between -25 and 25, satisfaction/cohesion between -10 and 10, faction deltas between -8 and 8.',
-      'Never return absolute satisfaction values; use satisfactionDelta only. Class mood must move gradually with evidence.',
+      'Never return absolute satisfaction or cohesion values; use satisfactionDelta or cohesionDelta only. Mood and cohesion must move gradually with evidence. Return at most one update per party.',
       'All demands/agenda/goal texts must be written in Chinese, concise and concrete. Each class has distinct interests rooted in its own economic role and grievances - never reuse the same demand wording across different classes. Only include demands for a class when the evidence shows a genuinely new or shifted demand; omit otherwise.',
       'For class-character relation updates use fractional deltas between -0.25 and 0.25 and keep evidence short.',
       'For new or uncertain party-class links set emergent:true and keep affinityDelta small.',
-      'Snapshot field semantics: class.structBaseline = structural equilibrium satisfaction (satisfaction far below it means pressure to recover, far above means drift down); class.satTrend = last-turn net satisfaction drift; class.radicalFrac = radicalized fraction 0-1 (>=0.4 is dangerous); class.revoltPhase = current unrest phase; class.movement = political movement condensed from a long-unmet demand (support 0-100; >=70 is boiling and destabilizing); class.worstRegion = hardest-hit regional account. party.standing = governing/opposition/marginal court position; party.officeCount = offices held; party.reputation = public repute -60..60 (positive = clean-stream prestige); party.recentImpeach = recent impeachment wins/losses; party.alliedWith/conflictWith = live alliances/feuds. legitimacy = mandate weighting; fiscalNote.stateTreasury = court treasury. Ground your deltas in these accounts.'
+      'Snapshot field semantics: class.structBaseline = structural equilibrium satisfaction (satisfaction far below it means pressure to recover, far above means drift down); class.satTrend = last-turn net satisfaction drift; class.radicalFrac = radicalized fraction 0-1 (>=0.4 is dangerous); class.revoltPhase = current unrest phase; class.movement = political movement condensed from a long-unmet demand (support 0-100; >=70 is boiling and destabilizing); class.worstRegion = hardest-hit regional account. party.standing = governing/opposition/marginal court position; party.officeCount = offices held; party.reputation = public repute -60..60 (positive = clean-stream prestige); party.recentImpeach = recent impeachment wins/losses; party.alliedWith/conflictWith = live alliances/feuds. legitimacy = mandate weighting; fiscalNote.guoku and fiscalNote.neitang use the common treasury statement fields: stock is existing public money/grain/cloth, flowBasis distinguishes forecast from actual, and turnDays/unit define the period and units. Never infer an empty treasury from a missing account or count a forecast as received money. Ground your deltas in these accounts.'
     ].join('\n');
     var user = [
       'Snapshot JSON:',
@@ -597,6 +604,8 @@
     return {
       relation_adjustments: toArray(parsed.relation_adjustments || parsed.relationAdjustments),
       class_updates: toArray(parsed.class_updates || parsed.classUpdates),
+      party_create: toArray(parsed.party_create || parsed.partyCreate || parsed.new_parties),
+      class_emerge: toArray(parsed.class_emerge || parsed.classEmerge || parsed.new_classes),
       party_updates: toArray(parsed.party_updates || parsed.partyUpdates),
       faction_updates: toArray(parsed.faction_updates || parsed.factionUpdates),
       court_issue_updates: toArray(parsed.court_issue_updates || parsed.courtIssueUpdates),
@@ -615,6 +624,7 @@
       priority: options.priority || 'background',
       timeoutMs: timeoutMs,
       maxRetries: options.maxRetries != null ? options.maxRetries : 1,
+      requireText: true, // 使用完整正文契约：兼容 text 分段，拒绝思考/拒答/截断写回。
       id: 'party-class-llm-calibrator'
     };
     if (typeof global.callAIMessages === 'function') {
@@ -718,6 +728,35 @@
     return changed;
   }
 
+  function mergePartyUpdates(root, updates) {
+    var groups = [];
+    toArray(updates).forEach(function(update) {
+      update = update || {};
+      var party = findParty(root, update.party || update.partyName || update.name);
+      if (!party) return;
+      var group = groups.find(function(row) { return row.party === party; });
+      if (!group) { group = { party: party, update: { party: partyNameOf(party) }, delta: 0, target: null, seen: [] }; groups.push(group); }
+      var agenda = textOf(update.currentAgenda || update.agenda), goal = textOf(update.shortGoal || update.goal);
+      var delta = Number(update.cohesionDelta != null ? update.cohesionDelta : update.cohesion_delta);
+      var target = update.cohesion != null && update.cohesion !== '' ? Number(update.cohesion) : NaN;
+      var key = JSON.stringify([agenda, goal, isFinite(delta) ? delta : null, isFinite(target) ? target : null, textOf(update.reason)]);
+      if (group.seen.indexOf(key) >= 0) return;
+      group.seen.push(key);
+      if (agenda) group.update.currentAgenda = agenda;
+      if (goal) group.update.shortGoal = goal;
+      if (update.reason) group.update.reason = textOf(update.reason);
+      // 同条绝对目标沿用覆盖 delta 的语义；同党同批只结一次有界净调整。
+      if (isFinite(target)) { group.target = clamp(target, 0, 100); group.delta = 0; }
+      else if (isFinite(delta)) group.delta += delta;
+    });
+    return groups.map(function(group) {
+      var before = Number(group.party.cohesion);
+      if (!isFinite(before)) before = 50;
+      group.update.cohesionDelta = group.delta + (group.target == null ? 0 : group.target - before);
+      return group.update;
+    });
+  }
+
   function applyPartyUpdate(root, update, turn, sourceName) {
     update = update || {};
     var party = findParty(root, update.party || update.partyName || update.name);
@@ -752,12 +791,24 @@
     if (isFinite(cohesionDelta) && cohesionDelta) {
       var cohesion = Number(party.cohesion);
       if (!isFinite(cohesion)) cohesion = 50;
-      party.cohesion = Math.round(clamp(cohesion + clamp(cohesionDelta, -15, 15), 0, 100) * 100) / 100;
-      changed = true;
-    }
-    if (update.cohesion != null) {
-      party.cohesion = Math.round(clamp(update.cohesion, 0, 100) * 100) / 100;
-      changed = true;
+      var budget = party._cohesionCalibrationBudget;
+      if (!budget || budget.turn !== turn || !isFinite(budget.net)) budget = party._cohesionCalibrationBudget = { turn: turn, net: 0 };
+      var approved = clamp(clamp(cohesionDelta, -15, 15), -Math.max(0, 15 + budget.net), Math.max(0, 15 - budget.net));
+      var after = Math.round(clamp(cohesion + approved, 0, 100) * 100) / 100;
+      approved = Math.round((after - cohesion) * 100) / 100;
+      if (approved) {
+        party.cohesion = after;
+        budget.net = Math.round((budget.net + approved) * 100) / 100;
+        var state = root.partyState && root.partyState[partyNameOf(party)];
+        if (state) {
+          state.cohesion = after;
+          state._synced_cohesion = after;
+          state.historyLog = toArray(state.historyLog);
+          state.historyLog.push({ turn: turn, field: 'cohesion', delta: approved, source: sourceName, reason: update.reason || '党派校准' });
+          if (state.historyLog.length > 20) state.historyLog = state.historyLog.slice(-20);
+        }
+        changed = true;
+      }
     }
     if (changed) {
       party._partyClassLlmHistory = toArray(party._partyClassLlmHistory);
@@ -791,7 +842,11 @@
     function fdClamp(v) { v = Number(v); return isFinite(v) ? clamp(v, -8, 8) : v; }
     changed = adjustNumberField(faction, 'strength', fdClamp(update.strengthDelta != null ? update.strengthDelta : update.strength_delta), 0, 100, 50) || changed;
     changed = adjustNumberField(faction, 'economy', fdClamp(update.economyDelta != null ? update.economyDelta : update.economy_delta), 0, 100, 50) || changed;
-    changed = adjustNumberField(faction, 'playerRelation', fdClamp(update.playerRelationDelta != null ? update.playerRelationDelta : update.playerRelation_delta), -100, 100, 0) || changed;
+    var relDelta = fdClamp(update.playerRelationDelta != null ? update.playerRelationDelta : update.playerRelation_delta);
+    if (Number.isFinite(relDelta) && relDelta && root === global.GM) {
+      var moved = TM.Factions.changeObserverRelation(faction,{delta:relDelta,event:update.reason || '政情变化'});
+      if (moved) changed = true;
+    }
     if (update.attitude || update.stance) {
       faction.attitude = textOf(update.attitude || update.stance).slice(0, 40);
       changed = true;
@@ -1075,6 +1130,13 @@
     var sourceName = options.source || 'party-class-llm-calibration';
     _invalidateCourtIssueRefs();  // 批开始：外部（廷议/信号）可能已改议题集合·不能吃陈缓存
     var applied = { relations: 0, classes: 0, parties: 0, factions: 0, courtIssues: 0, issueGoalLinks: 0, classCharacterRelations: 0, goals: 0 };
+    if (result.party_create.length || result.class_emerge.length) {
+      if (TM.SocialFormation) {
+        var formed = TM.SocialFormation.apply(source, result, {source:sourceName});
+        applied.parties += formed.parties.filter(function(r){return r.ok && r.created;}).length;
+        applied.classes += formed.classes.filter(function(r){return r.ok && r.created;}).length;
+      } else throw new Error('Social formation owner unavailable');
+    }
     result.relation_adjustments.forEach(function(adj) {
       if (!TM.PartyGoals || typeof TM.PartyGoals.applyDynamicRelationAdjustment !== 'function') return;
       var edge = TM.PartyGoals.applyDynamicRelationAdjustment(source, adj, {
@@ -1087,7 +1149,7 @@
     result.class_updates.forEach(function(update) {
       if (applyClassUpdate(source, update, turn, sourceName)) applied.classes++;
     });
-    result.party_updates.forEach(function(update) {
+    mergePartyUpdates(source, result.party_updates).forEach(function(update) {
       if (applyPartyUpdate(source, update, turn, sourceName)) applied.parties++;
     });
     result.faction_updates.forEach(function(update) {
@@ -1241,10 +1303,6 @@
     var turn = Number(options.turn != null ? options.turn : source.turn) || 0;
     var phase = options.phase || options.source || 'player-action';
     var ledger = ensureLedger(source, turn);
-    if (global.P && P.conf && P.conf.partyClassLlmEnabled === false) {
-      if (ledger) ledger.stats.skipped++;
-      return { skipped: true, reason: 'partyClassLlm disabled', turn: turn };
-    }
     if (!getClasses(source).length || !getParties(source).length) {
       if (ledger) ledger.stats.skipped++;
       return { skipped: true, reason: 'missing classes or parties', turn: turn };
@@ -1331,7 +1389,6 @@
     var source = pickRoot(options.root);
     var turn = Number(options.turn != null ? options.turn : source.turn) || 0;
     if (source && (source.busy || source._endTurnBusy)) return { skipped: true, reason: 'endturn busy', turn: turn };
-    if (global.P && P.conf && P.conf.partyClassLlmEnabled === false) return { skipped: true, reason: 'partyClassLlm disabled', turn: turn };
     if (!source._partyClassLlmActionSeq) source._partyClassLlmActionSeq = 0;
     source._partyClassLlmActionSeq += 1;
     var seq = source._partyClassLlmActionSeq;
@@ -1505,7 +1562,7 @@
     var ledger = source._partyClassLlmLedger || null;
     return {
       turn: Number(source.turn) || 0,
-      enabled: !(global.P && P.conf && P.conf.partyClassLlmEnabled === false),
+      enabled: true, // 正式推演，仍由下方 API 条件与冷却控制执行。
       tier: chooseTier(),
       hasAiConfig: hasAnyAiConfig(),
       actionSeq: Number(source._partyClassLlmActionSeq) || 0,
@@ -1523,7 +1580,7 @@
       },
       courtIssueLinks: toArray(source._partyClassCourtIssueLinks).slice(-8),
       calibratedCourtIssues: toArray(source._partyClassCourtIssues).slice(-8),
-      calibratedFactions: getFactions(source).filter(function(f) { return f && f._partyClassLlmHistory && f._partyClassLlmHistory.length; }).map(snapshotFaction).slice(-8),
+      calibratedFactions: getFactions(source).filter(function(f) { return f && f._partyClassLlmHistory && f._partyClassLlmHistory.length; }).map(function(f){ return snapshotFaction(f,source); }).slice(-8),
       uiDirty: !!source._partyClassLlmUiDirty
     };
   }

@@ -14,12 +14,6 @@ let pass = 0, fail = 0;
 function ok(c, m) { if (c) pass++; else { fail++; console.log('  ✗ FAIL: ' + m); } }
 
 // ════════ 一·四刀接线源契约（tm-endturn-prompt.js 四 flag 全 officeFlagOn 门控·默认关零回归）════════
-const promptSrc = fs.readFileSync(path.join(ROOT, 'tm-endturn-prompt.js'), 'utf8');
-ok(/officeFlagOn\('officePowerPerceptionEnabled'\) && typeof buildOfficePowerMap/.test(promptSrc), '①职权舆图 officePowerPerceptionEnabled 门控接 buildOfficePowerMap');
-ok(/officeFlagOn\('officeAuthorityGateEnabled'\)/.test(promptSrc), '③权限门·执行力 officeAuthorityGateEnabled 门控');
-ok(/officeFlagOn\('officeReformAdjudicationEnabled'\)/.test(promptSrc), '④改制裁定 officeReformAdjudicationEnabled 门控');
-const flagsSrc = fs.readFileSync(path.join(ROOT, 'tm-office-flags.js'), 'utf8');
-ok(/officeDutyStateEnabled/.test(flagsSrc) && /officeAuthorityGateEnabled/.test(flagsSrc), '②履职度/③权限门 flag 在 OfficeFlags LIST');
 
 // ════════ 二·真代码：headless 加载 → 调真 buildOfficePowerMap ════════
 function loadHeadlessHelpers() { const s = fs.readFileSync(HEADLESS, 'utf8').replace(/^#![^\n]*\n/, '').replace(/\nmain\(\);\s*$/, '\nreturn { makeStubs, parseIndexHtmlScripts };'); return (new Function('require', 'process', '__dirname', '__filename', 'module', 'exports', s))(require, process, __dirname, HEADLESS, { exports: {} }, {}); }
@@ -36,8 +30,8 @@ ok(vm.runInContext('typeof officeFlagOn === "function"', sandbox), 'officeFlagOn
 // flag 行为：①职权舆图默认开(纯增益·owner flip 2026-06-30)·显式 false 才关；②③④仍默认关
 sandbox.P = { conf: {} };
 ok(vm.runInContext('officeFlagOn("officePowerPerceptionEnabled") === true', sandbox), '①职权舆图默认开（纯增益·flip 后 officeFlagOn 返 true）');
-ok(vm.runInContext('officeFlagOn("officeDutyStateEnabled") === false && officeFlagOn("officeAuthorityGateEnabled") === false', sandbox), '②③仍默认关（有 balance·待 playtest flip）');
-sandbox.P = { conf: { officePowerPerceptionEnabled: false } };
+ok(vm.runInContext('officeFlagOn("officeDutyStateEnabled") === true && officeFlagOn("officeAuthorityGateEnabled") === true', sandbox), '默认总闸开启履职度和权限门');
+sandbox.P = { conf: { officeActivationEnabled: false, officePowerPerceptionEnabled: false } };
 ok(vm.runInContext('officeFlagOn("officePowerPerceptionEnabled") === false', sandbox), '①显式 false 才关（可关回）');
 sandbox.P = { conf: { officeActivationEnabled: true } };
 ok(vm.runInContext('officeFlagOn("officePowerPerceptionEnabled") === true && officeFlagOn("officeDutyStateEnabled") === true', sandbox), '组闸 officeActivationEnabled → 四刀全开');

@@ -19,7 +19,7 @@
 // Used by:
 //   - tm-endturn-ai-infer.js Region 1
 // Tests:
-//   - syntax-check / verify-all
+//   - syntax-check
 // Refactor notes:
 //   - Phase 3 R7 Codex slice: first small Region 1 extraction.
 // ============================================================
@@ -52,7 +52,7 @@
       + Math.abs(Number(f.strength) || 0)
       + (100 - (Number(f.stability) == null ? 100 : (Number(f.stability) || 0)))
       + (100 - (Number(f.morale) == null ? 100 : (Number(f.morale) || 0)))
-      + (f.suzerainFaction ? 50 : 0);
+      + (f.liege ? 50 : 0);
   }
   function _partySalience(ps) {
     if (!ps) return -1;
@@ -60,6 +60,122 @@
       + (Number(ps.officeCount) || 0) * 10
       + (Number(ps.recentImpeachWin) || 0)
       + (Number(ps.recentImpeachLose) || 0);
+  }
+
+  // 【诸军驻地】（11-23 同志定：地块编号做根，文字只作说明）：本方各军驻在哪块地、那块地四邻是谁；
+  // 本方疆域与驻军所在两程以内的别家之军另列。调兵移驻照这些地块名写，舆图上认不出的由写口退回（tm-ai-change-army.js）。
+  // 地块读内核绑定（TMMapLocations.read）；没有地块的剧本不列。
+  function _armyPlaceLines(GM, P) {
+    var L = global.TMMapLocations, map = GM && (GM.mapData || GM.map);
+    if (!L || typeof L.read !== 'function' || typeof L.enabled !== 'function' || !L.enabled(map) || !Array.isArray(GM.armies)) return [];
+    var regions = new Map(), idByName = new Map();
+    (map.regions || []).forEach(function(r) { if (r && r.id) regions.set(String(r.id), r); });
+    regions.forEach(function(r, id) { if (r.name && !idByName.has(String(r.name))) idByName.set(String(r.name), id); });
+    var nameOf = function(id) { var r = regions.get(id); return r ? String(r.name || id) : String(id); };
+    // 四邻：天启、绍宋记编号，晚唐记地名
+    var nbOf = function(id) {
+      var r = regions.get(id);
+      return (Array.isArray(r && r.neighbors) ? r.neighbors : []).map(function(n) { n = String(n); return regions.has(n) ? n : (idByName.get(n) || ''); }).filter(Boolean);
+    };
+    var pi = (P && P.playerInfo) || GM.playerInfo || {};
+    var keys = [GM.startContext && GM.startContext.playerFactionId, GM.playerFactionId, pi.factionId, pi.factionName].filter(Boolean).map(String);
+    if (!keys.length) return [];
+    var facs = Array.isArray(GM.facs) ? GM.facs : [];
+    facs.forEach(function(f) { if (f && (keys.indexOf(String(f.id)) >= 0 || keys.indexOf(String(f.name)) >= 0)) keys.push(String(f.id || ''), String(f.name || '')); });
+    var mine = function(a) { return keys.indexOf(String(a.factionId || '')) >= 0 || keys.indexOf(String(a.faction || '')) >= 0; };
+    var facName = function(a) { var v = String(a.faction || a.factionId || ''); var f = facs.find(function(x) { return x && (String(x.id) === v || x.name === v); }); return f ? f.name : (v || '无主'); };
+    var men = function(a) { return Math.max(0, Math.round(Number(a.soldiers || a.size || a.strength) || 0)); };
+    var own = new Map(), foreign = [];
+    GM.armies.forEach(function(a) {
+      if (!a || a.destroyed || a.disbanded || a.active === false || a._revoltBand || men(a) <= 0) return;
+      var b = L.read(a, 'army', GM);
+      if (!b || !b.regionId) return;
+      var x = { a: a, b: b, id: String(b.regionId) };
+      if (mine(a)) { if (!own.has(x.id)) own.set(x.id, []); own.get(x.id).push(x); }
+      else foreign.push(x);
+    });
+    if (!own.size) return [];
+    // 军名 兵数；落在代表点上的注明原写的驻地文字；在途的注明往哪（逐块行军，余程见【行军状况】）
+    var march = global.TM && global.TM.ArmyMarch;
+    var label = function(x) {
+      var text = String(x.a.garrison || x.a.location || '').trim();
+      var note = x.b.precision === 'representative' && text && text !== nameOf(x.id) ? '（约在此，原写「' + text.slice(0, 16) + '」）' : '';
+      var mo = march && typeof march.activeOrder === 'function' ? march.activeOrder(x.a, GM) : null;
+      var going = mo && mo.toName ? '（行军中，往' + mo.toName + (mo.blocked ? '，为' + mo.blocked.armyName + '所阻' : '') + '）' : '';
+      return String(x.a.name || '某军') + ' ' + men(x.a) + note + going;
+    };
+    var total = function(list) { return list.reduce(function(s, x) { return s + men(x.a); }, 0); };
+    var ownIds = Array.from(own.keys()).sort(function(p, q) { return total(own.get(q)) - total(own.get(p)); });
+    var CAP = 40, lines = ['【诸军驻地】本方各军所在地块〔四邻〕：军名 兵数'];
+    ownIds.slice(0, CAP).forEach(function(id) {
+      var nb = nbOf(id).slice(0, 8).map(nameOf);
+      lines.push('  ' + nameOf(id) + (nb.length ? '〔' + nb.join('、') + '〕' : '') + '：' + own.get(id).map(label).join('、'));
+    });
+    if (ownIds.length > CAP) lines.push('  （另有 ' + (ownIds.length - CAP) + ' 处驻军从略，兵少者在后）');
+    // 近边：本方疆域与本方驻军所在的地块，往外两程以内（敌军入境的、压在边上的、边外屯着主力的都算；
+    // 天启后金诸旗屯沈阳、辽阳，离宁锦一线隔着一两块，只算接壤就漏了）
+    var near = new Set(), ring = new Set(own.keys());
+    regions.forEach(function(r, id) {
+      var owner = r.currentOwner != null && r.currentOwner !== '' ? r.currentOwner : r.owner;
+      if (owner != null && keys.indexOf(String(owner)) >= 0) ring.add(id);
+    });
+    for (var step = 0; step <= 2 && ring.size; step++) {
+      var next = new Set();
+      ring.forEach(function(id) { if (near.has(id)) return; near.add(id); if (step < 2) nbOf(id).forEach(function(n) { if (!near.has(n)) next.add(n); }); });
+      ring = next;
+    }
+    var foes = new Map();
+    foreign.forEach(function(x) { if (!near.has(x.id)) return; if (!foes.has(x.id)) foes.set(x.id, []); foes.get(x.id).push(x); });
+    if (foes.size) {
+      var FOE_CAP = 24, foeIds = Array.from(foes.keys()).sort(function(p, q) { return total(foes.get(q)) - total(foes.get(p)); });
+      lines.push('【近边别家之军】本方疆域与本方驻军所在两程以内地块上的别家之军');
+      foeIds.slice(0, FOE_CAP).forEach(function(id) {
+        // 军名已带势力名的（「察哈尔·主力」）不再重复冠名
+        lines.push('  ' + nameOf(id) + '：' + foes.get(id).map(function(x) { var f = facName(x.a); return (String(x.a.name || '').indexOf(f) === 0 ? '' : f + '·') + label(x); }).join('、'));
+      });
+      if (foeIds.length > FOE_CAP) lines.push('  （另有 ' + (foeIds.length - FOE_CAP) + ' 处别家驻军从略，兵少者在后）');
+    }
+    lines.push('  （调兵、移驻写 army_changes：去处 destination、驻地 location 只写舆图上的地块名，如上列各地及其四邻；舆图上认不出是哪块地的不落地，退回。）');
+    return lines;
+  }
+
+  // 上次写回没落成的账（2026-11-17·行动结算稿 3.1 节「有回执」：改成了没有、没成为什么，告诉 AI，让它接着判）。
+  //   回执由写回各处记进 GM._unappliedChanges（认不到区划、状态立不起来、停年例对不上、条目处理出错……），
+  //   原先只进控制台与事件簿，AI 看不到，下回合照样写错。只列最近一回合的（回合数不小于当前减一），
+  //   同样的并成一条记次数，至多 20 条，多的写明另有几条。没有就返回空串。
+  function _unappliedLabel(e) {
+    var clip = function(s) { return String(s).slice(0, 30); };
+    if (e.kind) return String(e.kind) + (e.ref != null && e.ref !== '' ? '「' + clip(e.ref) + '」' : '');
+    var fa = e.fiscal_adjustment;
+    if (fa && typeof fa === 'object') return 'fiscal_adjustments' + (fa.action ? '.' + fa.action : '') + (fa.name ? '「' + clip(fa.name) + '」' : '');
+    if (e.field) {
+      var it = e.item && typeof e.item === 'object' ? (e.item.name || e.item.id || e.item.region || '') : '';
+      return String(e.field) + (it ? '「' + clip(it) + '」' : (e.index != null ? '第' + (Number(e.index) + 1) + '条' : ''));
+    }
+    if (e.path) return clip(e.path);
+    if (/^[a-z]+(?:_[a-z]+)+$/.test(String(e.source || ''))) return String(e.source);   // 整个字段没落的（如 province_changes），source 就是字段名
+    return '写回';
+  }
+  function _describeUnappliedChanges(G) {
+    var rows = G && Array.isArray(G._unappliedChanges) ? G._unappliedChanges : [];
+    var turn = Number(G && G.turn) || 0, MAX = 20, seen = {}, order = [];
+    rows.forEach(function(e) {
+      if (!e || typeof e !== 'object' || !(Number(e.turn) >= turn - 1)) return;
+      var label = _unappliedLabel(e);
+      var reason = String(e.reason || e.code || '').replace(/\s+/g, ' ').slice(0, 140);
+      var key = label + '｜' + reason;
+      if (!seen[key]) { seen[key] = { label: label, reason: reason, n: 0 }; order.push(key); }
+      seen[key].n += 1;
+    });
+    if (!order.length) return '';
+    var out = '\n\n【上次写回没落成的账】';
+    order.slice(0, MAX).forEach(function(k) {
+      var r = seen[k];
+      out += '\n  · ' + r.label + (r.reason ? '：' + r.reason : '') + (r.n > 1 ? '（' + r.n + ' 次）' : '');
+    });
+    if (order.length > MAX) out += '\n  （另有 ' + (order.length - MAX) + ' 条未列）';
+    out += '\n  这些写了没落成，世上照没发生算。还要办的，照上面说的改好重写；不办了的，往后的经过照没发生写。';
+    return out;
   }
 
   function appendPromptPolicyContext(sysP, ctx) {
@@ -88,7 +204,7 @@
             ' 民心=' + (f.morale || 0) +
             ' 稳定=' + (f.stability || 0);
           if (f._collapsing) line += ' 【濒临崩溃】';
-          if (f.suzerainFaction) line += ' 宗主=' + f.suzerainFaction;
+          if (f.liege) line += ' 宗主=' + f.liege;
           stateLines.push(line);
         });
         if (_facOmit > 0) stateLines.push('  （另有 ' + _facOmit + ' 个次要势力数值从略——不可据此断言其不存在或已亡，仅未列其细目）');
@@ -149,16 +265,7 @@
         if (_leg && _leg.flag && _leg.flag !== '相安') stateLines.push('  〔天命权重〕权贵满意(clout)' + _leg.clout + ' vs 民心(人口)' + _leg.pop + '·' + _leg.flag);
         stateLines.push('  （满意=当下·势位=结构应然·乱民=激进民情(汹涌则近民变)·运动=持续未偿诉求所凝(成势/鼎沸则朝野震动)·求=当前诉求——class_changes 须以正册为准）');
       }
-      // ①·C4 流寇威胁喂 LLM（朝廷据此叙事/下旨剿抚·出 roving_actions）
-      if (Array.isArray(GM.rovingRebels)) {
-        var _rov = GM.rovingRebels.filter(function(r) { return r && !r.disbanded && (Number(r.strength) || 0) > 0; });
-        if (_rov.length > 0) {
-          stateLines.push('【流寇警报】');
-          _rov.slice(0, 6).forEach(function(r) {
-            stateLines.push('  - ' + (r.name || '流寇') + '·众' + (Number(r.strength) || 0) + ((r.regions && r.regions.length) ? ('·流窜' + r.regions.slice(0, 4).join('、')) : '') + '（可剿:roving_actions{action:suppress,force:兵力}耗军饷战损·或抚:{action:pacify}招为编户/军户然开赦贼恶例）');
-          });
-        }
-      }
+      // 【流寇警报】（旧流寇池，roving_actions 剿抚）11-21 删旧时删了：流寇只从各州起事来，各股实情在主推演【各地民变】
       // 本朝军力·全貌(补盲:让 AI 推演纳入军队各项数据·非只风险军队·主路径·2026-07-01)
       if (Array.isArray(GM.armies) && GM.armies.length > 0) {
         var _mlPf = (typeof P !== 'undefined' && P && P.playerInfo && P.playerInfo.factionName) || '';
@@ -202,6 +309,8 @@
           });
         }
       }
+      // 【诸军驻地】各军驻在哪块、四邻是谁（11-23 同志定：地块编号做根）
+      try { _armyPlaceLines(GM, ctx.P || global.P).forEach(function(l) { stateLines.push(l); }); } catch (_apE) { _capture(_apE, 'endturn.armyPlaces'); }
       // 当前战事（修·簇5#3：主推演从不注入战争状态→AI 对自己正在打的仗全盲，可能对已停战方再宣战或违背盟约）
       if (Array.isArray(GM.activeWars) && GM.activeWars.length > 0) {
         stateLines.push('【当前战事】');
@@ -228,20 +337,32 @@
         }
       }
       // 现行地块状态（修·簇5#6：region_status_changes 只写不读回→AI 不知哪些地块挂着灾异/善政，无法判断该续该撤）
+      //   2026-11-17：每条写状态名、类别、效果、余期。原先取 label||kind||name，状态上没有 label，AI 只看到
+      //   「event」「disaster」，看不到「民变扰攘」「流寇劫掠」；全国至多列 40 条，超出的写明另有几条（原先列满 12 条就不提了）。
       try {
         var _RS = (global && global.RegionStatus) || (global && global.TM && global.TM.RegionStatus) || null;
-        var _Prs = ctx.P || (global && global.P) || null;
-        if (_RS && typeof _RS.list === 'function' && _Prs && _Prs.adminHierarchy) {
-          var _rsLines = [], _rsN = 0;
-          Object.keys(_Prs.adminHierarchy).forEach(function(fk) {
-            var fh = _Prs.adminHierarchy[fk];
+        var _Grs = ctx.GM || (global && global.GM) || null;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+        if (_RS && typeof _RS.list === 'function' && _Grs && _Grs.adminHierarchy) {
+          var _rsLines = [], _rsN = 0, _rsMore = 0, _RS_MAX = 40;
+          var _rsKind = _RS.KIND_CN || {};
+          var _rsDescribe = function(st) {
+            var parts = [_rsKind[st.kind] || st.kind || '状态'];
+            var ep = Number(st.econPct), mx = Number(st.minxinPerTurn);
+            if (isFinite(ep) && ep) parts.push('岁入' + (ep > 0 ? '+' : '') + Math.round(ep * 100) + '%');
+            if (isFinite(mx) && mx) parts.push('民心每回合' + (mx > 0 ? '+' : '') + mx);
+            parts.push(_RS.remainingText(st, _Grs));   // 按日记的写「余 N 日」，引擎每回合续期的写「余 N 回合」，没有到期的写「长存」
+            return (st.name || st.label || st.id || '') + '（' + parts.join('，') + '）';
+          };
+          Object.keys(_Grs.adminHierarchy).forEach(function(fk) {
+            var fh = _Grs.adminHierarchy[fk];
             (function _w(ds) {
               (ds || []).forEach(function(d) {
-                if (!d || _rsN >= 12) return;
+                if (!d) return;
                 var sts = _RS.list(d);
                 if (Array.isArray(sts) && sts.length) sts.forEach(function(st) {
-                  if (!st || _rsN >= 12) return;
-                  _rsLines.push('  - ' + (d.name || '') + '：' + (st.label || st.kind || st.name || st.type || '') + (st.expiresTurn ? '(至' + st.expiresTurn + ')' : '(长存)'));
+                  if (!st) return;
+                  if (_rsN >= _RS_MAX) { _rsMore++; return; }
+                  _rsLines.push('  - ' + (d.name || '') + '：' + _rsDescribe(st));
                   _rsN++;
                 });
                 if (d.children) _w(d.children);
@@ -249,6 +370,7 @@
               });
             })(fh && fh.divisions);
           });
+          if (_rsMore) _rsLines.push('  （另有 ' + _rsMore + ' 条未列）');
           if (_rsLines.length) { stateLines.push('【现行地块状态】'); _rsLines.forEach(function(l) { stateLines.push(l); }); stateLines.push('  （灾异消弭须以 region_status_changes remove；勿对已挂状态重复 add）'); }
         }
       } catch (_rsE) {}
@@ -256,6 +378,7 @@
         sysP += '\n\n' + stateLines.join('\n');
         sysP += '\n规则：推演时必须按上述数值展开；势力 lifePhase 决定基调；党派 influence 决定话语权；兵变险 >= 60 必生事件。';
       }
+      sysP += _describeUnappliedChanges(ctx.GM || global.GM || null);
     } catch (err) {
       _capture(err, 'endturn-ai-context.runtime-state');
     }

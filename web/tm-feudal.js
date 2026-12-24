@@ -16,9 +16,9 @@
 //
 // R159 章节导航 (2711 行·**R10h 后 14 sections**)：
 //   §A [L21]   AUTONOMY_TYPES 封建管辖层级 + PERMISSION_MATRIX (5 自治度·中国化)
-//   §B [L161]  封臣系统 (establishVassalage·breakVassalage·calculateTotalIncome·levyVassalArmies·updateVassalSystem)
+//   §B [L161]  封臣系统 (liegeChainOf·establishVassalage·breakVassalage·setVassalTerms·calculateTotalIncome·levyVassalArmies·updateVassalSystem)
 //   §C [L554]  头衔体系数据 (TITLE_LEVELS·OFFICIAL_RANKS·TITLE_CLASSES·inferTitleClass)
-//   §D [L656]  头衔操作 + Title 更新 (grantFief·grantTitle·inheritTitle·promoteTitle·hasPrivilege·assignOfficialRank·updateTitleSystem)
+//   §D [L656]  头衔操作 + Title 更新 (grantTitle·inheritTitle·promoteTitle·hasPrivilege·assignOfficialRank·updateTitleSystem)
 //   §E [L1183] 补给系统 (updateSupplySystem·produceSupplies·consumeSupplies·transportSupplies·createSupplyRoute·generateSupplyReport)
 //   §F [L1470] 铨选三层 (QuanxuanConfig·performQuanxuan·quanxuanInitialScreen·quanxuanRefinedSelection·quanxuanFinalDecision·autoQuanxuanAndAppoint)
 //   §G [L1744] 军事 + 地图 update (updateMilitary·updateMap)
@@ -95,446 +95,105 @@ var PERMISSION_MATRIX = {
  * @returns {Object} { type, subtype, key, holder, suzerain, ... }
  */
 function deriveAutonomy(division, faction, playerFaction) {
-  // 如果区划已有显式 autonomy 设置，优先使用
-  if (division && division.autonomy && division.autonomy.type) {
-    return division.autonomy;
-  }
-  // 从势力关系推导
-  var result = { type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
-  if (!faction) return result;
-
-  // 玩家自己的势力——直辖
-  if (faction.name === playerFaction) {
-    result.type = 'zhixia';
-    return result;
-  }
-  // 没有liege——独立势力，从玩家视角看就是"外国"（不纳入玩家管辖）
-  if (!faction.liege) {
-    result.type = null; // 非玩家管辖
-    return result;
-  }
-  // 玩家是宗主
-  if (faction.liege === playerFaction) {
-    // 根据 relationType 决定
-    var rt = faction.relationType || 'vassal';  // 默认封臣
-    if (rt === 'tributary' || rt === 'chaogong') {
-      result.type = 'chaogong';
-    } else if (rt === 'jimi' || rt === 'tusi') {
-      result.type = 'jimi';
-    } else if (rt === 'fanzhen') {
-      result.type = 'fanzhen';
-    } else {
-      // vassal（封臣）——判断实封/虚封
-      result.type = 'fanguo';
-      result.subtype = faction.fiefSubtype || 'nominal'; // 默认虚封
-    }
-    result.holder = faction.name;
-    result.suzerain = playerFaction;
-    result.loyalty = faction.loyaltyToLiege !== undefined ? faction.loyaltyToLiege : 60;
-    result.tributeRate = faction.tributeRate || 0.3;
-    return result;
-  }
-  // 其他势力的附庸——玩家无权管辖
-  result.type = null;
-  return result;
+  return TM.Vassals.derive(GM,division,faction,playerFaction);
 }
 
-/**
- * 批量派生所有行政区划的管辖类型——在世界加载/势力变更后调用
- */
 function applyAutonomyToAllDivisions() {
-  if (!P.adminHierarchy) return;
-  var playerFaction = (P.playerInfo && P.playerInfo.factionName) || '';
-  Object.keys(P.adminHierarchy).forEach(function(fk) {
-    var fh = P.adminHierarchy[fk];
-    if (!fh || !fh.divisions) return;
-    var faction = (GM.facs || []).find(function(f) { return f.name === fh.name || f.name === fk; });
-    (function _walkDivs(divs, parentAutonomy) {
-      divs.forEach(function(d) {
-        // 若已有爵位持有者，保留当前 autonomy；否则从势力派生
-        if (!d.autonomy || !d.autonomy.type) {
-          d.autonomy = deriveAutonomy(d, faction, playerFaction);
-        }
-        if (d.divisions && d.divisions.length > 0) _walkDivs(d.divisions, d.autonomy);
-      });
-    })(fh.divisions, null);
-  });
+  TM.Vassals.refresh(GM,P);
 }
 
-// ============================================================
-// 封臣系统 - 借鉴 KingOfIreland Court 层级
-// ============================================================
+function refreshVassalAutonomy(factionName) {
+  var f=TM.Vassals.side(GM,factionName);
+  if (f) TM.Vassals.refresh(GM,P,f);
+}
 
-// 建立封臣关系
+// 与过回合、裁判共用的宗藩写口。只写臣方的 liege，反向名单和地块不能用来建属。
+var VASSAL_RELATION_TYPES = ['vassal', 'tributary', 'jimi', 'fanzhen'];
+function liegeChainOf(factionName) {
+  return TM.Vassals.chain(GM,factionName);
+}
+
 function establishVassalage(vassalName, liegeName, relationType) {
-  var vassal = GM._indices.facByName ? GM._indices.facByName.get(vassalName) : null;
-  var liege = GM._indices.facByName ? GM._indices.facByName.get(liegeName) : null;
-
-  if (!vassal || !liege) {
-    toast('势力不存在');
+  var V=TM.Vassals, v=V.side(GM,vassalName), l=V.side(GM,liegeName);
+  if (!v || !l) {
+    toast('势力不存在或身份不明');
     return false;
   }
-
-  // 检查是否已经是封臣
-  if (vassal.liege === liegeName) {
-    toast(vassalName + ' 已经是 ' + liegeName + ' 的封臣');
+  if (relationType != null && !VASSAL_RELATION_TYPES.includes(relationType)) {
+    toast('管辖关系的样子认不出：'+relationType);
     return false;
   }
-
-  // 如果已有宗主，先解除旧关系
-  if (vassal.liege) {
-    var oldLiege = GM._indices.facByName ? GM._indices.facByName.get(vassal.liege) : null;
-    if (oldLiege && oldLiege.vassals) {
-      oldLiege.vassals = oldLiege.vassals.filter(function(v) { return v !== vassalName; });
-    }
+  if (v.liege===l.name) {
+    toast(v.name+' 已经是 '+l.name+' 的封臣');
+    return false;
   }
-
-  // 建立新关系
-  vassal.liege = liegeName;
-  // 管辖关系类型：vassal(封臣)/tributary(朝贡)/jimi(羁縻)/fanzhen(藩镇)
-  vassal.relationType = relationType || 'vassal';
-  if (!liege.vassals) liege.vassals = [];
-  if (liege.vassals.indexOf(vassalName) === -1) {
-    liege.vassals.push(vassalName);
+  var chain=V.chain(GM,l);
+  if (v===l || chain.includes(v.name) || chain.includes(l.name) || new Set(chain).size!==chain.length) {
+    toast(l.name+' 与 '+v.name+' 的宗藩会成环，不能奉为宗主');
+    return false;
   }
-
-  // 根据时代状态调整贡奉比例
-  if (GM.eraState) {
-    var centralization = GM.eraState.centralControl || 0.5;
-    // 集权度越高，贡奉比例越高
-    vassal.tributeRate = 0.2 + (centralization * 0.4); // 20%-60%
-  }
-  // 朝贡关系贡奉较低（外藩象征性）
-  if (vassal.relationType === 'tributary') vassal.tributeRate = Math.min(vassal.tributeRate, 0.15);
-  // 羁縻贡奉极低
-  if (vassal.relationType === 'jimi') vassal.tributeRate = Math.min(vassal.tributeRate, 0.1);
-
-  // 联动更新该势力所有区划的管辖类型
-  if (typeof applyAutonomyToAllDivisions === 'function') applyAutonomyToAllDivisions();
-
-  var _relLabel = { vassal:'封臣', tributary:'朝贡外藩', jimi:'羁縻土司', fanzhen:'藩镇' }[vassal.relationType] || '封臣';
-  toast(vassalName + ' 成为 ' + liegeName + ' 的' + _relLabel);
+  var old=V.lord(GM,v);
+  if (old) V.release(GM,v,P);
+  v.liege=l.name;
+  v.relationType=relationType || 'vassal';
+  v.vassalType=null; // 剧本名目只属原先那份宗藩，不随改奉沿用。
+  delete v.liegeId;
+  delete v._tributeUnconfirmed;
+  delete v._effectiveTributeRate;
+  v.tributeRate=V.normal(GM,v,l,v.relationType,null,P);
+  V.bind(GM,l);
+  V.bind(GM,v);
+  V.refresh(GM,P,v);
+  var label={vassal:'封臣',tributary:'朝贡外藩',jimi:'羁縻土司',fanzhen:'藩镇'}[v.relationType];
+  toast(v.name+' 成为 '+l.name+' 的'+label);
   return true;
 }
 
-// 解除封臣关系
 function breakVassalage(vassalName) {
-  var vassal = GM._indices.facByName ? GM._indices.facByName.get(vassalName) : null;
-  if (!vassal || !vassal.liege) {
+  var V=TM.Vassals, v=V.side(GM,vassalName), old=v && v.liege;
+  if (!V.release(GM,v,P)) {
     toast('该势力没有宗主');
     return false;
   }
-
-  var liegeName = vassal.liege;
-  var liege = GM._indices.facByName ? GM._indices.facByName.get(liegeName) : null;
-
-  // 解除关系
-  vassal.liege = null;
-  vassal.relationType = null;
-  if (liege && liege.vassals) {
-    liege.vassals = liege.vassals.filter(function(v) { return v !== vassalName; });
-  }
-  // 联动刷新管辖
-  if (typeof applyAutonomyToAllDivisions === 'function') applyAutonomyToAllDivisions();
-
-  toast(vassalName + ' 脱离 ' + liegeName + ' 的控制');
+  toast(v.name+' 脱离 '+old+' 的控制');
   return true;
 }
 
-// 递归计算势力总收入（包含封臣贡奉）
+// 新议定的条款照裁判同一尺度。先核整笔，不把错数静默钳成另一份约。
+function setVassalTerms(vassalName, terms) {
+  var V=TM.Vassals, v=V.side(GM,vassalName);
+  if (!v || !V.lord(GM,v) || !terms) return false;
+  var hasRate=Object.prototype.hasOwnProperty.call(terms,'tributeRate');
+  var hasType=Object.prototype.hasOwnProperty.call(terms,'relationType');
+  if (!hasRate && !hasType) return false;
+  if (hasType && !VASSAL_RELATION_TYPES.includes(terms.relationType)) return false;
+  var rate=hasRate ? V.rate(terms.tributeRate,true) : null;
+  if (hasRate && rate==null) return false;
+  if (hasType) v.relationType=terms.relationType;
+  if (hasRate) {
+    v.tributeRate=rate;
+    delete v._tributeUnconfirmed;
+  }
+  V.refresh(GM,P,v);
+  return true;
+}
+
 function calculateTotalIncome(factionName, _visited) {
-  var faction = GM._indices.facByName ? GM._indices.facByName.get(factionName) : null;
-  if (!faction) return 0;
-
-  // 环检测：防止循环封臣关系导致无限递归
-  if (!_visited) _visited = {};
-  if (_visited[factionName]) return 0;
-  _visited[factionName] = true;
-
-  var totalIncome = 0;
-
-  // 1. 直辖收入（领地建筑收入）
-  if (P.buildingSystem && P.buildingSystem.enabled) {
-    var buildingEffects = applyBuildingEffectsToFaction(faction);
-    totalIncome += buildingEffects.income || 0;
-  }
-
-  // 2. 基础收入
-  var baseIncome = P.economyConfig ? P.economyConfig.baseIncome : 100;
-  if (faction.territories && faction.territories.length > 0) {
-    totalIncome += baseIncome * faction.territories.length;
-  } else {
-    totalIncome += baseIncome;
-  }
-
-  // 3. 封臣贡奉（仅计算，不扣除——扣除在 updateVassalSystem 中处理）
-  if (faction.vassals && faction.vassals.length > 0) {
-    faction.vassals.forEach(function(vassalName) {
-      var vassal = GM._indices.facByName ? GM._indices.facByName.get(vassalName) : null;
-      if (vassal) {
-        var vassalIncome = calculateTotalIncome(vassalName, _visited);
-        var tribute = vassalIncome * (vassal.tributeRate || 0.3);
-        totalIncome += tribute;
-      }
-    });
-  }
-
-  return totalIncome;
+  var V=TM.Vassals, seen=new Set();
+  if (_visited) (GM.facs || []).forEach(function(f) {
+    if (_visited instanceof Set ? _visited.has(f.name) : Object.prototype.hasOwnProperty.call(_visited,f.name)) seen.add(f);
+  });
+  return V.income(GM,V.side(GM,factionName),P,seen);
 }
 
-// 征召封臣军队
-function levyVassalArmies(liegeName) {
-  var liege = GM._indices.facByName ? GM._indices.facByName.get(liegeName) : null;
-  if (!liege || !liege.vassals || liege.vassals.length === 0) {
-    toast('没有可征召的封臣');
-    return [];
-  }
-
-  var leviedArmies = [];
-
-  liege.vassals.forEach(function(vassalName) {
-    var vassal = GM._indices.facByName ? GM._indices.facByName.get(vassalName) : null;
-    if (!vassal) return;
-
-    // 根据忠诚度决定征召比例
-    var vassalRuler = GM.chars.find(function(c) {
-      return c.faction === vassalName && (c.position === '君主' || c.position === '首领');
-    });
-
-    var loyalty = vassalRuler ? (vassalRuler.loyalty || 50) : 50;
-    var levyRate = 0;
-
-    // 特权检查：levy_all → 无视忠诚度，征召100%
-    if (typeof hasPrivilege === 'function' && hasPrivilege(liegeName, 'levy_all')) {
-      levyRate = 1.0;
-    } else if (loyalty >= 80) {
-      levyRate = 0.8;
-    } else if (loyalty >= 60) {
-      levyRate = 0.6;
-    } else if (loyalty >= 40) {
-      levyRate = 0.4;
-    } else {
-      levyRate = 0.2;
-    }
-
-    // 查找封臣的军队
-    var vassalArmies = GM.armies.filter(function(a) {
-      return a.faction === vassalName;
-    });
-
-    vassalArmies.forEach(function(army) {
-      var leviedSoldiers = Math.floor(army.soldiers * levyRate);
-      if (leviedSoldiers > 0) {
-        leviedArmies.push({
-          name: vassalName + '征召军',
-          faction: liegeName,
-          soldiers: leviedSoldiers,
-          morale: army.morale * 0.8, // 征召军士气降低
-          location: army.location,
-          source: vassalName
-        });
-
-        // 从封臣军队中扣除
-        army.soldiers -= leviedSoldiers;
-      }
-    });
-  });
-
-  // 将征召的军队添加到宗主军队中
-  leviedArmies.forEach(function(army) {
-    GM.armies.push(army);
-  });
-
-  toast('征召了 ' + leviedArmies.length + ' 支封臣军队');
-  return leviedArmies;
+// 仍由原有的回合结果写主登记；只有正式战事已立、宗藩处置成功才入本回合摘要。
+function recordVassalRebellion(f,l,ch) {
+  if (!GM._turnRebellionResults) GM._turnRebellionResults=[];
+  GM._turnRebellionResults.push({rebel:f.name,rebelLeader:ch.name,liege:l.name,loyalty:ch.loyalty,turn:GM.turn});
 }
 
-// 更新封臣系统（每回合调用）
 function updateVassalSystem() {
-  if (!GM.facs) return;
-
-  var centralization = (GM.eraState && GM.eraState.centralControl) || 0.5;
-  var dynastyPhase = (GM.eraState && GM.eraState.dynastyPhase) || 'peak';
-
-  // 1. 封臣忠诚度动态调整 + 危机检测
-  GM.facs.forEach(function(faction) {
-    if (!faction.liege) return;
-
-    var ruler = GM.chars ? GM.chars.find(function(c) {
-      return c.faction === faction.name && c.alive !== false && (c.position === '\u541B\u4E3B' || c.position === '\u9996\u9886');
-    }) : null;
-
-    if (ruler) {
-      var _ms = (typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30) / 30;
-      // 集权度影响封臣忠诚度自然漂移
-      if (centralization > 0.7) {
-        if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(ruler, 1 * _ms, '\u4E2D\u592E\u96C6\u6743\u589E\u5F3A\uFF0C\u5C01\u81E3\u5F52\u5FC3', { source:'feudal-centralization-drift', oncePerTurn:true });
-        else ruler.loyalty = Math.min(100, ((typeof ruler.loyalty === 'number' && isFinite(ruler.loyalty)) ? ruler.loyalty : 50) + 1 * _ms);
-      } else if (centralization < 0.3) {
-        if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(ruler, -1 * _ms, '\u4E2D\u592E\u96C6\u6743\u504F\u5F31\uFF0C\u5C01\u81E3\u79BB\u5FC3', { source:'feudal-centralization-drift', oncePerTurn:true });
-        else ruler.loyalty = Math.max(0, ((typeof ruler.loyalty === 'number' && isFinite(ruler.loyalty)) ? ruler.loyalty : 50) - 1 * _ms);
-      }
-
-      // 王朝衰落期额外降低忠诚
-      if (dynastyPhase === 'decline' || dynastyPhase === 'collapse') {
-        if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(ruler, -1 * _ms, '\u738B\u671D\u8870\u843D\u671F\u5C01\u81E3\u79BB\u5FC3', { source:'feudal-dynasty-decline-drift', oncePerTurn:true });
-        else ruler.loyalty = Math.max(0, ((typeof ruler.loyalty === 'number' && isFinite(ruler.loyalty)) ? ruler.loyalty : 50) - 1 * _ms);
-      }
-
-      // 获取叛乱阈值（从封臣类型定义中取，或默认25）
-      var rebellionThreshold = 25;
-      if (P.vassalSystem && P.vassalSystem.vassalTypes && faction.vassalType) {
-        var vtDef = P.vassalSystem.vassalTypes.find(function(v) { return v.name === faction.vassalType; });
-        if (vtDef && vtDef.rebellionThreshold) rebellionThreshold = vtDef.rebellionThreshold;
-      }
-
-      // 低忠诚度→封臣危机 / 叛乱执行
-      var _rebCfg = (P.vassalSystem && P.vassalSystem.rebellionConfig) || {};
-      var _rebCheckInterval = _rebCfg.checkIntervalMonths || 3;
-      var _rebCheckTurns = (typeof turnsForMonths === 'function') ? turnsForMonths(_rebCheckInterval) : 3;
-      var _shouldCheckReb = (_rebCheckTurns <= 1) || (GM.turn % _rebCheckTurns === 0);
-
-      if (ruler.loyalty < rebellionThreshold && _shouldCheckReb) {
-        // 叛乱概率检定
-        var _rebBaseChance = _rebCfg.baseChancePerYear || 0.6;
-        var _rebTR = (typeof getTimeRatio === 'function') ? getTimeRatio() : (1/12);
-        var _rebChance = _rebBaseChance * _rebTR * (_rebCheckInterval / 12);
-        // 性格加成：胆大更易叛乱
-        if (ruler.ambition) _rebChance += (ruler.ambition / 100) * (_rebCfg.boldnessWeight || 0.15);
-        // 忠诚越低越易叛
-        _rebChance += (rebellionThreshold - ruler.loyalty) * 0.01;
-        _rebChance = Math.min(0.95, Math.max(0.05, _rebChance));
-
-        if ((typeof random === 'function' ? random() : Math.random()) < _rebChance) {
-          // ═══ 叛乱发生！═══
-          addEB('叛乱', '⚠ ' + faction.name + '首领' + ruler.name + '忠诚仅' + ruler.loyalty + '，愤而举旗叛乱！');
-
-          // 断开封臣关系
-          if (_rebCfg.autoBreakVassalage !== false && typeof breakVassalage === 'function') {
-            breakVassalage(faction.name);
-          }
-
-          // 创建战争记录
-          var _liegeFac = (GM.facs || []).find(function(f) { return f.name === faction.liege; });
-          if (_liegeFac) {
-            if (!GM.activeWars) GM.activeWars = [];
-            GM.activeWars.push({
-              id: uid(),
-              attacker: faction.name,
-              defender: _liegeFac.name,
-              casusBelli: 'rebellion',
-              startTurn: GM.turn,
-              warScore: 0
-            });
-          }
-
-          // 叛军士气加成
-          var _rebMoraleBonus = _rebCfg.rebelMoraleBonus || 10;
-          (GM.armies || []).forEach(function(a) {
-            if (a.faction === faction.name) {
-              a.morale = Math.min(100, (a.morale || 50) + _rebMoraleBonus);
-            }
-          });
-
-          // 记入本回合结果（供AI prompt注入）
-          if (!GM._turnRebellionResults) GM._turnRebellionResults = [];
-          GM._turnRebellionResults.push({
-            rebel: faction.name,
-            rebelLeader: ruler.name,
-            liege: faction.liege || '中央',
-            loyalty: ruler.loyalty,
-            turn: GM.turn
-          });
-        } else {
-          addEB('封臣危机', faction.name + '首领' + ruler.name + '忠诚度仅' + ruler.loyalty + '，有叛乱倾向（本回合未发生）');
-        }
-      } else if (ruler.loyalty < rebellionThreshold + 10 && (centralization < 0.4 || dynastyPhase === 'decline')) {
-        addEB('封臣动态', faction.name + '封臣' + ruler.name + '忠诚度' + ruler.loyalty + '，局势不稳');
-      }
-    }
-
-    // 贡奉比例受集权度影响动态调整
-    // 特权检查：tax_exempt → 免除朝贡
-    var _vassalRulerName = ruler ? ruler.name : '';
-    if (_vassalRulerName && typeof hasPrivilege === 'function' && hasPrivilege(_vassalRulerName, 'tax_exempt')) {
-      faction._effectiveTributeRate = 0;
-      // 跳过后续贡奉计算（直接设为0已赋值）
-    }
-    var baseTribute = faction.tributeRate || 0.3;
-    var adjustedTribute = baseTribute;
-    if (centralization > 0.7) {
-      adjustedTribute = Math.min(0.8, baseTribute * 1.1); // 高集权→贡奉略增
-    } else if (centralization < 0.3 && ruler && ruler.loyalty < 50) {
-      adjustedTribute = Math.max(0.05, baseTribute * 0.7); // 低集权+低忠诚→贡奉减少
-    }
-    faction._effectiveTributeRate = adjustedTribute;
-  });
-
-  // 2. 计算并应用封臣贡奉
-  GM.facs.forEach(function(faction) {
-    if (!faction.vassals || faction.vassals.length === 0) return;
-
-    var totalTribute = 0;
-    faction.vassals.forEach(function(vassalName) {
-      var vassal = GM._indices.facByName ? GM._indices.facByName.get(vassalName) : null;
-      if (!vassal) return;
-
-      var vassalIncome = calculateTotalIncome(vassalName);
-      var effectiveRate = vassal._effectiveTributeRate || vassal.tributeRate || 0.3;
-      var tribute = Math.round(vassalIncome * effectiveRate);
-      totalTribute += tribute;
-
-      // 从封臣收入中扣除贡奉（确保不为NaN）
-      if (typeof vassal.money === 'number') {
-        vassal.money -= tribute;
-      }
-    });
-
-    // 宗主获得贡奉
-    if (typeof faction.money === 'number') {
-      faction.money += totalTribute;
-    }
-  });
-
-  // 3. 清理无效封臣引用（封臣势力被灭后自动解除）
-  GM.facs.forEach(function(faction) {
-    if (faction.vassals && faction.vassals.length > 0) {
-      faction.vassals = faction.vassals.filter(function(vn) {
-        var vf = GM._indices.facByName ? GM._indices.facByName.get(vn) : null;
-        if (!vf || (vf.strength !== undefined && vf.strength <= 0)) {
-          return false; // 势力不存在或已覆灭
-        }
-        return true;
-      });
-    }
-    if (faction.liege) {
-      var lf = GM._indices.facByName ? GM._indices.facByName.get(faction.liege) : null;
-      if (!lf || (lf.strength !== undefined && lf.strength <= 0)) {
-        faction.liege = null; // 宗主不存在或已覆灭，自动脱离
-      }
-    }
-  });
-}
-
-// 获取势力的所有封臣（递归）
-function getAllVassals(factionName, _visited) {
-  if (!_visited) _visited = {};
-  if (_visited[factionName]) return []; // 环检测
-  _visited[factionName] = true;
-
-  var faction = GM._indices.facByName ? GM._indices.facByName.get(factionName) : null;
-  if (!faction || !faction.vassals || faction.vassals.length === 0) {
-    return [];
-  }
-
-  var allVassals = [];
-  faction.vassals.forEach(function(vassalName) {
-    allVassals.push(vassalName);
-    var subVassals = getAllVassals(vassalName, _visited);
-    allVassals = allVassals.concat(subVassals);
-  });
-
-  return allVassals;
+  TM.Vassals.monthly(GM,P);
 }
 
 // ============================================================
@@ -728,43 +387,6 @@ function inferTitleClass(titleName) {
   return 'honorary';
 }
 
-/**
- * 授予封地——将某区划标记为某角色的封地
- * @param {string} characterName - 持爵者
- * @param {string} divisionName - 封地名
- * @param {string} titleType - 关联爵位key
- * @param {string} subtype - 'real' | 'nominal'（实封/虚封）
- */
-function grantFief(characterName, divisionName, titleType, subtype) {
-  if (!P.adminHierarchy) return false;
-  var _found = null, _fh = null;
-  Object.keys(P.adminHierarchy).forEach(function(fk) {
-    var fh = P.adminHierarchy[fk];
-    if (!fh || !fh.divisions) return;
-    (function _walk(ds) {
-      ds.forEach(function(d) {
-        if (d.name === divisionName) { _found = d; _fh = fh; }
-        if (d.divisions) _walk(d.divisions);
-      });
-    })(fh.divisions);
-  });
-  if (!_found) { toast('未找到区划 ' + divisionName); return false; }
-  // 设置 autonomy
-  _found.autonomy = {
-    type: 'fanguo',
-    subtype: subtype || 'nominal',
-    holder: characterName,
-    suzerain: (P.playerInfo && P.playerInfo.factionName) || '',
-    titleType: titleType || null,
-    loyalty: 80,
-    tributeRate: subtype === 'real' ? 0.5 : 0.15,
-    grantedTurn: GM.turn
-  };
-  addEB('册封', characterName + ' 受封 ' + divisionName + (subtype === 'real' ? '（实封）' : '（虚封/食邑）'));
-  toast(characterName + ' 受封 ' + divisionName);
-  return true;
-}
-
 // 为角色授予头衔（支持key查找或直接传名称）
 function grantTitle(characterName, titleType, titleLevel, hereditary) {
   var character = GM._indices.charByName ? GM._indices.charByName.get(characterName) : null;
@@ -885,9 +507,9 @@ function inheritTitle(deceasedName, heirName, titleType) {
   heir.titles.push(inheritedTitle);
 
   // 联动：将逝者名下的封地过继给继承人
-  if (P.adminHierarchy) {
-    Object.keys(P.adminHierarchy).forEach(function(fk) {
-      var fh = P.adminHierarchy[fk];
+  if (GM.adminHierarchy) {
+    Object.keys(GM.adminHierarchy).forEach(function(fk) {
+      var fh = GM.adminHierarchy[fk];
       if (!fh || !fh.divisions) return;
       (function _walk(ds) {
         ds.forEach(function(d) {
@@ -897,6 +519,7 @@ function inheritTitle(deceasedName, heirName, titleType) {
             // 继承初期忠诚度偏低（新君/旧臣关系）
             d.autonomy.loyalty = Math.max(50, (d.autonomy.loyalty || 70) - 15);
           }
+          if (d.children) _walk(d.children);   // 府县封地也过继
           if (d.divisions) _walk(d.divisions);
         });
       })(fh.divisions);
@@ -907,77 +530,6 @@ function inheritTitle(deceasedName, heirName, titleType) {
   addEB('继承', heirName + ' 继承了 ' + deceasedName + ' 的 ' + title.name + ' 头衔');
 
   toast(heirName + ' 继承了 ' + title.name + ' 头衔');
-  return true;
-}
-
-// 晋升头衔
-function promoteTitle(characterName, newTitleType) {
-  var character = GM._indices.charByName ? GM._indices.charByName.get(characterName) : null;
-  if (!character) {
-    toast('角色不存在');
-    return false;
-  }
-
-  var currentLevels = getTitleLevels();
-  var newTitleInfo = currentLevels[newTitleType];
-  if (!newTitleInfo) {
-    // 按name查找
-    var keys = Object.keys(currentLevels);
-    for (var k = 0; k < keys.length; k++) {
-      if (currentLevels[keys[k]].name === newTitleType) {
-        newTitleInfo = currentLevels[keys[k]];
-        newTitleType = keys[k];
-        break;
-      }
-    }
-  }
-  if (!newTitleInfo) {
-    toast('头衔类型无效');
-    return false;
-  }
-
-  // 查找当前最高头衔
-  var currentTitle = null;
-  var currentTitleIndex = -1;
-
-  if (character.titles && character.titles.length > 0) {
-    character.titles.forEach(function(t, index) {
-      if (!currentTitle || t.level < currentTitle.level) {
-        currentTitle = t;
-        currentTitleIndex = index;
-      }
-    });
-  }
-
-  // 检查是否可以晋升
-  if (currentTitle && currentTitle.level <= newTitleInfo.level) {
-    toast('新头衔等级不高于当前头衔');
-    return false;
-  }
-
-  // 移除旧头衔
-  if (currentTitleIndex !== -1) {
-    character.titles.splice(currentTitleIndex, 1);
-  }
-
-  // 授予新头衔
-  var newTitle = {
-    type: newTitleType,
-    name: newTitleInfo.name,
-    level: newTitleInfo.level,
-    privileges: newTitleInfo.privileges || [],
-    hereditary: currentTitle ? currentTitle.hereditary : false,
-    grantedTurn: GM.turn,
-    grantedBy: '朝廷'
-  };
-
-  if (!character.titles) character.titles = [];
-  character.titles.push(newTitle);
-
-  // 记录事件
-  addEB('晋爵', characterName + ' 晋升为 ' + newTitleInfo.name);
-
-  toast(characterName + ' 晋升为 ' + newTitleInfo.name);
   return true;
 }
 
@@ -1271,96 +823,7 @@ function getSupplyPromptInjection() {
   return '【补给状况】\n' + lines.join('\n');
 }
 
-// 创建补给线路
-function createSupplyRoute(sourceDepotId, targetDepotId, capacity) {
-  var route = {
-    id: uid(),
-    sourceId: sourceDepotId,
-    targetId: targetDepotId,
-    capacity: capacity || 100,
-    active: true,
-    createdTurn: GM.turn
-  };
-
-  if (!GM.supplyRoutes) GM.supplyRoutes = [];
-  GM.supplyRoutes.push(route);
-
-  var sourceDepot = GM._indices.supplyDepotById.get(sourceDepotId);
-  var targetDepot = GM._indices.supplyDepotById.get(targetDepotId);
-
-  if (sourceDepot && targetDepot) {
-    addEB('补给', '建立补给线路：' + sourceDepot.name + ' → ' + targetDepot.name);
-  }
-
-  return route;
-}
-
 // 切断补给线路
-
-// 生成补给报告
-function generateSupplyReport(faction) {
-  if (!faction) return '无势力数据';
-
-  var report = '【补给报告：' + faction.name + '】\n\n';
-
-  // 仓库列表
-  if (faction.supplyDepots && faction.supplyDepots.length > 0) {
-    report += '【补给仓库】\n';
-    faction.supplyDepots.forEach(function(depotId) {
-      var depot = GM._indices.supplyDepotById.get(depotId);
-      if (depot) {
-        report += '• ' + depot.name + '（' + depot.location + '）\n';
-        report += '  容量：' + depot.capacity + '\n';
-        report += '  粮草：' + Math.floor(depot.supplies.food) + ' | ';
-        report += '武器：' + Math.floor(depot.supplies.weapon) + ' | ';
-        report += '盔甲：' + Math.floor(depot.supplies.armor) + '\n';
-        report += '  药品：' + Math.floor(depot.supplies.medicine) + ' | ';
-        report += '马料：' + Math.floor(depot.supplies.fodder) + '\n';
-      }
-    });
-    report += '\n';
-  }
-
-  // 军队补给状态
-  var factionArmies = GM.armies.filter(function(a) { return a.faction === faction.name; });
-  if (factionArmies.length > 0) {
-    report += '【军队补给状态】\n';
-    factionArmies.forEach(function(army) {
-      report += '• ' + army.name + '（' + (army.soldiers || 0) + ' 人）\n';
-      if (army.supplyRatio !== undefined) {
-        var ratio = (army.supplyRatio * 100).toFixed(0);
-        var status = army.supplyRatio > 0.8 ? '充足' : (army.supplyRatio > 0.5 ? '一般' : '不足');
-        report += '  补给状态：' + status + '（' + ratio + '%）\n';
-      } else {
-        report += '  补给状态：未知\n';
-      }
-    });
-    report += '\n';
-  }
-
-  // 补给线路
-  if (GM.supplyRoutes && GM.supplyRoutes.length > 0) {
-    var factionRoutes = GM.supplyRoutes.filter(function(r) {
-      var sourceDepot = GM._indices.supplyDepotById.get(r.sourceId);
-      return sourceDepot && sourceDepot.faction === faction.name;
-    });
-
-    if (factionRoutes.length > 0) {
-      report += '【补给线路】\n';
-      factionRoutes.forEach(function(route) {
-        var sourceDepot = GM._indices.supplyDepotById.get(route.sourceId);
-        var targetDepot = GM._indices.supplyDepotById.get(route.targetId);
-        if (sourceDepot && targetDepot) {
-          var status = route.active ? '运行中' : '已切断';
-          report += '• ' + sourceDepot.name + ' → ' + targetDepot.name + '（' + status + '）\n';
-          report += '  运输能力：' + route.capacity + '/回合\n';
-        }
-      });
-    }
-  }
-
-  return report;
-}
 
 // ============================================================
 // 铨选三层候选人分级系统
@@ -1398,37 +861,6 @@ var QuanxuanConfig = {
   }
 };
 
-// 铨选主流程
-function performQuanxuan(postId, context) {
-  if (!postId || !context) {
-    return { success: false, reason: '参数不足' };
-  }
-
-  var post = findPostById(postId);
-  if (!post) {
-    return { success: false, reason: '岗位不存在' };
-  }
-
-  // 第一层：初筛
-  var initialCandidates = quanxuanInitialScreen(post, context);
-  if (initialCandidates.length === 0) {
-    return { success: false, reason: '无符合资格的候选人' };
-  }
-
-  // 第二层：精选
-  var refinedCandidates = quanxuanRefinedSelection(initialCandidates, post, context);
-
-  // 第三层：最终决策
-  var finalDecision = quanxuanFinalDecision(refinedCandidates, post, context);
-
-  return {
-    success: true,
-    initialCount: initialCandidates.length,
-    refinedCandidates: refinedCandidates,
-    finalDecision: finalDecision
-  };
-}
-
 // 第一层：初筛（资格审查）
 function quanxuanInitialScreen(post, context) {
   if (!GM.chars || GM.chars.length === 0) return [];
@@ -1442,7 +874,7 @@ function quanxuanInitialScreen(post, context) {
     if (char.isPlayer) return; // 玩家角色不参与铨选
 
     // 年龄检查
-    var age = char.age || 30;
+    var age = typeof getValidAge === 'function' ? getValidAge(char, 30) : (Number.isFinite(char.age) && char.age >= 0 ? Math.floor(char.age) : 30);
     if (age < config.minAge || age > config.maxAge) return;
 
     // 忠诚度检查
@@ -1469,168 +901,5 @@ function quanxuanInitialScreen(post, context) {
   });
 
   return candidates;
-}
-
-// 第二层：精选（能力评估）
-function quanxuanRefinedSelection(initialCandidates, post, context) {
-  if (!initialCandidates || initialCandidates.length === 0) return { excellent: [], qualified: [], unqualified: [] };
-
-  var config = QuanxuanConfig.refinedSelection;
-  var excellent = [];
-  var qualified = [];
-  var unqualified = [];
-
-  initialCandidates.forEach(function(candidate) {
-    var char = candidate.character;
-
-    // 使用权重计算系统评估候选人
-    var weightResult = calculateCandidateWeight({
-      name: char.name,
-      intelligence: char.intelligence || 50,
-      valor: char.valor || 50,
-      benevolence: char.benevolence || 50,
-      loyalty: char.loyalty || 50,
-      faction: char.faction,
-      kinship: char.kinship,
-      hasOffice: findNpcOffice(char.name) !== null,
-      reputation: char.reputation || 50
-    }, context);
-
-    // 归一化得分（0-1）
-    var normalizedScore = Math.min(1, weightResult.total / 10);
-
-    var refinedCandidate = {
-      name: char.name,
-      character: char,
-      score: normalizedScore,
-      weightBreakdown: weightResult.breakdown,
-      eraModifier: weightResult.eraModifier
-    };
-
-    // 分级
-    if (normalizedScore >= config.excellentThreshold) {
-      refinedCandidate.grade = 'excellent';
-      excellent.push(refinedCandidate);
-    } else if (normalizedScore >= config.qualifiedThreshold) {
-      refinedCandidate.grade = 'qualified';
-      qualified.push(refinedCandidate);
-    } else {
-      refinedCandidate.grade = 'unqualified';
-      unqualified.push(refinedCandidate);
-    }
-  });
-
-  // 排序
-  excellent.sort(function(a, b) { return b.score - a.score; });
-  qualified.sort(function(a, b) { return b.score - a.score; });
-  unqualified.sort(function(a, b) { return b.score - a.score; });
-
-  return {
-    excellent: excellent,
-    qualified: qualified,
-    unqualified: unqualified
-  };
-}
-
-// 第三层：最终决策（综合权衡）
-function quanxuanFinalDecision(refinedCandidates, post, context) {
-  // 优先从优秀候选人中选择
-  if (refinedCandidates.excellent && refinedCandidates.excellent.length > 0) {
-    var topCandidate = refinedCandidates.excellent[0];
-    return {
-      selected: topCandidate,
-      reason: '优秀候选人，综合得分最高',
-      alternatives: refinedCandidates.excellent.slice(1, 3)
-    };
-  }
-
-  // 其次从合格候选人中选择
-  if (refinedCandidates.qualified && refinedCandidates.qualified.length > 0) {
-    var topQualified = refinedCandidates.qualified[0];
-    return {
-      selected: topQualified,
-      reason: '合格候选人，能力达标',
-      alternatives: refinedCandidates.qualified.slice(1, 3)
-    };
-  }
-
-  // 无合适候选人
-  return {
-    selected: null,
-    reason: '无合适候选人',
-    alternatives: []
-  };
-}
-
-// 生成铨选报告
-function generateQuanxuanReport(quanxuanResult) {
-  if (!quanxuanResult.success) {
-    return '铨选失败：' + quanxuanResult.reason;
-  }
-
-  var report = '【铨选报告】\n\n';
-
-  report += '初筛通过：' + quanxuanResult.initialCount + ' 人\n\n';
-
-  var refined = quanxuanResult.refinedCandidates;
-
-  report += '精选结果：\n';
-  report += '  优秀：' + refined.excellent.length + ' 人\n';
-  report += '  合格：' + refined.qualified.length + ' 人\n';
-  report += '  不合格：' + refined.unqualified.length + ' 人\n\n';
-
-  if (refined.excellent.length > 0) {
-    report += '【优秀候选人】\n';
-    refined.excellent.slice(0, 5).forEach(function(c, i) {
-      report += (i + 1) + '. ' + c.name + '（得分：' + c.score.toFixed(2) + '）\n';
-      report += '   智谋：' + (c.character.intelligence || 50) + ' | ';
-      report += '忠诚：' + (c.character.loyalty || 50) + ' | ';
-      report += '武勇：' + (c.character.valor || 50) + '\n';
-    });
-    report += '\n';
-  }
-
-  if (refined.qualified.length > 0) {
-    report += '【合格候选人】\n';
-    refined.qualified.slice(0, 3).forEach(function(c, i) {
-      report += (i + 1) + '. ' + c.name + '（得分：' + c.score.toFixed(2) + '）\n';
-    });
-    report += '\n';
-  }
-
-  var decision = quanxuanResult.finalDecision;
-  if (decision.selected) {
-    report += '【最终决策】\n';
-    report += '推荐：' + decision.selected.name + '\n';
-    report += '理由：' + decision.reason + '\n';
-
-    if (decision.alternatives && decision.alternatives.length > 0) {
-      report += '备选：' + decision.alternatives.map(function(a) { return a.name; }).join('、') + '\n';
-    }
-  } else {
-    report += '【最终决策】\n';
-    report += '无合适候选人\n';
-  }
-
-  return report;
-}
-
-// 自动铨选并任命
-function autoQuanxuanAndAppoint(postId, context) {
-  var result = performQuanxuan(postId, context);
-
-  if (!result.success || !result.finalDecision.selected) {
-    return { success: false, reason: '铨选失败或无合适候选人' };
-  }
-
-  var selectedCandidate = result.finalDecision.selected;
-  var appointResult = appointToPost(postId, selectedCandidate.name);
-
-  if (appointResult.success) {
-    addEB('铨选', '通过铨选任命 ' + selectedCandidate.name + ' 到岗位');
-    return { success: true, candidate: selectedCandidate, report: generateQuanxuanReport(result) };
-  } else {
-    return { success: false, reason: '任命失败：' + appointResult.reason };
-  }
 }
 

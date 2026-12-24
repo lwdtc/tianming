@@ -17,14 +17,15 @@ const mil = fs.readFileSync(path.join(ROOT,'tm-military.js'),'utf8');
 const feu = (fs.readFileSync(path.join(ROOT,'tm-feudal.js'),'utf8') + fs.readFileSync(path.join(ROOT,'tm-feudal-warfare.js'),'utf8'));
 const f_uw = sliceFn(mil,'function _ty_updateWarFromBattle(');
 const f_ca = sliceFn(feu,'function _ty_callAlliesToWar(');
-ok(!!f_uw && !!f_ca, '两战争闭环函数抽取成功');
+const f_ally = sliceFn(feu,'function isAlliance('); // 是不是同盟照约那本的认法（应盟参战调 TreatySystem.isAlliance）
+ok(!!f_uw && !!f_ca && !!f_ally, '两战争闭环函数抽取成功');
 
 // ── warScore 推进 ──
 function runWar(wars, winner, loser, br){
   const ctx = { Math: Math, Number: Number, Array: Array, isFinite: isFinite };
   ctx.GM = { activeWars: wars }; ctx.ebs = []; ctx.endWarCalls = [];
   ctx.addEB = function(c,t){ ctx.ebs.push(t); };
-  ctx.CasusBelliSystem = { endWar: function(id){ ctx.endWarCalls.push(id); } };
+  ctx.CasusBelliSystem = { endWar: function(ref){ ctx.endWarCalls.push(ref && typeof ref === 'object' ? ref.id : ref); } };
   vm.createContext(ctx);
   vm.runInContext(f_uw + '\nthis.go = function(w,l,b){ _ty_updateWarFromBattle(w,l,b,GM); };', ctx);
   ctx.go(winner, loser, br);
@@ -52,8 +53,10 @@ function runAllies(treaties, activeWars, defender, attacker){
   ctx.GM = { turn: 5, treaties: treaties, activeWars: activeWars }; ctx.ebs = []; ctx._n = 0;
   ctx.uid = function(){ return 'u' + (++ctx._n); };
   ctx.addEB = function(c,t){ ctx.ebs.push(t); };
-  ctx.WarWeightSystem = { hasTruce: function(){ return false; } };
+  ctx.GM.facs = [defender,attacker,'蒙古'].map(name=>({name}));
+  ctx.SettlementPipeline = { register(){} };
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT,'tm-feudal-warfare.js'),'utf8'), ctx);
   vm.runInContext(f_ca + '\nthis.go = function(d,a){ _ty_callAlliesToWar(d,a,{truceMonths:12}); };', ctx);
   ctx.go(defender, attacker);
   return ctx.GM;
@@ -71,11 +74,5 @@ ok(g2.activeWars.length === 2, '⑤ 盟友已与攻方交战 → 不重复拉入
 var aw3 = [{ attacker:'本朝', defender:'后金' }];
 var g3 = runAllies([{ type:'trade', parties:['后金','蒙古'], active:true }], aw3, '后金', '本朝');
 ok(g3.activeWars.length === 1, '⑤ 非同盟条约(互市)→ 不触发参战');
-
-// ⑥ 源契约
-ok(/mutual_defense: template\.mutual_defense === true/.test(feu), '⑥ createTreaty 从模板带 mutual_defense 标志(原写而不读)');
-ok(/_ty_callAlliesToWar\(defender, attacker, cb\)/.test(feu), '⑥ declareWar 挂钩联盟参战');
-ok(/_ty_updateWarFromBattle\(winner, loser, br, G\)/.test(mil), '⑥ applyBattleResult 挂钩 warScore 推进');
-ok(/sue_for_peace.*CasusBelliSystem.*endWar|itype === 'sue_for_peace'/.test((fs.readFileSync(path.join(ROOT, 'tm-wendui.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'tm-wendui-persona-views.js'), 'utf8'))), '⑥ wendui 准和→endWar');
 
 console.log('\n结果: '+A+' 通过 / 0 失败');

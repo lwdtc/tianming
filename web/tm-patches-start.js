@@ -39,6 +39,74 @@ function _tmStartSidRows(key, sid, sc) {
   return rows;
 }
 
+/** Build the current world's initial manuscripts from its scenario, without AI enrichment or template mutation. */
+function _tmSeedCulturalWorks(source, sid) {
+  source = source || {};
+  var result = [], ids = Object.create(null), titles = Object.create(null);
+  [source.culturalWorks, source.presetWorks, source.culturalConfig && source.culturalConfig.presetWorks].forEach(function(rows) {
+    (Array.isArray(rows) ? rows : []).forEach(function(row) {
+      if (!row || (row.sid && sid && row.sid !== sid)) return;
+      var work = typeof row === 'string' ? {title:row,author:'无名',content:''} : _tmStartClone(row);
+      if (!work || typeof work !== 'object') return;
+      if (!work.title) work.title = work.name || '';
+      if (!work.title) return;
+      if (!work.author) work.author = work.creator || '无名';
+      if (typeof work.isForbidden !== 'boolean') work.isForbidden = false;
+      if (typeof work.isPreserved !== 'boolean') work.isPreserved = false;
+      if (!Array.isArray(work.appreciatedBy)) work.appreciatedBy = [];
+      if (!Array.isArray(work.echoResponses)) work.echoResponses = [];
+      var key = String(work.author).trim() + '\n' + String(work.title).trim();
+      if ((work.id && ids[work.id]) || titles[key]) return;
+      if (!work.id) {
+        var hash = 2166136261, identity = String(sid || '') + '\n' + key;
+        for (var i=0;i<identity.length;i++) { hash ^= identity.charCodeAt(i); hash = Math.imul(hash,16777619); }
+        work.id = 'preset_work_' + (hash >>> 0).toString(16);
+      }
+      work._scenarioPreset = true;
+      ids[work.id] = true; titles[key] = true;
+      result.push(work);
+    });
+  });
+  return result;
+}
+
+/** Saved scenario data precedes the installed catalogue; an existing runtime collection is never reseeded. */
+function _tmSavedCulturalSource(config, sid) {
+  config = config || {};
+  var rows = Array.isArray(config.scenarios) ? config.scenarios : [];
+  var saved = rows.find(function(sc) { return sc && sc.id === sid; });
+  if (saved) return saved;
+  if (config.scenario && (!sid || config.scenario.id === sid)) return config.scenario;
+  if (Array.isArray(config.culturalWorks) || Array.isArray(config.presetWorks) || config.culturalConfig) return config;
+  return typeof findScenarioById === 'function' && sid ? findScenarioById(sid) || {} : {};
+}
+
+function _tmFindPresetCulturalWork(world, candidate) {
+  if (!world || !candidate) return null;
+  return (world.culturalWorks || []).find(function(work) {
+    return work && work._scenarioPreset && ((candidate.id && candidate.id === work.id)
+      || (String(candidate.title || '').trim() === String(work.title || '').trim()
+        && String(candidate.author || '').trim() === String(work.author || '').trim()));
+  }) || null;
+}
+
+function _tmCulturalRestoreOptions(config, world) {
+  return {
+    present: Object.prototype.hasOwnProperty.call(world, 'culturalWorks'),
+    archived: Object.prototype.hasOwnProperty.call(world, '_forgottenWorks') || Object.prototype.hasOwnProperty.call(world, '_savedForgottenWorks'),
+    source: _tmSavedCulturalSource(config, world.sid), sid: world.sid
+  };
+}
+
+function _tmRestoredCulturalWorks(world, restore) {
+  var rows = restore && restore.present ? world.culturalWorks : world._savedCulturalWorks;
+  if (restore && !restore.present && !Object.prototype.hasOwnProperty.call(world, '_savedCulturalWorks')) {
+    var legacy = Array.isArray(world.works) ? world.works : (Array.isArray(world.wenshiWorks) ? world.wenshiWorks : null);
+    rows = legacy || (restore.archived ? [] : _tmSeedCulturalWorks(restore.source, restore.sid));
+  }
+  return Array.isArray(rows) ? rows : [];
+}
+
 function _tmStartVariableRows(source) {
   if (!source) return [];
   if (Array.isArray(source)) return source;
@@ -60,6 +128,68 @@ function _tmStartVariableRows(source) {
   return out;
 }
 
+function _tmStartFirstFiniteNumber() {
+  for (var i = 0; i < arguments.length; i++) {
+    var raw = arguments[i];
+    if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) continue;
+    var n = Number(raw);
+    if (isFinite(n)) return n;
+  }
+  return null;
+}
+
+// 玩家行政树解析：运行期只接受显式 player 或稳定玩家身份匹配。
+// “唯一树即玩家”仅允许由一次性旧档/开局迁移显式开启，禁止日常聚合把唯一 NPC 认成玩家。
+function _tmResolvePlayerAdminKey(adminHierarchy, sc, options) {
+  options = options || {};
+  if (!adminHierarchy || typeof adminHierarchy !== 'object' || Array.isArray(adminHierarchy)) return null;
+  if (adminHierarchy.player && (Array.isArray(adminHierarchy.player) || Array.isArray(adminHierarchy.player.divisions))) return 'player';
+  if (Array.isArray(adminHierarchy.divisions)) return 'divisions';
+  var keys = Object.keys(adminHierarchy).filter(function(k) {
+    var tree = adminHierarchy[k];
+    return Array.isArray(tree) || (tree && typeof tree === 'object' && Array.isArray(tree.divisions));
+  });
+  if (!keys.length) return null;
+  var candidates = [];
+  function add(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (s && candidates.indexOf(s) < 0) candidates.push(s);
+  }
+  try {
+    if (typeof P !== 'undefined' && P) {
+      add(P.playerInfo && P.playerInfo.factionId);
+      add(P.playerInfo && P.playerInfo.factionName);
+      add(P.playerFactionId);
+      add(P.playerFaction);
+    }
+  } catch (_) {}
+  add(sc && sc.playerInfo && sc.playerInfo.factionId);
+  add(sc && sc.playerInfo && sc.playerInfo.factionName);
+  add(sc && sc.playerFactionId);
+  add(sc && sc.playerFaction);
+  try {
+    var G = (typeof GM !== 'undefined' && GM) ? GM : null;
+    add(G && G.playerFactionId);
+    add(G && G.playerFaction);
+    (G && Array.isArray(G.facs) ? G.facs : []).forEach(function(f) {
+      if (f && f.isPlayer) { add(f.name); add(f.id); add(f.key); }
+    });
+    (G && Array.isArray(G.chars) ? G.chars : []).forEach(function(c) {
+      if (c && c.isPlayer) { add(c.faction); add(c.factionName); add(c.factionId); }
+    });
+  } catch (_) {}
+  function norm(v) { return String(v == null ? '' : v).replace(/\s+/g, '').toLowerCase(); }
+  for (var i = 0; i < candidates.length; i++) {
+    var want = norm(candidates[i]);
+    for (var j = 0; j < keys.length; j++) {
+      var key = keys[j], tree = adminHierarchy[key] || {};
+      var aliases = [key, tree && tree.name, tree && tree.faction, tree && tree.factionId, tree && tree.factionName, tree && tree.id, tree && tree.key, tree && tree.owner];
+      if (aliases.some(function(v) { return norm(v) === want; })) return key;
+    }
+  }
+  return options.allowSoleBranchFallback === true && keys.length === 1 ? keys[0] : null;
+}
+
 function _tmStartLoadVars(sid, sc) {
   if (typeof GM === 'undefined' || !GM || typeof P === 'undefined' || !P) return 0;
   var rows = _tmStartVariableRows(P.variables).filter(function(v) { return v && (!v.sid || v.sid === sid); });
@@ -74,8 +204,9 @@ function _tmStartLoadVars(sid, sc) {
   rows.forEach(function(v) {
     if (!v || !v.name) return;
     var gv = _tmStartClone(v);
-    if (gv.value === undefined) gv.value = parseFloat(gv.defaultValue) || parseFloat(gv.initial) || parseFloat(gv.default) || 0;
-    gv.value = parseFloat(gv.value) || 0;
+    if (gv.value === undefined) gv.value = _tmStartFirstFiniteNumber(gv.defaultValue, gv.initial, gv.default);
+    gv.value = _tmStartFirstFiniteNumber(gv.value);
+    if (gv.value === null) gv.value = 0;
     if (gv.min === undefined && gv.minimum !== undefined) gv.min = gv.minimum;
     if (gv.max === undefined && gv.maximum !== undefined) gv.max = gv.maximum;
     // range:[min,max] 数组写法此前被忽略(如绍宋「金军威胁等级」range:[0,100]→max 兜底成750·clamp 界失真)
@@ -91,6 +222,66 @@ function _tmStartLoadVars(sid, sc) {
     GM.vars[gv.name] = gv;
   });
   return Object.keys(GM.vars || {}).length;
+}
+
+// 民心全局 pin（2026-08 玩家剧本事故）：剧本 variables 里 name:'民心' 的数值是作者对全国开局民心的显式设定，
+// 但民心官方账 GM.minxin 由玩家势力叶子区划 minxinLocal 自底向上聚合、从不读 variables → 作者设定被静默丢弃。
+// 把显式 pin 落到玩家势力叶子（minxin/minxinLocal），进游戏聚合（aggregateRegionsToVariables）自然得出作者值；无此变量 = 行为不变。
+// 仅新开局生效（GM.turn>1 跳过·防读档后覆盖回合内已漂移的叶子民心）。
+// 作者逐州给了民心的，按比例缩放到全国（人口加权）正好是 pin，各州高下照留；州上没值的直接落 pin（同志 11-08 定）。
+// 旧写法把每州都抹成 pin：官方绍宋作者按路分了高下（北方战区 41~47、南方 58），开局全成 35，正卡在酝酿民变的门槛上。
+// 不用平移：平移会把秦凤、环庆、鄜延几州压到 24 以下开局就民变，建炎元年八月陕西五路尚未乱；按比例缩放后最低 26。
+function _tmStartPinMinxinFromVars(sc) {
+  try {
+    if (!sc || !sc.variables) return false;
+    if (typeof GM !== 'undefined' && GM && (GM.turn || 1) > 1) return false;
+    var pin = null;
+    _tmStartVariableRows(sc.variables).forEach(function (v) {
+      if (!v || v.name !== '民心') return;
+      var n = _tmStartFirstFiniteNumber(v.value, v.defaultValue, v.initial, v.default);
+      if (n !== null) pin = n;
+    });
+    if (pin === null) return false;
+    pin = Math.max(0, Math.min(100, pin));
+    function _pinLeaves(ah) {
+      if (!ah || typeof ah !== 'object') return 0;
+      var key = _tmResolvePlayerAdminKey(ah, sc, { allowSoleBranchFallback:true });
+      var fac = Array.isArray(ah.divisions) ? ah : (key ? ah[key] : null);
+      if (!fac) return 0;
+      var leaves = [];
+      (function walk(ns) {
+        (ns || []).forEach(function (n) {
+          if (!n || typeof n !== 'object') return;
+          var kids = Array.isArray(n.children) ? n.children
+            : Array.isArray(n.divisions) ? n.divisions
+            : Array.isArray(n.subRegions) ? n.subRegions : [];
+          if (kids.length) walk(kids); else leaves.push(n);
+        });
+      })(Array.isArray(fac) ? fac : (fac && fac.divisions));
+      // 权重与民心账本算全国时一致（population 口数 → population 数 → populationDetail 口数 → 1）
+      function weightOf(d) {
+        var p = d.population, pd = d.populationDetail || {};
+        var m = (p && typeof p === 'object') ? Number(p.mouths != null ? p.mouths : p.count) : NaN;
+        if (isFinite(m) && m > 0) return m;
+        if (isFinite(Number(p)) && Number(p) > 0) return Number(p);
+        m = Number(pd.mouths != null ? pd.mouths : pd.population);
+        return isFinite(m) && m > 0 ? m : 1;
+      }
+      function own(d) { var v = Number(d.minxin != null ? d.minxin : d.minxinLocal); return isFinite(v) ? v : null; }
+      var sum = 0, weight = 0;
+      leaves.forEach(function (d) { var v = own(d); if (v !== null) { sum += v * weightOf(d); weight += weightOf(d); } });
+      var avg = weight > 0 ? sum / weight : 0;
+      leaves.forEach(function (d) {
+        var v = own(d);
+        var next = (v !== null && avg > 0) ? Math.round(Math.max(0, Math.min(100, v * pin / avg)) * 100) / 100 : pin;
+        d.minxin = next; d.minxinLocal = next;
+      });
+      return leaves.length;
+    }
+    var n1 = (typeof P !== 'undefined' && P && P.adminHierarchy) ? _pinLeaves(P.adminHierarchy) : 0;
+    var n2 = (typeof GM !== 'undefined' && GM && GM.adminHierarchy) ? _pinLeaves(GM.adminHierarchy) : 0;
+    return (n1 + n2) > 0;
+  } catch (e) { return false; }
 }
 
 function _tmStartMapSource(sc, allowDisabled) {
@@ -115,10 +306,6 @@ function _tmStartBindMap(sourceMap) {
   if (!_tmStartHasRegions(live)) {
     live = _tmStartClone(sourceMap);
     if (typeof GM !== 'undefined' && GM) GM.mapData = live;
-    if (typeof P !== 'undefined' && P) {
-      P.map = live;
-      P.mapData = live;
-    }
   }
   if (live) live.enabled = true;
   return live;
@@ -140,15 +327,6 @@ function _tmStartConsumeMapChoice(sid) {
 function _tmStartApplyMapChoice(sid, sc) {
   var useMap = _tmStartConsumeMapChoice(sid);
   if (useMap === false) {
-    if (typeof P !== 'undefined' && P) {
-      P.map = P.map || {};
-      P.map.enabled = false;
-      P.map.regions = [];
-      P.map.roads = [];
-      P.mapData = P.mapData || {};
-      P.mapData.enabled = false;
-      P.mapData.regions = [];
-    }
     if (typeof GM !== 'undefined' && GM) {
       GM.mapData = null;
       GM._useAIGeo = true;
@@ -183,9 +361,7 @@ function _tmStartRepairRuntimeData(sid, sc, reason) {
       GM.facs = facRows.map(function(f) {
         var copy = _tmStartClone(f);
         if (copy && typeof copy === 'object') {
-          if (!copy.vassals) copy.vassals = [];
           if (copy.liege === undefined) copy.liege = null;
-          if (copy.tributeRate === undefined) copy.tributeRate = 0.3;
           if (!copy.territories) copy.territories = [];
         }
         return copy;
@@ -201,9 +377,6 @@ function _tmStartRepairRuntimeData(sid, sc, reason) {
     var mapSource = _tmStartMapSource(sc, true);
     var live = _tmStartBindMap(mapSource);
     if (_tmStartHasRegions(live) && live.regions.length >= minRegions) report.fixed.push('map');
-  } else if (_tmStartHasRegions(GM.mapData)) {
-    P.map = GM.mapData;
-    P.mapData = GM.mapData;
   }
 
   report.chars = Array.isArray(GM.chars) ? GM.chars.length : 0;
@@ -220,6 +393,7 @@ function _tmStartRepairRuntimeData(sid, sc, reason) {
 function _tmStartDynastyContext(sc) {
   var dynasty = (sc && (sc.dynasty || sc.era)) || (typeof GM !== 'undefined' && GM && GM.eraState && GM.eraState.dynasty) || '';
   var phase = (typeof GM !== 'undefined' && GM && GM.eraState && GM.eraState.dynastyPhase) || 'peak';
+  if (phase === 'late' || phase === 'declining') phase = 'decline';
   return { dynasty: dynasty, phase: phase };
 }
 
@@ -260,11 +434,20 @@ function _tmStartPrimeFormalRuntime(sid, sc, reason) {
 
   // 开局即真活算财政收入（根治「绍宋月入显估算 20万/旧兜底 7万·实应 ~70万」）。
   // 此处在 GuokuEngine 加载静态估算之后、enterGame 之前·adminHierarchy 与各区 economyBase 均已就绪——
-  // 跑一次 cascadeCollect(turnDays:30=月入口径) 用真活算值覆盖静态估算。settle 幂等·首回合会重算。
+  // 新开局只写收支预估，首期征收留给第一次过回合；旧档仍沿原入口。
   try {
     if (typeof CascadeTax !== 'undefined' && CascadeTax && typeof CascadeTax.collect === 'function'
         && GM && GM.adminHierarchy && (GM.adminHierarchy.player || Object.keys(GM.adminHierarchy).length)) {
-      CascadeTax.collect({ faction: 'player', turnDays: 30 });
+      var startBudget = null;
+      if (typeof GuokuEngine !== 'undefined' && GuokuEngine.openingFiscalPending && GuokuEngine.openingFiscalPending(GM)) {
+        var openingFiscal = GuokuEngine.previewOpeningFiscal({game:GM,turnDays:typeof _getDaysPerTurn === 'function' ? _getDaysPerTurn() : 30});
+        startBudget = openingFiscal && openingFiscal.budget;
+      } else {
+        startBudget = typeof CascadeTax.previewBudget === 'function' ? CascadeTax.previewBudget({game:GM,faction:'player',turnDays:(sc && sc.time && sc.time.daysPerTurn) || 10}) : null;
+        if (startBudget && typeof CascadeTax.applyBudgetSnapshot === 'function') {
+          CascadeTax.applyBudgetSnapshot({ game: GM, faction: 'player', budget: startBudget, turnDays: startBudget.period.days });
+        } else CascadeTax.collect({ faction: 'player', turnDays: 30 });
+      }
     }
   } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-fiscal'); } catch(_) {} }
 
@@ -273,19 +456,34 @@ function _tmStartPrimeFormalRuntime(sid, sc, reason) {
   try {
     if (typeof TM !== 'undefined' && TM.Renli) {
       if (typeof TM.Renli.ensurePilotSeeds === 'function') TM.Renli.ensurePilotSeeds(GM);
-      if (typeof TM.Renli.endturnTick === 'function') TM.Renli.endturnTick(GM, typeof P !== 'undefined' ? P : null);
+      if (typeof TM.Renli.prime === 'function') TM.Renli.prime(GM, typeof P !== 'undefined' ? P : null);
     }
   } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-renli'); } catch(_) {} }
 
   try {
     if (GM.turn === 1 && !GM._neitangPresetDone && typeof NeitangEngine !== 'undefined' && typeof NeitangEngine.initFromDynasty === 'function') {
-      NeitangEngine.initFromDynasty(ctx.dynasty, ctx.phase, sc || {});
+      NeitangEngine.initFromDynasty(ctx.dynasty, ctx.phase, sc || {}, { budget: startBudget });
       GM._neitangPresetDone = true;
       fixed.push('neitang');
     } else if (typeof NeitangEngine !== 'undefined' && typeof NeitangEngine.ensureModel === 'function') {
       NeitangEngine.ensureModel();
     }
   } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-neitang'); } catch(_) {} }
+
+  try {
+    if (typeof FiscalEngine !== 'undefined' && typeof FiscalEngine.initializePublicTreasuries === 'function') {
+      var publicOpening = FiscalEngine.initializePublicTreasuries({game:GM,scenario:sc});
+      if (!publicOpening.ok) throw new Error('public-treasury-opening: '+(publicOpening.missing||[]).join(', '));
+      if (!publicOpening.legacy) fixed.push('public-treasuries');
+    }
+  } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-public-treasuries'); } catch(_) {} }
+  try {
+    if (typeof MilitarySystems !== 'undefined' && typeof MilitarySystems.initializeArmyArrears === 'function') {
+      var arrearsOpening = MilitarySystems.initializeArmyArrears({game:GM,scenario:sc});
+      if (arrearsOpening.ok) { if (arrearsOpening.registered) fixed.push('military-arrears'); }
+      else console.warn('[StartMilitaryArrears]', arrearsOpening.missing);
+    }
+  } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-military-arrears'); } catch(_) {} }
 
   try {
     if (typeof HujiEngine !== 'undefined' && typeof HujiEngine.init === 'function') {
@@ -307,6 +505,12 @@ function _tmStartPrimeFormalRuntime(sid, sc, reason) {
       if (_tmStartBindMap(mapSource)) fixed.push('map');
     }
   } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-map'); } catch(_) {} }
+
+  try {
+    if (typeof BorderRisk !== 'undefined' && typeof BorderRisk.prime === 'function') {
+      BorderRisk.prime(GM, typeof P !== 'undefined' ? P : null);
+    }
+  } catch(e) { try { if (window.TM && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, 'start-prime-military-budget'); } catch(_) {} }
 
   if (fixed.length) {
     try { console.warn('[StartRuntimePrime]', { reason: reason || '', fixed: fixed }); } catch(_) {}
@@ -371,6 +575,10 @@ function _tmStartConfirmModelRequirementsBeforeLaunch(sc){
   return true;
 }
 
+function _tmCancelPendingStartRequest() {
+  window._tmStartRequestEpoch=Number(window._tmStartRequestEpoch || 0)+1;
+  return window._tmStartRequestEpoch;
+}
 function _tmStartRequestCurrent(token) {
   return token == null || (typeof window !== 'undefined' && window._tmStartRequestEpoch === token);
 }
@@ -400,7 +608,7 @@ async function _tmStartCheckOpeningHistory(sc, requestToken) {
     return true;
   }
   showLoading('\u53F2\u5B9E\u6821\u9A8C\u4E2D...', 92);
-  var prompt = '\u4F60\u662F\u5386\u53F2\u987E\u95EEAI\u3002\u8BF7\u68C0\u4EE5\u4E0B\u5F00\u573A\u767D\u662F\u5426\u5B58\u5728\u660E\u663E\u7684\u53F2\u5B9E\u9519\u8BEF\uFF08\u4EBA\u7269\u5E74\u4EE3\u3001\u4E8B\u4EF6\u987A\u5E8F\u3001\u5730\u7406\u7B49\uFF09\u3002\n\n'
+  var prompt = '你是历史顾问AI。请检查以下开场白是否存在明显的史实错误（人物年代、事件顺序、地理等）。\n\n'
     + '\u3010\u5267\u672C\u3011' + (sc.name || '') + '\n\u3010\u65F6\u4EE3\u3011' + (sc.era || '') + '\n\u3010\u89D2\u8272\u3011' + (sc.role || '')
     + '\n\u3010\u5F00\u573A\u767D\u3011\n' + sc.opening
     + '\n\n\u53EA\u8FD4\u56DEJSON: {"hasErrors":true/false,"errorCount":0,"errors":["\u9519\u8BEF"],"correctedText":"\u4FEE\u6B63\u6587\u672C"}\u3002';
@@ -422,6 +630,10 @@ async function _tmStartCheckOpeningHistory(sc, requestToken) {
 }
 
 startGame=async function(sid){
+  if (window.TM && TM.NativeStart) {
+    if (TM.NativeStart.busy()) { toast('新局正在提交，请稍候再选择'); return; }
+    TM.NativeStart.cancel(false);
+  }
   var _startRequestToken = Number(window._tmStartRequestEpoch || 0) + 1;
   window._tmStartRequestEpoch = _startRequestToken;
   if (typeof window._tmStartOpeningCleanup === 'function') {
@@ -450,8 +662,17 @@ startGame=async function(sid){
   }
   var sc=_tmStartFindScenario(sid, 'startGame-pre') || findScenarioById(sid);
   if(!sc){_tmStartRestoreSelectionAfterFailure(_startRequestToken);toast("\u672A\u627E\u5230");return;}
+  if (sc.nativeStart) {
+    if (!(window.TM && TM.NativeStart)) { _tmStartRestoreSelectionAfterFailure(_startRequestToken); toast('原生身份选择模块未加载'); return; }
+    await TM.NativeStart.open(sc, _startRequestToken);
+    return;
+  }
   if (!_tmStartValidateScenarioBeforeLaunch(sc)) { _tmStartRestoreSelectionAfterFailure(_startRequestToken); return; }
   if (!_tmStartConfirmModelRequirementsBeforeLaunch(sc)) { _tmStartRestoreSelectionAfterFailure(_startRequestToken); return; }
+  // Opening fallback/history correction is presentation for this launch, not an
+  // edit of the immutable catalog template. Nested runtime collections are cloned
+  // by doActualStart's existing owner; do not duplicate the whole world here.
+  sc = Object.assign({}, sc);
   _$("scn-page").classList.remove("show");
   _$("launch").style.display="none";
 
@@ -708,82 +929,163 @@ startGame=async function(sid){
 // 时机：在 doActualStart 之前展示·此刻 P/GM 尚未初始化·所有数据均从 sc（剧本对象）取，缺则兜底。
 // 数据：题署=sc.name/sc.era；身份=sc.playerInfo.characterName(去注解)→sc.characters 找立绘/称谓/bio；
 //       戏眼=sc.events 里 isOpeningEvent/triggerTurn:1 的前 3 条（每剧本皆有·绝不写死单朝专名）。
-function _tmShowOpeningCeremony(sc, sid, requestToken) {
-  if (!_tmStartRequestCurrent(requestToken)) return;
-  var _esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+// 开场仪典要展示的数据（纯数据、不碰 DOM）：老界面的仪典与新前端（web/ui）共用这一份取法
+function _tmOpeningCeremonyData(sc) {
+  sc = sc || {};
   // 玩家角色（容错去注解·跨剧本：绍宋 characterName 形如「赵构(穿越者赵玖)」）
-  var _pi = sc.playerInfo || {};
-  var _pName = _pi.characterName || '';
-  var _pClean = (_pName.replace(/[（(].*$/, '').trim()) || _pName;
-  var _pChar = null;
-  (sc.characters || []).some(function (c) { if (c && (c.name === _pClean || c.name === _pName)) { _pChar = c; return true; } return false; });
-  var _pTitle = _pi.characterTitle || (_pChar && (_pChar.officialTitle || _pChar.title)) || '';
-  var _pPortrait = (_pChar && _pChar.portrait) || '';
-  var _pBio = _pi.characterBio || (_pChar && _pChar.bio) || '';
-  if (_pBio) _pBio = String(_pBio).replace(/\s+/g, ' ').trim().slice(0, 64);
+  var pi = sc.playerInfo || {};
+  var name = pi.characterName || '';
+  var clean = (name.replace(/[（(].*$/, '').trim()) || name;
+  var ch = null;
+  (sc.characters || []).some(function (c) { if (c && (c.name === clean || c.name === name)) { ch = c; return true; } return false; });
+  var bio = pi.characterBio || (ch && ch.bio) || '';
+  if (bio) bio = String(bio).replace(/\s+/g, ' ').trim().slice(0, 64);
   // 开局戏眼（开局事件前 3·跨剧本通用）
   // 事件既可能是扁平数组（官方天启/绍宋），也可能是 {historical/random/conditional/story/chain}
   // 分组对象（编辑器/旧格式剧本，如西游记·紫霄纪）。此处与 doActualStart 同构地先归一化成数组再
   // 遍历——否则对分组对象直接 .forEach 会抛 TypeError，崩在开场仪典之前、整局黑屏无法进局。
-  var _evSrc = sc.events;
-  var _evList = Array.isArray(_evSrc) ? _evSrc
-    : (_evSrc ? [].concat(_evSrc.historical || [], _evSrc.random || [], _evSrc.conditional || [], _evSrc.story || [], _evSrc.chain || []) : []);
-  var _eyes = [];
-  _evList.forEach(function (e) {
-    if (_eyes.length >= 3 || !e) return;
+  var evSrc = sc.events;
+  var evList = Array.isArray(evSrc) ? evSrc
+    : (evSrc ? [].concat(evSrc.historical || [], evSrc.random || [], evSrc.conditional || [], evSrc.story || [], evSrc.chain || []) : []);
+  var eyes = [];
+  evList.forEach(function (e) {
+    if (eyes.length >= 3 || !e) return;
     if (!(e.isOpeningEvent === true || e.triggerTurn === 1)) return;
-    _eyes.push({ ti: e.name || '开局要务', ds: String(e.description || e.narrative || '').replace(/\s+/g, ' ').trim().slice(0, 16), key: (e.importance === '关键') });
+    eyes.push({ ti: e.name || '开局要务', ds: String(e.description || e.narrative || '').replace(/\s+/g, ' ').trim().slice(0, 16), key: (e.importance === '关键') });
   });
-  // 题署印字：剧本朝代字 > 剧本名首字
-  var _sealCh = ((sc.dynastyChar || sc.dynasty || '').toString().charAt(0)) || ((sc.name || '天').toString().charAt(0));
+  return {
+    name: sc.name || '', era: sc.era || '', opening: String(sc.opening || ''),
+    // 题署印字：剧本朝代字 > 剧本名首字
+    seal: ((sc.dynastyChar || sc.dynasty || '').toString().charAt(0)) || ((sc.name || '天').toString().charAt(0)),
+    player: {
+      name: name, clean: clean,
+      title: pi.characterTitle || (ch && (ch.officialTitle || ch.title)) || '',
+      portrait: (ch && ch.portrait) || '',
+      bio: bio
+    },
+    eyes: eyes
+  };
+}
 
-  var ov = document.createElement('div');
-  ov.id = 'tm-opening'; ov.className = 'tm-op';
-  var h = '<div class="tm-op-world">';
-  h += '<div class="tm-op-title"><div class="tm-op-seal">' + _esc(_sealCh) + '</div>'
-    + '<div class="tm-op-tcol"><div class="tm-op-name">' + _esc(sc.name || '') + '</div>'
-    + (sc.era ? '<div class="tm-op-sub">' + _esc(sc.era) + '</div>' : '') + '</div></div>';
-  h += '<div class="tm-op-body">';
-  if (_pName) {
-    h += '<div class="tm-op-aside">';
-    var _figInner = (_pPortrait
-      ? '<img src="' + _esc(_pPortrait) + '" alt="" onerror="var f=this.closest(\'.tm-op-fig\');if(f)f.classList.add(\'no-img\');this.remove();">'
-      : '')
-      + '<span class="tm-op-figseal">' + _esc(_pClean.charAt(0) || '帝') + '</span>'
-      + '<div class="tm-op-vig"></div><div class="tm-op-frame"></div><span class="tm-op-rtag">尔之所履</span>';
-    h += '<div class="tm-op-fig' + (_pPortrait ? '' : ' no-img') + '">' + _figInner + '</div>';
-    h += '<div class="tm-op-ident"><div class="tm-op-who">' + _esc(_pClean) + (_pTitle ? '<small>' + _esc(_pTitle) + '</small>' : '') + '</div>'
-      + (_pBio ? '<div class="tm-op-plight">' + _esc(_pBio) + '</div>' : '') + '</div>';
-    if (_eyes.length) {
-      h += '<div class="tm-op-eyes"><div class="tm-op-eyes-h">开 局 戏 眼</div>';
-      _eyes.forEach(function (ey) {
-        h += '<div class="tm-op-eye' + (ey.key ? ' key' : '') + '"><span class="tm-op-eye-dot"></span><span class="tm-op-eye-tx"><b>' + _esc(ey.ti) + '</b>' + (ey.ds ? '<span>' + _esc(ey.ds) + '</span>' : '') + '</span></div>';
-      });
-      h += '</div>';
-    }
-    h += '</div>';
+function _tmShowOpeningCeremony(sc, sid, requestToken) {
+  if (!_tmStartRequestCurrent(requestToken)) return;
+  var _esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+  var _od = _tmOpeningCeremonyData(sc);
+  var _pName = _od.player.name;
+  var _pClean = _od.player.clean;
+  var _pTitle = _od.player.title;
+  var _pPortrait = _od.player.portrait;
+  var _pBio = _od.player.bio;
+  var _eyes = _od.eyes;
+  var _sealCh = _od.seal;
+
+  function _opEl(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
   }
-  h += '<div class="tm-op-scroll' + (_pName ? '' : ' solo') + '"><div class="tm-op-scroll-h"><span class="tm-op-lbl">开 卷</span><span class="tm-op-hint">按 空格 略过逐字</span></div>'
-    + '<div class="tm-op-paper"><div class="tm-op-narr" id="opening-text"></div></div></div>';
-  h += '</div>';
-  h += '<div class="tm-op-foot"><div class="tm-op-fnote">此局为<b>平行时空</b> · 史册由尔亲手改写。</div>'
-    + '<div class="tm-op-btns"><button class="tm-op-skip" id="tm-op-skip">▶ 略过逐字</button>'
-    + '<button class="tm-op-enter" id="tm-op-enter">提 笔 临 朝</button></div></div>';
-  h += '</div>';
-  ov.innerHTML = h;
+  function _safePortraitUrl(value) {
+    var raw = String(value || '').trim();
+    if (!raw) return '';
+    if (/^(?:https?:|blob:)/i.test(raw)) return raw;
+    if (/^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(raw)) return raw;
+    if (/^(?:\.\.?\/)?(?:assets|scenarios)\//i.test(raw)) return raw;
+    return '';
+  }
+  var ov = _opEl('div', 'tm-op');
+  ov.id = 'tm-opening';
+  var world = _opEl('div', 'tm-op-world');
+  var title = _opEl('div', 'tm-op-title');
+  title.appendChild(_opEl('div', 'tm-op-seal', _sealCh));
+  var titleCol = _opEl('div', 'tm-op-tcol');
+  titleCol.appendChild(_opEl('div', 'tm-op-name', sc.name || ''));
+  if (sc.era) titleCol.appendChild(_opEl('div', 'tm-op-sub', sc.era));
+  title.appendChild(titleCol);
+  world.appendChild(title);
+  var body = _opEl('div', 'tm-op-body');
+  if (_pName) {
+    var aside = _opEl('div', 'tm-op-aside');
+    var portraitUrl = _safePortraitUrl(_pPortrait);
+    var figure = _opEl('div', 'tm-op-fig' + (portraitUrl ? '' : ' no-img'));
+    if (portraitUrl) {
+      var portrait = _opEl('img');
+      portrait.alt = '';
+      portrait.src = portraitUrl;
+      portrait.addEventListener('error', function () {
+        figure.classList.add('no-img');
+        portrait.remove();
+      }, { once: true });
+      figure.appendChild(portrait);
+    }
+    figure.appendChild(_opEl('span', 'tm-op-figseal', _pClean.charAt(0) || '帝'));
+    figure.appendChild(_opEl('div', 'tm-op-vig'));
+    figure.appendChild(_opEl('div', 'tm-op-frame'));
+    figure.appendChild(_opEl('span', 'tm-op-rtag', '尔之所履'));
+    aside.appendChild(figure);
+    var ident = _opEl('div', 'tm-op-ident');
+    var who = _opEl('div', 'tm-op-who', _pClean);
+    if (_pTitle) who.appendChild(_opEl('small', '', _pTitle));
+    ident.appendChild(who);
+    if (_pBio) ident.appendChild(_opEl('div', 'tm-op-plight', _pBio));
+    aside.appendChild(ident);
+    if (_eyes.length) {
+      var eyes = _opEl('div', 'tm-op-eyes');
+      eyes.appendChild(_opEl('div', 'tm-op-eyes-h', '开 局 戏 眼'));
+      _eyes.forEach(function (ey) {
+        var eye = _opEl('div', 'tm-op-eye' + (ey.key ? ' key' : ''));
+        eye.appendChild(_opEl('span', 'tm-op-eye-dot'));
+        var eyeText = _opEl('span', 'tm-op-eye-tx');
+        eyeText.appendChild(_opEl('b', '', ey.ti));
+        if (ey.ds) eyeText.appendChild(_opEl('span', '', ey.ds));
+        eye.appendChild(eyeText);
+        eyes.appendChild(eye);
+      });
+      aside.appendChild(eyes);
+    }
+    body.appendChild(aside);
+  }
+  var scroll = _opEl('div', 'tm-op-scroll' + (_pName ? '' : ' solo'));
+  var scrollHead = _opEl('div', 'tm-op-scroll-h');
+  scrollHead.appendChild(_opEl('span', 'tm-op-lbl', '开 卷'));
+  scrollHead.appendChild(_opEl('span', 'tm-op-hint', '按 空格 略过逐字'));
+  scroll.appendChild(scrollHead);
+  var paper = _opEl('div', 'tm-op-paper');
+  var textEl = _opEl('div', 'tm-op-narr');
+  textEl.id = 'opening-text';
+  paper.appendChild(textEl);
+  scroll.appendChild(paper);
+  body.appendChild(scroll);
+  world.appendChild(body);
+  var foot = _opEl('div', 'tm-op-foot');
+  var footnote = _opEl('div', 'tm-op-fnote');
+  footnote.appendChild(document.createTextNode('此局为'));
+  footnote.appendChild(_opEl('b', '', '平行时空'));
+  footnote.appendChild(document.createTextNode(' · 史册由尔亲手改写。'));
+  foot.appendChild(footnote);
+  var buttons = _opEl('div', 'tm-op-btns');
+  var skipButton = _opEl('button', 'tm-op-skip', '▶ 略过逐字');
+  skipButton.id = 'tm-op-skip';
+  buttons.appendChild(skipButton);
+  var enterButton = _opEl('button', 'tm-op-enter', '提 笔 临 朝');
+  enterButton.id = 'tm-op-enter';
+  buttons.appendChild(enterButton);
+  foot.appendChild(buttons);
+  world.appendChild(foot);
+  ov.appendChild(world);
   document.body.appendChild(ov);
 
   // 逐字浮现（沿用现有 50ms·预渲染 visibility 防重排抖动）
-  var textEl = ov.querySelector('#opening-text');
-  var full = sc.opening || '';
-  var _hh = '';
+  var full = String(sc.opening || '');
+  var spans = [];
   for (var i = 0; i < full.length; i++) {
     var ch = full.charAt(i);
-    if (ch === '\n') { _hh += '<br>'; continue; }
-    _hh += '<span class="_ot-ch" style="opacity:0;">' + (ch === ' ' ? '&nbsp;' : (ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '&' ? '&amp;' : ch)) + '</span>';
+    if (ch === '\n') { textEl.appendChild(document.createElement('br')); continue; }
+    var glyph = _opEl('span', '_ot-ch', ch === ' ' ? '\u00a0' : ch);
+    glyph.style.opacity = '0';
+    textEl.appendChild(glyph);
+    spans.push(glyph);
   }
-  textEl.innerHTML = _hh;
-  var spans = textEl.querySelectorAll('._ot-ch');
   var idx = 0, allShown = false;
   var timer = setInterval(function () {
     if (idx >= spans.length || !ov.parentElement) { clearInterval(timer); allShown = true; return; }
@@ -889,6 +1191,64 @@ function _tmStartLaunchBackgroundPrewarm(sc, session) {
   });
 }
 
+// P 同时承载设备级配置/剧本库与当前剧本配置。开新局时只保留前两类，
+// 当前剧本字段必须先恢复到确定默认值，随后再由 sc 完整覆盖；否则 B 剧本
+// 缺失的字段会悄悄继承 A 剧本的值。
+function _tmResetScenarioScopedConfig(target) {
+  if (!target || typeof target !== 'object') return target;
+  [
+    'goals','offendGroups','keju','playerInfo','engineConstants','influenceGroups',
+    'economyConfig','gameSettings','time','eraState','military','rules','timeline',
+    'map','mapData','mapRuntimeContract','worldSettings','government','adminHierarchy',
+    'officeTree','officeConfig','techTree','civicTree','variables','_varFormulas',
+    'openingText','globalRules','buildingSystem','battleConfig','mechanicsConfig',
+    'militaryConfig','adminConfig','chronicleConfig','eventConstraints','warConfig',
+    'diplomacyConfig','schemeConfig','decisionConfig','vassalSystem','titleSystem',
+    'officialVassalMapping','factionRelations','unitSystem','supplySystem'
+  ].forEach(function(key) {
+    try { delete target[key]; } catch (_) { target[key] = undefined; }
+  });
+  target.goals = [];
+  target.offendGroups = [];
+  target.playerInfo = {};
+  target.economyConfig = { redistributionRate: 0.3, baseIncome: 100 };
+  target.gameSettings = {};
+  target.time = {
+    year: -356, prefix: '公元前', suffix: '年', perTurn: '1s', customDays: 90,
+    varSpeed: false, seasons: ['春','夏','秋','冬'], startS: 2, sEffects: [],
+    reign: '', reignY: 1, display: 'year_season', template: '{reign}{ry}年 {season}',
+    startMonth: 1, startDay: 1, startLunarMonth: 0, startLunarDay: 0,
+    enableGanzhi: true, enableGanzhiDay: true, enableEraName: true, eraNames: [], daysPerTurn: 90
+  };
+  target.officeTree = [];
+  target.techTree = [];
+  target.civicTree = [];
+  target.variables = [];
+  target._varFormulas = [];
+  target.openingText = '';
+  target.globalRules = '';
+  target.mechanicsConfig = {};
+  return target;
+}
+if (typeof window !== 'undefined') window._tmResetScenarioScopedConfig = _tmResetScenarioScopedConfig;
+
+// 剧本注册对象是同一会话内可重复开局的不可变模板。跨入 P 前统一深拷贝，
+// sid/type 等运行标记只能写在副本上，禁止反向污染 sc 与下一局。
+function _tmStartCloneScenarioRows(rows, sid) {
+  return deepClone(Array.isArray(rows) ? rows : []).filter(Boolean).map(function(row) {
+    if (row && typeof row === 'object') row.sid = sid;
+    return row;
+  });
+}
+
+// 预置奏疏的缺省收件日是开局（包括已过几回合才读入的旧档），不能借读档重发已批旧折。
+function _tmNormalizeOpeningMemorial(m, sid) {
+  if (!m || !sid || m._sid !== sid) return;
+  if (!m.status && (m.turn == null || m.turn === 1) && !m.reply && !m.response && !m.approved &&
+      !m.resolved && !m.archived && !m._commitApplied && !m._invalidPresenter) m.status = 'pending';
+  if (m.turn == null && (m.status === 'pending' || m.status === 'pending_review')) m.turn = 1;
+}
+
 function doActualStart(sid, requestToken){
   if (!_tmStartRequestCurrent(requestToken)) return;
   // 每次开新局先废止上一局仍在飞行中的 AI 预热结果。
@@ -904,11 +1264,19 @@ function doActualStart(sid, requestToken){
   // 初始化GM（完整版，包含所有必要属性）
   var sc=_tmStartFindScenario(sid, 'doActualStart-find') || findScenarioById(sid);
   if(!sc){toast("\u672A\u627E\u5230");return;}
-  // 治剧本数据串台(漏洞):P 为跨剧本复用的全局配置,下方 if(sc.X) P.X=... 只在新剧本含该字段时覆盖,缺字段则残留上一个剧本的值。
-  // 绍宋无 government/military/map/mapData/mapRuntimeContract → 会漏天启的官制官员/军队/地图。故应用新剧本前先清空这些
-  // 非 sid 隔离的「整个世界」字段,缺则保持空,绝不继承别的剧本(sid 隔离的 characters/factions/... 已自带过滤,不在此列)。
-  ['government','military','map','mapData','mapRuntimeContract'].forEach(function(_lk){ try { delete P[_lk]; } catch(_le) { P[_lk] = undefined; } });
-  var _prevSaveName=GM.saveName||'';GM={running:true,sid:sid,turn:1,vars:{},rels:{},chars:[],facs:[],items:[],armies:[],evtLog:[],conv:[],busy:false,memorials:[],qijuHistory:[],jishiRecords:[],biannianItems:[],officeTree:P.officeTree?deepClone(P.officeTree):[],wenduiTarget:null,wenduiHistory:{},officeChanges:[],shijiHistory:[],allCharacters:[],classes:[],parties:[],techTree:[],civicTree:[],autoSummary:"",summarizedTurns:[],currentDay:0,eraName:"",eraNames:[],eraState:sc.eraState?deepClone(sc.eraState):(P.eraState?deepClone(P.eraState):{politicalUnity:0.7,centralControl:0.6,legitimacySource:'hereditary',socialStability:0.6,economicProsperity:0.6,culturalVibrancy:0.7,bureaucracyStrength:0.6,militaryProfessionalism:0.5,landSystemType:'mixed',dynastyPhase:'peak',contextDescription:''}),taxPressure:52,playerAbilities:{management:0,military:0,scholarship:0,politics:0},currentIssues:[],pendingConsequences:[],memoryAnchors:[],provinceStats:{},playerPendingTasks:[],playerCharacterId:null,regentSignal:null,regentState:{},npcContext:null,turnChanges:{variables:[],characters:[],factions:[],parties:[],classes:[],military:[],map:[]},_listeners:{},_changeQueue:[],triggeredHistoryEvents:{},rigidTriggers:{},offendGroupScores:{},activeRebounds:[],triggeredOffendEvents:{},_indices:null,postSystem:null,mapData:null,eraStateHistory:[],factionRelations:[],factionEvents:[],_tyrantDecadence:0,_tyrantHistory:[],_varMapping:null,stateTreasury:0,privateTreasury:0,_bankruptcyTurns:0,enYuanRecords:[],patronNetwork:[],activeSchemes:[],schemeCooldowns:{},eventCooldowns:{},yearlyChronicles:[],activeBattles:[],battleHistory:[],_turnBattleResults:[],activeWars:[],treaties:[],marchOrders:[],activeSieges:[],_rngCheckpoints:[]};if(_prevSaveName)GM.saveName=_prevSaveName;
+  var _caps = sc.scenarioCompatibility && sc.scenarioCompatibility.requiredCapabilities;
+  if (_caps && ((_caps.populationViews && !(window.ClassEngine && ClassEngine.supportsPopulationViews)) || (_caps.scenarioActions && !(window.TM && TM.ScenarioEffects)) || (_caps.factionDelivery && !(window.TM && TM.FactionNpcGuoku && TM.FactionNpcGuoku.transferToPlayer && window.FiscalEngine && FiscalEngine.tryAddToGuoku)))) {
+    toast('此剧本需要人口观察与事件执行兼容补丁，请先完成接入后再新开局。');
+    if (typeof hideLoading === 'function') hideLoading();
+    return;
+  }
+  if (sc.nativeStart && !window.__tmNativePreparation) throw new Error('多身份剧本必须通过原生选择与隔离提交入口');
+  _tmResetScenarioScopedConfig(P);
+  var _prevSaveName=GM.saveName||'';GM={running:true,sid:sid,turn:1,culturalWorks:_tmSeedCulturalWorks(sc,sid),_forgottenWorks:[],vars:{},rels:{},chars:[],facs:[],items:[],armies:[],evtLog:[],conv:[],busy:false,memorials:[],qijuHistory:[],jishiRecords:[],biannianItems:[],officeTree:P.officeTree?deepClone(P.officeTree):[],wenduiTarget:null,wenduiHistory:{},officeChanges:[],shijiHistory:[],allCharacters:[],classes:[],parties:[],techTree:[],civicTree:[],autoSummary:"",summarizedTurns:[],currentDay:0,eraName:"",eraNames:[],eraState:sc.eraState?deepClone(sc.eraState):(P.eraState?deepClone(P.eraState):{politicalUnity:0.7,centralControl:0.6,legitimacySource:'hereditary',socialStability:0.6,economicProsperity:0.6,culturalVibrancy:0.7,bureaucracyStrength:0.6,militaryProfessionalism:0.5,landSystemType:'mixed',dynastyPhase:'peak',contextDescription:''}),taxPressure:52,playerAbilities:{management:0,military:0,scholarship:0,politics:0},currentIssues:[],pendingConsequences:[],memoryAnchors:[],provinceStats:{},playerPendingTasks:[],playerCharacterId:null,regentSignal:null,regentState:{},npcContext:null,turnChanges:{variables:[],characters:[],factions:[],parties:[],classes:[],military:[],map:[]},_listeners:{},_changeQueue:[],triggeredHistoryEvents:{},rigidTriggers:{},offendGroupScores:{},activeRebounds:[],triggeredOffendEvents:{},_indices:null,postSystem:null,mapData:null,eraStateHistory:[],factionRelations:[],factionEvents:[],_tyrantDecadence:0,_tyrantHistory:[],_varMapping:null,stateTreasury:0,privateTreasury:0,_bankruptcyTurns:0,enYuanRecords:[],patronNetwork:[],activeSchemes:[],schemeCooldowns:{},eventCooldowns:{},yearlyChronicles:[],activeBattles:[],battleHistory:[],_turnBattleResults:[],activeWars:[],treaties:[],marchOrders:[],activeSieges:[],_rngCheckpoints:[],_yujiaQinzheng:!!(P&&P.conf&&P.conf.yujiaQinzhengDefault),_yujiaObserve:!!(P&&P.conf&&P.conf.yujiaObserveDefault)};GM._campaignId=(typeof window._tmNewCampaignId==='function')?window._tmNewCampaignId():('tmc_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,14));GM._timelineId=(typeof window._tmNewTimelineId==='function')?window._tmNewTimelineId():('tml_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,14));if(_prevSaveName)GM.saveName=_prevSaveName; // arch-ok new-game constructor owns campaign/timeline identity and the initial GM aggregate
+  GM.playerInfo = deepClone(sc.playerInfo || P.playerInfo || {}); // arch-ok new-game constructor owns initial live player snapshot
+  GM._isFreshNewGame = true; // arch-ok new-game constructor owns fresh-game lifecycle flag
+  window.TM?.Referee?.Rehearsal?.constructed(sid, requestToken, GM);
+  if (typeof TyrantActivitySystem !== 'undefined' && TyrantActivitySystem) TyrantActivitySystem.selectedActivities = [];
   try { if (typeof _tmRotateDesktopAutoSaveSession === 'function') _tmRotateDesktopAutoSaveSession('new-game'); }
   catch (_asStartE) { try { console.warn('[autoSave] 新局 session 切换失败:', _asStartE); } catch (_) {} }
 
@@ -948,6 +1316,8 @@ function doActualStart(sid, requestToken){
     GM.influenceGroups = deepClone(sc.influenceGroups);
     P.influenceGroups = deepClone(sc.influenceGroups);
   }
+  if (sc.eraState) P.eraState = deepClone(sc.eraState); // arch-ok scenario reset owns immutable scenario template hydration
+  if (Array.isArray(sc.factionRelations)) P.factionRelations = deepClone(sc.factionRelations); // arch-ok scenario reset owns immutable scenario template hydration
 
   // 初始皇命（钉子条目 + 隐藏天机）写入 12 表系统的 imperialEdict（玩家锁·AI 永读不写）
   if (sc.imperialEdicts && sc.imperialEdicts.length > 0 && window.MemTables) {
@@ -978,16 +1348,14 @@ function doActualStart(sid, requestToken){
 
   // 重置全局系统状态（防止上一局数据残留）
   if (typeof ChronicleSystem !== 'undefined') ChronicleSystem.reset();
-  if (typeof WarWeightSystem !== 'undefined') WarWeightSystem._truces = {};
+  if (typeof WarWeightSystem === 'undefined' || typeof WarWeightSystem.reset !== 'function') {
+    throw new Error('WarWeightSystem 未加载，无法初始化世界停战状态');
+  }
+  WarWeightSystem.reset(GM);
 
   // 加载经济配置
   if (sc.economyConfig) {
     P.economyConfig = deepClone(sc.economyConfig);
-  } else if (!P.economyConfig) {
-    P.economyConfig = {
-      redistributionRate: 0.3,
-      baseIncome: 100
-    };
   }
 
   // 加载岗位系统配置
@@ -1031,7 +1399,7 @@ function doActualStart(sid, requestToken){
   }
 
   var _gs=(typeof sc!=="undefined"&&sc.gameSettings)||{};
-  P.gameSettings = _gs; // 保存到P供运行时系统查询enabledSystems
+  P.gameSettings = deepClone(_gs); // 保存到P供运行时系统查询enabledSystems
   if(_gs.eraName)GM.eraName=_gs.eraName;
   if(_gs.eraNames&&_gs.eraNames.length)GM.eraNames=_gs.eraNames.slice();
 
@@ -1044,14 +1412,14 @@ function doActualStart(sid, requestToken){
   //   见 tm-launch 注释「引擎权威读 gameSettings.startYear/startMonth（仅设 scn.time 会致公元前）」。剧本未设 gameSettings 相应字段则保留 sc.time 原值。
   if(_gs.startMonth)P.time.startMonth=_gs.startMonth;
   if(_gs.startDay)P.time.startDay=_gs.startDay;
-  var _gsStartYear = (_gs.startYear!==undefined && _gs.startYear!=='' && !isNaN(Number(_gs.startYear)) && Number(_gs.startYear)!==0) ? Number(_gs.startYear) : null;
+  var _gsStartYear = (_gs.startYear!==undefined && _gs.startYear!=='' && !isNaN(Number(_gs.startYear))) ? Number(_gs.startYear) : null;
   if(_gsStartYear !== null) {
     P.time.year = _gsStartYear;                       // gameSettings.startYear 权威（编辑器改开局年的字段）
-  } else if(!sc.time && sc.startYear) {
+  } else if(!sc.time && sc.startYear !== undefined && sc.startYear !== '' && !isNaN(Number(sc.startYear))) {
     // 兜底：无 sc.time 且无有效 gameSettings.startYear → 用剧本元数据顶层 startYear。
     // 不用 `!P.time.year` 判空——P.time 默认 year 为 -356（公元前356·真值），会漏掉此兜底（见 tm-data-model 默认）。
     // 有 sc.time 时保留 sc.time.year（不误伤纯 sc.time 剧本，含合法的公元前年份）。
-    P.time.year = sc.startYear;
+    P.time.year = Number(sc.startYear);
   }
   // 标准化回合时长：gameSettings.daysPerTurn 是编辑器权威字段，perTurn/customDays 只作旧系统兼容。
   if (typeof normalizeTimeConfigFromGameSettings === 'function') {
@@ -1068,6 +1436,8 @@ function doActualStart(sid, requestToken){
   if (_gs.eraNames && _gs.eraNames.length > 0 && (!P.time.eraNames || P.time.eraNames.length === 0)) {
     P.time.eraNames = deepClone(_gs.eraNames);
   }
+  // GM.year/month/day 是旧子系统兼容镜像；权威始终是 GM.turn + P.time。
+  try { if (typeof _tmSyncGMCalendar === 'function') _tmSyncGMCalendar(GM, GM.turn || 1); } catch (_calStartE) {}
   // dynastyPhaseHint → GM.eraState.dynastyPhase（如果eraState未显式设置phase）
   if(sc.dynastyPhaseHint && GM.eraState && (!GM.eraState.dynastyPhase || GM.eraState.dynastyPhase === 'peak')) {
     GM.eraState.dynastyPhase = sc.dynastyPhaseHint;
@@ -1084,6 +1454,7 @@ function doActualStart(sid, requestToken){
   // 根治(跨剧本)：GM.adminHierarchy 此前只在 fullLoadGame(存档加载)恢复·doActualStart(新开局)从不设→
   // 新开局 GM.adminHierarchy=undefined → 财政引擎 cascadeCollect 经 getGame().adminHierarchy 找不到任何区 → 落 fixedCollect 兜底 → 收入畸低(绍宋开局显七万·实应数百万/月)。开局即同步。
   if(P.adminHierarchy && typeof GM !== 'undefined' && GM && (!GM.adminHierarchy || Object.keys(GM.adminHierarchy).length === 0)) GM.adminHierarchy = deepClone(P.adminHierarchy);
+  _tmStartPinMinxinFromVars(sc); // 民心显式 pin（2026-08 玩家剧本事故·仅新开局生效·实现见 _tmStartLoadVars 后）
   if(sc.officeTree) P.officeTree = deepClone(sc.officeTree);
   if(sc.officeConfig) P.officeConfig = deepClone(sc.officeConfig);
   // 官制数据源优先级：government.nodes（编辑器主数据，含holder）> officeTree（旧兜底）
@@ -1096,6 +1467,9 @@ function doActualStart(sid, requestToken){
     }
   }
   // 同步到 GM
+  // 官制树形状归一（2026-08 玩家剧本事故）：国师/案卷写出的 {children,holder,level} 嵌套形状与引擎契约 {positions,subs} 不符——
+  // 不归一则全树 0 职位槽、人物官衔无处入座、全被甩进（编制外）动态部门平铺。归一+拍平后与官方剧本同构。
+  if (P.officeTree && typeof _offNormalizeTreeShape === 'function') P.officeTree = _offNormalizeTreeShape(P.officeTree); // arch-ok：本函数即剧本装载写 P 口（与邻行 deepClone 赋 P 同类）
   if(P.officeTree && P.officeTree.length>0) GM.officeTree = deepClone(P.officeTree);
   if(sc.techTree) P.techTree = deepClone(sc.techTree);
   if(sc.civicTree) P.civicTree = deepClone(sc.civicTree);
@@ -1115,25 +1489,22 @@ function doActualStart(sid, requestToken){
   // rules保持对象格式{base,combat,economy,diplomacy}——这是文本规则描述，供AI推演参考
   // 不转为数组（旧版兼容：如果rules已经是数组则保持）
   if(sc.openingText) P.openingText = sc.openingText;
-  if(sc.globalRules) P.globalRules = sc.globalRules;
+  if(sc.globalRules) P.globalRules = deepClone(sc.globalRules);
   if(sc.mapData) P.mapData = deepClone(sc.mapData);
-  // 剧本地图进入可变运行态：GM.mapData 为唯一 live state，P.map/P.mapData 同步引用它。
-  // 这样 AI 的 map_changes、存档和地图系统读到的是同一份地块所有者/占领状态。
-  if ((P.map && P.map.regions && P.map.regions.length > 0) || (P.mapData && P.mapData.regions && P.mapData.regions.length > 0)) {
-    var _runtimeMapSource = (P.map && P.map.regions && P.map.regions.length > 0) ? P.map : P.mapData;
-    if (typeof bindRuntimeMapState === 'function') {
-      bindRuntimeMapState(_runtimeMapSource);
-    } else {
-      GM.mapData = deepClone(_runtimeMapSource);
-      P.map = GM.mapData;
-      P.mapData = GM.mapData;
-    }
-  }
+  // 剧本地图进入可变运行态：GM.mapData 为唯一 live state；P.map/P.mapData
+  // 始终保留不可变模板，防止运行时变化污染下一局。
+  // 统一由 _tmStartApplyMapChoice 绑定一次：避免先前先 bindRuntimeMapState 克隆一份 49MB 地图、
+  // 五行后 _tmStartApplyMapChoice 读回 GM.mapData 又重克隆一遍（或在关闭地图时白克隆再丢弃）。
   _tmStartApplyMapChoice(sid, sc);
   if(sc.buildingSystem) P.buildingSystem = deepClone(sc.buildingSystem);
+  // 皇城宫殿：皇城面板、推演提示、宫殿变动落地都读 P.palaceSystem，向来没从剧本抄进来，三部官方剧本的宫殿名录运行时全是空的。
+  // 剧本没写的就清空，免得上一局的宫殿（推演中还会增改）漏进这一局
+  P.palaceSystem = sc.palaceSystem ? deepClone(sc.palaceSystem) : { enabled: false, capitalName: '', capitalDescription: '', palaces: [] }; // arch-ok scenario reset owns immutable scenario template hydration
   if(sc.battleConfig) P.battleConfig = deepClone(sc.battleConfig);
-  if(sc.mechanicsConfig) { if(!P.mechanicsConfig) P.mechanicsConfig={}; Object.assign(P.mechanicsConfig, deepClone(sc.mechanicsConfig)); }
+  if(sc.mechanicsConfig) P.mechanicsConfig = deepClone(sc.mechanicsConfig);
   if(sc.militaryConfig) P.militaryConfig = deepClone(sc.militaryConfig);
+  if(sc.unitSystem) P.unitSystem = deepClone(sc.unitSystem); // arch-ok scenario reset owns immutable scenario template hydration
+  if(sc.supplySystem) P.supplySystem = deepClone(sc.supplySystem);
   // 加载初始恩怨/门生到GM
   if (sc.initialEnYuan && sc.initialEnYuan.length > 0 && typeof EnYuanSystem !== 'undefined') {
     sc.initialEnYuan.forEach(function(ey) {
@@ -1160,27 +1531,27 @@ function doActualStart(sid, requestToken){
   if(sc.characters) {
     // 移除旧的该剧本的角色，添加新的
     P.characters = (P.characters||[]).filter(function(c){return c.sid!==sid;});
-    P.characters = P.characters.concat(sc.characters.map(function(c){c.sid=sid;return c;}));
+    P.characters = P.characters.concat(_tmStartCloneScenarioRows(sc.characters, sid));
   }
   if(sc.factions) {
     P.factions = (P.factions||[]).filter(function(f){return f.sid!==sid;});
-    P.factions = P.factions.concat(sc.factions.map(function(f){f.sid=sid;return f;}));
+    P.factions = P.factions.concat(_tmStartCloneScenarioRows(sc.factions, sid));
   }
   if(sc.parties) {
     P.parties = (P.parties||[]).filter(function(p){return p.sid!==sid;});
-    P.parties = P.parties.concat(sc.parties.map(function(p){p.sid=sid;return p;}));
+    P.parties = P.parties.concat(_tmStartCloneScenarioRows(sc.parties, sid));
   }
   if(sc.classes) {
     P.classes = (P.classes||[]).filter(function(c){return c.sid!==sid;});
-    P.classes = P.classes.concat(sc.classes.map(function(c){c.sid=sid;return c;}));
+    P.classes = P.classes.concat(_tmStartCloneScenarioRows(sc.classes, sid));
   }
   if(sc.items) {
     P.items = (P.items||[]).filter(function(i){return i.sid!==sid;});
-    P.items = P.items.concat(sc.items.map(function(i){i.sid=sid;return i;}));
+    P.items = P.items.concat(_tmStartCloneScenarioRows(sc.items, sid));
   }
   if(sc.relations) {
     P.relations = (P.relations||[]).filter(function(r){return r.sid!==sid;});
-    P.relations = P.relations.concat(sc.relations.map(function(r){r.sid=sid;return r;}));
+    P.relations = P.relations.concat(_tmStartCloneScenarioRows(sc.relations, sid));
   }
 
   if(sc.events) {
@@ -1190,13 +1561,13 @@ function doActualStart(sid, requestToken){
       // 根治：旧加载器只认 {historical/random/conditional/story/chain} 对象格式，
       // 官方天启/绍宋的 sc.events 是扁平数组 → allEvents 恒空 → GM.events 空 → 开局事件无法激活成御案时政。
       // （1.3.4.1 旧天启靠 split-rows 把事件直接塞 P.events 绕过此处；换成扁平内置脚本后暴露。绍宋靠预制 currentIssues 兜底未暴露。）
-      allEvents = sc.events.filter(Boolean).map(function(e){ e.sid=sid; if(!e.type) e.type='story'; return e; });
+      allEvents = _tmStartCloneScenarioRows(sc.events, sid).map(function(e){ if(!e.type) e.type='story'; return e; });
     } else {
-      if(sc.events.historical) allEvents = allEvents.concat(sc.events.historical.map(function(e){e.sid=sid;e.type='historical';return e;}));
-      if(sc.events.random) allEvents = allEvents.concat(sc.events.random.map(function(e){e.sid=sid;e.type='random';return e;}));
-      if(sc.events.conditional) allEvents = allEvents.concat(sc.events.conditional.map(function(e){e.sid=sid;e.type='conditional';return e;}));
-      if(sc.events.story) allEvents = allEvents.concat(sc.events.story.map(function(e){e.sid=sid;e.type='story';return e;}));
-      if(sc.events.chain) allEvents = allEvents.concat(sc.events.chain.map(function(e){e.sid=sid;e.type='chain';return e;}));
+      if(sc.events.historical) allEvents = allEvents.concat(_tmStartCloneScenarioRows(sc.events.historical, sid).map(function(e){e.type='historical';return e;}));
+      if(sc.events.random) allEvents = allEvents.concat(_tmStartCloneScenarioRows(sc.events.random, sid).map(function(e){e.type='random';return e;}));
+      if(sc.events.conditional) allEvents = allEvents.concat(_tmStartCloneScenarioRows(sc.events.conditional, sid).map(function(e){e.type='conditional';return e;}));
+      if(sc.events.story) allEvents = allEvents.concat(_tmStartCloneScenarioRows(sc.events.story, sid).map(function(e){e.type='story';return e;}));
+      if(sc.events.chain) allEvents = allEvents.concat(_tmStartCloneScenarioRows(sc.events.chain, sid).map(function(e){e.type='chain';return e;}));
     }
     // 移除旧的该剧本的事件，添加新的
     P.events = (P.events||[]).filter(function(e){return e.sid!==sid;});
@@ -1209,7 +1580,7 @@ function doActualStart(sid, requestToken){
   // 补齐后所有剧本一致。幂等：同 sid 旧条目先 filter 掉再 concat，重复 doActualStart 不累积。
   if(Array.isArray(sc.rigidHistoryEvents)) {
     P.rigidHistoryEvents = (P.rigidHistoryEvents||[]).filter(function(e){return e && e.sid!==sid;});
-    P.rigidHistoryEvents = P.rigidHistoryEvents.concat(sc.rigidHistoryEvents.map(function(e){e.sid=sid;return e;}));
+    P.rigidHistoryEvents = P.rigidHistoryEvents.concat(_tmStartCloneScenarioRows(sc.rigidHistoryEvents, sid));
   }
 
   // 开局内容（御案时政 currentIssues / 奏疏 memorials / 开场书信 openingLetters→鸿雁 letters）→ GM。
@@ -1221,12 +1592,24 @@ function doActualStart(sid, requestToken){
     }
     if(Array.isArray(sc.memorials)){
       GM.memorials = (GM.memorials||[]).filter(function(x){return x && x._sid!==sid;});
-      sc.memorials.forEach(function(x){var c=deepClone(x); c._sid=sid; GM.memorials.push(c);});
+      sc.memorials.forEach(function(x){
+        if (!x || typeof x !== 'object') return;
+        var c = deepClone(x);
+        c._sid = sid;
+        _tmNormalizeOpeningMemorial(c, sid);
+        GM.memorials.push(c);
+      });
     }
     if(Array.isArray(sc.openingLetters)){
       // 鸿雁运行时读 GM.letters；开场书信 openingLetters 是其开局来源。打 sid·幂等。
       GM.letters = (GM.letters||[]).filter(function(x){return x && x._sid!==sid;});
       sc.openingLetters.forEach(function(x){var c=deepClone(x); c._sid=sid; if(c.isOpening==null)c.isOpening=true; GM.letters.push(c);});
+    }
+    if (Array.isArray(sc.openingRumors) && typeof addEB === 'function') {
+      sc.openingRumors.forEach(function(x){
+        if (!x || !x.content || (GM.evtLog || []).some(function(e){ return x.id && e.ref === x.id; })) return;
+        addEB(x.type || '风议', x.content, { credibility: x.credibility || 'low', source: x.source || '', subject: x.subject || '', ref: x.id || '' });
+      });
     }
     if(Array.isArray(sc.openingAudiences)){
       // 问对「阶下待见」运行时读 GM._pendingAudiences；开局远来求见(使节·告急·特请·非在京者动态浮现不了)由 openingAudiences 预置·打 sid·幂等。
@@ -1258,21 +1641,20 @@ function doActualStart(sid, requestToken){
   });
   // 存储公式/关联规则供AI参考（不做程序层面的计算）
   GM._varFormulas = P._varFormulas || [];
-  (P.relations||[]).filter(function(r){return r.sid===sid;}).forEach(function(r){GM.rels[r.name]=deepClone(r);});
-  // 加载势力间关系矩阵
-  GM.factionRelations = deepClone(sc.factionRelations || P.factionRelations || []);
-  if (!GM.factionRelationsMap) GM.factionRelationsMap = {};
-  if (typeof syncFactionRelationsFromList === 'function') syncFactionRelationsFromList(GM.factionRelations);
+  // 旧指标以显式名称作键。无名 from/to 两人关系留给后面的角色关系分发。
+  (P.relations||[]).forEach(function(r){
+    if (r && r.sid === sid && typeof r.name === 'string' && r.name.trim()) GM.rels[r.name] = deepClone(r);
+  });
   GM.chars=(P.characters||[]).filter(function(c){return c.sid===sid;}).map(function(c){return deepClone(c);});
   GM.facs=(P.factions||[]).filter(function(f){return f.sid===sid;}).map(function(f){
     var faction = deepClone(f);
     // 初始化封臣系统字段
-    if (!faction.vassals) faction.vassals = [];
     if (!faction.liege) faction.liege = null;
-    if (!faction.tributeRate) faction.tributeRate = 0.3;
     if (!faction.territories) faction.territories = [];
     return faction;
   });
+  // 名册就绪才解编号。剧本只导入一次，反向有明载的数不能被正向覆盖。
+  syncFactionRelationsFromList(deepClone(sc.factionRelations || P.factionRelations || []));
   // 人物 factionId ↔ faction 名串 双向同步根治（跨剧本通用）。
   // 此前人物只有 faction 中文名串、无 factionId，引擎各处用 c.faction===f.name 关联→势力一改名/编辑器细化命名，
   // 人物名串就对不上、沦为孤儿（如"大越·李朝"vs"大越李朝"差一个中点）。根治：factionId 为稳定真相源——
@@ -1321,6 +1703,10 @@ function doActualStart(sid, requestToken){
       }
     });
     if (typeof _dbg === 'function') _dbg('[被俘态] 标记 _captured ' + n + ' 人');
+    // 剧本没写执者的（绍宋北狩一行只记了在哪），按所在之地补记执者（tm-captive-court.js fillCaptors；此时认不出的，过回合悬朝 tick 再补）
+    try {
+      if (n && typeof TM !== 'undefined' && TM.CaptiveCourt && typeof TM.CaptiveCourt.fillCaptors === 'function') TM.CaptiveCourt.fillCaptors(GM);
+    } catch (_capE) { /* 补记不成只是执者未详，过回合再补 */ }
   })();
   GM.items=(P.items||[]).filter(function(t){return t.sid===sid;}).map(function(t){var c=deepClone(t);c.acquired=false;return c;});
   // 军队加载：优先 initialTroops（编辑器新 schema 完整部队表），armies 仅作兜底（旧字段通常只有少量代表部队）
@@ -1352,23 +1738,8 @@ function doActualStart(sid, requestToken){
     return army;
   });
   // 应用编辑器预设的封臣关系
-  if (P.vassalSystem && P.vassalSystem.vassalRelations && P.vassalSystem.vassalRelations.length > 0) {
-    P.vassalSystem.vassalRelations.forEach(function(rel) {
-      var vassalFac = GM.facs.find(function(f) { return f.name === rel.vassal; });
-      var liegeFac = GM.facs.find(function(f) { return f.name === rel.liege; });
-      if (vassalFac && liegeFac) {
-        vassalFac.liege = rel.liege;
-        vassalFac.tributeRate = rel.tributeRate || 0.3;
-        if (rel.vassalType) vassalFac.vassalType = rel.vassalType;
-        if (!liegeFac.vassals) liegeFac.vassals = [];
-        if (liegeFac.vassals.indexOf(rel.vassal) === -1) liegeFac.vassals.push(rel.vassal);
-        if (rel.loyalty !== undefined) {
-          var vRuler = GM.chars.find(function(c) { return c.faction === rel.vassal && (c.position === '\u541B\u4E3B' || c.position === '\u9996\u9886'); });
-          if (vRuler) vRuler.loyalty = rel.loyalty;
-        }
-      }
-    });
-  }
+  TM.Vassals.seed(GM,P);
+
   // 应用编辑器预设的角色头衔
   if (P.titleSystem && P.titleSystem.characterTitles && P.titleSystem.characterTitles.length > 0) {
     P.titleSystem.characterTitles.forEach(function(ct) {
@@ -1388,11 +1759,12 @@ function doActualStart(sid, requestToken){
   GM.parties=(P.parties||[]).filter(function(p){return p.sid===sid;}).map(function(p){return deepClone(p);});
   GM.techTree=(P.techTree||[]).filter(function(t){return t.sid===sid;}).map(function(t){var c=deepClone(t);c.unlocked=false;return c;});
   GM.civicTree=(P.civicTree||[]).filter(function(c){return c.sid===sid;}).map(function(c){var cp=deepClone(c);cp.adopted=false;return cp;});
-  GM.events=(P.events||[]).filter(function(e){return e.sid===sid;}).map(function(e){var ev=deepClone(e);if(ev.triggered===undefined)ev.triggered=false;return ev;});
+  GM.events=(P.events||[]).filter(function(e){return e.sid===sid && e.runtimePolicy!=="tm-scenario-decision/1";}).map(function(e){var ev=deepClone(e);if(ev.triggered===undefined)ev.triggered=false;return ev;});
   // 单一真相源(剧本隔离根治):刚性史事此前只存在于跨剧本累积的 P.rigidHistoryEvents(官方天启快照常驻·sid=天启)·
   // GM 没有对应数组→处理器/AI 被迫读 P 库→玩绍宋时会看到/触发天启的「魏忠贤自缢」等剧本事件。此处给当前局
   // 建一份只含本剧本的干净副本·让 gameplay 只读 GM(单剧本世界)·不再伸手进多剧本的 P 库。
   GM.rigidHistoryEvents=(P.rigidHistoryEvents||[]).filter(function(e){return e&&e.sid===sid;}).map(function(e){return deepClone(e);});
+  if (typeof _tmSeedHistoryBackground === 'function') _tmSeedHistoryBackground(GM, P);
   // 史实锚点(认知背景·非强制剧情)：本剧本关键人物的史实原线结局(sc.histAnchors)装入 GM.histAnchors 单剧本干净副本·
   // 只作 AI 分歧账(_buildTemporalConstraint)的背景素养——读锚点·不杀人。与刚性史事(强制剧情死·已从官方剧本删)分家：
   // 平行历史下「强制剧情死·认知背景活」。工坊老剧本/无此键的剧本→空数组·全程无害。
@@ -1444,7 +1816,7 @@ function doActualStart(sid, requestToken){
       // 初始化家族（若缺失，从姓氏提取——开局后由AI丰富为郡望格式）
       if (!c.family) {
         var _nameStr = c.name || '';
-        var _compSurnames = ['\u53F8\u9A6C','\u8BF8\u845B','\u4E0A\u5B98','\u6B27\u9633','\u7687\u752B','\u4EE4\u72D0','\u592A\u53F2','\u5B87\u6587','\u957F\u5B59','\u6148\u79A7','\u53F8\u5F92','\u7AEF\u6728','\u4E07\u4FDF','\u767E\u91CC','\u5C09\u8FDF','\u547C\u5EF6','\u5B8C\u989C','\u8D6B\u8FDE','\u72EC\u5B64','\u6155\u5BB9','\u62D3\u8DCB','\u5148\u8F9C','\u5CB3\u98DE','\u52A0\u5F00','\u4E2D\u5C71'];
+        var _compSurnames = ['司马','诸葛','上官','欧阳','皇甫','令狐','太史','宇文','长孙','夏侯','司徒','端木','万俟','百里','尉迟','呼延','完颜','赫连','独孤','慕容','拓跋','鲜于','公孙','东方','钟离'];
         var _surname = '';
         for (var _si = 0; _si < _compSurnames.length; _si++) {
           if (_nameStr.indexOf(_compSurnames[_si]) === 0) { _surname = _compSurnames[_si]; break; }
@@ -1455,7 +1827,7 @@ function doActualStart(sid, requestToken){
       // 初始化门第等级（若缺失）
       // familyTier: 'imperial'=皇族宗室 | 'noble'=世家大族 | 'gentry'=地方士族 | 'common'=寒门
       if (!c.familyTier) {
-        if (c.isPlayer) c.familyTier = 'imperial';
+        if (c.isPlayer && !sc.startContext) c.familyTier = 'imperial';
         else if (c.title && /王|公|侯|伯/.test(c.title)) c.familyTier = 'noble';
         else c.familyTier = 'common'; // 默认寒门，开局后由AI丰富
       }
@@ -1472,6 +1844,7 @@ function doActualStart(sid, requestToken){
 
   // ── 标记玩家角色 & 玩家势力 ──
   (function _markPlayer() {
+    if (sc.startContext && window.TM && TM.NativeWorld) { TM.NativeWorld.initialize(GM, P, sc); return; }
     var pi = P.playerInfo;
     if (!pi) return;
     var pName = (pi.characterName || '').trim();
@@ -1479,7 +1852,7 @@ function doActualStart(sid, requestToken){
 
     // 1) 在 GM.chars 中找到玩家角色并标记 isPlayer
     if (pName && GM.chars) {
-      var found = false;
+      var found = null;
       // 容错(跨剧本根治)：playerInfo.characterName 可能带注解(如绍宋"赵构(穿越者赵玖)")·与人物名"赵构"对不上→
       // 否则 2696 会误建一个空壳重复玩家角色(真角色的家谱/关系/记忆全废)+ 玩家势力派生失效(officeTree/阶层党派过滤不跑→显全势力)。剥括注重匹配。
       var pNameAlt = pName.replace(/[（(].*$/, '').trim();
@@ -1488,7 +1861,8 @@ function doActualStart(sid, requestToken){
         if (GM.chars[_pi].name === pName || (pNameAlt && pNameAlt !== pName && GM.chars[_pi].name === pNameAlt)) {
           GM.chars[_pi].isPlayer = true;
           // 同步 playerInfo 的详细字段到角色对象（角色对象优先，playerInfo补缺）
-          if (!GM.chars[_pi].age && pi.characterAge) GM.chars[_pi].age = pi.characterAge;
+          if ((GM.chars[_pi].age === undefined || GM.chars[_pi].age === null || GM.chars[_pi].age === '')
+            && pi.characterAge !== undefined && pi.characterAge !== null && pi.characterAge !== '') GM.chars[_pi].age = pi.characterAge;
           if (!GM.chars[_pi].gender && pi.characterGender) GM.chars[_pi].gender = pi.characterGender;
           if (!GM.chars[_pi].personality && pi.characterPersonality) GM.chars[_pi].personality = pi.characterPersonality;
           if (!GM.chars[_pi].title && pi.characterTitle) GM.chars[_pi].title = pi.characterTitle;
@@ -1500,7 +1874,7 @@ function doActualStart(sid, requestToken){
           if (!GM.chars[_pi].culture && pi.characterCulture) GM.chars[_pi].culture = pi.characterCulture;
           if (!GM.chars[_pi].appearance && pi.characterAppearance) GM.chars[_pi].appearance = pi.characterAppearance;
           if (!GM.chars[_pi].charisma && pi.characterCharisma) GM.chars[_pi].charisma = parseInt(pi.characterCharisma) || 60;
-          found = true;
+          found = GM.chars[_pi];
           break;
         }
       }
@@ -1508,7 +1882,7 @@ function doActualStart(sid, requestToken){
       if (!found) {
         var newChar = {
           name: pName, title: pi.characterTitle || '', faction: pi.characterFaction || fName || '',
-          age: pi.characterAge || '', gender: pi.characterGender || '男',
+          age: pi.characterAge !== undefined && pi.characterAge !== null ? pi.characterAge : '', gender: pi.characterGender || '男',
           personality: pi.characterPersonality || '', bio: pi.characterBio || '',
           desc: pi.characterDesc || '', faith: pi.characterFaith || '', culture: pi.characterCulture || '',
           appearance: pi.characterAppearance || '', charisma: parseInt(pi.characterCharisma) || 60,
@@ -1516,11 +1890,25 @@ function doActualStart(sid, requestToken){
           loyalty: 100, morale: 80, ambition: 50, benevolence: 50, intelligence: 60, valor: 50,
           isPlayer: true, isHistorical: true, alive: true, stress: 0
         };
-        GM.chars.push(newChar);
+        if (!window.TM || !TM.Roster || typeof TM.Roster.createChar !== 'function') throw new Error('玩家角色创建缺少统一名册入口');
+        newChar = TM.Roster.createChar(newChar, { world: GM, defaultAge: 30 });
+        found = newChar;
         GM.allCharacters.push({
-          name: newChar.name, title: newChar.title, age: newChar.age || '?', gender: newChar.gender,
+          name: newChar.name, title: newChar.title,
+          age: newChar.age !== undefined && newChar.age !== null ? newChar.age : '?', gender: newChar.gender,
           personality: newChar.personality, desc: newChar.desc, loyalty: 100, faction: newChar.faction,
           recruited: true, recruitTurn: 0, source: '初始'
+        });
+      }
+      if (found) {
+        // 2026-10-16（自建剧本「所在地写对了第一回合却一个人都没有」案）：编辑器导出的人物不带 id，原写法把 String(undefined)="undefined"
+        // 存成身份收据，此后 TM.Player.getCharacter 按 id 找不到玩家→所在地退回「京城」→问对/廷议/常朝全空。先按稳定 id 规则给玩家补 id 再写收据。
+        if (typeof _tmStableIdMissing === 'function' && _tmStableIdMissing(found.id) && typeof _tmAssignMissingStableIds === 'function') {
+          _tmAssignMissingStableIds(GM, 'char', [{ item: found, path: 'chars/' + Math.max(0, GM.chars.indexOf(found)) }]);
+        }
+        GM.playerInfo = Object.assign({}, GM.playerInfo || pi, { // arch-ok 新游戏构造期绑定唯一运行态玩家身份
+          characterId: (typeof _tmStableIdMissing === 'function' && _tmStableIdMissing(found.id)) ? '' : String(found.id),
+          characterName: found.name
         });
       }
     }
@@ -1537,6 +1925,7 @@ function doActualStart(sid, requestToken){
         }
       }
     }
+    if (typeof _tmEnsureCapital === 'function') _tmEnsureCapital(GM, P);
 
     // 人物势力绑定根治（通用·跨剧本）：把每个人物的 factionId 与 faction 名串补齐、双向对齐。
     // 此前人物多只靠 faction 名串关联（天启仅 48% 有 factionId）→名串是唯一锚、脆弱：势力改名/改换门庭即断。
@@ -1617,6 +2006,9 @@ function doActualStart(sid, requestToken){
     }
   })();
 
+  // 原生和普通开局都先认实际所属，再吸收旧数据。换扮无需再迁。
+  TM.Factions.migratePerspective(GM,P);
+  TM.Vassals.refresh(GM,P);
   // 初始化家族注册表 + 从剧本加载 sc.families（根治）。
   // 此前仅初始化空对象·剧本定义的 families 数组从不加载→updateFamilyRenown/GM.families[name] 消费恒空。
   // 补后所有剧本一致·向后兼容：无 sc.families 则不变；已存在的 name 不覆盖。
@@ -1693,6 +2085,19 @@ function doActualStart(sid, requestToken){
   // 角色的 title/officialTitle 与 officeTree.positions.holder 双向同步
   if (GM.officeTree && GM.officeTree.length > 0 && GM.chars && GM.chars.length > 0) {
     var _syncCount = 0;
+    // 树上已坐着人的名单（11-13）：这些人不再凭 title 含座名被排进别的空座（见 _offPickVacantSeatHolder 的 opts.seated）
+    var _seatedNames = Object.create(null);
+    (function _collectSeated(nodes) {
+      (nodes || []).forEach(function(dept) {
+        (dept.positions || []).forEach(function(pos) {
+          var _hs = [];
+          if (typeof _offAllHolders === 'function') { try { _hs = _offAllHolders(pos) || []; } catch(_) { _hs = []; } }
+          if (!_hs.length && pos.holder) _hs = [pos.holder];
+          _hs.forEach(function(_hn) { if (_hn) _seatedNames[_hn] = true; });
+        });
+        if (dept.subs) _collectSeated(dept.subs);
+      });
+    })(GM.officeTree);
     // 1) position有holder但角色没officialTitle → 设角色officialTitle
     // 2) position无holder但角色title匹配某职位名 → 填充holder
     (function _syncOffice(nodes) {
@@ -1713,21 +2118,27 @@ function doActualStart(sid, requestToken){
               _syncCount++;
             });
           } else {
+            // 未考定不是空缺，不能用人物描述猜出一个在任者。
+            if (pos.occupancyStatus === 'unrecorded') return;
+            // 按制不除（vacantByRule·11-13）：剧本写明此职按当时制度空着，不按人物描述去补
+            if (pos.vacantByRule) return;
             // 职位空缺 → 从角色的title/officialTitle中寻找匹配
             var posName = pos.name || '';
             if (!posName) return;
-            var matched = GM.chars.find(function(c) {
-              if (c.alive === false) return false;
-              // officialTitle精确匹配
-              if (c.officialTitle && c.officialTitle === posName) return true;
-              // title中包含职位名（如title="尚书令·xx"包含pos.name="尚书令"）
-              if (c.title && c.title.indexOf(posName) >= 0) return true;
-              // title直接就是职位名
-              if (c.title && c.title === posName) return true;
-              return false;
-            });
+            // 11-13 起交官制模块挑人：带衙门名评分、不认旧衔、取分最高者（见 tm-office-system.js _offPickVacantSeatHolder）
+            var matched = typeof _offPickVacantSeatHolder === 'function'
+              ? _offPickVacantSeatHolder(GM.chars, dept.name || '', posName, { seated: _seatedNames })
+              : GM.chars.find(function(c) {
+                  if (c.alive === false) return false;
+                  // officialTitle精确匹配
+                  if (c.officialTitle && c.officialTitle === posName) return true;
+                  // title中包含职位名（如title="尚书令·xx"包含pos.name="尚书令"）
+                  if (c.title && c.title.indexOf(posName) >= 0) return true;
+                  return false;
+                });
             if (matched) {
               pos.holder = matched.name;
+              _seatedNames[matched.name] = true;
               if (!matched.officialTitle) matched.officialTitle = posName;
               _syncCount++;
             }
@@ -1740,7 +2151,7 @@ function doActualStart(sid, requestToken){
   }
 
   // 单一真相源:开局去重人物+从树回填officialTitle+派生任职者(与读档一致)
-  try { if (typeof _offSyncHoldersFromChars === 'function') _offSyncHoldersFromChars({ importSeats: true, dedupChars: true, force: true }); } catch (_e) {}
+  try { if (typeof _offSyncHoldersFromChars === 'function') _offSyncHoldersFromChars({ importSeats: true, dedupChars: !sc.startContext, force: true }); } catch (_e) {}
 
   // 构建索引系统（性能优化）
   showLoading('\u6784\u5EFA\u7D22\u5F15...', 50);
@@ -1800,6 +2211,11 @@ function doActualStart(sid, requestToken){
   _tmStartRepairRuntimeData(sid, sc, 'before-start-hook');
   _tmStartPrimeFormalRuntime(sid, sc, 'before-start-hook');
   GameHooks.run('startGame:after', sid);
+  // Scenario opt-in: materialize existing registration states before the first playable view.
+  if(sc.populationConfig && sc.populationConfig.initializeRegistrationAtStart===true){
+    if(!window.TM || !TM.HujiRuntimeBridge || typeof TM.HujiRuntimeBridge.maintain!=='function')throw Error('registration startup bridge unavailable');
+    TM.HujiRuntimeBridge.maintain(GM,{source:'new-game-registration',scenario:sc,applyHardEffects:false});
+  }
 
   // 5.1: 剧本完整度预检（非阻断式警告）
   var _checkWarnings = [];
@@ -1830,6 +2246,7 @@ function doActualStart(sid, requestToken){
   if (typeof _tmPrimeScenarioDigestFromText === 'function') _tmPrimeScenarioDigestFromText(sc);
   showLoading('\u8FDB\u5165\u6E38\u620F\u4E16\u754C...', 95);
   _tmStartRepairRuntimeData(sid, sc, _hasStartAI ? 'before-enter-api' : 'before-enter-local');
+  if (window.TMMapLocations) window.TMMapLocations.syncWorld(GM);
   _tmStartPrimeFormalRuntime(sid, sc, _hasStartAI ? 'before-enter-api' : 'before-enter-local');
   var _hasPresetMemorials = Array.isArray(GM.memorials) && GM.memorials.some(function(m){ return m && m._sid; });
   if (!_hasStartAI || _hasPresetMemorials) generateMemorials();
@@ -1838,6 +2255,8 @@ function doActualStart(sid, requestToken){
   }
   hideLoading();
   enterGame();
+  // Opt-in authored decisions have one event queue, including their first-turn presentation.
+  if (_caps && _caps.scenarioActions && typeof checkHistoryEvents === "function") checkHistoryEvents();
   _tmStartRefreshFormalShell();
 
   if (_hasStartAI) {
@@ -1845,10 +2264,31 @@ function doActualStart(sid, requestToken){
     _tmStartSetPrewarmStatus({ state: 'running', sid: sid, turn: GM.turn, startedAt: Date.now() });
     setTimeout(function() { _tmStartLaunchBackgroundPrewarm(sc, _prewarmSession); }, 0);
   }
-  var hd=_$("qiju-history");if(hd&&sc)hd.innerHTML="<div class=\"qiju-record\"><div class=\"qiju-turn\">"+getTS(1)+" \u5F00\u7BC7</div><div class=\"nt\">"+sc.opening+"</div></div>";
+  var hd=_$("qiju-history");
+  if(hd&&sc){
+    var openingRecord=document.createElement('div');openingRecord.className='qiju-record';
+    var openingTurn=document.createElement('div');openingTurn.className='qiju-turn';
+    openingTurn.textContent=(typeof getTSText==='function'?getTSText(1):'T1')+' \u5F00\u7BC7';
+    var openingText=document.createElement('div');openingText.className='nt';openingText.textContent=String(sc.opening||'');
+        openingRecord.appendChild(openingTurn);openingRecord.appendChild(openingText);if(typeof hd.replaceChildren==='function')hd.replaceChildren(openingRecord);else{while(hd.firstChild)hd.removeChild(hd.firstChild);hd.appendChild(openingRecord);}
+  }
 
   // 初始化科举制度（由AI判断是否启用）
   initKejuSystem(sc);
+  if (window.TM && TM.NativeWorld && sc.startContext) TM.NativeWorld.finishInitialization(GM);
+
+  // 新局初始化全部完成后建立第一份稳定桌面自动档基线；timer 自身不再抓取 live GM/P。
+  try {
+    if (typeof _tmCaptureCommittedWorldSnapshotFromLive === 'function') {
+      _tmCaptureCommittedWorldSnapshotFromLive('new-game-initialized');
+    }
+  } catch (_desktopBaselineE) {
+    if (typeof _tmReportDesktopAutoSaveBoundaryError === 'function') {
+      _tmReportDesktopAutoSaveBoundaryError(_desktopBaselineE, 'startGame · desktop autosave baseline');
+    } else if (typeof console !== 'undefined' && console.warn) {
+      console.warn('[startGame] desktop autosave baseline:', _desktopBaselineE);
+    }
+  }
 
   if(!GM.officeTree||GM.officeTree.length===0){
     _showOfficeStartModal();

@@ -42,6 +42,9 @@ const ALLOW_FILES = new Set([
 
 // 白名单·特定行·legacy fallback 在 if (window.TM && TM.FactionMembership) else 分支
 const ALLOW_LINES = [
+  // 地图国师的 next 是隔离原生地图副本；这里只同步聚合层下辖地块的元数据，不写人物/军队/运行时势力。
+  // smoke-map-editor-scenario-library 验证当前地图归属保持不变，成功整轮才经 commitMutation 提交。
+  { file: 'map-editor-agent-tools.js', match: /if\(leaf\.layerRole==='prefecture'&&members\.has\(leaf\.id\)\)leaf\.factionId=v;/ },
   // tm-endturn-apply.js·dissolve 路径的 legacy fallback (else 分支)
   { file: 'tm-endturn-apply.js', match: /_affected\.forEach.*c\.faction\s*=\s*_newFac/ },
   { file: 'tm-endturn-apply.js', match: /c\.alive\s*!==\s*false\s*&&\s*c\.faction\s*===\s*fc\.name\)\s*c\.faction\s*=\s*''/ },
@@ -68,12 +71,12 @@ const ALLOW_LINES = [
   { file: 'tm-faction-npc-intervention.js', match: /c\.faction\s*=\s*pn;/ },
   // tm-revolt-entity.js·_setCharFaction 已 try FactionMembership.assignChar·此为 API 缺席兜底(smoke 裸跑/装载序)
   { file: 'tm-revolt-entity.js', match: /ch\.faction\s*=\s*facName\s*\|\|\s*''/ },
-  // tm-ai-change-applier.js / tm-ai-change-army.js (Slice 2 拆出) / tm-region-enrich.js:
+  // AI applier bundle / tm-ai-change-army.js (Slice 2 拆出) / tm-region-enrich.js:
   //   assignArmy first·direct write only in legacy fallback/catch.
-  // tm-ai-change-applier.js·applyAllegianceChange 主路已走 assignChar；以下仅 membership 模块缺位时双锚 fallback.
-  { file: 'tm-ai-change-applier.js', match: /ch\.faction\s*=\s*newName/ },
-  { file: 'tm-ai-change-applier.js', match: /if \(newId\) ch\.factionId\s*=\s*newId/ },
-  { file: 'tm-ai-change-applier.js', match: /army\.faction\s*=\s*factionName/ },
+  // applyAllegianceChange 主路已走 assignChar；以下仅 membership 模块缺位时双锚 fallback.
+  { file: 'generated/tm-ai-change-applier.bundle.js', match: /ch\.faction\s*=\s*newName/, owner: 'ai-change-applier' },
+  { file: 'generated/tm-ai-change-applier.bundle.js', match: /if \(newId\) ch\.factionId\s*=\s*newId/, owner: 'ai-change-applier' },
+  { file: 'generated/tm-ai-change-applier.bundle.js', match: /army\.faction\s*=\s*factionName/, owner: 'ai-change-applier' },
   { file: 'tm-ai-change-army.js',    match: /army\.faction\s*=\s*factionName/ },
   { file: 'tm-region-enrich.js',     match: /army\.faction\s*=\s*factionName/ },
   // tm-map-system.js: region.factionId mirrors map-region owner, not character/army/province membership.
@@ -81,6 +84,12 @@ const ALLOW_LINES = [
   // map-editor-to-game.js: division.factionId is scenario map ownership metadata inherited from autonomyHierarchy,
   // not character/army/province membership mutation.
   { file: 'map-editor-to-game.js', match: /nd\.factionId\s*=\s*facId/ },
+  // rec is a local conversion record for detached map metadata; this inherits
+  // its containing division's faction, without mutating live membership.
+  { file: 'map-editor-to-game.js', match: /^\s*if \(!rec\.factionId\) rec\.factionId = inheritedFaction \|\| null;\s*$/ },
+  // tm-huji-engine.js: worldPopulationSummary entry is a read-model label,
+  // not a character/army/province membership mutation.
+  { file: 'tm-huji-engine.js', match: /entry\.factionId\s*=\s*group\.factionId/ },
   // tm-endturn-agent-mode.js·d 是维度标志对象(_activeDims)·d.faction=1 是「势力维度有活动」的开关位·非势力归属绑定
   { file: 'tm-endturn-agent-mode.js', match: /d\.faction\s*=\s*1/ },
   // tm-endturn-agent-write-tools.js·change 是工具 schema 透传对象·change.faction 传给 applyAIArmyChange·
@@ -93,10 +102,13 @@ const ALLOW_LINES = [
   { file: 'tm-patches-start.js', match: /ch\.factionId\s*=\s*f\.id/ },
   { file: 'tm-patches-start.js', match: /ch\.faction\s*=\s*f2\.name/ },
   { file: 'tm-patches-start.js', match: /ch\.faction\s*=\s*byId\[ch\.factionId\]\.name/ },
+  // tm-referee-write-army.js·裁判的写口 army 改隶：row 是交给落账器 army_changes 那段的改军单(不是军本身)·
+  // 真改归属在 tm-ai-change-army.js 经 TM.FactionMembership.assignArmy 落
+  { file: 'tm-referee-write-army.js', match: /else if \(L\.kind === '改隶'\) row\.faction = str\(L\.fac\.name\);/ },
 ];
 
 function scanFile(filePath, source, results) {
-  const fileName = path.basename(filePath);
+  const fileName = path.relative(ROOT, filePath).replace(/\\/g, '/');
   if (ALLOW_FILES.has(fileName)) return;
   const lines = source.split('\n');
   // 单变量名 + .faction 直接赋值
@@ -139,10 +151,10 @@ function main() {
   // 只扫 tm-*.js + map-*.js (运行时·不扫 editor / scripts / scenarios)
   const files = fs.readdirSync(dir).filter(function(f){
     return /\.js$/.test(f) && !/^editor-/.test(f);
-  });
+  }).map(function(f) { return path.join(dir, f); });
+  files.push(path.join(dir, 'generated', 'tm-ai-change-applier.bundle.js'));
   const results = [];
-  files.forEach(function(f){
-    var fp = path.join(dir, f);
+  files.forEach(function(fp){
     if (!fs.statSync(fp).isFile()) return;
     var src = fs.readFileSync(fp, 'utf8');
     scanFile(fp, src, results);

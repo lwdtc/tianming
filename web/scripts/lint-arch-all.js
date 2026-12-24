@@ -15,11 +15,22 @@ const path = require('path');
 const CHECKS = [
   { name: 'lint-gm-writes', file: 'lint-gm-writes.js' },
   { name: 'lint-dep-graph', file: 'lint-dep-graph.js' },
+  { name: 'lint-global-providers', file: 'lint-global-providers.js' },
+  { name: 'lint-feature-boundaries', file: 'lint-feature-boundaries.js' },
+  { name: 'lint-runtime-template-immutability', file: 'lint-runtime-template-immutability.js' },
+  { name: 'lint-renderer-writeback-boundaries', file: 'lint-renderer-writeback-boundaries.js' },
+  { name: 'lint-renderer-module-boundaries', file: 'lint-renderer-module-boundaries.js' },
   { name: 'lint-file-size', file: 'lint-file-size.js' },
   { name: 'lint-control-bytes', file: 'lint-control-bytes.js' },
   { name: 'lint-split-contracts', file: 'lint-split-contracts.js' },
   { name: 'lint-split-stamps', file: 'lint-split-stamps.js' },
   { name: 'lint-smoke-family-order', file: 'lint-smoke-family-order.js' },
+  { name: 'lint-scenario-data', file: 'lint-scenario-data.js' },
+  { name: 'lint-design-tokens', file: 'lint-design-tokens.js' },
+  { name: 'lint-person-assembly', file: 'lint-person-assembly.js' },
+  { name: 'lint-silent-catch', file: 'lint-silent-catch.js' },
+  { name: 'lint-smoke-source-pins', file: 'lint-smoke-source-pins.js' },
+  { name: 'lint-admin-tree', file: 'lint-admin-tree.js' },
   { name: 'ref-check', file: 'ref-check.js' }
 ];
 

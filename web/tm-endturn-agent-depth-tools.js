@@ -72,7 +72,11 @@
   }
 
   function _parse(text) {
-    try { if (typeof root.robustParseJSON === 'function') return root.robustParseJSON(text); var m = String(text || '').match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : null; } catch (e) { return null; }
+    try {
+      return typeof root.robustParseJSON === 'function'
+        ? root.robustParseJSON(text)
+        : JSON.parse(String(text || ''));
+    } catch (e) { return null; }
   }
   // T4(审计③·Codex 韧性对照) · 关键站 JSON 自纠：parse+正则抢救双败才带错重问一次·输出上限×1.5
   //   (截断与格式错一石二鸟·不动共享网关)。只用于质量命门站(记忆固化/史记主体)——机械深析失败本就
@@ -130,7 +134,8 @@
     if (!npcs.length) return { ok: false, text: '(无可深化的存活角色)' };
     var turn = gm.turn || 0;
     var roster = npcs.map(function (c) { return '· ' + c.name + (c.title ? ('/' + c.title) : '') + (c.faction ? (' 势:' + c.faction) : '') + ' 忠' + (c.loyalty || 50) + ' 野' + (c.ambition || 50) + (c.stress ? (' 压' + c.stress) : '') + (c._mood ? (' 情:' + c._mood) : '') + (c.personalGoal ? (' 求:' + String(c.personalGoal).slice(0, 20)) : ''); }).join('\n');
-    var tp = '本回合发生:\n' + _turnDigest(gm) + '\n\n以下重点人物·请据本回合之事推演各自的内心反应:\n' + roster
+    var relationContext = typeof root.buildNpcBehaviorContext === 'function' ? JSON.stringify(root.buildNpcBehaviorContext()) : roster;
+    var tp = '公开背景:\n' + relationContext + '\n\n以下重点人物·请据本回合之事推演各自的内心反应:\n' + roster
       + '\n\n为每人给出:据本回合实际发生·此人此刻的心绪与暗筹(贴合其忠/野/性格/处境·勿套话)。'
       + '\n⚠【一致性·防人格分裂】若此人在上方【本回合玩家操作】的问对/朝议/书信中已有言行,其内心与暗筹**须与那些言行一致**:问对中慷慨陈词者,内心不应莫名冷淡;朝议中力主某策者,暗筹不应反对该策——除非此人正是表里不一(那也须在 hidden_intent 点明"口是心非·实则…",而非无故矛盾)。'
       + '\n只返回 JSON:\n'
@@ -189,10 +194,11 @@
     var roster = npcs.map(function (c) { return '· ' + c.name + (c.title ? ('/' + c.title) : '') + (c.faction ? (' 势:' + c.faction) : ''); }).join('\n');
     var typeGuide = charTypes.map(function (k) { return k + '(' + (TYPES[k].label || '') + ')'; }).join('、');
     var label2key = {}; charTypes.forEach(function (k) { if (TYPES[k].label) label2key[TYPES[k].label] = k; });
-    var tp = '本回合发生:\n' + _turnDigest(gm) + '\n\n以下重点人物·请据本回合实际发生之事·推演他们之间因本回合而起的关系变化(谁因何与谁交恶/结盟/举荐/弹劾/构陷/和解…):\n' + roster
+    var relationContext = typeof root.buildNpcBehaviorContext === 'function' ? JSON.stringify(root.buildNpcBehaviorContext()) : roster;
+    var tp = '公开背景:\n' + relationContext + '\n\n以下重点人物·请据已知公开事实整理他们之间的关系经历:\n' + roster
       + '\n\n只取本回合真有其事、确有因果的关系变化·勿凭空捏造·勿把日常往来都列上。'
       + '\n可用关系类型(请用括号前的英文 type):' + typeGuide
-      + '\n只返回 JSON:\n{"relations":[{"actor":"发起者姓名","target":"对象姓名","type":"英文type","reason":"因本回合何事(≤25字)"}]}';
+      + '\n只返回 JSON:\n{"relations":[{"actor":"发起者姓名","target":"对象姓名","type":"英文type","reason":"因本回合何事(≤25字)","executionMode":"report","actionId":"已有来源行动ID(若有)"}]}';
     var sys = '你是天命的人物关系史官。据本回合实际发生·推演重点人物之间的关系变化·须有真实因果(本回合确有其事)·勿捏造。只返回 JSON·不要解释。';
     // 时空约束·人物关系深析(reason为自由文本·防「因某人史实伏诛」类越今引后事)·clauseOnly（typeof守卫防加载序）
     if (typeof root._buildTemporalConstraint === 'function') { try { sys += '\n' + root._buildTemporalConstraint(null, { clauseOnly: true }); } catch (_) {} }
@@ -212,7 +218,7 @@
       if (!TYPES[type] || TYPES[type].historyType) return;            // 非法 / 势力级 type 跳过
       if (!names[r.actor] || !names[r.target]) return;                // 须是真实存在的人物
       var ok2 = false;
-      try { ok2 = root.applyNpcInteraction(r.actor, r.target, type, { description: (r.reason || '') + '·本回合推演', visibility: 'court', _agent: true }); }
+      try { ok2 = root.applyNpcInteraction(r.actor, r.target, type, Object.assign({}, r, { executionMode:r.executionMode || 'report', description: (r.reason || '') + '·本回合推演', visibility: 'court', _agent: true })); }
       catch (e) { ok2 = false; }
       if (ok2) {
         applied++;
@@ -236,7 +242,7 @@
     }
     // 多回合综合(2026-06·owner"长记忆能综合多回合·超窗自动压缩·持续未决=当前"):
     //   近 memDepth 回合喂"细"·更早的靠上一版 saga(已压缩)折叠进来(超窗自动压缩·照常注入)·窗口随模型能力档。
-    var _Pmd = root.P || {}; var _memDepth = Math.max(2, Math.round((_Pmd.conf && _Pmd.conf.agentMemoryDepth) || 6));
+    var _Pmd = root.P || {}; var _memDepth = TM.MemoryModeBridge ? TM.MemoryModeBridge.memoryDepth() : Math.max(2, Math.round((_Pmd.conf && _Pmd.conf.agentMemoryDepth) || 6));
     var recentArc = '';
     try {
       var cmArc = gm._consolidatedMemory;
@@ -254,6 +260,10 @@
     var sys = '你是天命的记忆与情节史官。把本回合固化为高密度记忆、状态盘、情节线索与因果链连续性·供下回合推演续接。只返回 JSON·不要解释。';
     // 时空约束·记忆/脉络固化(saga跨回合记忆骨干·杠杆最高·防把史实结局固化进memory污染全程)·clauseOnly（typeof守卫防加载序）
     if (typeof root._buildTemporalConstraint === 'function') { try { sys += '\n' + root._buildTemporalConstraint(null, { clauseOnly: true }); } catch (_) {} }
+    if (TM.MemoryModeBridge) {
+      tp += "\n\n可引用的记忆证据：\n" + TM.MemoryModeBridge.dossier(gm, { tier: "secondary" });
+      tp += "\n可选 long_term_memory_updates 数组，每条含 kind、memory、confidence、source_refs、entities。kind 使用已支持的长期记忆类型，source_refs 只能引用上面真实 ID；无依据则不写，禁止将推测写成既定事实。";
+    }
     var raw;
     try { raw = await root.callAIMessages([{ role: 'system', content: sys }, { role: 'user', content: tp }], 2000, _signal(ctx), 'secondary'); }
     catch (e) { return { ok: false, text: '(整合调用失败:' + (e && e.message) + ')' }; }
@@ -264,10 +274,13 @@
       if (text2) p = _parse(text2);
     }
     if (!p || (!p.memory && !p.state_board)) return { ok: false, text: '(整合解析失败/空·已重问一次)' };
+    if ((p.memory != null && typeof p.memory !== "string") || (p.state_board != null && (typeof p.state_board !== "object" || Array.isArray(p.state_board)))) return { ok: false, text: "(记忆整合结构无效，未写入)" };
     var did = [];
     if (p.memory) {
       if (!Array.isArray(gm._aiMemory)) gm._aiMemory = [];
-      gm._aiMemory.push({ turn: turn, text: String(p.memory), priority: 'high' });
+      var memoryRecord = { turn: turn, text: String(p.memory), priority: 'high' };
+      if (TM.MemoryModeBridge) TM.MemoryModeBridge.tagSummary(gm, memoryRecord, String(p.memory));
+      gm._aiMemory.push(memoryRecord);
       if (!Array.isArray(gm._consolidatedMemory)) gm._consolidatedMemory = [];
       // 刀F(2026-07-02)·形状调和:LLM 管线写 {consolidated,...}·此处原只写 {summary}——跨模式互读各自扑空
       //   (管线的滚动续写读 .consolidated·agent 的记忆档读 .summary)。双键并写·两边消费者都能读。
@@ -315,6 +328,7 @@
       if (gm._causalGraph.edges.length > 300) gm._causalGraph.edges = gm._causalGraph.edges.slice(-300);
       did.push('因果链');
     }
+    if (TM.MemoryModeBridge && Array.isArray(p.long_term_memory_updates)) { TM.MemoryModeBridge.enqueue(gm, p); did.push("长期记忆候选"); }
     if (!did.length) return { ok: false, text: '(整合无有效产出)' };
     if (Array.isArray(gm._turnReport)) gm._turnReport.push({ type: 'change', path: '记忆·整合', reason: '固化本回合(' + did.join('/') + ')', new: String((p.state_board && p.state_board.recent_summary) || p.memory || '').slice(0, 60), turn: turn, _agent: true, _op: 'recall_consolidate' });
     return { ok: true, text: '已固化本回合:' + did.join('、') + '(状态盘/记忆/线索供下回合续接)' };
@@ -347,6 +361,7 @@
       gm.letters.push({
         id: 'letter_agent_' + turn + '_' + i + '_' + (gm.letters.length || 0),
         from: L.from || '某臣', to: L.to || '玩家',
+        toId: !L.to || L.to === '玩家' ? gm.playerCharacterId : undefined,
         letterType: L.letterType || 'intelligence', content: String(L.content).slice(0, 400),
         sentTurn: turn, deliveryTurn: turn, status: 'delivered',
         urgency: L.urgency || 'normal', _npcInitiated: true, _replyExpected: false, _playerRead: false, _agent: true
@@ -364,7 +379,7 @@
     if (typeof root.callAIMessages !== 'function') return { ok: false, text: '(callAIMessages 未加载·无法推演朝务)' };
     var turn = gm.turn || 0;
     var existing = (Array.isArray(gm.currentIssues) ? gm.currentIssues : []).filter(function (i) { return i && i.status === 'pending'; }).slice(0, 8);
-    var existTxt = existing.length ? existing.map(function (i) { return '· id=' + i.id + ' 「' + (i.title || '') + '」' + (i.description ? ('—' + String(i.description).slice(0, 40)) : ''); }).join('\n') : '(无·可新增)';
+    var existTxt = existing.length ? existing.map(function (i) { return '· id=' + i.id + ' 「' + (i.title || '') + '」' + (i.description ? ('—' + (TM.MemoryIssueGovernance && TM.MemoryIssueGovernance.liveNote && TM.MemoryIssueGovernance.liveNote(gm, i) || String(i.description).slice(0, 40))) : ''); }).join('\n') : '(无·可新增)';
     var roster = _selectNpcs(gm, null).slice(0, 8).map(function (c) { return c.name + (c.title ? ('/' + c.title) : ''); }).join('、');
     var tp = '本回合发生:\n' + _turnDigest(gm)
       + '\n\n现有待决御案时政(可更新/解决·须用其 id):\n' + existTxt
@@ -389,6 +404,8 @@
     ((p && Array.isArray(p.issue_updates)) ? p.issue_updates : []).forEach(function (u) {
       if (!u || !u.action) return;
       if (u.action === 'add' && u.title) {
+        var governance = root.TM && root.TM.MemoryIssueGovernance;
+        if (governance && governance.repeatedBrief && governance.repeatedBrief(gm, u)) return;
         gm.currentIssues.push({ id: 'issue_agent_' + turn + '_' + (gm.currentIssues.length || 0), title: String(u.title).slice(0, 40), category: u.category || '要事', description: String(u.description || '').slice(0, 120), status: 'pending', raisedTurn: turn, raisedDate: _getTS(turn), sourceType: 'agent_analysis', authorityLevel: 'ai_analysis', factStatus: 'advisory_unverified', _agent: true });
         addN++; _recordEvent(gm, ctx, '时局', '新要务：' + u.title);
       } else if (u.action === 'resolve' && u.id) {
@@ -549,6 +566,10 @@
     if (!gm) return { ok: false, text: '(无存档)' };
     if (typeof root.callAIMessages !== 'function') return { ok: false, text: '(callAIMessages 未加载)' };
     var turn = gm.turn || 0; var digest = _turnDigest(gm); var memCtx = _memoryContext(gm);   // memCtx:跨回合记忆·史记须接前文
+    if (TM.EdictOutcomes) digest += TM.EdictOutcomes.narrativeFacts(gm,ctx && ctx.input && ctx.input.resolutionTurn != null ? ctx.input.resolutionTurn : turn-1);
+    if (TM.TurnLedgerFacts && TM.TurnLedgerFacts.playerNarrative) {
+      digest += TM.TurnLedgerFacts.playerNarrative(gm, ctx && ctx.input && ctx.input.resolutionTurn != null ? ctx.input.resolutionTurn : turn - 1);
+    }
     // 第1遍·纲要
     // 时空约束·史记纲要脉络·clauseOnly(纲要虽内部脚手架·仍防把史实结局写进beats污染下游正文)（typeof守卫防加载序）
     var _tcBeats = '';

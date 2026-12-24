@@ -922,7 +922,7 @@
       if (!_callFn) throw new Error('AI调用不可用');
       var content = await _callFn(prompt, 4000);
       content = content.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-      var m = content.match(/\{[\s\S]*\}/);
+      var m = extractJSONMatch(content, 'object');
       if (!m) throw new Error('无法解析JSON');
       var result = JSON.parse(m[0]);
       if (!result.rankSystem || !Array.isArray(result.rankSystem)) throw new Error('格式不正确');
@@ -1188,7 +1188,7 @@
       if (!_callFn) throw new Error('AI调用不可用');
       var content = await _callFn(prompt, 6000);
       content = content.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-      var m = content.match(/\{[\s\S]*\}/);
+      var m = extractJSONMatch(content, 'object');
       if (!m) throw new Error('无法解析JSON');
       var result = JSON.parse(m[0]);
       if (!scriptData.palaceSystem) scriptData.palaceSystem = {enabled:true, palaces:[]};
@@ -1362,7 +1362,7 @@
       if (!response.ok) throw new Error('API请求失败：' + response.status);
       var data = await response.json();
       var content = data.choices[0].message.content.trim().replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-      var jsonMatch = content.match(/\{[\s\S]*\}/);
+      var jsonMatch = extractJSONMatch(content, 'object');
       if (!jsonMatch) throw new Error('无法解析JSON');
       var result = JSON.parse(jsonMatch[0]);
 
@@ -1392,7 +1392,7 @@
     if (!el) return;
     if (!scriptData.warConfig) scriptData.warConfig = {casusBelliTypes:[]};
     var wc = scriptData.warConfig;
-    var html = '<h4>⚔ 宣战理由(Casus Belli)</h4><div style="font-size:11px;color:var(--txt-d);margin-bottom:6px">定义本朝代的战争正当性类型。AI宣战时须指定理由，否则套用"无端开衅"（最高惩罚）。</div>';
+    var html = '<h4>⚔ 宣战理由(Casus Belli)</h4><div style="font-size:11px;color:var(--txt-d);margin-bottom:6px">定义本朝代的战争正当性类型。AI宣战时须指定理由，否则套用"无端开衅"。</div>';
     (wc.casusBelliTypes||[]).forEach(function(cb,i) {
       html += '<div style="border:1px solid var(--bg-4);border-radius:4px;padding:4px 8px;margin-bottom:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px">';
       html += '<b>' + escHtml(cb.name) + '</b> 停战' + (cb.truceMonths||12) + '月';

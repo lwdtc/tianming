@@ -59,6 +59,314 @@
     return false;
   }
 
+  function _cloneWritebackValue(value) {
+    if (value == null || typeof value !== 'object') return value;
+    if (typeof structuredClone === 'function') {
+      try { return structuredClone(value); } catch (_) {}
+    }
+    if (typeof deepClone === 'function') return deepClone(value);
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function _collectWritebackRepairCandidates() {
+    var G = typeof GM !== 'undefined' && GM ? GM : {};
+    var offices = [];
+    var regions = [];
+    var seenRegions = [];
+    function walkOffice(nodes) {
+      if (!Array.isArray(nodes)) return;
+      nodes.forEach(function(node) {
+        if (!node || typeof node !== 'object') return;
+        if (node.id || node.name || node.title || node.position) offices.push({ id:node.id || '', name:node.name || node.title || node.position || '' });
+        if (Array.isArray(node.subs)) walkOffice(node.subs);
+        if (Array.isArray(node.children)) walkOffice(node.children);
+        if (Array.isArray(node.positions)) walkOffice(node.positions);
+      });
+    }
+    function addRegion(row) {
+      if (!row || typeof row !== 'object' || seenRegions.indexOf(row) >= 0) return;
+      seenRegions.push(row);
+      if (row.id || row.name) regions.push({ id:row.id || '', name:row.name || '' });
+      if (Array.isArray(row.children)) row.children.forEach(addRegion);
+      if (Array.isArray(row.subs)) row.subs.forEach(addRegion);
+      if (Array.isArray(row.divisions)) row.divisions.forEach(addRegion);
+    }
+    walkOffice(G.officeTree);
+    var map = G.mapData || G.map;
+    if (map && Array.isArray(map.regions)) map.regions.forEach(addRegion);
+    if (G.regionMap && typeof G.regionMap === 'object') Object.keys(G.regionMap).forEach(function(key) { addRegion(G.regionMap[key]); });
+    if (G.adminHierarchy && typeof G.adminHierarchy === 'object') Object.keys(G.adminHierarchy).forEach(function(key) { addRegion(G.adminHierarchy[key]); });
+    return {
+      characters: (Array.isArray(G.chars) ? G.chars : []).slice(0, 160).map(function(ch) { return { id:ch && ch.id || '', name:ch && ch.name || '', alive:!(ch && (ch.alive === false || ch.dead === true)) }; }),
+      factions: (Array.isArray(G.facs) ? G.facs : []).slice(0, 120).map(function(fac) { return { id:fac && fac.id || '', name:fac && fac.name || '' }; }),
+      offices: offices.slice(0, 200),
+      regions: regions.slice(0, 200)
+    };
+  }
+
+  function _parseWritebackRepair(raw) {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+    var text = String(raw == null ? '' : raw).trim();
+    if (!text) return null;
+    try {
+      return typeof robustParseJSON === 'function' ? robustParseJSON(text) : JSON.parse(text);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function _writebackRepairSlot(field, index) {
+    return String(field || '') + ':' + (Number.isInteger(index) ? String(index) : '$');
+  }
+
+  function _identityFieldsForFailure(failure) {
+    if (!failure || failure.retryable !== true) return [];
+    var field = String(failure.field || '');
+    var code = String(failure.code || '');
+    if (!/(not-found|ambiguous-reference|missing-required-field|invalid-target|office-not-found)/.test(code)) return [];
+    if (Array.isArray(failure.identityFields) && failure.identityFields.length) return failure.identityFields.slice();
+    if (/^(appointments|char_updates|office_assignments|personnel_changes|character_deaths)$/.test(field)) {
+      if (code === 'office-not-found') return ['post', 'position', 'toPosition', 'officeId'];
+      return ['characterId', 'charId', 'charName', 'character', 'name'];
+    }
+    if (/^(faction_updates|faction_dissolve|faction_succession|battleResult)$/.test(field)) {
+      return [
+        'factionId', 'faction', 'id', 'name',
+        'newLeaderId', 'newLeader',
+        'winnerFactionId', 'winnerFaction', 'winner',
+        'loserFactionId', 'loserFaction', 'loser',
+        'targetFactionId', 'targetFaction', 'newFactionId', 'newFaction', 'toFactionId', 'toFaction'
+      ];
+    }
+    if (/^(region_updates|population_adjustments|central_local_actions|environment_actions)$/.test(field)) {
+      return ['regionId', 'region_id', 'region', 'targetRegion', 'target'];
+    }
+    return [];
+  }
+
+  function _buildWritebackRepairAllowlist(failures) {
+    var allowed = Object.create(null);
+    (Array.isArray(failures) ? failures : []).forEach(function(failure) {
+      var fields = _identityFieldsForFailure(failure);
+      if (!fields.length) return;
+      var slot = _writebackRepairSlot(failure.field, failure.index);
+      if (!allowed[slot]) allowed[slot] = { field:String(failure.field || ''), index:Number.isInteger(failure.index) ? failure.index : null, fields:Object.create(null), failures:[] };
+      fields.forEach(function(field) { allowed[slot].fields[field] = true; });
+      allowed[slot].failures.push(failure);
+    });
+    return allowed;
+  }
+
+  function _repairComparable(value, ignoredTopLevelFields, depth) {
+    if (value == null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(function(row) { return _repairComparable(row, null, (depth || 0) + 1); });
+    var out = {};
+    Object.keys(value).sort().forEach(function(key) {
+      if ((depth || 0) === 0 && ignoredTopLevelFields && ignoredTopLevelFields[key]) return;
+      out[key] = _repairComparable(value[key], null, (depth || 0) + 1);
+    });
+    return out;
+  }
+
+  function _repairPreservesSemantics(before, after, allowedFields) {
+    try {
+      return JSON.stringify(_repairComparable(before, allowedFields, 0)) === JSON.stringify(_repairComparable(after, allowedFields, 0));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function _repairIdentityRows(kind) {
+    var G = global.GM || {};
+    if (kind === 'character') return Array.isArray(G.chars) ? G.chars : [];
+    if (kind === 'faction') return Array.isArray(G.facs) ? G.facs : [];
+    var rows = [], seen = new Set();
+    function visit(value) {
+      if (!value || typeof value !== 'object' || seen.has(value)) return;
+      seen.add(value);
+      if (Array.isArray(value)) { value.forEach(visit); return; }
+      if (value.id || value.name || value.title || value.position) rows.push(value);
+      ['subs','children','positions','divisions'].forEach(function(k) { visit(value[k]); });
+    }
+    if (kind === 'office') visit(G.officeTree);
+    else {
+      visit((G.mapData || G.map || {}).regions); visit(G.regions);
+      [G.regionMap, G.adminHierarchy].forEach(function(root) { if (root) Object.keys(root).forEach(function(k) { visit(root[k]); }); });
+    }
+    return rows;
+  }
+  function _repairIdentityGroups(field) {
+    var actor = ['characterId','charId','charName','character','name'];
+    if (/^(appointments|char_updates|office_assignments|personnel_changes|character_deaths)$/.test(field)) return [
+      {kind:'character',keys:actor}, {kind:'office',keys:['post','position','toPosition','officeId']}
+    ];
+    if (field === 'battleResult') return [
+      {kind:'faction',keys:['winnerFactionId','winnerFaction','winner']},
+      {kind:'faction',keys:['loserFactionId','loserFaction','loser']}
+    ];
+    if (/^faction_/.test(field)) return [
+      {kind:'faction',keys:['factionId','faction','id','name']},
+      {kind:'character',keys:['newLeaderId','newLeader']},
+      {kind:'faction',keys:['targetFactionId','targetFaction']},
+      {kind:'faction',keys:['newFactionId','newFaction','toFactionId','toFaction']}
+    ];
+    if (/^(region_updates|population_adjustments|central_local_actions|environment_actions)$/.test(field)) return [
+      {kind:'region',keys:['regionId','region_id','region','targetRegion','target','id']}
+    ];
+    return [];
+  }
+  function _bindRepairIdentity(item, group) {
+    var rows = _repairIdentityRows(group.kind), candidates = null;
+    group.keys.forEach(function(key) {
+      var value = item && item[key];
+      if (typeof value !== 'string' && typeof value !== 'number') return;
+      var ref = String(value).trim(); if (!ref) return;
+      var matches = rows.filter(function(row) { return row.id != null && String(row.id) === ref; });
+      if (!matches.length) matches = rows.filter(function(row) { return [row.name,row.title,row.position,row.officialTitle].some(function(v) { return v != null && String(v) === ref; }); });
+      if (!matches.length) return;
+      candidates = candidates === null ? matches : candidates.filter(function(row) { return matches.indexOf(row) >= 0; });
+    });
+    return candidates && candidates.length === 1 ? candidates[0] : null;
+  }
+  function _repairKeepsIdentity(field, before, after, allowed) {
+    var groups = _repairIdentityGroups(field), changed = groups.filter(function(g) { return g.keys.some(function(k) { return allowed[k] && before[k] !== after[k]; }); });
+    return changed.length > 0 && changed.every(function(group) { var bound = _bindRepairIdentity(before, group); return !!bound && _bindRepairIdentity(after, group) === bound; });
+  }
+
+  function _applyTargetedWritebackRepairs(batch, response, allowlist) {
+    if (!response || typeof response !== 'object' || !Array.isArray(response.repairs)) {
+      return { ok:false, code:'invalid-repair-response' };
+    }
+    if (response.semanticUnchanged !== true) return { ok:false, code:'repair-semantic-change-requires-regeneration' };
+    if (String(response.narrativePatch || '').trim()) return { ok:false, code:'repair-narrative-patch-not-allowed' };
+    var next = _cloneWritebackValue(batch);
+    var applied = 0;
+    var seen = Object.create(null);
+    for (var repairIndex = 0; repairIndex < response.repairs.length; repairIndex++) {
+      var repair = response.repairs[repairIndex];
+      if (!repair || typeof repair !== 'object' || !repair.field || !repair.item || typeof repair.item !== 'object') {
+        return { ok:false, code:'invalid-repair-item', repairIndex:repairIndex };
+      }
+      var field = String(repair.field);
+      var index = Number.isInteger(repair.index) ? repair.index : null;
+      var slot = _writebackRepairSlot(field, index);
+      var permission = allowlist && allowlist[slot];
+      if (!permission) return { ok:false, code:'repair-target-not-allowed', field:field, index:index };
+      if (seen[slot]) return { ok:false, code:'duplicate-repair-target', field:field, index:index };
+      seen[slot] = true;
+      if (!Object.prototype.hasOwnProperty.call(next, field)) return { ok:false, code:'repair-field-missing', field:field };
+      var before;
+      if (index !== null) {
+        if (!Array.isArray(next[field]) || index < 0 || index >= next[field].length) return { ok:false, code:'repair-index-out-of-range', field:field, index:index };
+        before = next[field][index];
+      } else {
+        if (Array.isArray(next[field]) || !next[field] || typeof next[field] !== 'object') return { ok:false, code:'repair-scalar-shape-invalid', field:field };
+        before = next[field];
+      }
+      if (!_repairPreservesSemantics(before, repair.item, permission.fields)) {
+        return { ok:false, code:'repair-changed-business-semantics', field:field, index:index };
+      }
+      if (!_repairKeepsIdentity(field, before, repair.item, permission.fields)) return { ok:false, code:'repair-identity-not-preserved', field:field, index:index };
+      if (index !== null) next[field][index] = _cloneWritebackValue(repair.item);
+      else next[field] = _cloneWritebackValue(repair.item);
+      applied++;
+    }
+    if (!applied) return { ok:false, code:'repair-applied-nothing' };
+    return { ok:true, output:next, applied:applied };
+  }
+
+  async function _validateAndRepairMainWriteback(batch, opts) {
+    opts = opts || {};
+    if (typeof global.validateAIWriteBackBatch !== 'function') {
+      var unavailable = new Error('AI 主写回严格预检器未加载');
+      unavailable.code = 'writeback-preflight-unavailable';
+      throw unavailable;
+    }
+    var world = global.GM, player = global.P, generation = global._tmLoadGen, turn = world && world.turn;
+    var worldKey = [world && world._campaignId, world && world._timelineId].join('|');
+    function assertCurrent() {
+      if (Number.isFinite(opts.deadlineAt) && Date.now()>=opts.deadlineAt) {var expired=new Error("原调用明确总时限已到，不再启动身份修复或应急恢复");expired.code="AI_REQUEST_DEADLINE";throw expired;}
+      if (global.GM !== world || global.P !== player || global._tmLoadGen !== generation || world.turn !== turn || worldKey !== [world._campaignId,world._timelineId].join('|') || opts.signal && opts.signal.aborted) {
+        var stale = new Error('主写回修复期间世界已改变或操作取消，旧修复已丢弃'); stale.code = 'AI_STALE_WORLD'; stale.mainWriteback = true; throw stale;
+      }
+    }
+    var current = _cloneWritebackValue(batch);
+    var validation = global.validateAIWriteBackBatch(current, { source:opts.source || 'endturn-full-p1' });
+    var attempts = 0;
+    var lastRepairFailureCode = '';
+    var retryPolicy = global.TM && TM.CallRetryPolicy ? TM.CallRetryPolicy.options({id:opts.id||'sc1',maxRetries:2}) : {maxRetries:2};
+    var normalLimit = retryPolicy.maxRetries;
+    while (!validation.ok && attempts < normalLimit) {
+      if (typeof callAI !== 'function') break;
+      assertCurrent();
+      var repairable = validation.failures.filter(function(failure) {
+        var keys = _identityFieldsForFailure(failure), item = Number.isInteger(failure.index) ? (current[failure.field] || [])[failure.index] : current[failure.field];
+        return item && _repairIdentityGroups(failure.field).some(function(group) { return group.keys.some(function(k) { return keys.indexOf(k) >= 0; }) && _bindRepairIdentity(item, group); });
+      }).slice(0, 24);
+      var allowlist = _buildWritebackRepairAllowlist(repairable);
+      if (!Object.keys(allowlist).length) break;
+      attempts++;
+      var failures = repairable.map(function(failure) {
+        var permission = allowlist[_writebackRepairSlot(failure.field, failure.index)];
+        return {
+          field:failure.field,
+          index:failure.index,
+          code:failure.code,
+          target:failure.target,
+          reason:failure.reason,
+          allowedIdentityFields:permission ? Object.keys(permission.fields) : [],
+          item:failure.item || (Array.isArray(current[failure.field]) && Number.isInteger(failure.index) ? current[failure.field][failure.index] : current[failure.field])
+        };
+      });
+      var prompt = '【AI 主写回定向修复】\n' +
+        '只修正下列 retryable 失败槽位中列出的身份引用字段；不得修改动作、数量、方向、效果或任何已通过项目。\n' +
+        '每个槽位最多返回一次 repair；必须 semanticUnchanged=true 且 narrativePatch 为空。无法保持业务语义时不要猜测，本回合将整体重新生成。\n' +
+        '返回唯一 JSON：{"repairs":[{"field":"数组字段","index":0,"item":{完整修正项}}],"semanticUnchanged":true,"narrativePatch":""}\n' +
+        '失败项：' + JSON.stringify(failures) + '\n' +
+        '可用候选：' + JSON.stringify(_collectWritebackRepairCandidates()) + '\n' +
+        '原叙事节选：' + String(current.shizhengji || current.narrative || '').slice(0, 1800);
+      var rawRepair = await callAI(prompt, 2200, opts.signal, 'secondary', {
+        id:(opts.id||'sc1')+':identity-normal', priority:'critical', timeoutMs:50000, maxRetries:0, temperature:0, signal:opts.signal, _turnRetriesResolved:true, _noSecFallback:true, totalResponseTimeoutMs:Number.isFinite(opts.deadlineAt)?Math.max(1,opts.deadlineAt-Date.now()):undefined
+      });
+      assertCurrent();
+      var repair = _applyTargetedWritebackRepairs(current, _parseWritebackRepair(rawRepair), allowlist);
+      if (!repair.ok) {
+        lastRepairFailureCode = repair.code || 'repair-rejected';
+        continue;
+      }
+      current = repair.output;
+      validation = global.validateAIWriteBackBatch(current, { source:'endturn-writeback-repair-' + attempts });
+    }
+    // 逐条落账：修不好的坏条目单条剔掉（记账），其余照常进入写回；只有整批形状坏了才算预检失败。
+    if (!validation.ok && opts.perItem === true) {
+      var pruned = global.validateAIWriteBackBatch(current, { source:'endturn-writeback-prune', prune:true }).pruned;
+      if (pruned && pruned.ok) {
+        assertCurrent();
+        return {
+          ok:true,
+          output:pruned.output,
+          repairAttempts:attempts,
+          dropped:pruned.dropped.map(function(failure) {
+            return Object.assign({ attempts:attempts, reason:failure.reason || failure.code }, failure);
+          })
+        };
+      }
+    }
+    if (!validation.ok) {
+      var error = new Error('AI 主写回预检失败；本回合未修改世界状态，可重新生成本回合');
+      error.code = 'ai-writeback-preflight-failed';
+      error.writebackFailures = validation.failures.slice(0, 40).map(function(failure) {
+        return Object.assign({ attempts:attempts, finalRollbackReason:'preflight-failed' }, failure);
+      });
+      error.repairAttempts = attempts;
+      error.lastRepairFailureCode = lastRepairFailureCode;
+      throw error;
+    }
+    assertCurrent();
+    return { ok:true, output:validation.output, repairAttempts:attempts };
+  }
+  ns._validateAndRepairMainWriteback = _validateAndRepairMainWriteback;
+
   // 刀丁4·单个 record_conspiracy_event 处理出口(P-QAM 硬门+落库+下狱+regicide→adjudicatePlayerDeath)。
   //   reconcile 补录与 ConspiracyEngine 五级发动出口共用此 sink(抽公共函数两处调)。
   //   opts.fromEngine=true(引擎发动)→落 _fromEngine(与 tick 剪枝握手 R-5)·缺省(AI 补录)→落 _autoFromReconcile(旧行为等价)。
@@ -82,6 +390,20 @@
                     if (typeof addEB === 'function') addEB('谋反', (e.instigator||'某人') + ' 谋' + ({coup_succeeded:'变',regicide:'弑君',palace_coup:'宫变'}[e.action]||'逆') + '，然皇权 ' + Math.round(_hq) + '·皇威 ' + Math.round(_hw) + ' 正盛，事败就擒（确定性护栏·未遂）');
                   }
                 }
+                // 先核被刺者再记史。同批前一案可能刚刚换了人，继位当回合不能把无名旧案默认算给新主。
+                if (!_qamGated && _action === 'regicide' && _outcome === 'succeeded') {
+                  var _sov = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getCharacter === 'function')
+                    ? TM.Player.getCharacter(GM)
+                    : (GM.chars || []).find(function(c) { return c && c.isPlayer === true; });
+                  var _named = String(e.target == null ? '' : e.target).trim();
+                  var _newSeat = GM._successionEvent && GM._successionEvent.turn === GM.turn;
+                  if ((!_named && e.targetId == null && (_newSeat || (opts && opts.fromEngine))) ||
+                      (_named && (!_sov || _named !== _sov.name)) ||
+                      (e.targetId != null && (!_sov || _sov.id == null || String(e.targetId) !== String(_sov.id))) ||
+                      (_named && e.targetId == null && (GM.chars || []).filter(function(c) { return c && c.name === _named; }).length !== 1)) {
+                    return _stageSemanticFailure('conspiracy_events.regicide', _named || '(player)', 'regicide target does not match the current player');
+                  }
+                }
                 GM._conspiracies.push({ turn: GM.turn||0, action: _action, instigator: e.instigator, target: e.target||'', outcome: _outcome, conspirators: e.conspirators||[], reason: e.reason||'', _autoFromReconcile: !(opts && opts.fromEngine), _fromEngine: !!(opts && opts.fromEngine), _qamGated: _qamGated || undefined });
                 // 主谋通常应受惩·登记 NPC 状态（被门降级的得逞→按未遂同样下狱）
                 var inst = (GM.chars||[]).find(function(c){return c && c.name === e.instigator;});
@@ -96,16 +418,15 @@ inst._imprisonedTurn = GM.turn||0;
                 //   「玩家角色被杀」这一具体事件：标死+走 R1a 裁决器(有储君继统续玩/绝嗣终局)。
                 //   palace_coup/coup_succeeded 得逞≠必弑君(废立/挟持)·归 R1d 废帝态·此处不越界。
                 if (!_qamGated && _action === 'regicide' && _outcome === 'succeeded') {
-                  var _pcName = (typeof P !== 'undefined' && P && P.playerInfo && P.playerInfo.characterName) || '';
-                  var _sov = (GM.chars || []).find(function (c) { return c && (c.isPlayer || (_pcName && c.name === _pcName)); });
+                  var _pcName = _sov ? _sov.name : '';
                   if (!_sov) {
                     _stageSemanticFailure('conspiracy_events.regicide', _pcName || '(player)', 'player character not found');
                   } else if (_sov.alive !== false && !_sov.dead) {
                     var _regicideReason = '为' + (e.instigator || '逆党') + '所弑';
                     var _regicideRouteFailed = false;
                     try {
-                      if (typeof global.applyOneDeath === 'function') global.applyOneDeath({ name:_sov.name, reason:_regicideReason });
-                      else if (typeof global.applyCharacterDeaths === 'function') global.applyCharacterDeaths({ character_deaths:[{ name:_sov.name, reason:_regicideReason }] });
+                      if (typeof global.applyOneDeath === 'function') global.applyOneDeath({ name:_sov.name, characterId:_sov.id, reason:_regicideReason });
+                      else if (typeof global.applyCharacterDeaths === 'function') global.applyCharacterDeaths({ character_deaths:[{ name:_sov.name, characterId:_sov.id, reason:_regicideReason }] });
                       else { _regicideRouteFailed = true; _stageSemanticFailure('conspiracy_events.regicide', _sov.name, 'death pipeline unavailable'); }
                     } catch (_regicideE) {
                       _regicideRouteFailed = true;
@@ -133,17 +454,27 @@ inst._imprisonedTurn = GM.turn||0;
   }
 
   // ── AP-1（自 origin writeBack sc1 写回主体逐字节迁出·if(p1) 由 dispatcher 保留·此处 recompute p1）──
-  ns.stages._applyCore_reconcile = async function(ctx) {
+  ns.stages._applyCore_reconcile = async function(ctx, officePlan) {
+    var checkMain = TM.Endturn.Validity && TM.Endturn.Validity.assertMainOwner;
     var p1 = ctx.results.sc1 || null;
+    if (global.TM && TM.AIResultContract) TM.AIResultContract.normalizeOutput(p1);
+        // 主写回逐条落账：坏条目单条剔掉记账，其余照常落地，不再一条坏就整批撤回。
+        var _strictPreflight = await _validateAndRepairMainWriteback(p1, { source:'endturn-full-p1', id:'sc1', deadlineAt:ctx.meta&&ctx.meta.sc1RecoveryDeadline, signal:ctx.signal || ctx.meta && ctx.meta.signal, perItem:true });
+        if (checkMain) checkMain(ctx);
+        p1 = _strictPreflight.output;
+        if (officePlan) officePlan.protect(p1, _stageSemanticFailure);
+        ctx.results.sc1 = p1;
         // char_updates 的 alive/dead 先在原始 p1 上规范化：后续既有 applyCharacterDeaths(p1)
         // 负责唯一死亡 sink；同时把敏感键从共享 char_update 对象移除，防通用 merge 裸写。
         var _deathNorm1 = { added: [], failed: [], normalized: 0 };
         try { if (p1 && typeof global.normalizeAIWriteBackDeaths === 'function') _deathNorm1 = global.normalizeAIWriteBackDeaths(p1, { source: 'endturn-full-p1', deferDeaths: true }) || _deathNorm1; } catch(_dnE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_dnE, 'endturn] normalizeAIWriteBackDeaths') : console.warn('[endturn] normalizeAIWriteBackDeaths:', _dnE); }
-        try { if (typeof preflightAIWriteBack === 'function') preflightAIWriteBack(p1, { source: 'endturn-full-p1' }); } catch(_pfE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_pfE, 'endturn] preflightAIWriteBack') : console.warn('[endturn] preflightAIWriteBack:', _pfE); }
         // 方案融入：AI 产出的通用变化/任免/机构/区划/事件/NPC行动/关系 → 统一应用
         try {
+          if (typeof applyAITurnChanges !== 'function') { var missing = new Error('主写回应用器未加载'); missing.code = 'writeback-applier-unavailable'; throw missing; }
           if (typeof applyAITurnChanges === 'function') {
-            var _applyRes1 = applyAITurnChanges({
+            var _mainWritebackBatch1 = {
+              _strictValidation: true,
+              _commitMode: 'per-item',
               narrative: p1.shizhengji || '',
               changes: Array.isArray(p1.changes) ? p1.changes : [],
               appointments: Array.isArray(p1.appointments) ? p1.appointments : [],
@@ -173,21 +504,61 @@ inst._imprisonedTurn = GM.turn||0;
               class_updates: Array.isArray(p1.class_updates) ? p1.class_updates : [],
               region_updates: Array.isArray(p1.region_updates) ? p1.region_updates : [],
               project_updates: Array.isArray(p1.project_updates) ? p1.project_updates : [],
+              construction_receipts: ((ctx.apply && ctx.apply.buildingReceipts) || []).map(function(r) { return r && r.receipt; }).filter(Boolean), // 旧独立 stage 调用可无 apply；仅真实领域回执，不读取 AI 自填回执。
               anyPathChanges: Array.isArray(p1.anyPathChanges) ? p1.anyPathChanges : [],
+              // 采买军备：提示词让玩家下诏市买、外购时写，应用器有现成的一段（按市价扣国库银、国库不继就减采）；
+              //   这份清单原先漏了它，AI 写的采买从没落过账
+              armory_procurement: Array.isArray(p1.armory_procurement) ? p1.armory_procurement : [],
+              // 改换门庭：提示词让人物因当回合事由改投他势力时写，应用器有现成的一段（缘由里没事由、也无诏令朝议来源的不落）；
+              //   这份清单原先漏了它，只剩叙事扫描按动词补漏的那条路
+              allegiance_changes: Array.isArray(p1.allegiance_changes) ? p1.allegiance_changes : [],
+              // 改革力度：玩家本回合下了财政改革，提示词让 AI 按情境给力度；应用器照改革清单拨开关时，给了用 AI 的（夹护栏），没给走粗保底。
+              //   这份清单原先漏了它，改革照落，力度永远是粗保底
+              reform_effects: Array.isArray(p1.reform_effects) ? p1.reform_effects : [],
+              // 地方官自办：提示词让 AI 写地方官按本地财力自己办的事（赈灾、修水利、兴学……贪墨挪用进主官私产），
+              //   应用器有现成的一段（记地方开支、扣地方公库、赈灾调粮）；这份清单原先漏了它
+              localActions: Array.isArray(p1.localActions) ? p1.localActions : [],
               // 兜底：AI 常只写 personnel_changes (展示用) 而不写 office_assignments — applier 里做备胎消费
               personnel_changes: Array.isArray(p1.personnel_changes) ? p1.personnel_changes : [],
               // 问天 directive 合规回报
               directive_compliance: Array.isArray(p1.directive_compliance) ? p1.directive_compliance : [],
               regent_decisions: Array.isArray(p1.regent_decisions) ? p1.regent_decisions : []
-            });
+            };
+            // 主推演报的仗：提示词要它出 battleResult、应用器也有结算它的一段（军胜皇威 P-5TK 也在那里），
+            //   这份清单原先漏了它，主推演报的仗从没落过账；预检没认出的（势力对不上）已在上面单条剔掉记账
+            if (p1.battleResult && typeof p1.battleResult === 'object' && !Array.isArray(p1.battleResult)) _mainWritebackBatch1.battleResult = p1.battleResult;
+            var _applyRes1 = applyAITurnChanges(_mainWritebackBatch1);
+            if (_applyRes1 && _strictPreflight.dropped && _strictPreflight.dropped.length) {
+              _applyRes1.applied = _applyRes1.applied || {};
+              _applyRes1.applied.failed = _strictPreflight.dropped.concat(Array.isArray(_applyRes1.applied.failed) ? _applyRes1.applied.failed : []);
+              if (_applyRes1.ok === true) _applyRes1.partial = true;
+            }
             if (_deathNorm1.failed && _deathNorm1.failed.length) {
               _applyRes1.applied = _applyRes1.applied || {};
               _applyRes1.applied.failed = Array.isArray(_applyRes1.applied.failed) ? _applyRes1.applied.failed : [];
               Array.prototype.push.apply(_applyRes1.applied.failed, _deathNorm1.failed);
             }
             _surfaceUnappliedChanges(_applyRes1, 'sc1主应用');  // 【落地核对】接住失败清单·让静默 #1 可见
+            // 逐条落账后，没落地的条目已在上面记账；只有整批被拒（世界形状写坏、条目之外出错）才中止写回。
+            if (!_applyRes1 || _applyRes1.ok !== true) {
+              // 把失败条目的 reason/target 摘要塞进 Error.message，避免玩家只看到
+              // 一句「AI 主写回未能原子提交」却猜不到是哪几条、为啥失败。
+              var _failed1 = (_applyRes1 && _applyRes1.applied && Array.isArray(_applyRes1.applied.failed)) ? _applyRes1.applied.failed : [];
+              var _reasons1 = {};
+              _failed1.forEach(function(f){ var r=(f && f.reason) || 'unknown'; _reasons1[r]=(_reasons1[r]||0)+1; });
+              var _sum1 = Object.keys(_reasons1).map(function(r){ return r + '×' + _reasons1[r]; }).join('·');
+              var _sample1 = _failed1.slice(0, 3).map(function(f){
+                return '[' + ((f && f.kind) || (f && f.field) || (f && f.validator) || '?') + ':' + ((f && f.target) || (f && f.ref) || (f && f.details && f.details[0] && f.details[0].keyword) || '?') + '] ' + ((f && f.reason) || '');
+              }).join(' | ');
+              var failedWriteback = new Error('AI 主写回未能原子提交(' + _failed1.length + ' 条' + (_sum1 ? '·' + _sum1 : '') + (_sample1 ? '·样本: ' + _sample1 : '') + ')');
+               failedWriteback.code = 'ai-writeback-atomic-failed'; failedWriteback.mainWriteback = true;
+               failedWriteback.writebackFailures = _failed1.slice(); throw failedWriteback;
+            }
           }
-        } catch(_applyErr) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_applyErr, 'endturn] applyAITurnChanges:') : console.warn('[endturn] applyAITurnChanges:', _applyErr); }
+        } catch(_applyErr) {
+          (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_applyErr, 'endturn] applyAITurnChanges:') : console.warn('[endturn] applyAITurnChanges:', _applyErr);
+          throw _applyErr;
+        }
 
         // 【落地核对·Slice3·2026-06】province_changes 是无 handler 的冗余自由字段(省级意图应走 population_adjustments/central_local_actions/localActions/fiscal 等有 handler 字段)·原本被收集喂下回合却从不 mutate state→纯静默落空。此处显式 surface·让真机从 GM._unappliedChanges 看到 AI 实际往里塞什么·据此再决定补 handler 还是删 schema(不盲改)。
         try {
@@ -212,9 +583,10 @@ inst._imprisonedTurn = GM.turn||0;
               var _niyiList = _niyiPend.map(function(m, i){ return (i + 1) + '. 【' + (m.type || '奏疏') + (m.subtype ? '·' + m.subtype : '') + '】' + (m.from || '臣工') + '：' + String(m.title || '').slice(0, 40) + '　—　' + String(m.text || m.content || '').slice(0, 90); }).join('\n');
               var _niyiPrompt = '【辅臣拟议】\n你扮演当朝中枢辅臣（佐理机务的首席文臣·按本朝制度而定·勿用后世专名如内阁/票拟）。下列奏疏已呈御前·请为每封拟一句简短处理建议（依议/驳之/缓议/会官详议/下有司核议/留中再观）·并略陈一句理由。\n要带你自己的立场与分寸（循资守成或锐意任事·护党或秉公·畏事或敢任）·按辅臣本色·不必全然中正。\n密折/警报系直达御前不付外廷者·以「近臣」口吻拟·余以「辅臣」口吻。\n\n奏疏清单：\n' + _niyiList + '\n\n只输出 JSON 数组·每项 {"i":序号,"niyi":"拟议正文(建议+一句理由·40字内)"}·勿输出其他文字。';
               var _niyiRaw = await callAI(_niyiPrompt, 900, undefined, 'secondary', { priority: 'low', timeoutMs: 45000, maxRetries: 1 });
+              if (checkMain) checkMain(ctx);
               if (_niyiRaw) {
                 var _niyiArr = null;
-                try { var _nm = String(_niyiRaw).match(/\[[\s\S]*\]/); if (_nm) _niyiArr = JSON.parse(_nm[0]); } catch(_nje) {}
+                try { var _np = (typeof robustParseJSON === 'function') ? robustParseJSON(String(_niyiRaw)) : JSON.parse(String(_niyiRaw)); if (Array.isArray(_np)) _niyiArr = _np; } catch(_nje) {}
                 if (Array.isArray(_niyiArr)) {
                   _niyiArr.forEach(function(o){ if (!o || o.niyi == null) return; var _ix = Number(o.i) - 1; if (_ix >= 0 && _ix < _niyiPend.length) _niyiPend[_ix]._fuchenNiyi = String(o.niyi).slice(0, 120); });
                 }
@@ -222,6 +594,7 @@ inst._imprisonedTurn = GM.turn||0;
             }
           }
         } catch (_niyiErr) { /* 辅臣拟议失败不影响主流程 */ }
+        if (checkMain) checkMain(ctx);
 
         // 奏疏代拟正文·AI 生成(照辅臣拟议范式·decoupled secondary·失败不影响主流程·保确定性中文兜底·2026-06-13)
         //   有司具题的程式化奏疏(民情积压等·_needsAiBody)以上奏大臣口吻代拟正经正文·AI失败/空/夹英文则保 _pressureReasonCN 中文兜底
@@ -233,9 +606,10 @@ inst._imprisonedTurn = GM.turn||0;
               var _zsList = _zsDraft.map(function(m, i){ var c = m._minxinPressureCandidate || {}; return (i + 1) + '. 上奏者【' + (m.from || '有司') + '】·' + (c.regionName || '') + '·' + (c.className || '') + '民心实情' + Math.round(c['true'] || 0) + (c.perceived != null ? '，朝堂观感' + Math.round(c.perceived) : '') + '·缘由：' + String(m.text || m.content || '').replace(/\s+/g, ' ').slice(0, 70); }).join(_NL10);
               var _zsPrompt = '【奏疏代拟】' + _NL10 + '下列地方民情积压已由有司具题待呈御前。请以各自上奏者(大臣)的口吻·按本朝制度(勿用内阁/票拟等后世专名)·为每封代拟一道正经奏疏正文：陈情(实情与缘由)→略陈成因隐患→提出处置建议(安抚/赈济/蠲免/查劾/付廷议等)·150-240字·纯中文文言奏疏体·不夹英文字段名。' + _NL10 + _NL10 + '奏疏清单：' + _NL10 + _zsList + _NL10 + _NL10 + '只输出 JSON 数组·每项 {"i":序号,"body":"奏疏正文"}·勿输出其他文字。';
               var _zsRaw = await callAI(_zsPrompt, 2400, undefined, 'secondary', { priority: 'low', timeoutMs: 50000, maxRetries: 1 });
+              if (checkMain) checkMain(ctx);
               if (_zsRaw) {
                 var _zsArr = null;
-                try { var _zm = String(_zsRaw).match(/\[[\s\S]*\]/); if (_zm) _zsArr = JSON.parse(_zm[0]); } catch (_zje) {}
+                try { var _zp = (typeof robustParseJSON === 'function') ? robustParseJSON(String(_zsRaw)) : JSON.parse(String(_zsRaw)); if (Array.isArray(_zp)) _zsArr = _zp; } catch (_zje) {}
                 if (Array.isArray(_zsArr)) {
                   _zsArr.forEach(function(o){ if (!o || o.body == null) return; var _ix = Number(o.i) - 1; if (_ix < 0 || _ix >= _zsDraft.length) return; var _b = String(o.body).trim(); if (_b.length >= 20 && !/[a-zA-Z]{4,}/.test(_b)) { _zsDraft[_ix].content = _b; _zsDraft[_ix].text = _b; _zsDraft[_ix]._aiBodyDone = true; } });
                 }
@@ -243,6 +617,7 @@ inst._imprisonedTurn = GM.turn||0;
             }
           }
         } catch (_zsErr) { /* 奏疏代拟失败不影响主流程·保确定性中文兜底 */ }
+        if (checkMain) checkMain(ctx);
 
         // 空体奏疏兜底:sc1主推演等吐了空 content 的奏疏(图2「暂无正文」根治)→给确定性中文兜底体·绝不显「暂无正文」(2026-06-13)
         try {
@@ -278,8 +653,9 @@ inst._imprisonedTurn = GM.turn||0;
               'office_assignments: ' + JSON.stringify((_rec.structuredSnapshot.office_assignments||[]).slice(0,5)) + '\n' +
               'fiscal_adjustments: ' + JSON.stringify((_rec.structuredSnapshot.fiscal_adjustments||[]).slice(0,5)) + '\n' +
               'military_changes: ' + JSON.stringify((_rec.structuredSnapshot.military_changes||[]).slice(0,5)) + '\n\n' +
+              '这些是关键词扫描线索，不是已证实错误。先查完整上下文：人物出行、机构职权、旧事、计划、传闻和否定句不表示本回合新增事件；不得仅凭词语补造战争、外交、婚姻或法令。无法确认真实发生时调用 record_no_changes。\n' +
               '请检查 narrative 中提到但未在结构化数据里体现的状态变化·只补遗漏的·不要重复已写过的。\n' +
-              '使用提供的 5 个工具之一记录补录·若完全无需补录请调用 record_no_changes。\n' +
+              '使用提供的工具记录补录·若完全无需补录请调用 record_no_changes。\n' +
               '注意：每个工具可调用多次·按领域分别调用（人事/任命/财政/军事各自独立）。';
 
             // 【落地核对·structured↔state 残差修复·搭车·2026-06】把主应用「已尝试应用但未落地」的结构化变化(applied.failed·多因目标名对不上)喂进**同一次**自审·让 LLM 解析正确目标后用上面**同一组工具**重记·随 _patch 经下方 L653 重应用·**零新增调用/零新工具**。只挑"目标对不上"类(排除 blocked 等故意拦截·不喂回去)·重应用若仍失败由 _applyRes2 的 surface 兜住(不静默)。
@@ -303,6 +679,7 @@ inst._imprisonedTurn = GM.turn||0;
               _toolResp = { text: _raw||'', toolCalls: [] };
             }
 
+            if (checkMain) checkMain(ctx);
             // 把 toolCalls 聚合为 patch 字段
             var _patch = { personnel_changes: [], office_assignments: [], fiscal_adjustments: [], military_changes: [], sentiment_changes: [], population_changes: [], war_events: [], revolt_events: [], disaster_events: [], diplomacy_events: [], keju_events: [], party_events: [], edict_events: [], court_ceremony_events: [], construction_events: [], omen_events: [], marriage_birth_events: [], conspiracy_events: [], currency_events: [], religion_events: [] };
             (_toolResp.toolCalls || []).forEach(function(tc) {
@@ -333,11 +710,15 @@ inst._imprisonedTurn = GM.turn||0;
                 });
               } else if (tc.name === 'record_war_events' && Array.isArray(tc.input.events)) {
                 tc.input.events.forEach(function(w) {
-                  if (w && w.action) _patch.war_events.push({ action: w.action, enemy: w.enemy||'', region: w.region||'', outcome: w.outcome||'', casualties: Number(w.casualties)||0, reason: w.reason||'' });
+                  if (w && w.action) _patch.war_events.push({
+                    action: w.action, warId: w.warId, attacker: w.attacker, defender: w.defender, casusBelli: w.casusBelli,
+                    enemy: w.enemy || '', region: w.region || '', outcome: w.outcome || '',
+                    casualties: Number.isFinite(Number(w.casualties)) ? Math.max(0, Number(w.casualties)) : 0, reason: w.reason || ''
+                  });
                 });
               } else if (tc.name === 'record_revolt_events' && Array.isArray(tc.input.events)) {
                 tc.input.events.forEach(function(r) {
-                  if (r && r.action && r.region) _patch.revolt_events.push({ action: r.action, region: r.region, leader: r.leader||'', scale: Number(r.scale)||0, reason: r.reason||'' });
+                  if (r && r.action && r.region) _patch.revolt_events.push({ action: r.action, region: r.region, leader: r.leader||'', scale: Number(r.scale)||0, reason: r.reason||'', leaderFate: r.leaderFate||'' });
                 });
               } else if (tc.name === 'record_disaster_events' && Array.isArray(tc.input.events)) {
                 tc.input.events.forEach(function(d) {
@@ -418,42 +799,22 @@ inst._imprisonedTurn = GM.turn||0;
                 if (!GM.turnChanges.variables) GM.turnChanges.variables = [];
                 GM.turnChanges.variables.push({ path: 'admin.' + p.region + '.mouths', label: p.region + (p.kind==='flee'?'·逃亡':'·伤亡'), delta: -amt, reason: p.reason || '一致性补录' });
               });
-              // 战争补录
-              _patch.war_events.forEach(function(w) {
-                if (!Array.isArray(GM.activeWars)) GM.activeWars = [];
-                if (w.action === 'start') {
-                  GM.activeWars.push({
-                    name: (w.enemy||'?') + '之役',
-                    enemy: w.enemy || '',
-                    region: w.region || '',
-                    startedTurn: GM.turn || 0,
-                    status: 'ongoing',
-                    battles: [],
-                    _autoFromReconcile: true
-                  });
-                } else if (w.action === 'end') {
-                  // 取最早一场未结束的战争·标 ended
-                  var openWar = GM.activeWars.find(function(x){return x && (x.status==='ongoing' || !x.endedTurn);});
-                  if (openWar) {
-                    openWar.status = (w.outcome === 'peace' || w.outcome === 'surrender') ? 'peace' : 'ended';
-                    openWar.endedTurn = GM.turn || 0;
-                    openWar.outcome = w.outcome || 'stalemate';
-                  }
-                } else if (w.action === 'battle') {
-                  var ongoingWar = GM.activeWars.find(function(x){return x && x.status==='ongoing';});
-                  if (ongoingWar) {
-                    if (!Array.isArray(ongoingWar.battles)) ongoingWar.battles = [];
-                    ongoingWar.battles.push({ turn: GM.turn||0, region: w.region||'', outcome: w.outcome||'stalemate', casualties: w.casualties||0, reason: w.reason||'' });
-                  }
-                }
+              // 二审不再直写无双方的“战争”，也不取列表第一场。未落地项另报、不计补录成功。
+              _patch.war_events = _patch.war_events.filter(function(w) {
+                var countBefore = Array.isArray(GM.activeWars) ? GM.activeWars.length : 0;
+                var result = global.TM.FactionWarEvents.reconcile(w);
+                var ref = w.warId || (w.attacker && w.defender ? w.attacker + '→' + w.defender : w.enemy || w.action);
+                if (result !== true) return _stageSemanticFailure('war_events', ref, result);
                 if (!GM.turnChanges) GM.turnChanges = {};
                 if (!GM.turnChanges.variables) GM.turnChanges.variables = [];
-                GM.turnChanges.variables.push({ path: 'activeWars', label: '战事·' + (w.enemy||w.action), delta: w.action==='start'?1:(w.action==='end'?-1:0), reason: w.reason || '一致性补录' });
+                GM.turnChanges.variables.push({ path:'activeWars', label:'战事·' + ref, delta:GM.activeWars.length - countBefore, reason:w.reason || '一致性补录' });
+                return true;
               });
               // 民变补录
               _patch.revolt_events.forEach(function(r) {
                 if (!GM.minxin) GM.minxin = {};
                 if (!Array.isArray(GM.minxin.revolts)) GM.minxin.revolts = [];
+                var _revChanged = false;   // 账上真有变动才记进本回合变量（护栏拦下、找不到那股，都不记）
                 if (r.action === 'start') {
                   // 确定性护栏：AI 叙事可提鼓噪，但该省民心若仍安定(div.minxin>=阈值)，不坐实为引擎民变——
                   //   防「AI 推演不认数值」(E.B 报：全国/各省民心 98 仍冒叛军)。解析不到该省真值则照旧放行(不误拦)。
@@ -472,36 +833,31 @@ inst._imprisonedTurn = GM.turn||0;
                   if (_rmx != null && _rmx >= P_AI_REVOLT_MX) {
                     if (typeof addEB === 'function') addEB('民变', (r.region||'某地') + '虽有鼓噪，然民心 ' + Math.round(_rmx) + ' 尚安，未成气候（确定性护栏·未坐实）');
                   } else {
-                    // AI 报的叛军规模确定性封顶·不许凭空 30 万：按该省人口比例卡上限(解析不到走绝对上限)
-                    var P_AI_REVOLT_SCALE_FRAC = 0.05, P_AI_REVOLT_SCALE_ABS = 80000;
-                    var _mouths = (_rdiv && _rdiv.populationDetail && typeof _rdiv.populationDetail.mouths === 'number') ? _rdiv.populationDetail.mouths : null;
-                    var _scaleCap = _mouths != null ? Math.max(2000, Math.round(_mouths * P_AI_REVOLT_SCALE_FRAC)) : P_AI_REVOLT_SCALE_ABS;
-                    var _scale = Math.min(Number(r.scale) || 1000, _scaleCap);
-                    GM.minxin.revolts.push({
-                      id: 'revolt-airec-t' + (GM.turn || 0) + '-' + GM.minxin.revolts.length, // 补id·镇压路径按id find·无id曾镇不掉(2026-07-04 审查定罪)
-                      region: r.region,
-                      leader: r.leader || '',
-                      scale: _scale,
-                      startedTurn: GM.turn || 0,
-                      status: 'ongoing',
-                      _autoFromReconcile: true
-                    });
-                  }
-                } else if (r.action === 'suppress' || r.action === 'appease') {
-                  var openR = GM.minxin.revolts.find(function(x){return x && x.status === 'ongoing' && x.region === r.region;});
-                  if (openR) {
-                    openR.status = (r.action === 'suppress') ? 'suppressed' : 'appeased';
-                    openR.endedTurn = GM.turn || 0;
-                    // AI 叙事的武力平乱也确定性接皇威（与引擎/手动平乱同口径·_hwAwarded 防重复·状态互斥不双计）；招抚不计
-                    if (r.action === 'suppress' && !openR._hwAwarded) {
-                      var _AEsup = (typeof window !== 'undefined' && window.AuthorityEngines) || (typeof global !== 'undefined' && global.AuthorityEngines) || null;
-                      if (_AEsup && typeof _AEsup.adjustHuangwei === 'function') {
-                        _AEsup.adjustHuangwei('suppressRevolt', Math.max(2, Math.min(8, (openR.level || 1) * 2)), (r.region || '某地') + ' 平乱');
-                        openR._hwAwarded = true;
-                      }
+                    // 民变重做·民2b（同志 11-14 定）：落在本朝一州的并进民变案，与主推演宣布的起义同一个入口（TM.RevoltCases.riseFromAI）——
+                    //   首领按叙事里的名字先在档里找、找不到用这名字按出身新生，人数按户口算（不取叙事报的数）；该州已有一股就是那一股。
+                    //   落不到本朝州县的（别家境内、地名对不上）、首领是官员将帅宗室的：11-21 删旧起不再补旧式一股，记一笔写回落空。
+                    var _riseR = null;
+                    if (typeof TM !== 'undefined' && TM.RevoltCases && typeof TM.RevoltCases.riseFromAI === 'function') {
+                      try { _riseR = TM.RevoltCases.riseFromAI(GM, { by: 'reconcile', region: r.region, leaderName: r.leader, reason: r.reason }); }
+                      catch (_riseRE) { _riseR = null; (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_riseRE, 'reconcile revolt riseFromAI:') : console.warn('[Reconcile] revolt riseFromAI failed:', _riseRE); }
+                    }
+                    if (_riseR && _riseR.landed) _revChanged = true;
+                    else if (!(_riseR && _riseR.already)) {
+                      _stageSemanticFailure('record_revolt_events.start', String(r.leader || r.region || ''), (_riseR && _riseR.why) ? String(_riseR.why) : 'revolt cases unavailable');
                     }
                   }
+                } else if (r.action === 'suppress' || r.action === 'appease') {
+                  // 民变重做·收口（同志 11-15「民变是治理的一部分」）：推演说「镇压」「招抚」就是它判定这股平了、受抚了——
+                  //   落到民变案的一股（认首领、认州、只说到省的挑那省人多的），由 TM.RevoltBand.conclude 了结：首领去向取它给的
+                  //   （没给当脱身），剿平的接皇威（平乱），人数在过回合 6.1455 善后。旧式民变「判平」那支 11-21 删旧时删了（旧式的读档时已折成民变案）。
+                  var _supR = null;
+                  if (typeof TM !== 'undefined' && TM.RevoltBand && typeof TM.RevoltBand.conclude === 'function') {
+                    try { _supR = TM.RevoltBand.conclude(GM, { by: '', endedBy: 'reconcile', region: r.region, leader: r.leader, leaderFate: r.leaderFate, reason: r.reason, status: r.action === 'suppress' ? 'suppressed' : 'appeased' }); }
+                    catch (_supRE) { _supR = null; (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_supRE, 'reconcile revolt conclude:') : console.warn('[Reconcile] revolt conclude failed:', _supRE); }
+                  }
+                  if (_supR && _supR.handled) _revChanged = true;
                 }
+                if (!_revChanged) return;
                 if (!GM.turnChanges) GM.turnChanges = {};
                 if (!GM.turnChanges.variables) GM.turnChanges.variables = [];
                 GM.turnChanges.variables.push({ path: 'minxin.revolts', label: r.region + '·民变·' + r.action, delta: r.action==='start'?1:-1, reason: r.reason || '一致性补录' });
@@ -587,8 +943,9 @@ inst._imprisonedTurn = GM.turn||0;
               _patch.court_ceremony_events.forEach(function(e) {
                 if (e.action === 'move_capital' && e.newCapital) {
                   GM._capitalHistory = GM._capitalHistory || [];
-                  GM._capitalHistory.push({ turn: GM.turn||0, from: GM.capital||'', to: e.newCapital, reason: e.reason||'', _autoFromReconcile: true });
+                  GM._capitalHistory.push({ turn: GM.turn||0, from: GM.capital||GM._capital||'', to: e.newCapital, reason: e.reason||'', _autoFromReconcile: true });
                   GM.capital = e.newCapital;
+                  GM._capital = e.newCapital; // arch-ok 迁都本身：内核全读 _capital，两个字段必须同步
                 } else {
                   // 角色相关：找 char 并加 title/posthumous/spouse
                   var ch = (GM.chars||[]).find(function(c){return c && c.name === e.target;});
@@ -608,6 +965,7 @@ inst._imprisonedTurn = GM.turn||0;
               });
               // 工程·物品·建筑补录
               _patch.construction_events.forEach(function(e) {
+                if (TM.BuildingOrders && TM.BuildingOrders.manages(GM, e.name, e.region, ctx.input && ctx.input.buildingOrders)) return; // 原营造案由唯一地区建筑账处理，补录不另造 activeProjects 影子。
                 if (!Array.isArray(GM.activeProjects)) GM.activeProjects = [];
                 if (e.action === 'build' || e.action === 'restore' || e.action === 'cast') {
                   GM.activeProjects.push({ kind: e.kind, name: e.name, region: e.region||'', cost: e.cost||0, action: e.action, status: 'in_progress', startedTurn: GM.turn||0, reason: e.reason||'', _autoFromReconcile: true });
@@ -688,9 +1046,12 @@ inst._imprisonedTurn = GM.turn||0;
               (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_apE, 'reconcile sentiment/population:') : console.warn('[Reconcile] sentiment/population apply failed:', _apE);
             }
 
+            if (officePlan) officePlan.protect(_patch, _stageSemanticFailure);
             var _patched = _patch.personnel_changes.length + _patch.office_assignments.length + _patch.fiscal_adjustments.length + _patch.military_changes.length + _patch.sentiment_changes.length + _patch.population_changes.length + _patch.war_events.length + _patch.revolt_events.length + _patch.disaster_events.length + _patch.diplomacy_events.length + _patch.keju_events.length + _patch.party_events.length + _patch.edict_events.length + _patch.court_ceremony_events.length + _patch.construction_events.length + _patch.omen_events.length + _patch.marriage_birth_events.length + _patch.conspiracy_events.length + _patch.currency_events.length + _patch.religion_events.length;
-            if ((_patch.personnel_changes.length + _patch.office_assignments.length + _patch.fiscal_adjustments.length + _patch.military_changes.length) > 0 && typeof applyAITurnChanges === 'function') {
+            var _hasCorePatch = (_patch.personnel_changes.length + _patch.office_assignments.length + _patch.fiscal_adjustments.length + _patch.military_changes.length) > 0;
+            if (_hasCorePatch && typeof applyAITurnChanges === 'function') {
               var _applyRes2 = applyAITurnChanges({
+                _commitMode: 'per-item',
                 personnel_changes: _patch.personnel_changes,
                 office_assignments: _patch.office_assignments,
                 fiscal_adjustments: _patch.fiscal_adjustments,
@@ -700,6 +1061,18 @@ inst._imprisonedTurn = GM.turn||0;
                 shizhengji: ''
               });
               _surfaceUnappliedChanges(_applyRes2, 'reconcile补录');  // 【落地核对】二审补录也接住失败清单
+              if (!_applyRes2 || _applyRes2.ok !== true) {
+                var _failed2 = (_applyRes2 && _applyRes2.applied && Array.isArray(_applyRes2.applied.failed)) ? _applyRes2.applied.failed : [];
+                var _reasons2 = {};
+                _failed2.forEach(function(f){ var r=(f && f.reason) || 'unknown'; _reasons2[r]=(_reasons2[r]||0)+1; });
+                var _sum2 = Object.keys(_reasons2).map(function(r){ return r + '×' + _reasons2[r]; }).join('·');
+                var _sample2 = _failed2.slice(0, 3).map(function(f){
+                  return '[' + ((f && f.kind) || '?') + ':' + ((f && f.target) || (f && f.ref) || '?') + '] ' + ((f && f.reason) || '');
+                }).join(' | ');
+                throw new Error('AI 二审补录未能原子提交(' + _failed2.length + ' 条' + (_sum2 ? '·' + _sum2 : '') + (_sample2 ? '·样本: ' + _sample2 : '') + ')');
+              }
+            }
+            if (_hasCorePatch || _patch.war_events.length) {
               if (!GM._reconcilePatchLog) GM._reconcilePatchLog = [];
               GM._reconcilePatchLog.push({ turn: GM.turn||0, patch: _patch, mode: _toolResp.fallback ? 'fallback' : 'tool_use', timestamp: Date.now() });
               if (GM._reconcilePatchLog.length > 10) GM._reconcilePatchLog = GM._reconcilePatchLog.slice(-10);
@@ -711,6 +1084,7 @@ inst._imprisonedTurn = GM.turn||0;
               console.log('[Reconcile] AI 二审完成·无需补录·模式=' + (_toolResp.fallback?'fallback':'tool_use'));
             }
           } catch(_recE) {
+            if (checkMain) checkMain(ctx);
             (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_recE, 'endturn] reconcile AI:') : console.warn('[endturn] reconcile AI failed:', _recE);
           }
         }
@@ -718,6 +1092,15 @@ inst._imprisonedTurn = GM.turn||0;
 
   // ── AP-6（自 origin writeBack 尾部逐字节迁出·幻觉防火墙后验+记忆入账+record 组装+return ctx）──
   //   writeBack 局部变量经状态包 _st 传入·顶部解构回同名 var 保业务体逐字节一致。
+  ns.stages.refreshNarrative = function(ctx,p1) {
+    ['shizhengji','zhengwen'].forEach(function(k){if(p1[k])ctx.record[k]=p1[k];});
+    ctx.record.shiluText=p1.shilu_text||ctx.record.shiluText;
+    ctx.record.szjTitle=p1.szj_title||ctx.record.szjTitle;
+    ctx.record.szjSummary=p1.szj_summary||ctx.record.szjSummary;
+    var latest=(GM._recentNarrative||[]).find(function(r){return r.turn===GM.turn;});
+    if(latest){latest.shizhengji=String(ctx.record.shizhengji||'').slice(0,2600);latest.shilu=String(ctx.record.shiluText||'').slice(0,1300);latest.summary=String(ctx.record.szjSummary||'').slice(0,200);}
+  };
+
   ns.stages._applyPostValidateAssemble = function(ctx, _st) {
     var p1 = _st.p1;
     var shizhengji = _st.shizhengji, zhengwen = _st.zhengwen, playerStatus = _st.playerStatus, playerInner = _st.playerInner, turnSummary = _st.turnSummary, shiluText = _st.shiluText, szjTitle = _st.szjTitle, szjSummary = _st.szjSummary, personnelChanges = _st.personnelChanges, hourenXishuo = _st.hourenXishuo;
@@ -728,9 +1111,16 @@ inst._imprisonedTurn = GM.turn||0;
       // 前置 preflight 已将 faction/newLeader 收紧为当前活跃势力与存活人物的精确对象。
       if (p1 && Array.isArray(p1.faction_succession) && global.TM && global.TM.AIChange && global.TM.AIChange.Narrative && typeof global.TM.AIChange.Narrative.setFactionLeader === 'function') {
         p1.faction_succession.forEach(function(sc) {
-          if (!sc || !sc.faction || !sc.newLeader) return;
-          var fac = (GM.facs || []).find(function(f) { return f && f.name === sc.faction; });
-          if (fac) global.TM.AIChange.Narrative.setFactionLeader(fac, sc.newLeader, GM, '势力继统');
+          if (!sc || !(sc.factionId || sc.faction) || !(sc.newLeaderId || sc.newLeader)) return;
+          var factionRef=String(sc.factionId || sc.faction).trim();
+          var fac=(GM.facs || []).find(function(f) {
+            return f && f.id != null && String(f.id).trim()===factionRef;
+          });
+          if (!fac && !sc.factionId) {
+            var matches=(GM.facs || []).filter(function(f) { return f && f.name===sc.faction; });
+            if (matches.length===1) fac=matches[0];
+          }
+          if (fac) global.TM.AIChange.Narrative.setFactionLeader(fac, sc.newLeaderId || sc.newLeader, GM, '势力继统');
         });
       }
       // 1.4: 幻觉防火墙——后验校验（检查AI返回的人名/地名是否在白名单内）
@@ -738,6 +1128,12 @@ inst._imprisonedTurn = GM.turn||0;
         var _aliveSet = {};
         (GM.chars || []).forEach(function(c) { if (c.alive !== false) _aliveSet[c.name] = true; });
         p1.npc_actions.forEach(function(act) {
+          if (act._hallucinated) return;
+          if (global.TM && global.TM.OfficeHolderState && (act.characterId != null || act.actorId != null)) {
+            var stableActor = global.TM.OfficeHolderState.identity(GM, act.characterId != null ? act.characterId : act.actorId, '').char;
+            if (!stableActor || stableActor.alive === false || stableActor.dead) { act._hallucinated = true; return; }
+            act.name = stableActor.name; return;
+          }
           if (act.name && !_aliveSet[act.name]) {
             // 尝试模糊匹配
             var _fuzzy = (typeof _fuzzyFindChar === 'function') ? _fuzzyFindChar(act.name) : null;
@@ -765,6 +1161,7 @@ inst._imprisonedTurn = GM.turn||0;
         ctx.meta.memoryRollup = global.TM.MemoryTurnRollup.rebuildFromArchive(GM, { turn: GM && GM.turn });
       }
 
+    if (global.TM && TM.AIResultContract) TM.AIResultContract.normalizeRecord(_st);
     ctx.results.sc1 = p1;
     ctx.record.shizhengji = shizhengji || "";
     ctx.record.zhengwen = zhengwen || "";
@@ -776,6 +1173,7 @@ inst._imprisonedTurn = GM.turn||0;
     ctx.record.szjSummary = szjSummary || "";
     ctx.record.personnelChanges = Array.isArray(personnelChanges) ? personnelChanges : [];
     ctx.record.hourenXishuo = hourenXishuo || "";
+    if (global.TM && TM.AIResultContract) TM.AIResultContract.normalizeRecord(ctx.record);
     // ★存近回合时政记/实录原文·供下一回合推演承接(治"叙事与推演断裂":旧仅 chronicleAfterwords 存 2 句/200 字·丢尽情节线/未决伏笔·
     //   AI 每回合几乎接不上上回合真实叙事)·环形缓冲留最近 2 回合·限长(注入侧再按上下文预算截断)·随存档序列化。
     try {

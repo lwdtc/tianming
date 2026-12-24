@@ -104,29 +104,16 @@ if (typeof _setAiSubcallConcurrency === 'undefined') {
 // P15.2 _togglePConf 工具函数（同文件保证·不依赖 player-settings.js·防被回滚）
 if (typeof _togglePConf === 'undefined') {
   window._togglePConf = function(confKey, on) {
+  if (["factionLivingWorldDefault","agentLiveWorldEnabled","factionAgentEnabled","factionGoalStackEnabled","revoltEntityEnabled","useTinyiV3","deterministicCasualties","partyClassLlmEnabled","npcAiPrecision"].indexOf(confKey) >= 0) return false; // 旧调用不能关闭已转正的玩法。
     if (typeof P === 'undefined' || !P) return;
     if (!P.conf) P.conf = {};
-    if (confKey === 'npcAiPrecision') {
-      if (window.TM && TM.FactionNpcSettings && typeof TM.FactionNpcSettings.setEnabled === 'function') {
-        TM.FactionNpcSettings.setEnabled(!!on);
-      } else {
-        P.conf.npcAiPrecision = !!on;
-        if (on) P.conf.npcAiPrecisionMode = 'eager';
-        else if (window.TM && TM.FactionNpcInTurnDriver && typeof TM.FactionNpcInTurnDriver.cancelInTurnTimers === 'function') {
-          TM.FactionNpcInTurnDriver.cancelInTurnTimers();
-        }
-      }
-    } else {
-      P.conf[confKey] = !!on;
-    }
+    P.conf[confKey] = !!on;
     if (typeof saveP === 'function') saveP();
     var labels = {
       recallGateEnabled: { on: '已启用召回节流·常规回合跳过 SC_RECALL 节省 API', off: '已关闭召回节流·每回合都全跑 5 源召回' },
       consolidationEnabled: { on: '已启用后台记忆固化', off: '已关闭后台记忆固化·sc_consolidate 不再调用' },
       semanticRecallAutoload: { on: '已启用语义检索自动加载', off: '已关闭语义检索自动加载·SC_RECALL 第 5 源失效' },
-      npcAiPrecision: { on: '已启用 NPC 势力真决策·会真实改动数据并写入账本', off: '已关闭 NPC 势力真决策·走本地模板 + 人格 hints' },
       npcAiCosmeticEnrich: { on: '已启用 NPC 文字润色·仅改显示文辞', off: '已关闭 NPC 文字润色·不影响真决策' },
-      useTinyiV3: { on: '已启用廷议 v3 (默认·8 阶段·新框架)', off: '已关闭 v3·退回 v2 廷议 (简陋·5 阶段·已加 ChronicleTracker/ClassEngine 集成 fallback)' },
       rigidHistEventsOff: { on: '已关闭注定史实事件·演义模式下史实人物的注定命运（如史实死亡）不再自动触发', off: '已恢复注定史实事件·演义模式下史实注定命运照常触发（轻度/严格史实模式一向照旧）' }
     };
     var l = labels[confKey] || { on: '已启用 ' + confKey, off: '已关闭 ' + confKey };
@@ -449,16 +436,70 @@ window._settingsFilter = function(q) {
 // ── 界面显示设置（2026-06-10·治玩家「双端字太小」反馈）─────────────────
 // 字号档：html 根 font-size 缩放。--text-* token 全是 rem → 全局即时生效。
 // 设备本地偏好（localStorage·不进存档）；index.html head 有同 key 的早期应用块。
+// 高分屏自适应出厂档（2026-08-10·治高分屏玩家字小反馈）：玩家从未显式选过档时自适应取默认——
+// ①按屏幕宽定档：≥3400 CSS px（4K@100% 等）→ 1.6·≥2400（2K 2560@100%、4K@150% 等）→ 1.35「特大」·其余 → 1.2「大」（owner 2026-06-10 拍板）。
+//   取屏幕宽（availWidth）而非窗口宽：Electron 冷启动按存档窗口尺寸建窗、early-apply 在全屏化前执行，
+//   innerWidth 拿到的是旧窗口宽（出厂 1440×900）→ 2K 首启拿不到特大；屏幕宽与启动窗口尺寸无关。
+// ②防双重放大：桌面显式选了「渲染分辨率」固定舞台且舞台整体放大（stg>1）时，字号默认 ÷舞台放大率折算
+//   （夹 0.9~1.6·取两位小数）——舞台缩放已把界面字图一起拉大，再叠字号档字会顶出面板；舞台缩小
+//   （APK 手机 stg<1）不折算，维持 ①的基础档（owner 拍板的 APK 出厂行为不变）。stg 按屏幕算（加载早期窗口未全屏·innerWidth 不可信）。
+// 只生效不落盘（不写 tm.uiFontScale）——换显示器/窗口后重按当时宽度取默认；玩家一旦显式点档才写存值且永远优先。
+// index.html head early-apply 块内联同一套取值（那处无法引用本函数·两处须一字不差·同步改）。
+function _tmUiFontScaleDefault(){
+  var w = 0, sh = 0; try { w = (window.screen && window.screen.availWidth) || window.innerWidth || 0; sh = (window.screen && window.screen.availHeight) || window.innerHeight || 0; } catch(_) {}
+  var s = (w >= 3400) ? 1.6 : (w >= 2400) ? 1.35 : 1.2;
+  try {
+    var res = localStorage.getItem('tm.fitResolution'), m = res && /^(\d{3,4})x(\d{3,4})$/.exec(res);
+    if (m && w > 0 && sh > 0) {
+      var stg = Math.min(w / (+m[1]), sh / (+m[2]));
+      if (stg > 1) s = Math.round(Math.min(1.6, Math.max(0.9, s / stg)) * 100) / 100;
+    }
+  } catch(_) {}
+  return s;
+}
+// 御案样式的字号写成 calc(N * var(--tm-px, 1px))（美术宪法第2刀）：显式选了档时 --tm-px = 选档 ÷ 出厂档，
+// 御案跟着界面字号一起缩放；没选过档或选的正好是出厂档时不写，回落 1px，画面与从前一样。
+// 与 index.html early-apply ③同算法；换显示器出厂档会变，所以窗口变化时也重算。
+function _tmSyncUiPx(){
+  try {
+    var v = parseFloat(localStorage.getItem('tm.uiFontScale'));
+    var auto = _tmUiFontScaleDefault();
+    var rootStyle = document.documentElement.style;
+    if (!v || v < 0.8 || v > 1.6 || v === auto) rootStyle.removeProperty('--tm-px');
+    else rootStyle.setProperty('--tm-px', (Math.round(v / auto * 10000) / 10000) + 'px');
+  } catch(_) {}
+}
 window._tmSetUiFontScale = function(v, btn){
   // 顺手清旧键 tianming_font_size（tm-audio-theme.js 旧 A+/A- 面板遗留）——它曾在开局时把根字号改回旧值
   try { localStorage.setItem('tm.uiFontScale', String(v)); localStorage.removeItem('tianming_font_size'); } catch(_){}
   try { document.documentElement.style.fontSize = (v === 1 ? '' : (16 * v) + 'px'); } catch(_){}
+  _tmSyncUiPx();
   if (btn && btn.parentElement) {
     var sib = btn.parentElement.children;
     for (var i = 0; i < sib.length; i++) { sib[i].classList.remove('bp'); sib[i].classList.add('bs'); }
     btn.classList.remove('bs'); btn.classList.add('bp');
   }
 };
+// 运行中重适配（2026-08-10·「无论屏幕分辨率/渲染档位都自动适配」）：玩家未显式选档时，窗口改大小、
+// 拖到别的显示器 → 去抖 300ms 重算自适应出厂档并即时应用，不用重启不用刷新；显式选过档（有存值）完全不参与。
+try {
+  var _tmFsAdaptT = null;
+  window.addEventListener('resize', function(){
+    try { if (localStorage.getItem('tm.uiFontScale')) return; } catch(_) { return; }
+    if (_tmFsAdaptT) clearTimeout(_tmFsAdaptT);
+    _tmFsAdaptT = setTimeout(function(){
+      try {
+        var s = _tmUiFontScaleDefault();
+        document.documentElement.style.fontSize = (s === 1 ? '' : (16 * s) + 'px');
+      } catch(_) {}
+    }, 300);
+  });
+  var _tmUiPxT = null;
+  window.addEventListener('resize', function(){
+    if (_tmUiPxT) clearTimeout(_tmUiPxT);
+    _tmUiPxT = setTimeout(_tmSyncUiPx, 300);
+  });
+} catch(_) {}
 // 渲染分辨率（fit 虚拟舞台·tm-fixed-fit.js 读同 key）：'auto'=桌面自适应窗口（不开 fit）·
 // 'WxH'=固定舞台整体缩放（APK 必走舞台·默认 1477x831）。CSSOM 归一化不可逆 → 改档整页重载。
 window._tmSetFitResolution = function(btn){
@@ -493,6 +534,44 @@ window._tmSetFullscreen = function(want, btn){
 };
 // 启动时按上次偏好应用窗口模式（默认全屏不动）。Electron 须重建出含 setFullScreen 的 preload 才生效。
 try { setTimeout(function(){ try { if (localStorage.getItem('tm.fullscreen') === '0' && window.tianming && typeof window.tianming.setFullScreen === 'function') window.tianming.setFullScreen(false); } catch(_){} }, 1200); } catch(_){}
+
+// 舆图点击（通志一期 S3·设置·界面显示）：左键随层级开谱牒 / 通志 / 方志，或照旧一律开方志。
+// 存 P.conf.mapClickFollowTier（随设置存档），没设过就是随层级；右键小菜单不受这个开关影响。
+// 写入走设置的通用开关 _togglePConf（tm-player-settings.js，负责存档与提示）。
+window._tmSetMapClickTier = function(want, btn){
+  if (typeof _togglePConf !== 'function') return;
+  _togglePConf('mapClickFollowTier', !!want);
+  if (btn && btn.parentElement) {
+    var sib = btn.parentElement.children;
+    for (var i = 0; i < sib.length; i++) { sib[i].classList.remove('bp'); sib[i].classList.add('bs'); }
+    btn.classList.remove('bs'); btn.classList.add('bp');
+  }
+};
+
+// 省道履职开关沿用通用设置写口与同组按钮高亮。
+window._tmSetCircuitGovernor = function(want, btn){
+  if (typeof _togglePConf !== 'function') return;
+  _togglePConf('circuitGovernorEffects', !!want);
+  if (btn && btn.parentElement) {
+    var sib = btn.parentElement.children;
+    for (var i = 0; i < sib.length; i++) { sib[i].classList.remove('bp'); sib[i].classList.add('bs'); }
+    btn.classList.remove('bs'); btn.classList.add('bp');
+  }
+};
+
+// 力度只接收三档，存档和提示沿用现有并发设置的写法。
+window._tmSetCircuitGovernorStrength = function(v, btn){
+  if (['light', 'normal', 'strong'].indexOf(v) < 0 || typeof P === 'undefined' || !P) return;
+  if (!P.conf) P.conf = {}; // arch-ok 设置面板 setter 惯例初始化·同 _setAiSubcallConcurrency
+  P.conf.circuitGovernorStrength = v; // arch-ok 玩家设置项写入·只收三档·同档既有 setter 范式
+  if (typeof saveP === 'function') saveP();
+  if (typeof toast === 'function') toast('✅ 省道长官力度设为 ' + ({ light: '轻', normal: '中', strong: '强' })[v]);
+  if (btn && btn.parentElement) {
+    var sib = btn.parentElement.children;
+    for (var i = 0; i < sib.length; i++) { sib[i].classList.remove('bp'); sib[i].classList.add('bs'); }
+    btn.classList.remove('bs'); btn.classList.add('bp');
+  }
+};
 
 // ── 服务商预设（2026-07-10·13 家 OpenAI 兼容 + 自定义）─────────────────
 // 选中只自动填地址（2026-07-11 owner 拍板：Model_ID 玩家自填·示例仅作文字提示·model 字段只供提示文案引用）。
@@ -544,7 +623,7 @@ window.sProvPreset = function(v, sec){
     + (p.modelHint ? '<br>' + p.modelHint : '');
 };
 
-openSettings=function(){
+openSettings=function(){ if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
   var bg=_$("settings-bg");
   // 2026-07-03 \u8BBE\u7F6E\u9762\u677F\u5347\u7EA7\uFF1A\u5934\u90E8\u52A0\u5168\u6587\u641C\u7D22\uFF08\u6309\u9875\u7B7E\u540D/\u8BF4\u660E\u6587\u5B57\u8FC7\u6EE4\u5DE6\u680F\u00B7\u9996\u4E2A\u547D\u4E2D\u81EA\u52A8\u5207\u5165\uFF09
   // 2026-07-04 \u8BBE\u7F6E\u91CD\u505A\u300C\u5178\u7AE0\u300D\u5168\u5C4F\u9875\uFF1A\u9898\u5934=\u73BA\u5370\u5927\u9898+\u68C0\u7D22+\u8FD4\u56DE\u00B7\u7ED3\u6784\u8D70 .settings-head \u7C7B\uFF08\u64A4 inline style\uFF09
@@ -553,10 +632,12 @@ openSettings=function(){
   var b=_$("sb2");
   b.innerHTML=
     // 界面显示（2026-06-10·玩家反馈双端字太小）·字号即时生效·分辨率（fit 舞台）改后重载生效
-    // 出厂默认（owner 二次拍板再调大）：字号 1.2「大」·APK 分辨率 1477×831「标准」——读档 fallback
+    // 出厂默认：字号自适应（2026-08-10·屏幕宽 ≥3400 取 1.6·≥2400 取 1.35「特大」·其余 1.2「大」；
+    // 固定舞台整体放大时随之折算防双重放大·窗口变化运行中重适配·不落盘·显式选择优先）·
+    // APK 分辨率 1477×831「标准」——读档 fallback
     // 须与 index.html early-apply / tm-fixed-fit.js 的默认一致，否则高亮档错位。
     (function(){
-      var _fs = 1.2; try { _fs = parseFloat(localStorage.getItem('tm.uiFontScale')) || 1.2; } catch(_){}
+      var _fs = _tmUiFontScaleDefault(); try { _fs = parseFloat(localStorage.getItem('tm.uiFontScale')) || _fs; } catch(_){}
       function pill(v, label){
         var on = Math.abs(_fs - v) < 0.01;
         return '<button class="bt ' + (on ? 'bp' : 'bs') + ' bsm" onclick="_tmSetUiFontScale(' + v + ',this)" style="flex:1;">' + label + '</button>';
@@ -585,28 +666,39 @@ openSettings=function(){
       var pillFs = function(want, label){ var on = (_fsPref === (want ? '1' : '0')); return '<button class="bt ' + (on ? 'bp' : 'bs') + ' bsm" onclick="_tmSetFullscreen(' + want + ',this)" style="flex:1;">' + label + '</button>'; };
       h += '<div style="font-size:0.78rem;color:var(--txt-d);margin:0.6rem 0 0.4rem;">显示模式·全屏沉浸或窗口化·只影响本设备</div>' +
         '<div style="display:flex;gap:0.3rem;">' + pillFs(true, '全屏') + pillFs(false, '窗口') + '</div>';
+      // 舆图点击（通志一期 S3）：左键随层级开册页，或照旧一律开方志；存 P.conf，随设置存档
+      // 说明行字号与本节其他说明行一样取 0.78rem（随根字号走）；写成 calc 以免给写死字号的棘轮加账，UI 重做时换令牌
+      var _tierOn = !(P.conf && P.conf.mapClickFollowTier === false);
+      var pillTier = function(want, label){ var on = (_tierOn === want); return '<button class="bt ' + (on ? 'bp' : 'bs') + ' bsm" onclick="_tmSetMapClickTier(' + want + ',this)" style="flex:1;">' + label + '</button>'; };
+      h += '<div style="font-size:calc(0.78 * 1rem);color:var(--txt-d);margin:0.6rem 0 0.4rem;">舆图点击·左键随地图层级开册页（天下开谱牒、省道开通志、府州开方志），或照旧一律开方志；右键总有三级小菜单</div>' +
+        '<div style="display:flex;gap:0.3rem;">' + pillTier(true, '随层级') + pillTier(false, '一律方志') + '</div>';
+      var _governorOn = !(P.conf && P.conf.circuitGovernorEffects === false);
+      // 开关按钮沿用本节 pill 的类名、间距与选中状态。
+      var pillGovernor = function(want, label){ var on = (_governorOn === want); return '<button class="bt ' + (on ? 'bp' : 'bs') + ' bsm" onclick="_tmSetCircuitGovernor(' + want + ',this)" style="flex:1;">' + label + '</button>'; };
+      h += '<div style="font-size:calc(0.78 * 1rem);color:var(--txt-d);margin:0.6rem 0 0.4rem;">省道长官履职·各道主官的称职与失职只作用本道，离驻地越远越弱；关掉则不计长官之效</div>' +
+        '<div style="display:flex;gap:0.3rem;">' + pillGovernor(true, '开启') + pillGovernor(false, '关闭') + '</div>';
+      var _governorStrength = P.conf && P.conf.circuitGovernorStrength;
+      if (['light', 'normal', 'strong'].indexOf(_governorStrength) < 0) _governorStrength = 'normal';
+      // 力度按钮只展示约定三档，未知旧值默认中档。
+      var pillGovernorStrength = function(v, label){ var on = (_governorStrength === v); return '<button class="bt ' + (on ? 'bp' : 'bs') + ' bsm" onclick="_tmSetCircuitGovernorStrength(\'' + v + '\',this)" style="flex:1;">' + label + '</button>'; };
+      h += '<div style="font-size:calc(0.78 * 1rem);color:var(--txt-d);margin:0.6rem 0 0.4rem;">省道长官力度·执行率每月至多 ±1.5% / ±3% / ±6%，腐败每月至多 ±0.4 / ±0.8 / ±1.6</div>' +
+        '<div style="display:flex;gap:0.3rem;">' + pillGovernorStrength('light', '轻') + pillGovernorStrength('normal', '中') + pillGovernorStrength('strong', '强') + '</div>';
       return h + '</div>';
     })()+
     // 御驾亲征·战术战斗(接入 Phase2·开关 GM._yujiaQinzheng·本局存档生效)+他方战事旁观(O12·GM._yujiaObserve)
     (function(){
-      var on = false, obOn = false; try { on = !!(typeof GM!=='undefined' && GM && GM._yujiaQinzheng); obOn = !!(typeof GM!=='undefined' && GM && GM._yujiaObserve); } catch(_){}
+      var on = false, obOn = false; try {
+        var inG = !!(typeof GM!=='undefined' && GM && GM.running);
+        on = inG ? !!GM._yujiaQinzheng : !!(typeof P!=='undefined' && P && P.conf && P.conf.yujiaQinzhengDefault !== undefined ? P.conf.yujiaQinzhengDefault : (typeof GM!=='undefined' && GM && GM._yujiaQinzheng));
+        obOn = inG ? !!GM._yujiaObserve : !!(typeof P!=='undefined' && P && P.conf && P.conf.yujiaObserveDefault !== undefined ? P.conf.yujiaObserveDefault : (typeof GM!=='undefined' && GM && GM._yujiaObserve));
+      } catch(_){}
       function pill(want, label){ return '<button class="bt '+((on===want)?'bp':'bs')+' bsm" data-yjqz="'+(want?1:0)+'" onclick="_tmSetYujiaQinzheng('+want+',this)" style="flex:1;">'+label+'</button>'; }
       function pillOb(want, label){ return '<button class="bt '+((obOn===want)?'bp':'bs')+' bsm" data-yjob="'+(want?1:0)+'" onclick="_tmSetYujiaObserve('+want+',this)" style="flex:1;">'+label+'</button>'; }
       return '<div class="settings-section"><h4>御驾亲征 · 战术战斗</h4>'
-        + '<div style="font-size:0.78rem;color:var(--txt-d);margin:-0.2rem 0 0.4rem;">开启后，直辖之师接敌可<b>御驾亲征·亲操此战</b>（实时战术战斗），战果回填庙堂；关闭则一律庙算决之。本局存档生效。</div>'
+        + '<div style="font-size:0.78rem;color:var(--txt-d);margin:-0.2rem 0 0.4rem;">开启后，直辖之师实际接敌可<b>御驾亲征·亲操此战</b>，战果回填庙堂。会保留完整军事事件推演，不受标准／精简深度和SC18 lite裁剪；Agent战斗同样接入。关闭则一律庙算。本局生效，军卡“必亲征”不能代替此总开关。</div>'
         + '<div style="display:flex;gap:0.3rem;">' + pill(true,'开启 · 亲征') + pill(false,'关闭 · 庙算') + '</div>'
         + '<div style="font-size:0.78rem;color:var(--txt-d);margin:0.6rem 0 0.4rem;">他方战事旁观：开启后，与朕无涉之战每回合末可<b>遣人观之</b>（战况重演·不改战果）。</div>'
         + '<div style="display:flex;gap:0.3rem;">' + pillOb(true,'开启 · 观之') + pillOb(false,'关闭 · 不观') + '</div>'
-        + '</div>';
-    })()+
-    // 势力活世界·实验(F2·开关 GM._factionLivingWorld·本局存档生效·总闸 OFF=零行为变更)
-    (function(){
-      // 勾选态推导(2026-07-22 翻默认+迁移)：GM 有 boolean 字段→!==false;无字段(如发车前临时 GM)→读跨局默认镜像 P.conf.factionLivingWorldDefault(默认 ON)
-      var on = true; try { on = (typeof GM!=='undefined' && GM && typeof GM._factionLivingWorld==='boolean') ? (GM._factionLivingWorld !== false) : !(typeof P!=='undefined' && P && P.conf && P.conf.factionLivingWorldDefault === false); } catch(_){}
-      function pill(want, label){ return '<button class="bt '+((on===want)?'bp':'bs')+' bsm" data-slhs="'+(want?1:0)+'" onclick="_tmSetFactionLivingWorld('+want+',this)" style="flex:1;">'+label+'</button>'; }
-      return '<div class="settings-section"><h4>势力活世界 · 实验</h4>'
-        + '<div style="font-size:0.78rem;color:var(--txt-d);margin:-0.2rem 0 0.4rem;">开启后，列国势力不再只作壁上观：可<b>真宣战/参战</b>（走正当法理·非乱咬）、<b>结盟背刺</b>结出真外交后果、跨回合<b>立志兴事</b>，重大动向<b>入御案时政</b>待陛下应对。默认启用（2026-07-22 翻默认·可关），本局存档生效。</div>'
-        + '<div style="display:flex;gap:0.3rem;">' + pill(true,'开启 · 活世界') + pill(false,'关闭 · 现状') + '</div>'
         + '</div>';
     })()+
     // API
@@ -614,15 +706,10 @@ openSettings=function(){
     // 2026-07-10 \u65B0\u624B\u6307\u5F15\uFF1A\u5199\u7ED9\u5B8C\u5168\u6CA1\u63A5\u89E6\u8FC7 AI / API \u7684\u73A9\u5BB6\u2014\u2014\u5148\u8BB2\u53BB\u54EA\u5F04\u8D26\u53F7\uFF0C\u518D\u9010\u680F\u8BB2\u600E\u4E48\u586B
     '<div style="font-size:0.75rem;color:var(--txt-d);line-height:1.65;margin:-0.2rem 0 0.55rem;">\u6E38\u620F\u5267\u60C5\u7531 AI \u5927\u6A21\u578B\u63A8\u6F14\uFF0C\u9700\u81EA\u5907\u4E00\u4E2A AI \u63A5\u53E3\u8D26\u53F7\uFF08\u6E38\u620F\u672C\u8EAB\u4E0D\u542B AI \u670D\u52A1\uFF09\u3002\u4ECE\u6CA1\u63A5\u89E6\u8FC7\uFF1F\u7167\u4E09\u6B65\u8D70\uFF1A<b>\u2460 \u6CE8\u518C</b>\u2014\u2014\u6311\u4E00\u5BB6 AI \u670D\u52A1\u5546\u5B98\u7F51\u6CE8\u518C\u8D26\u53F7\uFF08\u5982 DeepSeek\u3001OpenAI\uFF0C\u6216\u4EFB\u4E00 OpenAI \u517C\u5BB9\u4E2D\u8F6C\u7AD9\uFF09\uFF1B<b>\u2461 \u62FF\u5BC6\u94A5</b>\u2014\u2014\u5728\u5176\u5B98\u7F51\u300CAPI Keys\u300D\u9875\u521B\u5EFA\u4E00\u4E2A\u5BC6\u94A5\uFF0C\u5E76\u786E\u4FDD\u8D26\u6237\u6709\u5C11\u91CF\u4F59\u989D\uFF1B<b>\u2462 \u56DE\u6765\u586B</b>\u2014\u2014\u5728\u4E0B\u9762\u300C\u670D\u52A1\u5546\u300D\u91CC\u9009\u4E2D\u4F60\u6CE8\u518C\u7684\u90A3\u5BB6\uFF0C\u5730\u5740\u4F1A\u81EA\u52A8\u586B\u597D\uFF0CModel_ID \u548C Key \u81EA\u5DF1\u586B\u4E0A\uFF0C\u70B9\u300C\u6D4B\u8BD5\u8FDE\u63A5\u300D\u9A8C\u8BC1\uFF0C\u518D\u70B9\u300C\u4FDD\u5B58\u300D\u3002</div>'+
     "<div class=\"rw\"><div class=\"fd\"><label>\u670D\u52A1\u5546\uFF08\u9009\u4E00\u5BB6\u81EA\u52A8\u586B\u5730\u5740\uFF09</label><select id=\"s-prov\" onchange=\"sProvPreset(this.value)\"><option value=\"\">（请选择服务商）</option>"+_sProvOptions()+"</select></div><div class=\"fd\"><label>Key\uFF08API \u5BC6\u94A5\uFF0C\u76F8\u5F53\u4E8E\u5BC6\u7801\u00B7\u52FF\u5916\u6CC4\uFF09</label><input type=\"password\" id=\"s-key\" value=\""+(P.ai.key||"")+"\" placeholder=\"\u5728\u670D\u52A1\u5546\u5B98\u7F51\u300CAPI Keys\u300D\u9875\u521B\u5EFA\uFF0C\u591A\u4EE5 sk- \u5F00\u5934\"></div></div>"+
-    "<div class=\"rw\"><div class=\"fd\"><label>\u5730\u5740\uFF08Base URL\u00B7\u670D\u52A1\u5546\u7684\u63A5\u53E3\u7F51\u5740\uFF09</label><input id=\"s-url\" value=\""+(_sAiVirgin()?"":(P.ai.url||""))+"\" placeholder=\"\u5982 https://api.deepseek.com/v1\uFF0C\u4E00\u822C\u4EE5 /v1 \u7ED3\u5C3E\"></div><div class=\"fd\"><label>Model_ID</label><input id=\"s-model\" value=\""+(_sAiVirgin()?"":(P.ai.model||""))+"\" placeholder=\"ep-......\u4E0D\u662FLLM\u540D\u79F0\"></div></div>"+
+    "<div class=\"rw\"><div class=\"fd\"><label>\u5730\u5740\uFF08Base URL\u00B7\u670D\u52A1\u5546\u7684\u63A5\u53E3\u7F51\u5740\uFF09</label><input id=\"s-url\" value=\""+(_sAiVirgin()?"":(P.ai.url||""))+"\" placeholder=\"\u5982 https://api.deepseek.com/v1\uFF0C\u4E00\u822C\u4EE5 /v1 \u7ED3\u5C3E\"></div><div class=\"fd\"><label>Model_ID</label><input id=\"s-model\" value=\""+(_sAiVirgin()?"":escHtml(P.ai.model||""))+"\" placeholder=\"ep-......\u4E0D\u662FLLM\u540D\u79F0\"></div></div>"+
+    "<div class=\"rw\"><div class=\"fd\"><label>网页跨域中转地址（仅网页端遇 CORS 预检拦截时自动启用·留空直连）</label><input id=\"s-cors-proxy\" value=\""+escHtml(typeof _tmGetWebCorsProxyUrl==='function'?_tmGetWebCorsProxyUrl():((P.conf&&P.conf.webCorsProxyUrl)||""))+"\" placeholder=\"https://你的中转.workers.dev（可用仓库 scripts/web-cors-relay-worker.js 部署）\"></div></div>"+
     '<div style="font-size:0.72rem;color:var(--txt-d);line-height:1.6;margin:-0.3rem 0 0.4rem;">\u4E09\u680F\u5185\u5BB9\u90FD\u6765\u81EA\u4F60\u6CE8\u518C\u7684\u670D\u52A1\u5546\uFF1A\u5730\u5740\u89C1\u5176\u6587\u6863\u300CAPI \u63A5\u53E3 / Base URL\u300D\uFF0CModel_ID \u89C1\u5176\u300C\u6A21\u578B\u5217\u8868\u300D\uFF08\u6CE8\u610F\uFF1A\u4E2A\u522B\u670D\u52A1\u5546\u586B\u7684\u4E0D\u662F\u6A21\u578B\u540D\u2014\u2014\u5982\u706B\u5C71\u65B9\u821F\u7528\u63A8\u7406\u63A5\u5165\u70B9\u7684\u73A9\u5BB6\u8981\u586B <b>ep- \u5F00\u5934\u7684\u63A5\u5165\u70B9 ID</b>\uFF0C\u9009\u4E2D\u65B9\u821F\u9884\u8BBE\u4F1A\u6709\u8BE6\u7EC6\u63D0\u793A\uFF09\u3002\u652F\u6301 OpenAI \u517C\u5BB9\u4E2D\u8F6C\u7AD9\uFF0C\u5730\u5740\u586B\u5176 base URL \u5373\u53EF\uFF1B\u6CA1\u5217\u8FDB\u9884\u8BBE\u7684\u670D\u52A1\u53EA\u8981\u63D0\u4F9B OpenAI \u517C\u5BB9\u63A5\u53E3\uFF0C\u624B\u52A8\u586B\u5730\u5740\u4E5F\u80FD\u901A\uFF08\u552F\u4E00\u4F8B\u5916\u662F Azure OpenAI\uFF0C\u8DEF\u5F84\u7ED3\u6784\u7279\u6B8A\uFF0C\u6682\u4E0D\u652F\u6301\uFF09\u3002</div>'+
-    (function(){
-      var _on = !!(typeof P!=='undefined' && P && P.conf && P.conf.insecureTlsRelay===true);
-      return '<label style="display:inline-flex;align-items:flex-start;gap:0.35rem;font-size:0.74rem;color:var(--txt-d);margin:-0.1rem 0 0.5rem;cursor:pointer;line-height:1.5;">'
-        + '<input type="checkbox" id="s-insecure-tls" ' + (_on?'checked ':'') + 'onchange="sToggleInsecureTlsRelay(this.checked)" style="margin-top:0.15rem;flex:none;">'
-        + '<span>\u5141\u8BB8\u4E2D\u8F6C\u7AD9<b style="color:var(--gold);">\u4E0D\u5B89\u5168\u8BC1\u4E66</b>\uFF08\u8BC1\u4E66\u57DF\u540D\u4E0D\u5339\u914D / \u81EA\u7B7E\u540D\u5BFC\u81F4\u8FDE\u4E0D\u4E0A\u65F6\u52FE\u9009\u00B7<b>\u4EC5\u5BF9\u4E0A\u65B9 API \u5730\u5740</b>\u751F\u6548\u00B7\u5B98\u65B9\u670D\u52A1\u5668\u4E0E\u70ED\u66F4\u4ECD\u4E25\u683C\u6821\u9A8C\u00B7\u5728\u7EBF\u7F51\u9875\u7248\u53D7\u6D4F\u89C8\u5668\u9650\u5236\u65E0\u6548\uFF09</span>'
-        + '</label>';
-    })()+
+    '<div style="font-size:0.72rem;color:var(--txt-d);line-height:1.6;margin:-0.1rem 0 0.5rem;">\u5B89\u5168\u8BBE\u5B9A\uFF1A\u8BC1\u4E66\u6821\u9A8C\u59CB\u7EC8\u4E25\u683C\u542F\u7528\uFF0C\u8BC1\u4E66\u65E0\u6548\u7684\u4E2D\u8F6C\u7AD9\u4F1A\u88AB\u62D2\u7EDD\u3002</div>'+
     "<div class=\"rw\"><div class=\"fd q\"><label>Temp</label><input type=\"number\" id=\"s-temp\" value=\""+(_sAiVirgin()?"":(P.ai.temp||0.8))+"\" step=\"0.1\" placeholder=\"\u9ED8\u8BA4 0.8\"></div><div class=\"fd q\"><label>\u8BB0\u5FC6</label><input type=\"number\" id=\"s-mem\" value=\""+(_sAiVirgin()?"":(P.ai.mem||20))+"\" placeholder=\"\u9ED8\u8BA4 20\"></div><div class=\"fd q\"><label>\u4E0A\u4E0B\u6587(K)</label><input type=\"number\" id=\"s-ctx\" value=\""+((P.conf.contextSizeK||0)>0?P.conf.contextSizeK:"")+"\" placeholder=\"\u7559\u7A7A=\u81EA\u52A8\" min=\"0\" title=\"\u6A21\u578B\u4E0A\u4E0B\u6587\u7A97\u53E3\u5927\u5C0F(K tokens)\u3002\u7559\u7A7A\u62160=\u81EA\u52A8\u68C0\u6D4B\"></div></div>"+
     "<div style=\"font-size:0.7rem;color:var(--txt-d);margin:-0.2rem 0 0.3rem;\">\u4E0A\u4E0B\u6587\u7A97\u53E3\u5F71\u54CD\u8BB0\u5FC6\u538B\u7F29\u7B56\u7565\uFF1A128K+\u5BBD\u677E\u4FDD\u7559\u3001<32K\u6FC0\u8FDB\u538B\u7F29\u3001\u7559\u7A7A\u81EA\u52A8\u8BC6\u522B\u6A21\u578B</div>"+
     "<div style=\"display:flex;gap:0.3rem;margin-top:0.4rem;\"><button class=\"bt bs bsm\" onclick=\"sTestConn()\">\u6D4B\u8BD5\u8FDE\u63A5</button><button class=\"bt bs bsm\" onclick=\"sReDetectCtx()\">\u91CD\u65B0\u63A2\u6D4B\u7A97\u53E3</button><button class=\"bt bp bsm\" onclick=\"sSaveAPI()\">\u4FDD\u5B58</button></div>"+
@@ -631,9 +718,9 @@ openSettings=function(){
     "<div style=\"margin-top:0.6rem;padding-top:0.5rem;border-top:1px solid var(--bdr);\"><div style=\"font-size:0.75rem;color:var(--gold-d);margin-bottom:0.3rem;\">\u667A\u80FD\u751F\u56FE API\uFF08\u72EC\u7ACB\u914D\u7F6E\uFF0C\u7528\u4E8E\u7ACB\u7ED8\u7B49\u56FE\u7247\u751F\u6210\uFF09</div>"+
     // 2026-07-10 \u65B0\u624B\u6307\u5F15 + \u6392\u7248\u653E\u5BBD\uFF1AURL/\u6A21\u578B\u5404\u5360\u6574\u884C\uFF08\u539F\u300CURL+80px \u6A21\u578B\u6846\u300D\u6324\u4E00\u884C\u00B7\u751F\u56FE\u6A21\u578B\u540D\u666E\u904D\u5F88\u957F\uFF09
     '<div style="font-size:0.72rem;color:var(--txt-d);line-height:1.6;margin:0 0 0.4rem;">\u7ED9\u4EBA\u7269\u7ACB\u7ED8\u7B49\u914D\u56FE\u7528\uFF0C\u4E0E\u4E0A\u65B9\u6587\u5B57 API \u4E92\u4E0D\u5F71\u54CD\uFF0C<b>\u4E0D\u60F3\u914D\u53EF\u6574\u6BB5\u7559\u7A7A</b>\uFF08Key \u7559\u7A7A\u65F6\u81EA\u52A8\u590D\u7528\u4E3B API \u7684 Key\uFF09\u3002URL \u586B\u670D\u52A1\u5546\u57FA\u5740\u6216\u5B8C\u6574\u751F\u56FE\u7AEF\u70B9\u7686\u53EF\uFF08\u57FA\u5740\u81EA\u52A8\u8865\u5168 /v1/images/generations\uFF09\uFF1B\u6A21\u578B\u586B\u670D\u52A1\u5546\u7684\u751F\u56FE\u6A21\u578B\u540D\u3002\u586B\u5B8C\u70B9\u300C\u6D4B\u8BD5\u8FDE\u63A5\u300D\u6216\u300C\u68C0\u6D4B\u751F\u56FE\u529F\u80FD\u300D\u9A8C\u8BC1\uFF0C\u518D\u70B9\u300C\u4FDD\u5B58\u300D\u3002</div>'+
-    "<div class=\"rw\"><div class=\"fd\"><label style=\"font-size:0.72rem;\">Key\uFF08\u751F\u56FE\u5BC6\u94A5\u00B7\u53EF\u7559\u7A7A\uFF09</label><input type=\"password\" id=\"s-img-key\" value=\""+(function(){try{return JSON.parse(localStorage.getItem('tm_api_image')||'{}').key||'';}catch(e){return '';}})()+"\" placeholder=\"\u7559\u7A7A\u5219\u590D\u7528\u4E3B API \u7684 Key\" style=\"font-size:0.8rem;\"></div></div>"+
-    "<div class=\"rw\"><div class=\"fd\"><label style=\"font-size:0.72rem;\">URL\uFF08\u751F\u56FE\u63A5\u53E3\u00B7\u57FA\u5740\u6216\u5B8C\u6574\u7AEF\u70B9\u7686\u53EF\uFF09</label><input id=\"s-img-url\" value=\""+(function(){try{return JSON.parse(localStorage.getItem('tm_api_image')||'{}').url||'';}catch(e){return '';}})()+"\" placeholder=\"\u5982 https://api.openai.com/v1/images/generations\" style=\"font-size:0.8rem;\"></div></div>"+
-    "<div class=\"rw\"><div class=\"fd\"><label style=\"font-size:0.72rem;\">Model_ID</label><input id=\"s-img-model\" value=\""+(function(){try{return JSON.parse(localStorage.getItem('tm_api_image')||'{}').model||'';}catch(e){return '';}})()+"\" placeholder=\"ep-......\u4E0D\u662FLLM\u540D\u79F0\" style=\"font-size:0.8rem;\"></div></div>"+
+    "<div class=\"rw\"><div class=\"fd\"><label style=\"font-size:0.72rem;\">Key\uFF08\u751F\u56FE\u5BC6\u94A5\u00B7\u53EF\u7559\u7A7A\uFF09</label><input type=\"password\" id=\"s-img-key\" value=\""+(function(){try{return JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_api_image')||'{}').key||'';}catch(e){return '';}})()+"\" placeholder=\"\u7559\u7A7A\u5219\u590D\u7528\u4E3B API \u7684 Key\" style=\"font-size:0.8rem;\"></div></div>"+
+    "<div class=\"rw\"><div class=\"fd\"><label style=\"font-size:0.72rem;\">URL\uFF08\u751F\u56FE\u63A5\u53E3\u00B7\u57FA\u5740\u6216\u5B8C\u6574\u7AEF\u70B9\u7686\u53EF\uFF09</label><input id=\"s-img-url\" value=\""+(function(){try{return JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_api_image')||'{}').url||'';}catch(e){return '';}})()+"\" placeholder=\"\u5982 https://api.openai.com/v1/images/generations\" style=\"font-size:0.8rem;\"></div></div>"+
+    "<div class=\"rw\"><div class=\"fd\"><label style=\"font-size:0.72rem;\">Model_ID</label><input id=\"s-img-model\" value=\""+(function(){try{return JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_api_image')||'{}').model||'';}catch(e){return '';}})()+"\" placeholder=\"ep-......\u4E0D\u662FLLM\u540D\u79F0\" style=\"font-size:0.8rem;\"></div></div>"+
     "<div style=\"display:flex;gap:0.3rem;margin-top:0.3rem;\"><button class=\"bt bs bsm\" onclick=\"_sTestImgConn()\">\u6D4B\u8BD5\u8FDE\u63A5</button><button class=\"bt bs bsm\" onclick=\"_sDetectImgCap()\">\u68C0\u6D4B\u751F\u56FE\u529F\u80FD</button><button class=\"bt bp bsm\" onclick=\"_sSaveImgAPI()\">\u4FDD\u5B58</button></div>"+
     "<div id=\"s-img-status\" style=\"font-size:0.72rem;color:var(--txt-d);margin-top:0.3rem;\"></div></div></div>"+
 
@@ -650,14 +737,14 @@ openSettings=function(){
       return "<div class=\"settings-section\" style=\"border-left:3px solid var(--indigo-400,#4a6fa5);\"><h4 style=\"color:#92acd0;\">\u6B21\u8981 API\u00B7\u5FEB\u6A21\u578B\u8DEF\u7531" + badge + "</h4>"+
         "<div style=\"font-size:0.72rem;color:var(--txt-d);margin:-0.3rem 0 0.5rem;line-height:1.55;\">\u7528\u4E8E\u95EE\u5BF9\u00B7\u4E09\u79CD\u671D\u8BAE\u00B7\u6587\u4E8B\u52BF\u529B\u5B50\u8C03\u7528\u7B49\u6B21\u8981\u573A\u666F\u3002\u4E3B\u63A8\u6F14\u59CB\u7EC8\u8D70\u4E3B API\u3002</div>"+
         "<div class=\"rw\"><div class=\"fd\"><label>\u670D\u52A1\u5546\uFF08\u9009\u4E00\u5BB6\u81EA\u52A8\u586B\u5730\u5740\uFF09</label><select id=\"s-sec-prov\" onchange=\"sProvPreset(this.value,'sec')\"><option value=\"\">（请选择服务商）</option>"+_sProvOptions()+"</select></div><div class=\"fd\"><label>Key</label><input type=\"password\" id=\"s-sec-key\" value=\""+(sec.key||"")+"\" placeholder=\"\u7559\u7A7A\u5219\u56DE\u9000\u4E3B API\"></div></div>"+
-        "<div class=\"rw\"><div class=\"fd\"><label>\u5730\u5740</label><input id=\"s-sec-url\" value=\""+(sec.url||"")+"\" placeholder=\"https://api.openai.com/v1\"></div><div class=\"fd\"><label>Model_ID</label><input id=\"s-sec-model\" value=\""+(sec.model||"")+"\" placeholder=\"ep-......\u4E0D\u662FLLM\u540D\u79F0\"></div></div>"+
+        "<div class=\"rw\"><div class=\"fd\"><label>\u5730\u5740</label><input id=\"s-sec-url\" value=\""+(sec.url||"")+"\" placeholder=\"https://api.openai.com/v1\"></div><div class=\"fd\"><label>Model_ID</label><input id=\"s-sec-model\" value=\""+escHtml(sec.model||"")+"\" placeholder=\"ep-......\u4E0D\u662FLLM\u540D\u79F0\"></div></div>"+
         "<div style=\"font-size:0.7rem;color:var(--txt-d);margin:-0.2rem 0 0.3rem;\">\u63A8\u8350\uFF1Agpt-4o-mini \u00B7 claude-haiku-4-5 \u00B7 deepseek-chat \u00B7 gemini-2.5-flash</div>"+
         "<div style=\"display:flex;gap:0.3rem;margin-top:0.4rem;flex-wrap:wrap;\"><button class=\"bt bs bsm\" onclick=\"sTestSecondaryConn()\">\u6D4B\u8BD5\u8FDE\u63A5</button><button class=\"bt bp bsm\" onclick=\"sSaveSecondaryAPI()\">\u4FDD\u5B58</button>"+
         (hasKey ? "<button class=\"bt bd bsm\" onclick=\"sClearSecondaryAPI()\">\u6E05\u9664</button>" : "") +
         "<label style=\"display:inline-flex;align-items:center;gap:0.3rem;font-size:0.78rem;color:var(--txt-d);margin-left:auto;"+(hasKey?"":"opacity:0.5;cursor:not-allowed;")+"\"><input type=\"checkbox\" id=\"s-sec-enabled\" "+(enabled?"checked ":"")+(hasKey?"":"disabled ")+"onchange=\"sToggleSecondaryEnabled(this.checked)\"> \u542F\u7528\u6B21 API</label>"+
         "</div>"+
         "<div id=\"s-sec-status\" style=\"font-size:0.78rem;color:var(--txt-d);margin-top:0.3rem;\"></div>"+
-        (hasKey ? "<div style=\"margin-top:0.5rem;padding:0.4rem 0.5rem;background:rgba(74,111,165,0.06);border-left:2px solid var(--indigo-400,#4a6fa5);border-radius:2px;font-size:0.7rem;color:var(--txt-d);line-height:1.55;\"><div><b style=\"color:#92acd0;\">\u6FC0\u6D3B\u65F6\u8DEF\u7531\uFF1A</b>\u95EE\u5BF9 \u00B7 \u5EF7\u8BAE \u00B7 \u5FA1\u524D \u00B7 \u5E38\u671D \u00B7 \u6587\u4E8B\u52BF\u529B\uFF08\u4E94\u7C7B\u9AD8\u9891\u5B50\u8C03\u7528\uFF09</div><div style=\"margin-top:0.2rem;\"><b>\u4E3B API \u59CB\u7EC8\u8D1F\u8D23\uFF1A</b>\u56DE\u5408\u63A8\u6F14(SC1/SC1b/SC1c) \u00B7 \u8BE2\u5929 \u00B7 \u8BE1\u5199\u6DF1\u5EA6\u6587\u672C</div></div>" : "") +
+        (hasKey ? "<div style=\"margin-top:0.5rem;padding:0.4rem 0.5rem;background:rgba(74,111,165,0.06);border-left:2px solid var(--indigo-400,#4a6fa5);border-radius:2px;font-size:0.7rem;color:var(--txt-d);line-height:1.55;\"><div><b style=\"color:#92acd0;\">激活时路由：</b>问对 · 廷议 · 御前 · 常朝 · 文事势力（五类高频子调用）</div><div style=\"margin-top:0.2rem;\"><b>主 API 始终负责：</b>回合推演(SC1/SC1b/SC1c) · 问天 · 撰写深度文本</div></div>" : "") +
         "</div>";
     })()+
 
@@ -671,6 +758,7 @@ openSettings=function(){
       // 注:agent-only 调参(记忆深度/自适应深化/工作上下文窗口)已移至「🧪实验模式→🤖Agent 模式」块(仅该模式生效·归位)
       return '<div class="settings-section" style="border-left:3px solid var(--celadon-500,#5a8f7f);background:rgba(126,184,167,0.03);">' +
         '<h4 style="color:var(--celadon-400,#7eb8a7);">⚡ 性能·成本控制</h4>' +
+        '<div id="s-call-budget-controls"></div>' +
         '<div style="font-size:0.72rem;color:var(--txt-d);margin:-0.3rem 0 0.6rem;line-height:1.55;">这些开关控制 AI 调用频率与本地资源使用·默认设置面向"质量优先"。</div>' +
         '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
           '<input type="checkbox" id="s-recall-gate" ' + (_gateOn?'checked ':'') + 'onchange="_togglePConf(\'recallGateEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
@@ -703,6 +791,17 @@ openSettings=function(){
             '</div>' +
           '</label>';
         })() +
+        // 2026-11-08·断处续开关(docs/llm-duanchu-xu-20261108.md·默认开)
+        (function(){
+          var _contOn = !(typeof P !== 'undefined' && P && P.conf && P.conf.aiContinueOnCut === false);
+          return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
+            '<input type="checkbox" id="s-ai-continue-on-cut" ' + (_contOn ? 'checked ' : '') + 'onchange="_togglePConf(\'aiContinueOnCut\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
+            '<div style="flex:1;">' +
+              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">回答被截断时从断处接着写（默认启用）</div>' +
+              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">有的中转写到几分钟就把回答掐断，结构化结果只剩半截·过回合会因此中止。开启时把半截交回去请 AI 从断处接着写·拼成完整结果再用·同一次最多接 3 次。每接一次要把整份提示再发一遍（支持缓存的接口花得不多）。关闭则被截断的回答照旧按失败处理。</div>' +
+            '</div>' +
+          '</label>';
+        })() +
         (function(){
           var _wtAgOn = !(P.conf && P.conf.wentianAgentMode === false);
           return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
@@ -731,31 +830,8 @@ openSettings=function(){
             '</div>' +
           '</label>';
         })() +
-          // 活世界演绎·总纲(2026-07-22 翻默认)：一键设/清四组件(民变实体化/边患真入侵/兵败牵动天下/势力活世界)·个体开关仍在下方逐项细调
           (function(){
-            var _re = !(P.conf && P.conf.revoltEntityEnabled === false);
-            var _bi = !(P.conf && P.conf.borderInvasionEnabled === false);
-            var _wr = !(P.conf && P.conf.worldReactorBattleEnabled === false);
-            var _flw = true; try { _flw = (typeof GM!=='undefined' && GM && typeof GM._factionLivingWorld==='boolean') ? (GM._factionLivingWorld !== false) : !(typeof P!=='undefined' && P && P.conf && P.conf.factionLivingWorldDefault === false); } catch(_){}
-            var _lwAll = _re && _bi && _wr && _flw;
             return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
-              '<input type="checkbox" id="s-livingworld-master" ' + (_lwAll?'checked ':'') + 'onchange="_tmToggleLivingWorldMaster(this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-              '<div style="flex:1;">' +
-                '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🌏 活世界演绎·总纲（默认启用）</div>' +
-                '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">一键开合下列四项「活世界」：<b>民变实体化</b>、<b>边患真入侵</b>、<b>兵败牵动天下</b>、<b>势力活世界</b>——让民变、外患、列国不再只是数字与文案，而交 AI 真演绎。可在下方逐项细调；勾选表示四项全开。势力活世界随本局存档，其余随游戏设置。</div>' +
-              '</div>' +
-            '</label>';
-          })() +
-          (function(){
-            var _revEntOn = !(P.conf && P.conf.revoltEntityEnabled === false);
-            return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
-              '<input type="checkbox" id="s-revolt-entity" ' + (_revEntOn?'checked ':'') + 'onchange="_togglePConf(\'revoltEntityEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-              '<div style="flex:1;">' +
-                '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">民变实体化（默认启用·实验）</div>' +
-                '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">民变闹到「暴动」及以上时具象化为<b>真实体</b>并交 <b>AI 演绎</b>：起真旗号·立有名有姓的渠帅·定纲领；此后每回合由 AI 决断攻守/裹挟/分裂合流/僭号建国·并按你的招抚旨意<b>真谈判</b>（讨价/诈许/真降皆有可能·银子真扣）。占据的府县真易手。被剿/瓦解则军散档除；打到顶级=<b>兵临京师三拍</b>（有储君则继统续玩残局）。无 AI 时落确定性兜底。每回合约多 1-2 次轻量调用（走次要 API）。关闭时维持原五级抽象台账。</div>' +
-              '</div>' +
-            '</label>' +
-            '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
               '<input type="checkbox" id="s-border-invasion" ' + ((!(P.conf && P.conf.borderInvasionEnabled === false))?'checked ':'') + 'onchange="_togglePConf(\'borderInvasionEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
               '<div style="flex:1;">' +
                 '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">边患·真实入侵（默认启用·实验）</div>' +
@@ -787,31 +863,12 @@ openSettings=function(){
         '</label>' +
         // Phase F3·2026-05-10·NPC 决策精细化开关
         (function(){
-          var _npcAi = !(P.conf && P.conf.npcAiPrecision === false);
           var _npcPolish = !(P.conf && P.conf.npcAiCosmeticEnrich === false);
           return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-top:1px dotted var(--bdr);cursor:pointer;">' +
-            '<input type="checkbox" id="s-npc-ai" ' + (_npcAi?'checked ':'') + 'onchange="_togglePConf(\'npcAiPrecision\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-            '<div style="flex:1;">' +
-              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">NPC 势力真决策（LLM 精细推演·真实改动数据）</div>' +
-              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">关闭：NPC 奏疏/诏令/朝议/人事主要走本地模板。开启：每回合按优先级调用 LLM，让非玩家势力产生可落账的财政、军务、外交、地政等行动；结果会进入势力 AI 账本、近事和后续推演依据。需有主 API key。</div>' +
-            '</div>' +
-          '</label>' +
-          '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-top:1px dotted var(--bdr);cursor:pointer;">' +
             '<input type="checkbox" id="s-npc-polish" ' + (_npcPolish?'checked ':'') + 'onchange="_togglePConf(\'npcAiCosmeticEnrich\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
             '<div style="flex:1;">' +
               '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">NPC 文字润色（cosmetic·不改数据）</div>' +
               '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">只润色 NPC 已有奏疏/诏令的文辞显示，不新增行动、不改财政军务外交地政；用于和“真决策”区分。</div>' +
-            '</div>' +
-          '</label>';
-        })()+
-        // v2.6 Slice 0·廷议 v3 toggle·默认 ON (useTinyiV3 != false)·user 主动关到 v2 fallback
-        (function(){
-          var _v3On = !(P.conf && P.conf.useTinyiV3 === false);
-          return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-top:1px dotted var(--bdr);cursor:pointer;">' +
-            '<input type="checkbox" id="s-tinyi-v3" ' + (_v3On?'checked ':'') + 'onchange="_togglePConf(\'useTinyiV3\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-            '<div style="flex:1;">' +
-              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">廷议·新框架 v3 (8 阶段·默认启用)</div>' +
-              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">默认启用 v3 廷议·8 阶段政治模拟 (议前预审/起议/辩议/廷推/钦定/草诏/用印/追责)。关闭则退回 v2 (简陋 5 阶段·已加 ChronicleTracker/ClassEngine fallback)。sprint 测试期遇 bug 关掉走 v2。</div>' +
             '</div>' +
           '</label>';
         })()+
@@ -871,13 +928,13 @@ openSettings=function(){
             '</div>' +
           '</label>';
         })()+
-        // Scandal·科场弊案 (opt-in·默认关·2026-07-01·补设置开关·此前仅 console 可开) ───
+        // 科场弊案默认开启，保留显式关闭 ───
         (function(){
-          var _on = !!(P.conf && P.conf.useNewKejuScandal === true);
+          var _on = !(P.conf && P.conf.useNewKejuScandal === false);
           return '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-top:1px dotted var(--bdr);cursor:pointer;">' +
             '<input type="checkbox" id="s-keju-scandal" ' + (_on?'checked ':'') + 'onchange="_togglePConf(\'useNewKejuScandal\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
             '<div style="flex:1;">' +
-              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🎓 科场弊案（默认关）</div>' +
+              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🎓 科场弊案（默认开启）</div>' +
               '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">开启后，科举可能爆出舞弊/科场案（关节、冒籍、鬻题、通关节等），牵连考官士子、引发清议与查办；关闭则不触发弊案链。</div>' +
             '</div>' +
           '</label>';
@@ -891,9 +948,7 @@ openSettings=function(){
       var _mode = ((P.conf && P.conf.experimentalMode) || (P.ai && P.ai.experimentalMode) || 'llm');
       var _isAgent = (_mode === 'agent');
       var _on = !!((P.conf && P.conf.agentUpgradesEnabled) || (P.ai && P.ai.agentUpgradesEnabled));
-      var _ftc = !!((P.conf && P.conf.factionToolDecisionEnabled) || (P.ai && P.ai.factionToolDecisionEnabled));
       var _evu = !!((P.conf && P.conf.eventUnificationEnabled) || (P.ai && P.ai.eventUnificationEnabled));
-      var _ofa = !!((P.conf && P.conf.officeActivationEnabled) || (P.ai && P.ai.officeActivationEnabled));
       var _tlc = !!((P.conf && P.conf.talentCohortEnabled) || (P.ai && P.ai.talentCohortEnabled));
       var h = '<div class="settings-section" style="border-left:3px solid var(--vermillion-400,#c04030);background:rgba(192,64,48,0.04);">' +
         '<h4 style="color:var(--vermillion-300,#d4706a);">🧪 实验模式</h4>' +
@@ -994,18 +1049,6 @@ openSettings=function(){
                 '<div style="font-size:0.68rem;color:var(--txt-d);line-height:1.55;margin-top:0.12rem;">玩家做出格/创造性举措时，agent 先深查真实史例先例再推演其可信后果（硬核×自由的命门交点·让天马行空也有史可依）。</div></div>' +
             '</label>' +
           '</div>';
-          // ── 活世界·势力自主（实验·命门「活世界」·后台 agent 调用·默认关·扩展①）──
-          //   agent 模式默认势力不决策(endturn-systems 不跑 NPC + factionAgentEnabled 被互斥关)→世界静止。此开关经"活世界例外"放行势力 agent③ 满血。
-          var _liveWorldOn = !!(P.conf && P.conf.agentLiveWorldEnabled);
-          h += '<div style="margin-top:0.45rem;padding:0.5rem 0.6rem;background:rgba(120,200,160,0.06);border-radius:3px;">' +
-            '<div style="font-size:0.8rem;color:#9fe0c0;font-weight:600;margin-bottom:0.15rem;">🌍 活世界 · 势力自主决策（实验 · 默认关）</div>' +
-            '<div style="font-size:0.66rem;color:var(--txt-d);opacity:0.85;line-height:1.5;margin-bottom:0.1rem;">agent 模式默认只推演「你的朝廷」·列国/各方势力静止。开启后每回合后台让最强及与你相关的数派势力自主决策（外交/备战/结盟/背叛）·世界不再围你转——服务「活世界」命门。复用已验证的势力 agent（含战略姿态/双向外交）·每派每回合多一次 AI 调用（封顶）。</div>' +
-            '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.35rem 0;border-top:1px dotted rgba(120,200,160,0.25);cursor:pointer;">' +
-              '<input type="checkbox" id="s-agent-liveworld" ' + (_liveWorldOn?'checked ':'') + 'onchange="_togglePConf(\'agentLiveWorldEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-              '<div style="flex:1;"><div style="font-size:0.8rem;color:var(--gold);font-weight:600;">势力自主当家</div>' +
-                '<div style="font-size:0.68rem;color:var(--txt-d);line-height:1.55;margin-top:0.12rem;">每回合后台跑数派非玩家势力的自主推演（激活：最强三派固定 + 与你相关者动态入选）·各派按自己的目标/宿怨/姿态行动并回写世界。需主 API key。</div></div>' +
-            '</label>' +
-          '</div>';
         } else {
           // ── LLM 模式（原"实验玩法"·对现管线的增量增强·各项独立开关）──
           h += '<div style="font-size:0.7rem;color:var(--txt-d);margin:0.25rem 0 0.2rem;line-height:1.5;">LLM 模式：在现有回合管线上叠加的 AI 增强（各项独立·可单独调试）。</div>' +
@@ -1013,44 +1056,9 @@ openSettings=function(){
             '<input type="checkbox" id="s-agent-upgrades" ' + (_on?'checked ':'') + 'onchange="_togglePConf(\'agentUpgradesEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
             '<div style="flex:1;">' +
               '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🧠 启用全部 LLM 升级（默认关·实验）</div>' +
-              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">一键开启 9 项对 LLM 管线的增强：按需取数召回、势力前瞻目标栈、主推演异常路由、朝堂博弈、记忆管家固化、自我反思偏差校正、诏令执行督查、史实顾问引证(仅史实模式)、势力自主当家(激活策略3固定最强+5动态·战略姿态自著)。各项原有独立开关仍可单独调试。需主 API key·会增加 API 调用。</div>' +
+              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">开启对 LLM 管线的增强：按需取数召回、异常路由、朝堂博弈、记忆管家固化、自我反思、诏令执行督查和史实顾问引证。各项原有独立开关仍可单独调试。需主 API key·会增加 API 调用。</div>' +
             '</div>' +
           '</label>' +
-          // ── 官制活化（实验）·总闸·2026-06-20·一键启用官职履职/权限门/改制裁定/agent 按需取数 ──
-          '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;border-top:1px solid rgba(192,64,48,0.15);margin-top:0.3rem;">' +
-            '<input type="checkbox" id="s-office-activation" ' + (_ofa?'checked ':'') + 'onchange="_togglePConf(\'officeActivationEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-            '<div style="flex:1;">' +
-              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🏛️ 启用官制活化（默认关·实验）</div>' +
-              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">让死的官制活起来：①职权舆图喂推演 ②官员履职度(才+五常·失职衰减·与主动行动耦合) ③权限门(掌“征税”之权出缺/失职→实征打折·腐败涨) ④AI 裁定式改制(玩家自由改官制·官僚抵抗·拟制两回合) ⑤官署按需细查(agent 走次要 API·返职责描述)。各刀另有独立开关可单独调试·会增加 API 调用。</div>' +
-            '</div>' +
-          '</label>' +
-          // ── 官制活化·细粒度（活化四刀/recall/出缺补员各独立开关·总闸开则全覆盖·此处供总闸关时单独调；默认开者可在此关·2026-07-01）──
-          '<div style="font-size:0.74rem;color:var(--gold-d);margin:0.45rem 0 0.15rem;padding-top:0.35rem;border-top:1px dashed rgba(192,64,48,0.22);">🏛️ 官制活化·细粒度（总闸开则四刀全启；下列供总闸关时单独调·默认开者可在此关）</div>' +
-          (function(){
-            var _acts = [
-              ['officePowerPerceptionEnabled','职权舆图（默认开）','把官制结构(谁掌何权/才德/履职/出缺)喂进 AI 推演·纯增益无 balance 后果。',true],
-              ['officeDutyStateEnabled','官员履职度','官员履职度(才+五常)·失职衰减·与主动行动耦合(影响 balance)。',false],
-              ['officeAuthorityGateEnabled','权限门控','掌“征税”等权者出缺/失职→实征打折·腐败涨(影响 balance)。',false],
-              ['officeReformAdjudicationEnabled','改制裁定','玩家自由改官制→官僚抵抗·拟制两回合·AI 裁定准驳。',false],
-              ['officeCharterEnabled','设衙章程','下诏设新衙门时 AI 拟开衙章程：正名·职掌·官职表(品级/编制/职权/月俸)·首任荐单·开办费(国库真扣)，廷议裁定后按章开衙。须同开「改制裁定」方有拟制态可拟(增 AI 子调用)。',false],
-              ['officeDynMigrationEnabled','旧衙归树','把历年「设衙门」攒下的权设台账衙门一次性迁入官制树·著为定制：岁支旧账停走·员额俸给改循官制·旧掌其事者荐正授入建议库·有 AI 则补章程定职官表。开一次迁一次·并账不重立。',false],
-              ['officeRecallAgentEnabled','官署按需细查','主推演对焦点衙门发 agent 子调用取职责细节(走次要 API·增调用)。',false],
-              ['officeVacancyEnabled','出缺补员（默认开）','官员亡故/致仕留缺→按建制走出缺·可被补员(关则不自动出缺)。',true]
-            ];
-            var _ah = '';
-            for (var _ai2 = 0; _ai2 < _acts.length; _ai2++) {
-              var _ac = _acts[_ai2];
-              var _acOn = _ac[3]
-                ? !((P && P.conf && P.conf[_ac[0]] === false) || (P && P.ai && P.ai[_ac[0]] === false))
-                : !!((P && P.conf && P.conf[_ac[0]]) || (P && P.ai && P.ai[_ac[0]]));
-              _ah += '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.3rem 0;cursor:pointer;border-top:1px dotted rgba(192,64,48,0.12);">' +
-                '<input type="checkbox" ' + (_acOn ? 'checked ' : '') + 'onchange="_togglePConf(\'' + _ac[0] + '\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-                '<div style="flex:1;"><div style="font-size:0.8rem;color:var(--gold);font-weight:600;">' + _ac[1] + '</div>' +
-                '<div style="font-size:0.68rem;color:var(--txt-d);line-height:1.5;margin-top:0.1rem;">' + _ac[2] + '</div></div>' +
-                '</label>';
-            }
-            return _ah;
-          })() +
           // ── 官制·机制深化（S1/S4·各独立开关·与上「官制活化」并行·默认关·2026-06-30）──
           '<div style="font-size:0.74rem;color:var(--gold-d);margin:0.45rem 0 0.15rem;padding-top:0.35rem;border-top:1px dashed rgba(192,64,48,0.22);">🏛️ 官制·机制深化（独立开关·默认关·开后官制真撬动财政/吏治/阴谋/人才/皇权）</div>' +
           (function(){
@@ -1075,15 +1083,8 @@ openSettings=function(){
             }
             return _hh;
           })() +
-          // 【A·S4】势力按需取数·单独 opt-in(总闸已含·此处供隔离试)·换深度非降本
-          '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;border-top:1px solid rgba(192,64,48,0.15);margin-top:0.3rem;">' +
-            '<input type="checkbox" id="s-faction-toolcall" ' + (_ftc?'checked ':'') + 'onchange="_togglePConf(\'factionToolDecisionEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-            '<div style="flex:1;">' +
-              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🔧 势力按需取数（A·单独试·默认关）</div>' +
-              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">势力决策改 tool-calling：只给核心情报+工具，势力自己按需查对手/朝堂/往绩/世界/家底/历史先例(复用②检索)。<b>换决策深度，非降本</b>(2 轮·可能略增调用)。开后看控制台 <code>GM._factionToolStats</code> 观察查询行为。关 = 原单发不变。</div>' +
-            '</div>' +
-          '</label>' +
-          // 【事件系统统一·S1】统一事件总线开关·独立(不并 LLM 升级总闸·同势力按需取数那样单独 opt-in)
+          // 「势力按需取数」开关已撤（11-11）：势力调度由绑定的真人按职任一次问完，工具查回来的都是提示词里已有的资料
+          // 【事件系统统一·S1】统一事件总线开关·独立(不并 LLM 升级总闸·单独 opt-in)
           '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;border-top:1px solid rgba(192,64,48,0.15);margin-top:0.3rem;">' +
             '<input type="checkbox" id="s-event-unification" ' + (_evu?'checked ':'') + 'onchange="_togglePConf(\'eventUnificationEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
             '<div style="flex:1;">' +
@@ -1105,31 +1106,90 @@ openSettings=function(){
       return h;
     })()+
 
-    // ── 战斗规则·确定性战果 (默认开·2026-07-05 翻默认·原 opt-in 2026-06-15) ──
+    // ── 新推演施工·事的容器（甲1a·2026-11-07）＋ 新裁判推演模式开关与心得管理（默认关）──
     (function(){
-      var _on = !(P.conf && P.conf.deterministicCasualties === false);
-      return '<div class="settings-section"><h4>战斗规则</h4>' +
-        '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;">' +
-        '<input type="checkbox" id="s-det-cas" ' + (_on?'checked ':'') + 'onchange="_togglePConf(\'deterministicCasualties\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-        '<div style="flex:1;">' +
-          '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">⚔️ 确定性战果（默认开）</div>' +
-          '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">开启后（默认），当推演 AI 漏报或给出离谱伤亡时，改由战斗引擎按双方兵力、地形、城防、季节确定性核算战损，机械可信度更高；关闭则一切战果由 AI 自由裁量。</div>' +
+      var _mlOn = !!(P.conf && P.conf.mattersLedgerEnabled === true);
+      var _refOn = !!(typeof TM !== 'undefined' && TM.Referee && TM.Referee.Harness && typeof TM.Referee.Harness.isEnabled === 'function'
+        ? TM.Referee.Harness.isEnabled(P)
+        : (P.conf && P.conf.refereeModeEnabled === true));
+      var _refInsCap = Math.max(1, Math.min(parseInt((P.conf && P.conf.refereeInsightCap), 10) || 200, 1000));
+      var _refMsrCap = Math.max(1, Math.min(parseInt((P.conf && P.conf.refereeMeasureCap), 10) || 100, 500));
+      var _insHtml = typeof _renderRefereeInsightsHtml === 'function' ? _renderRefereeInsightsHtml() : '';
+      return '<div class="settings-section"><h4>新推演施工（实验）</h4>' +
+        '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);cursor:pointer;">' +
+          '<input type="checkbox" id="s-referee-mode" ' + (_refOn?'checked ':'') + 'onchange="_toggleRefereeModeEnabled(this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
+          '<div style="flex:1;">' +
+            '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">⚖️ 新裁判推演模式（默认关·实验）</div>' +
+            '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">过回合改由多轮工具核办案单＋独立史官按公开回执成史，不混入旧主写回。关闭即恢复默认推演。</div>' +
+          '</div>' +
+        '</label>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;padding:0.4rem 0;border-bottom:1px dotted var(--bdr);font-size:0.74rem;color:var(--txt-d);">' +
+          '<label style="display:inline-flex;align-items:center;gap:0.35rem;">心得上限 <input type="number" id="s-referee-insight-cap" min="1" max="1000" value="' + _refInsCap + '" onchange="_setRefereeInsightCap(this.value)" style="width:4.5rem;"></label>' +
+          '<label style="display:inline-flex;align-items:center;gap:0.35rem;">记量上限 <input type="number" id="s-referee-measure-cap" min="1" max="500" value="' + _refMsrCap + '" onchange="_setRefereeMeasureCap(this.value)" style="width:4.5rem;"></label>' +
         '</div>' +
-      '</label></div>';
+        '<div id="s-referee-insights-box" style="padding:0.45rem 0;border-bottom:1px dotted var(--bdr);">' + _insHtml + '</div>' +
+        '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;">' +
+          '<input type="checkbox" id="s-matters-ledger" ' + (_mlOn?'checked ':'') + 'onchange="_togglePConf(\'mattersLedgerEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
+          '<div style="flex:1;">' +
+            '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">事的容器（默认关）</div>' +
+            '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">只读：每次过回合，把诏令、承诺、要务、待议、奏疏等旧账整理成一份案单，随存档保存。不改动世界、不调模型、不影响推演。供新推演施工用。</div>' +
+          '</div>' +
+        '</label>' +
+        // 人2（2026-11-09）：各机制扮演人物时读同一份「他是谁」（tm-person.js）；默认关
+        '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;">' +
+          '<input type="checkbox" id="s-person-unified" ' + (P.conf && P.conf.personUnifiedEnabled === true ? 'checked ' : '') + 'onchange="_togglePConf(\'personUnifiedEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
+          '<div style="flex:1;">' +
+            '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">人物统一底子（默认关）</div>' +
+            '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">同一个人在问对、常朝等场合由 AI 扮演时，性情、特质、口吻、立场与所求，连同他知道什么、不知道什么，都读同一份底子，不再各写各的；场合只决定怎么说。已接：问对、常朝、廷议、御前、朝议插话、奏疏、书信、NPC 自主。</div>' +
+          '</div>' +
+        '</label>' +
+      '</div>';
     })()+
 
-    // ── 党争/阶层·LLM 校准 (默认开·2026-07 补设置开关·此前仅 console·耗 API) ──
     (function(){
-      var _on = !(P.conf && P.conf.partyClassLlmEnabled === false);
+      var _ofa = window.TM && TM.OfficeFlags ? TM.OfficeFlags.masterOn() : (P.conf && typeof P.conf.officeActivationEnabled === 'boolean' ? P.conf.officeActivationEnabled : !(P.ai && P.ai.officeActivationEnabled === false));
+      return '<div class="settings-section"><h4>官制活化</h4>' +
+'<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;border-top:1px solid rgba(192,64,48,0.15);margin-top:0.3rem;">' +
+            '<input type="checkbox" id="s-office-activation" ' + (_ofa?'checked ':'') + 'onchange="_togglePConf(\'officeActivationEnabled\',this.checked);closeSettings();openSettings();" style="margin-top:0.15rem;flex-shrink:0;">' +
+            '<div style="flex:1;">' +
+              '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🏛️ 官制活化（默认开启）</div>' +
+              '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">让死的官制活起来：①职权舆图喂推演 ②官员履职度(才+五常·失职衰减·与主动行动耦合) ③权限门(掌“征税”之权出缺/失职→实征打折·腐败涨) ④AI 裁定式改制(玩家自由改官制·官僚抵抗·拟制两回合) ⑤官署按需细查(agent 走次要 API·返职责描述)。同时启用设衙章程与旧衙归树，旧机构迁入官制后停止旧预算扣支，避免重复支出。关闭总闸后可逐项选择；部分功能增加 API 调用。</div>' +
+            '</div>' +
+          '</label>' +
+          // ── 官制活化·细粒度（活化四刀/recall/出缺补员各独立开关·总闸开则全覆盖·此处供总闸关时单独调；默认开者可在此关·2026-07-01）──
+          '<div style="font-size:0.74rem;color:var(--gold-d);margin:0.45rem 0 0.15rem;padding-top:0.35rem;border-top:1px dashed rgba(192,64,48,0.22);">🏛️ 官制活化·细粒度（总闸开启时统一生效；关闭总闸后可逐项选择，出缺补员独立设置）</div>' +
+          (function(){
+            var _acts = [
+              ['officePowerPerceptionEnabled','职权舆图（默认开）','把官制结构(谁掌何权/才德/履职/出缺)喂进 AI 推演·纯增益无 balance 后果。',true],
+              ['officeDutyStateEnabled','官员履职度','官员履职度(才+五常)·失职衰减·与主动行动耦合(影响 balance)。',false],
+              ['officeAuthorityGateEnabled','权限门控','掌“征税”等权者出缺/失职→实征打折·腐败涨(影响 balance)。',false],
+              ['officeReformAdjudicationEnabled','改制裁定','玩家自由改官制→官僚抵抗·拟制两回合·AI 裁定准驳。',false],
+              ['officeCharterEnabled','设衙章程','下诏设新衙门时 AI 拟开衙章程：正名·职掌·官职表(品级/编制/职权/月俸)·首任荐单·开办费(国库真扣)，廷议裁定后按章开衙。须同开「改制裁定」方有拟制态可拟(增 AI 子调用)。',false],
+              ['officeDynMigrationEnabled','旧衙归树','把历年「设衙门」攒下的权设台账衙门一次性迁入官制树·著为定制：岁支旧账停走·员额俸给改循官制·旧掌其事者荐正授入建议库·有 AI 则补章程定职官表。开一次迁一次·并账不重立。',false],
+              ['officeRecallAgentEnabled','官署按需细查','主推演对焦点衙门发 agent 子调用取职责细节(走次要 API·增调用)。',false],
+              ['officeVacancyEnabled','出缺补员（默认开）','官员亡故/致仕留缺→按建制走出缺·可被补员(关则不自动出缺)。',true]
+            ];
+            var _ah = '';
+            for (var _ai2 = 0; _ai2 < _acts.length; _ai2++) {
+              var _ac = _acts[_ai2];
+              var _acOn = _ac[0] !== 'officeVacancyEnabled' && _ofa ? true : _ac[3]
+                ? !((P && P.conf && P.conf[_ac[0]] === false) || (P && P.ai && P.ai[_ac[0]] === false))
+                : !!((P && P.conf && P.conf[_ac[0]]) || (P && P.ai && P.ai[_ac[0]]));
+              _ah += '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.3rem 0;cursor:pointer;border-top:1px dotted rgba(192,64,48,0.12);">' +
+                '<input type="checkbox" ' + (_acOn ? 'checked ' : '') + ((_ofa && _ac[0] !== 'officeVacancyEnabled') ? 'disabled ' : '') + 'onchange="_togglePConf(\'' + _ac[0] + '\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
+                '<div style="flex:1;"><div style="font-size:0.8rem;color:var(--gold);font-weight:600;">' + _ac[1] + '</div>' +
+                '<div style="font-size:0.68rem;color:var(--txt-d);line-height:1.5;margin-top:0.1rem;">' + _ac[2] + '</div></div>' +
+                '</label>';
+            }
+            return _ah;
+          })()
+        + '</div>';
+    })()+
+
+    // 党派自主行动仍保留独立设置。
+    (function(){
       var _pon = !(P.conf && P.conf.partyInferenceEnabled === false);
-      return '<div class="settings-section"><h4>AI 校准</h4>' +
-        '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;">' +
-        '<input type="checkbox" id="s-party-class-llm" ' + (_on?'checked ':'') + 'onchange="_togglePConf(\'partyClassLlmEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
-        '<div style="flex:1;">' +
-          '<div style="font-size:0.82rem;color:var(--gold);font-weight:600;">🎭 党争/阶层·LLM 校准（默认开）</div>' +
-          '<div style="font-size:0.7rem;color:var(--txt-d);line-height:1.55;margin-top:0.15rem;">开启后（默认），游戏按剧本设定的党派/阶层，在每回合推演及你临朝理事时用 AI 精细校准各党派、各阶层对时局的态度与倾向（耗 API）；关闭则省这部分 AI 调用，党派/阶层动态退回内置机械信号规则（仍照常演化，只是不再逐回合 AI 精修）。</div>' +
-        '</div>' +
-      '</label>' +
+      return '<div class="settings-section"><h4>党派自主行动</h4>' +
         '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;border-top:1px dotted var(--bdr);">' +
         '<input type="checkbox" id="s-party-inference" ' + (_pon?'checked ':'') + 'onchange="_togglePConf(\'partyInferenceEnabled\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
         '<div style="flex:1;">' +
@@ -1139,7 +1199,7 @@ openSettings=function(){
       '</label></div>';
     })()+
 
-    // ── 玩法机制·深化 (opt-in·默认关·2026-07-01·补设置开关·此前仅 console 可开·确定性玩法非 AI) ──
+    // 可选玩法按各项说明采用默认值，仍允许玩家显式关闭。
     (function(){
       var _mechs = [
         ['worldReactorBattleEnabled','⚔️ 兵败牵动天下（默认启用）','开启后（默认），一方在会战中大败，其军事实力确定性受损，并联动编年记述天下反应；关闭则战败只走 AI 自由裁量，不自动折损实力。'],
@@ -1147,9 +1207,9 @@ openSettings=function(){
         ['conspiracyResolutionEnabled','⚖️ 逆案裁断·阴谋真发动（默认启用）','开启后（默认），朝中阴谋不再只是叙事摆设：叙事里「即将发动」且涉弑君/篡位/兵变/清君侧的密谋会被播种为确定性机械阴谋、逐回合酝酿；交 AI 演绎两回合仍无人收束者，引擎按主谋身份走五等发动出口——先过君威硬门（皇权或皇威够高则一律未遂就擒），过门后拥兵者兵变流亡、内竖谋宫变废立、图谋社稷者交裁决器定生死（有储君则继统续玩）、构陷政敌者诬敌下狱、聚众举义者化入民变渠帅；凡事发，同谋随主谋连坐下狱。关闭则阴谋交 AI 自由裁量、迁延自破、同谋不连坐（旧行为等价）。'],
         ['populationBottomUpEnabled','👥 人口自下而上（默认关）','开启后，人口增长发生在各叶级政区、按当地民心与承载力分别核算并写入地方户口；关闭则走全局粗粒度增长。'],
         ['cognitionFeedbackEnabled','🎭 认知反馈·忠诚（默认关·未充分实测）','开启后，臣子被贬则渐离心、受知遇则渐效忠——把「知遇/贬谪」从叙事落到忠诚数值动平衡；关闭则忠诚不因升降迁谪自动漂移。此项动平衡幅度未充分验证，酌情开启。'],
-        ['agencyWatchEnabled','🕵 密探常侦（默认关）','开启后，常设的直属天子密探机构（治理面板可诏设，依机构独立性识别，台谏不算）逐回合暗中侦缉，确定性推高在酿阴谋的败露进度；衙门够力时，朝中百官暗动亦入耳目，以「密探风闻」呈御案（只报风闻类别，真相须下诏穷治）。机构腐败、缺员则侦缉效力打折，特务坐大另有反噬制衡。关闭则查案只靠陛下亲自下诏。'],
-        ['marchSystemEnabled','🏇 军令·移防（默认关）','开启后，「朝野内情→军事要务」中我方驻防军队可直接下移防军令：指定目的地，行军按路程、季节、兵种逐回合推进，抵达自动接防（在途进度在抽屉与过回合报告可见）；有地图剧本走真寻路，无路可达则拒单。关闭则军队调动仅经诏令由 AI 推演。'],
-        ['disasterSimEnabled','🌾 天时·灾异推演（默认关）','开启后，天灾由游戏自身环境模拟发生：气候严酷期（如小冰河）、国土过载、地方积弊都会推高灾异概率，灾种随季节物候（春夏旱、盛夏洪、夏秋蝗、冬春疫），同一局面必得同一天时（确定性，不掷骰）。灾起后赈济、粮价、流民、民变等既有机制原样联动。关闭则天灾仅由 AI 叙事偶发。'],
+        ['agencyWatchEnabled','🕵 密探常侦（默认开启）','开启后，常设的直属天子密探机构（治理面板可诏设，依机构独立性识别，台谏不算）逐回合暗中侦缉，确定性推高在酿阴谋的败露进度；衙门够力时，朝中百官暗动亦入耳目，以「密探风闻」呈御案（只报风闻类别，真相须下诏穷治）。机构腐败、缺员则侦缉效力打折，特务坐大另有反噬制衡。关闭则查案只靠陛下亲自下诏。'],
+        ['marchSystemEnabled','🏇 军令·移防（默认开启）','开启后，「朝野内情→军事要务」中我方驻防军队可直接下移防军令：指定目的地，行军按路程、季节、兵种逐回合推进，抵达自动接防（在途进度在抽屉与过回合报告可见）；有地图剧本走真寻路，无路可达则拒单。关闭则军队调动仅经诏令由 AI 推演。'],
+        ['disasterSimEnabled','🌾 天时·灾异推演（默认开启）','开启后，天灾由游戏自身环境模拟发生：气候严酷期（如小冰河）、国土过载、地方积弊都会推高灾异概率，灾种随季节物候（春夏旱、盛夏洪、夏秋蝗、冬春疫），同一局面必得同一天时（确定性，不掷骰）。灾起后赈济、粮价、流民、民变等既有机制原样联动。关闭则天灾仅由 AI 叙事偶发。'],
         ['edictDiplomacyEnabled','🕊 诏令·外交动词（默认关）','开启后，诏书中点名他国势力的「议和罢兵」「征讨宣战」「开互市」「纳岁币」将确定性落地：议和真止战并上停战期，宣战入战争法则（师出无名有代价），互市岁币真金出入国库并牵动皇威。诏书须点名对象势力方生效；否定语（如「不许议和」「罢互市」）不会被误执行。关闭则对外意志仅由 AI 推演斟酌。'],
         ['deptReplyEnabled','📋 部议限期·有司回奏（默认关）','开启后，常朝「发部议」交办有司的事项有真限期：逐回合催办、临期在常朝议程加急，限满由承办衙门主官具本回奏（呈御案时政）——主官虚悬则逾期无人回奏（可补官或申饬督办），主官离心则回奏敷衍塞责，可循报穷究。关闭则部议交办仅在常朝议程中列示，无人回奏。'],
         ['threatVarLinkEnabled','⚔ 外患威胁·联动战和（默认关）','开启后，剧本中声明了所系势力的威胁类变量（如绍宋「金军威胁等级」系于大金）不再是死数：逐回合向该势力实际实力与战和态势缓慢靠拢（史事抉择的冲击保留为渐衰的偏离，不被硬覆写），且该势力施加的边境风险随威胁值增减——威胁愈高边警愈紧，弭兵休战或削其实力则威胁渐消，「威胁≤N」类目标从此可经真实战和达成。关闭则此类变量仅由史事抉择拨动。'],
@@ -1158,14 +1218,16 @@ openSettings=function(){
         ['clanGrowthEnabled','👑 宗藩世禄·随宗室繁衍（默认关）','开启后，「宗藩世禄」岁支不再是恒定账：凡朝代处于宗室压力时期（如明中后期，由朝代预设驱动），享世禄的王爵宗支数随宗室人口逐年繁衍同步攀升——开国不过数十家，数十年后宗禄渐成财政巨壑，是为宗禄之螺旋（确定性复利，开启时以当前账面为种子不跳变）。宗禄难支另有既有的宗室生计危机联动。关闭则宗藩世禄按恒定王爵数计。'],
         ['zoushuGenEnabled','📜 百官有事·主动上奏（默认关）','开启后，朝中对口衙门主官会就真实国事主动具疏，入常朝「百官奏疏」议程：地方民变由兵事主官奏闻、新罹灾异由钱谷主官请赈、部门积弊与部务逾期由风宪科道纠劾催督。所奏皆取自当下实况（确定性，不掷骰），同一事由六回合内不重奏；对口衙门主官虚悬则此事无人入奏——缺员之弊自见。关闭则常朝议程无百官主动上奏。'],
         ['sysPTieringEnabled','⚡ AI 省流·分级系统提示（默认关）','开启后，过回合的各专项子推演（财政/军事/势力/诏令/认知/快照）只携带各自任务所需的系统提示段落，而非整份剧本大提示——一回合可省大量输入 token（省钱且提速），主推演与对话不受影响。若开启后出现人名地名错乱等异常，请关闭并反馈。'],
-        ['reportedViewEnabled','🕯 奏报失真·据奏与实情（默认关·仅严格史实模式生效）','开启后（且开局选了「严格史实」模式），朝廷数值面板所见渐为有司上报的「据奏值」——吏治愈坏、经手之臣愈离心，粉饰愈甚（同一回合数字恒定不乱跳，确定性推导不掷骰）；实情须经厂卫密奏、诏狱推问、派员核查方得掀见，掀开后若干回合内显实情。凡失真数字均标「据奏」徽以示口径。此为地基开关：各数值面板分波接入中（财政→民心→户口→军额→吏治），未接入的面板暂仍显实情。关闭或非严格史实模式则一切照旧。']
+        ['reportedViewEnabled','🕯 奏报失真·据奏与实情（默认开启·仅严格史实模式生效）','开启后（且开局选了「严格史实」模式），朝廷数值面板所见渐为有司上报的「据奏值」——吏治愈坏、经手之臣愈离心，粉饰愈甚（同一回合数字恒定不乱跳，确定性推导不掷骰）；实情须经厂卫密奏、诏狱推问、派员核查方得掀见，掀开后若干回合内显实情。凡失真数字均标「据奏」徽以示口径。此为地基开关：各数值面板分波接入中（财政→民心→户口→军额→吏治），未接入的面板暂仍显实情。关闭或非严格史实模式则一切照旧。']
       ];
-      var _mh = '<div class="settings-section"><h4>玩法机制·深化（实验·默认关）</h4>' +
-        '<div style="font-size:0.7rem;color:var(--txt-d);margin:0 0 0.2rem;line-height:1.5;">确定性玩法深化，不依赖 AI；默认关以保持零回归，逐项 opt-in。</div>';
+      var _mh = '<div class="settings-section"><h4>玩法机制·深化</h4>' +
+        '<div style="font-size:0.7rem;color:var(--txt-d);margin:0 0 0.2rem;line-height:1.5;">各项机制按说明默认开启或保留选用；关闭某项只影响该机制，正式玩法持续运行。</div>';
       for (var _mi = 0; _mi < _mechs.length; _mi++) {
         var _m = _mechs[_mi];
-        // worldReactorBattleEnabled/negotiationSessionsEnabled 默认 ON(显式 false 才关·勾选态须反映新默认);其余机制仍默认 OFF
-        var _mon = (_m[0] === 'worldReactorBattleEnabled' || _m[0] === 'negotiationSessionsEnabled' || _m[0] === 'conspiracyResolutionEnabled') ? !(P && P.conf && P.conf[_m[0]] === false) : !!(P && P.conf && P.conf[_m[0]]);
+        // 勾选态反映引擎默认值、历史偏好及剧本限制。
+        var _mon = ['worldReactorBattleEnabled', 'negotiationSessionsEnabled', 'conspiracyResolutionEnabled', 'marchSystemEnabled', 'disasterSimEnabled', 'agencyWatchEnabled', 'reportedViewEnabled'].indexOf(_m[0]) >= 0 ? !(P && P.conf && P.conf[_m[0]] === false) : !!(P && P.conf && P.conf[_m[0]]);
+        if (_m[0] === 'agencyWatchEnabled' && !(P.conf && typeof P.conf.agencyWatchEnabled === 'boolean') && P.ai && typeof P.ai.agencyWatchEnabled === 'boolean') _mon = P.ai.agencyWatchEnabled;
+        if (_m[0] === 'marchSystemEnabled' && !(P.conf && typeof P.conf.marchSystemEnabled === 'boolean')) _mon = !(P.battleConfig && P.battleConfig.marchConfig && P.battleConfig.marchConfig.enabled === false);
         _mh += '<label style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.4rem 0;cursor:pointer;border-top:1px dotted var(--bdr);">' +
           '<input type="checkbox" ' + (_mon?'checked ':'') + 'onchange="_togglePConf(\'' + _m[0] + '\',this.checked)" style="margin-top:0.15rem;flex-shrink:0;">' +
           '<div style="flex:1;"><div style="font-size:0.82rem;color:var(--gold);font-weight:600;">' + _m[1] + '</div>' +
@@ -1206,6 +1268,9 @@ openSettings=function(){
     "<div class=\"rw\"><div class=\"fd q\"><label>\u51B3\u7B56\u8BB0\u5F55</label><input type=\"number\" id=\"s-mem-dec\" value=\""+(P.conf.playerDecisionKeep||30)+"\" min=\"5\" max=\"100\"></div>"+
     "<div class=\"fd q\"><label>\u53D9\u4E8B\u8BB0\u5FC6</label><input type=\"number\" id=\"s-mem-chr\" value=\""+(P.conf.chronicleKeep||10)+"\" min=\"3\" max=\"50\"></div>"+
     "<div class=\"fd q\"><label>\u5BF9\u8BDD\u5386\u53F2</label><input type=\"number\" id=\"s-mem-conv\" value=\""+(P.conf.convKeep||40)+"\" min=\"10\" max=\"200\"></div></div></div>"+
+
+    // 文风（2026-11-07 同志定）：照旧/文言/半文半白/白话，各栏可单设，人物说话另设开关；这一节由 tm-wenfeng.js 出
+    ((window.TM && TM.Wenfeng) ? TM.Wenfeng.settingsHtml() : '')+
 
     // AI生成字数
     "<div class=\"settings-section\"><h4>AI\u751F\u6210\u5B57\u6570</h4>"+
@@ -1294,7 +1359,7 @@ openSettings=function(){
 
     // 文风
     "<div class=\"settings-section\"><h4>\u6587\u98CE</h4>"+
-    "<div class=\"rw\"><div class=\"fd\"><label>\u5168\u5C40</label><select id=\"s-style\"><option value=\"\u6587\u5B66\u5316\" "+((P.conf.style||"")=="\u6587\u5B66\u5316"?"selected":"")+">\u6587\u5B66\u5316</option><option value=\"\u53F2\u4E66\u4F53\" "+((P.conf.style||"")=="\u53F2\u4E66\u4F53"?"selected":"")+">\u53F2\u4E66\u4F53</option><option value=\"\u622F\u5267\u5316\" "+((P.conf.style||"")=="\u622F\u5267\u5316"?"selected":"")+">\u622F\u5267\u5316</option><option value=\"\u7AE0\u56DE\u4F53\" "+((P.conf.style||"")=="\u7AE0\u56DE\u4F53"?"selected":"")+">\u7AE0\u56DE\u4F53</option><option value=\"\u7EAA\u4F20\u4F53\" "+((P.conf.style||"")=="\u7EAA\u4F20\u4F53"?"selected":"")+">\u7EAA\u4F20\u4F53</option><option value=\"\u767D\u8BDD\u6587\" "+((P.conf.style||"")=="\u767D\u8BDD\u6587"?"selected":"")+">\u767D\u8BDD\u6587</option></select></div><div class=\"fd\"><label>\u96BE\u5EA6</label><select id=\"s-diff\"><option value=\"narrative\" "+(/^(narrative|\u7B80\u5355|\u53D9\u4E8B)$/.test(P.conf.difficulty||"")?"selected":"")+">\u53D9\u4E8B\u00B7\u6E29\u548C</option><option value=\"standard\" "+(!/^(narrative|\u7B80\u5355|\u53D9\u4E8B|hardcore|\u56F0\u96BE|\u5730\u72F1|\u786C\u6838)$/.test(P.conf.difficulty||"")?"selected":"")+">\u6807\u51C6</option><option value=\"hardcore\" "+(/^(hardcore|\u56F0\u96BE|\u5730\u72F1|\u786C\u6838)$/.test(P.conf.difficulty||"")?"selected":"")+">\u786C\u6838</option></select></div></div>"+
+    "<div class=\"rw\"><div class=\"fd\"><label>全局</label><select id=\"s-style\"><option value=\"文学化\" "+((P.conf.style||"")=="文学化"?"selected":"")+">文学化</option><option value=\"史书体\" "+((P.conf.style||"")=="史书体"?"selected":"")+">史书体</option><option value=\"戏剧化\" "+((P.conf.style||"")=="戏剧化"?"selected":"")+">戏剧化</option><option value=\"章回体\" "+((P.conf.style||"")=="章回体"?"selected":"")+">章回体</option><option value=\"纪传体\" "+((P.conf.style||"")=="纪传体"?"selected":"")+">纪传体</option><option value=\"白话文\" "+((P.conf.style||"")=="白话文"?"selected":"")+">白话文</option></select></div><div class=\"fd\"><label>难度</label><select id=\"s-diff\"><option value=\"narrative\" "+(/^(narrative|简单|叙事)$/.test(P.conf.difficulty||"")?"selected":"")+">叙事·温和</option><option value=\"standard\" "+(!/^(narrative|简单|叙事|hardcore|困难|地狱|硬核)$/.test(P.conf.difficulty||"")?"selected":"")+">标准</option><option value=\"hardcore\" "+(/^(hardcore|困难|地狱|硬核)$/.test(P.conf.difficulty||"")?"selected":"")+">硬核</option></select></div></div>"+
     "<div class=\"fd full\"><label>\u81EA\u5B9A\u4E49\u6587\u98CE</label><textarea id=\"s-cstyle\" rows=\"2\">"+(P.conf.customStyle||"")+"</textarea></div></div>"+
 
     // 模式+AI深度
@@ -1350,6 +1415,9 @@ openSettings=function(){
 
     "<button class=\"bt bp\" onclick=\"sSaveAll()\" style=\"width:100%;padding:0.7rem;font-size:1rem;\">\u4FDD\u5B58\u6240\u6709\u8BBE\u7F6E</button>";
 
+  if (window.TM && TM.APISettings) TM.APISettings.mount();
+  if (window.TM && TM.CallBudgetSettings) TM.CallBudgetSettings.mount();
+  if (typeof _bindRefereeInsightsEvents === 'function') _bindRefereeInsightsEvents();
   _settingsBuildTabs();
   setTimeout(function(){
     var p=_$("s-prov");if(p&&P.ai.provider)p.value=P.ai.provider;
@@ -1371,7 +1439,7 @@ openSettings=function(){
 /** 显示当前上下文窗口检测信息 */
 function _sShowCtxInfo() {
   var el = _$('s-ctx-info'); if (!el) return;
-  var model = P.ai.model || '(未设置)';
+  var model = escHtml(P.ai.model || '(未设置)');
   var k = getModelContextSizeK();
   var layer = P.conf._ctxDetectLayer || '未探测';
   var manual = (P.conf.contextSizeK && P.conf.contextSizeK > 0);
@@ -1495,19 +1563,36 @@ var DEFAULT_RULES="1.\u6570\u503C\u5408\u7406 2.\u89D2\u8272\u72EC\u7ACB 3.\u621
 
 function _sApplyPrimaryApiFields(){
   P.ai.key=_$("s-key")?_$("s-key").value:"";P.ai.url=_$("s-url")?_$("s-url").value:"";P.ai.model=_$("s-model")?_$("s-model").value:"";var _tv=parseFloat(_$("s-temp")?_$("s-temp").value:"");P.ai.temp=isNaN(_tv)?0.8:_tv;var _mv=parseInt(_$("s-mem")?_$("s-mem").value:"");P.ai.mem=isNaN(_mv)?20:_mv;P.ai.provider=_$("s-prov")?_$("s-prov").value:"openai";
+  if (window.TM && TM.APISettings) TM.APISettings.read('primary', P.ai);
 }
-function sSaveAPI(){
+function _sDeviceSettingsReady(){
+  try{if(typeof TM_SaveDB!=='undefined'&&TM_SaveDB.assertWritable)TM_SaveDB.assertWritable();return true;}
+  catch(error){toast('未保存：'+error.message);return false;}
+}
+function sSaveAPI(){ if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
+  if(!_sDeviceSettingsReady())return false;
+  try { if (window.TM && TM.CallBudgetSettings) TM.CallBudgetSettings.validate(); } catch(e) { toast(e.message); return false; }
+  if (_$("s-cors-proxy") && typeof _tmSetWebCorsProxyUrl === 'function') {
+    var _cpr = _tmSetWebCorsProxyUrl(_$("s-cors-proxy").value);
+    if (!_cpr.ok) { toast(_cpr.error); return false; }
+  }
   _sApplyPrimaryApiFields();
   try{ if(typeof tmApplyInsecureTlsConfig==='function') tmApplyInsecureTlsConfig(); }catch(_){}
   // ★2026-07-01·修「桌面端保存主 API key·关游戏再进就丢」:key 真源在 localStorage.tm_api(启动时 tm-player-core.js:257
   //   从此水合 P.ai)·桌面 autoSave 走 _tmStripAiKeyView 故意剥掉 key(不进可分享存档·安全)。原实现桌面分支只 autoSave、
   //   漏写 localStorage.tm_api → 主 key 只活内存·重启即失。改为两端都写 localStorage.tm_api(与 sSaveSecondaryAPI 同范式)·桌面再 autoSave。
-  try{localStorage.setItem("tm_api",JSON.stringify(P.ai));}catch(e){ console.warn("[catch] 静默异常:", e.message || e); }
+  try{(globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem("tm_api",JSON.stringify(P.ai));if((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem("tm_api")!==JSON.stringify(P.ai))throw new Error("配置写后回读不一致");}catch(e){toast("API 配置未保存，请检查本机存储");return false;}
   // 统一交给 saveP：对局中只写 IDB/lite，绝不以纯 P 覆盖桌面崩溃恢复档；非对局再由 saveP 写 Electron。
   if(typeof saveP==='function') saveP();
   toast("\u2705 API\u5DF2\u4FDD\u5B58");
 }
-function sSaveAll(){
+function sSaveAll(){ if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
+  if(!_sDeviceSettingsReady())return false;
+  try { if (window.TM && TM.CallBudgetSettings) TM.CallBudgetSettings.validate(); } catch(e) { toast(e.message); return false; }
+  if (_$("s-cors-proxy") && typeof _tmSetWebCorsProxyUrl === 'function') {
+    var _cprAll = _tmSetWebCorsProxyUrl(_$("s-cors-proxy").value);
+    if (!_cprAll.ok) { toast(_cprAll.error); return false; }
+  }
   // 先把主/次 API 面板全部合入内存，最后一次性写 tm_api；旧实现先持久化旧 secondary，
   // 随后只改内存，导致重启恢复旧次 key。
   _sApplyPrimaryApiFields();
@@ -1518,10 +1603,15 @@ function sSaveAll(){
     var _sm=_$("s-sec-model")?_$("s-sec-model").value.trim():"";
     var _sp=_$("s-sec-prov")?_$("s-sec-prov").value:"openai";
     if(!P.ai)P.ai={};
-    if(_sk||_su||_sm) P.ai.secondary={key:_sk,url:_su,model:_sm,provider:_sp};
+    if(_sk||_su||_sm) {
+      P.ai.secondary={key:_sk,url:_su,model:_sm,provider:_sp};
+      if (window.TM && TM.APISettings) TM.APISettings.read('secondary', P.ai.secondary);
+    }
     else if(P.ai) delete P.ai.secondary;
   }
   P.conf.qijuLookback=parseInt(_$("s-qlb")?_$("s-qlb").value:"5");P.conf.shijiLookback=parseInt(_$("s-slb")?_$("s-slb").value:"5");P.conf.summaryRule=_$("s-sumrule")?_$("s-sumrule").value:"";P.conf.autoSaveTurns=parseInt(_$("s-as-turns")?_$("s-as-turns").value:"5")||5;
+  if (window.TM && TM.CallBudgetSettings) { var callRetryDraft = TM.CallBudgetSettings.readConfig(); if (callRetryDraft) P.conf.aiCallRetryOverrides = callRetryDraft; } // arch-ok: existing settings-save owner commits a fully validated draft.
+  if (window.TM && TM.CallBudgetSettings) { var secondaryRetryDraft = TM.CallBudgetSettings.readSecondaryRetries(); if (secondaryRetryDraft != null) P.conf.aiSecondaryRetryCount = secondaryRetryDraft; } // arch-ok: existing settings-save owner commits the validated secondary request retry preference.
   // AI 记忆容量设置
   P.conf.memoryAnchorKeep=parseInt(_$("s-mem-anchor")?_$("s-mem-anchor").value:"40")||40;
   P.conf.memoryArchiveKeep=parseInt(_$("s-mem-archive")?_$("s-mem-archive").value:"20")||20;
@@ -1568,30 +1658,19 @@ function sSaveAll(){
   P.conf.customStyle=_$("s-cstyle")?_$("s-cstyle").value:"";P.conf.gameMode=_$("s-mode")?_$("s-mode").value:"yanyi";P.conf.aiCallDepth=_$("s-aidepth")?_$("s-aidepth").value:"full";
   P.ai.prompt=_$("s-prompt")?_$("s-prompt").value:"";P.ai.rules=_$("s-rules")?_$("s-rules").value:"";
   try{ if(typeof tmApplyInsecureTlsConfig==='function') tmApplyInsecureTlsConfig(); }catch(_){}
-  try{localStorage.setItem("tm_api",JSON.stringify(P.ai));}catch(e){ console.warn("[catch] 静默异常:", e.message || e); }
+  try{(globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem("tm_api",JSON.stringify(P.ai));if((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem("tm_api")!==JSON.stringify(P.ai))throw new Error("配置写后回读不一致");}catch(e){toast("API 配置未保存，请检查本机存储");return false;}
   saveP(); // 持久化所有设置（含记忆容量配置）
   toast("\u2705 \u5168\u90E8\u5DF2\u4FDD\u5B58");
 }
 
 async function sDetectModels(){
-  var key=_$("s-key")?_$("s-key").value:"";var baseUrl=_$("s-url")?_$("s-url").value:"";
-  if(!key||!baseUrl){toast("\u586B\u5199Key\u548C\u5730\u5740");return;}
-  var st=_$("s-status");if(st)st.textContent="\u68C0\u6D4B\u4E2D...";
-  var modelsUrl=baseUrl.replace(/\/+$/,"");
-  if(modelsUrl.indexOf("/chat/completions")>=0)modelsUrl=modelsUrl.replace("/chat/completions","/models");
-  else{var vm=modelsUrl.match(/(.*\/v\d+)/);modelsUrl=vm?vm[1]+"/models":modelsUrl+"/models";}
-  try{
-    var resp=await fetch(modelsUrl,{method:"GET",headers:{"Authorization":"Bearer "+key}});
-    if(!resp.ok){_$("s-models").style.display="flex";_$("s-models").innerHTML="<span class=\"model-chip\" onclick=\"sPickModel('gpt-4o',this)\">gpt-4o</span><span class=\"model-chip\" onclick=\"sPickModel('deepseek-chat',this)\">deepseek-chat</span><span class=\"model-chip\" onclick=\"sPickModel('claude-3-5-sonnet-20241022',this)\">claude-3-5-sonnet</span>";if(st)st.textContent="\u63A5\u53E3\u4E0D\u53EF\u7528\uFF0C\u5DF2\u663E\u793A\u5E38\u7528";return;}
-    var data=await resp.json();var models=[];
-    if(data.data&&Array.isArray(data.data))models=data.data.map(function(m){return m.id||"";}).filter(Boolean).sort();
-    if(models.length>0){_$("s-models").style.display="flex";var cur=_$("s-model")?_$("s-model").value:"";_$("s-models").innerHTML=models.map(function(m){return "<span class=\"model-chip"+(m===cur?" active":"")+"\" onclick=\"sPickModel('"+m+"',this)\">"+m+"</span>";}).join("");if(st)st.innerHTML="<span style=\"color:var(--green);\">\u2705 "+models.length+"\u6A21\u578B</span>";}
-  }catch(err){if(st)st.textContent="\u5931\u8D25: "+err.message;_$("s-models").style.display="flex";_$("s-models").innerHTML="<span class=\"model-chip\" onclick=\"sPickModel('gpt-4o',this)\">gpt-4o</span><span class=\"model-chip\" onclick=\"sPickModel('deepseek-chat',this)\">deepseek-chat</span>";}
+  if(window.TM&&TM.APISettings)return TM.APISettings.detect('primary');
 }
 function sPickModel(m,el){var inp=_$("s-model");if(inp)inp.value=m;document.querySelectorAll("#s-models .model-chip").forEach(function(c){c.classList.remove("active");});if(el)el.classList.add("active");}
 
 // ══ 次要 API·M3 快模型路由 ══════════════════════════════════════
-function sSaveSecondaryAPI(){
+function sSaveSecondaryAPI(){ if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
+  if(!_sDeviceSettingsReady())return false;
   var sk=_$("s-sec-key")?_$("s-sec-key").value.trim():"";
   var su=_$("s-sec-url")?_$("s-sec-url").value.trim():"";
   var sm=_$("s-sec-model")?_$("s-sec-model").value.trim():"";
@@ -1599,22 +1678,25 @@ function sSaveSecondaryAPI(){
   if(!P.ai)P.ai={};
   if(sk||su||sm){
     P.ai.secondary={key:sk,url:su,model:sm,provider:sp};
-    toast("\u2705 \u6B21 API \u5DF2\u4FDD\u5B58\u00B7\u95EE\u5BF9/\u671D\u8BAE\u5C06\u8D70\u6B64\u914D\u7F6E");
+    if (window.TM && TM.APISettings) TM.APISettings.read('secondary', P.ai.secondary);
+    // 保存成功提示在写后回读通过后发出。
   } else {
     delete P.ai.secondary;
-    toast("\u2705 \u5DF2\u6E05\u7A7A\u6B21 API\u00B7\u56DE\u9000\u4E3B API");
+    // 清除成功提示在写后回读通过后发出。
   }
-  try{localStorage.setItem("tm_api",JSON.stringify(P.ai));}catch(e){}
+  try{(globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem("tm_api",JSON.stringify(P.ai));if((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem("tm_api")!==JSON.stringify(P.ai))throw new Error("配置写后回读不一致");}catch(e){toast("API 配置未保存，请检查本机存储");return false;}
   try{ if(typeof tmApplyInsecureTlsConfig==='function') tmApplyInsecureTlsConfig(); }catch(_){}  // 次 API 地址变了·刷新放行白名单
   saveP();
+  toast(sk||su||sm ? "次 API 已保存" : "已清空次 API，回退主 API");
   // 刷新面板以更新徽标和清除按钮可见性
   try{closeSettings();openSettings();}catch(_){}
 }
 
 function sClearSecondaryAPI(){
+  if(!_sDeviceSettingsReady())return false;
   if(!confirm("\u786E\u5B9A\u6E05\u9664\u6B21 API \u914D\u7F6E\uFF1F"))return;
   if(P.ai)delete P.ai.secondary;
-  try{localStorage.setItem("tm_api",JSON.stringify(P.ai));}catch(e){}
+  try{(globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem("tm_api",JSON.stringify(P.ai));if((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem("tm_api")!==JSON.stringify(P.ai))throw new Error("配置写后回读不一致");}catch(e){toast("API 配置未保存，请检查本机存储");return false;}
   saveP();
   toast("\u5DF2\u6E05\u9664\u6B21 API");
   try{closeSettings();openSettings();}catch(_){}
@@ -1629,33 +1711,7 @@ function sToggleSecondaryEnabled(on){
 }
 
 async function sDetectSecondaryModels(){
-  var key=_$("s-sec-key")?_$("s-sec-key").value.trim():"";
-  var baseUrl=_$("s-sec-url")?_$("s-sec-url").value.trim():"";
-  if(!key||!baseUrl){toast("\u586B\u5199\u6B21 API Key \u548C\u5730\u5740");return;}
-  var st=_$("s-sec-status");if(st)st.textContent="\u68C0\u6D4B\u4E2D\u2026";
-  var modelsUrl=baseUrl.replace(/\/+$/,"");
-  if(modelsUrl.indexOf("/chat/completions")>=0)modelsUrl=modelsUrl.replace("/chat/completions","/models");
-  else{var vm=modelsUrl.match(/(.*\/v\d+)/);modelsUrl=vm?vm[1]+"/models":modelsUrl+"/models";}
-  try{
-    var resp=await fetch(modelsUrl,{method:"GET",headers:{"Authorization":"Bearer "+key}});
-    if(!resp.ok){
-      var ml=_$("s-sec-models");
-      if(ml){ml.style.display="flex";ml.innerHTML="<span class=\"model-chip\" onclick=\"sPickSecModel('gpt-4o-mini',this)\">gpt-4o-mini</span><span class=\"model-chip\" onclick=\"sPickSecModel('claude-haiku-4-5',this)\">claude-haiku-4-5</span><span class=\"model-chip\" onclick=\"sPickSecModel('deepseek-chat',this)\">deepseek-chat</span>";}
-      if(st)st.textContent="\u63A5\u53E3\u4E0D\u53EF\u7528\u00B7\u5DF2\u663E\u793A\u5E38\u7528\u5FEB\u6A21\u578B";
-      return;
-    }
-    var data=await resp.json();var models=[];
-    if(data.data&&Array.isArray(data.data))models=data.data.map(function(m){return m.id||"";}).filter(Boolean).sort();
-    if(models.length>0){
-      var ml2=_$("s-sec-models");
-      if(ml2){ml2.style.display="flex";var cur=_$("s-sec-model")?_$("s-sec-model").value:"";ml2.innerHTML=models.map(function(m){return "<span class=\"model-chip"+(m===cur?" active":"")+"\" onclick=\"sPickSecModel('"+m+"',this)\">"+m+"</span>";}).join("");}
-      if(st)st.innerHTML="<span style=\"color:var(--green);\">\u2705 "+models.length+" \u4E2A\u6A21\u578B</span>";
-    }
-  }catch(err){
-    if(st)st.textContent="\u5931\u8D25\uFF1A"+err.message;
-    var ml3=_$("s-sec-models");
-    if(ml3){ml3.style.display="flex";ml3.innerHTML="<span class=\"model-chip\" onclick=\"sPickSecModel('gpt-4o-mini',this)\">gpt-4o-mini</span><span class=\"model-chip\" onclick=\"sPickSecModel('claude-haiku-4-5',this)\">claude-haiku-4-5</span>";}
-  }
+  if(window.TM&&TM.APISettings)return TM.APISettings.detect('secondary');
 }
 
 function sPickSecModel(m,el){
@@ -1693,7 +1749,7 @@ function _sRenderConnReport(qr, ctxK, ctxSrc, outTok, outSrc, tier) {
     h += ' · <span style="color:' + (qr.echo === 'mismatch' ? 'var(--vermillion-400,#c04030)' : 'var(--txt-d)') + ';" title="API 实际返回的模型标识">' + echoTxt + '（' + esc(qr.responseModel) + '）</span>';
   }
   h += '</div>';
-  h += '<div>' + chip(qr.stream.ok, '流式', qr.stream.detail) + chip(qr.json.ok, '严格JSON', qr.json.detail) + chip(qr.usageSeen, 'usage用量', '是否返回 token 用量·关系成本统计与预算档位');
+  h += '<div>' + chip(qr.stream.ok || qr.stream.buffered, qr.stream.buffered ? '原生整包' : '流式', qr.stream.detail) + chip(qr.json.ok, '严格JSON', qr.json.detail) + chip(qr.usageSeen, 'usage用量', '是否返回 token 用量·关系成本统计与预算档位');
   if (ctxK > 0) h += '<span style="margin-right:0.6rem;">上下文 <b>' + ctxK + 'K</b><small style="color:var(--txt-d);">（' + esc(ctxSrc || '') + '）</small></span>';
   if (outTok > 0) h += '<span>输出 <b>' + Math.round(outTok / 1024) + 'K</b><small style="color:var(--txt-d);">（' + esc(outSrc || '') + '）</small></span>';
   else h += '<span style="color:var(--txt-d);">输出上限未知 · 建议实测</span>';
@@ -1709,7 +1765,7 @@ function _sRenderConnReport(qr, ctxK, ctxSrc, outTok, outSrc, tier) {
     + '</div></div>';
   return h;
 }
-async function sTestSecondaryConn(){
+async function sTestSecondaryConn(){ if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
   var key=_$("s-sec-key")?_$("s-sec-key").value.trim():"";
   var url=_$("s-sec-url")?_$("s-sec-url").value.trim():"";
   var model=_$("s-sec-model")?_$("s-sec-model").value.trim():"gpt-4o-mini";
@@ -1737,11 +1793,17 @@ async function sTestSecondaryConn(){
   if(_had){P.ai.secondary.key=_orig.key;P.ai.secondary.url=_orig.url;P.ai.secondary.model=_orig.model;} // arch-ok 体检收尾恢复原值
   else{try{delete P.ai.secondary;}catch(_){}} // arch-ok 体检收尾·本无次API则拆除临时对象
 }
-async function sTestConn(){
-  var key=_$("s-key")?_$("s-key").value:"";var url=_$("s-url")?_$("s-url").value:"";
+async function sTestConn(){ if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
+  var key=_$("s-key")?_$("s-key").value.trim():"";var url=_$("s-url")?_$("s-url").value.trim():"";
   if(!key||!url){toast("填写");return;}var st=_$("s-status");if(st)st.textContent="正在体检…";
   // 临时更新P.ai以便体检与探测能使用未保存值·结束后恢复
   var _origKey=P.ai.key, _origUrl=P.ai.url, _origModel=P.ai.model;
+  var _hasProxyInput = !!_$("s-cors-proxy") && typeof _tmSetWebCorsProxyUrl === 'function';
+  var _origProxy = _hasProxyInput && typeof _tmGetWebCorsProxyUrl === 'function' ? _tmGetWebCorsProxyUrl() : '';
+  if (_hasProxyInput) {
+    var _pr = _tmSetWebCorsProxyUrl(_$("s-cors-proxy").value, { transient: true });
+    if (!_pr.ok) { if(st)st.innerHTML="<span style=\"color:var(--red);\">❌ "+escHtml(_pr.error)+"</span>"; return; }
+  }
   P.ai.key=key; P.ai.url=url; P.ai.model=_$("s-model")?_$("s-model").value:"gpt-4o";
   try{
     // 2026-07-04 全面加强：快检三小调用（连通/延迟/模型回声 + 流式 + 严格JSON）→ 富报告卡
@@ -1764,26 +1826,31 @@ async function sTestConn(){
     var outSrc=P.conf.maxOutputTokens?'手动':(P.conf._measuredMaxOutput?'实测':(P.conf._detectedMaxOutput?'API探测':(wlOut?'白名单':'')));
     if(st)st.innerHTML=_sRenderConnReport(qr,ctxK,ctxSrc,outTok,outSrc,'primary');
     _sShowCtxInfo(); _sVerbUpdatePreview();
-  }catch(err){if(st)st.innerHTML="<span style=\"color:var(--red);\">❌ "+(err.message||err)+"</span>";}
-  // 恢复原始值（避免未保存时污染）
-  P.ai.key=_origKey; P.ai.url=_origUrl; P.ai.model=_origModel;
+  }catch(err){
+    var _em = (typeof _tmAiWebCorsMessage === 'function' && _tmAiWebCorsMessage(url, err)) || (err && err.message) || String(err);
+    if(st)st.innerHTML="<span style=\"color:var(--red);\">❌ "+escHtml(_em)+"</span>";
+  }finally{
+    if (_hasProxyInput) _tmSetWebCorsProxyUrl(_origProxy, { transient: true });
+    // 恢复原始值（避免未保存时污染）
+    P.ai.key=_origKey; P.ai.url=_origUrl; P.ai.model=_origModel;
+  }
 }
 
 // 生图API——保存
-function _sSaveImgAPI() {
+function _sSaveImgAPI() { if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
   var ik = (_$('s-img-key')||{}).value || '';
   var iu = (_$('s-img-url')||{}).value || '';
   var im = (_$('s-img-model')||{}).value || 'dall-e-3';
   if (ik || iu) {
-    try { localStorage.setItem('tm_api_image', JSON.stringify({key:ik.trim(), url:iu.trim(), model:im.trim()})); } catch(_){}
+    try { (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem('tm_api_image', JSON.stringify({key:ik.trim(), url:iu.trim(), model:im.trim()})); } catch(_){}
   } else {
-    try { localStorage.removeItem('tm_api_image'); } catch(_){}
+    try { (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_api_image'); } catch(_){}
   }
   toast('\u751F\u56FEAPI\u5DF2\u4FDD\u5B58');
 }
 
 // 生图API——测试连接
-async function _sTestImgConn() {
+async function _sTestImgConn() { if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
   var st = _$('s-img-status');
   if (st) st.innerHTML = '<span style="color:var(--gold);">\u6D4B\u8BD5\u4E2D\u2026</span>';
   // 2026-07-11 \u4FEE\u300C\u586B\u4E86\u6CA1\u4FDD\u5B58\u5C31\u6D4B\u2192\u6D4B\u5230\u65E7\u914D\u7F6E\u300D\uFF1A\u5148\u628A\u680F\u4F4D\u843D\u76D8\u00B7\u6D4B\u7684\u5C31\u662F\u773C\u524D\u586B\u7684
@@ -1796,7 +1863,7 @@ async function _sTestImgConn() {
   try {
     // 故意用超小尺寸探测：多数服务商会拒 size（方舟 seedream 最小 92 万像素·dall-e-3 下限 1024²·2026-07-11 实测）——
     // 收到「尺寸类 400」即证明网络/Key/端点/模型路由全通且不出图不计费；401/403/404 才是真配置问题
-    var resp = await fetch(cfg.url, {
+    var resp = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(cfg.url, {
       method: 'POST',
       headers: {'Content-Type':'application/json','Authorization':'Bearer '+cfg.key},
       body: JSON.stringify({model:cfg.model||'dall-e-3',prompt:'test',n:1,size:'256x256',response_format:'url'})
@@ -1822,7 +1889,7 @@ async function _sTestImgConn() {
 }
 
 // 生图API——检测是否支持生图功能
-async function _sDetectImgCap() {
+async function _sDetectImgCap() { if (globalThis.TM?.RefereeRehearsalStorage?.name) return;
   var st = _$('s-img-status');
   if (st) st.innerHTML = '<span style="color:var(--gold);">\u68C0\u6D4B\u4E2D\u2026\u6B63\u5728\u5C1D\u8BD5\u751F\u6210\u6D4B\u8BD5\u56FE\u7247</span>';
   try { _sSaveImgAPI(); } catch(_){} // 同测试连接：先把栏位落盘再测
@@ -1895,9 +1962,9 @@ async function _logicAuditOnStart(sc, options) {
   // 行政区划
   var adminInfo = '';
   var adminPlaces = []; // 收集所有已知地名供AI参考
-  if (P.adminHierarchy) {
-    Object.keys(P.adminHierarchy).forEach(function(k) {
-      var ah = P.adminHierarchy[k];
+  if (GM.adminHierarchy) {
+    Object.keys(GM.adminHierarchy).forEach(function(k) {
+      var ah = GM.adminHierarchy[k];
       if (ah && ah.divisions) {
         adminInfo += k + '辖下：';
         adminInfo += ah.divisions.map(function(d) {
@@ -2008,7 +2075,7 @@ async function _logicAuditOnStart(sc, options) {
       var ch = GM.chars.find(function(c) { return c.name === loc.name; });
       if (!ch) return;
       var old = ch.location;
-      ch.location = loc.location;
+      ch.location = loc.location; if (window.TMMapLocations) window.TMMapLocations.sync(ch, 'character', undefined, loc.location);
       delete ch._locationNeedAI; // 清除标记
       genCount++;
       _dbg('[LogicAudit] 生成所在地: ' + loc.name + ' → ' + loc.location + ' (' + (loc.reason || '') + ')');
@@ -2030,7 +2097,7 @@ async function _logicAuditOnStart(sc, options) {
         _dbg('[LogicAudit] 建议(未覆盖): ' + fix.name + ' "' + oldVal + '" → "' + fix.newValue + '" (' + (fix.reason || '') + ')');
         return;
       }
-      ch[fix.field] = fix.newValue;
+      ch[fix.field] = fix.newValue; if (window.TMMapLocations) window.TMMapLocations.sync(ch, 'character', undefined, fix.newValue);
       fixCount++;
       _dbg('[LogicAudit] 修正: ' + fix.name + ' "' + (oldVal || '') + '" → "' + fix.newValue + '" (' + (fix.reason || '') + ')');
     });

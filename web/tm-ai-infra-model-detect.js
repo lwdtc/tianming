@@ -25,6 +25,9 @@
 // 按匹配优先级排序（长前缀先匹配），覆盖主流模型族
 // 白名单条目：p=模型前缀，k=上下文窗口(K tokens)，o=单次最大输出(K tokens)
 // 各模型输出上限根据官方文档：OpenAI多为16K、Claude多为8-64K、Gemini 8K、DeepSeek 8K、GPT-4/3.5多为4K
+// Context detection cache schema. Bump when a detector bug can make persisted capacity unsafe.
+var _CTX_DETECTION_VERSION = 2;
+
 var _MODEL_CTX_MAP = [
   // === OpenAI ===
   {p:'gpt-4.1-mini',k:1024,o:32},{p:'gpt-4.1-nano',k:1024,o:32},{p:'gpt-4.1',k:1024,o:32},
@@ -46,9 +49,11 @@ var _MODEL_CTX_MAP = [
   {p:'claude-2.1',k:200,o:4},{p:'claude-2',k:100,o:4},{p:'claude-instant',k:100,o:4},
 
   // === DeepSeek ===
+  {p:'deepseek-v4-flash-vision',k:256,o:32},{p:'deepseek-v4-flash',k:256,o:32},
+  {p:'deepseek-v4-pro',k:256,o:64},{p:'deepseek-v4',k:256,o:64},
   {p:'deepseek-r1-0528',k:128,o:64},{p:'deepseek-r1',k:128,o:64},
   {p:'deepseek-v3-0324',k:128,o:8},{p:'deepseek-v3',k:128,o:8},
-  {p:'deepseek-chat',k:64,o:8},{p:'deepseek-coder',k:128,o:8},{p:'deepseek-reasoner',k:64,o:64},{p:'deepseek',k:64,o:8},
+  {p:'deepseek-chat',k:128,o:8},{p:'deepseek-coder',k:128,o:8},{p:'deepseek-reasoner',k:128,o:64},{p:'deepseek',k:128,o:8},
 
   // === Google Gemini ===
   {p:'gemini-2.5-pro',k:1024,o:64},{p:'gemini-2.5-flash',k:1024,o:64},{p:'gemini-2.5',k:1024,o:64},
@@ -119,13 +124,19 @@ function _matchModelCtx(modelName) {
   }
   // 从URL推断提供商，给一个合理默认值
   var url = (P && P.ai && P.ai.url || '').toLowerCase();
+  // url 推断兜底——中转/代理常改模型名加自定义前缀（如 relay 把 deepseek-v4-flash
+  // 重命名成 relay-xxxx）。中转后面的真模型一般是 128K+，给保守 64K 比 32K 更稳，
+  // 但又不至于盲信白名单的 256K（部分中转真的压窗口）。
   if (url.indexOf('anthropic') >= 0) return 200;
-  if (url.indexOf('deepseek') >= 0) return 64;
+  if (url.indexOf('deepseek') >= 0) return 128;
   if (url.indexOf('moonshot') >= 0 || url.indexOf('kimi') >= 0) return 128;
   if (url.indexOf('dashscope') >= 0 || url.indexOf('tongyi') >= 0) return 128;
   if (url.indexOf('bigmodel') >= 0 || url.indexOf('zhipu') >= 0) return 128;
   if (url.indexOf('generativelanguage.googleapis') >= 0 || url.indexOf('vertex') >= 0) return 1024;
   if (url.indexOf('openrouter') >= 0) return 128; // OpenRouter多数模型≥128K
+  // 未知中转/relay：32K 的 budget=24K 会反复触发 sc1/sc07 critical→超时链。
+  // 提到 64K 仍保守（多数现代模型≥64K），但避免 32K 把 Call A 压缩误触成死循环。
+  if (url.indexOf('relay') >= 0 || url.indexOf('proxy') >= 0 || url.indexOf('bridge') >= 0 || url.indexOf('gateway') >= 0) return 64;
   return 0;
 }
 
@@ -159,37 +170,60 @@ function _ctxLog(msg) {
 }
 
 /**
- * 从API JSON响应中深度提取上下文窗口字段
- * 支持各种嵌套格式（capabilities, limits, model_info, pricing等）
+ * 解析能力元数据中的 token 数。元数据经常把数字序列化成字符串，
+ * 也会用 128K / 1M 这种单位；纯数字小于 2048 继续按 K 兼容旧接口。
+ */
+function _parseCapabilityTokens(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : 0;
+  if (typeof value !== 'string') return 0;
+  var text = value.trim().toLowerCase().replace(/,/g, '');
+  var match = text.match(/^([0-9]+(?:\.[0-9]+)?)\s*(k|m|b)?(?:\s*(?:tokens?|t))?$/i);
+  if (!match) return 0;
+  var n = Number(match[1]);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (match[2] === 'k') n *= 1024;
+  else if (match[2] === 'm') n *= 1024 * 1024;
+  else if (match[2] === 'b') n *= 1024 * 1024 * 1024;
+  return n;
+}
+
+function _capabilityValue(obj, fields) {
+  if (!obj || typeof obj !== 'object') return 0;
+  for (var i = 0; i < fields.length; i++) {
+    var parsed = _parseCapabilityTokens(obj[fields[i]]);
+    if (parsed > 100) return parsed;
+  }
+  return 0;
+}
+
+/**
+ * 从API JSON响应中深度提取上下文窗口字段。
+ * 这里只接受明确的上下文/输入上限字段；max_tokens 是输出参数，
+ * 绝不能把 4096 的输出上限误判成 4K 上下文。
  */
 function _extractCtxFromJson(obj) {
   if (!obj || typeof obj !== 'object') return 0;
-  var fields = [
-    'context_length', 'context_window', 'max_context_tokens',
-    'max_model_len', 'context_size', 'max_input_tokens',
-    'max_total_tokens', 'token_limit', 'max_context_length',
-    'max_prompt_tokens', 'context_length_limit', 'input_token_limit'
+  var contextFields = [
+    'context_length', 'context_window', 'max_context_tokens', 'max_context_length',
+    'context_size', 'contextLength', 'contextWindow', 'max_model_len', 'max_seq_len',
+    'max_position_embeddings', 'num_ctx'
   ];
-  // 顶层
-  for (var i = 0; i < fields.length; i++) {
-    var v = obj[fields[i]];
-    if (v && typeof v === 'number' && v > 100) return v;
-  }
-  // 嵌套层（常见格式）
-  var nests = ['capabilities', 'limits', 'model_info', 'pricing', 'metadata', 'config', 'properties', 'top_provider'];
+  var inputFields = [
+    'max_input_tokens', 'maxInputTokens', 'max_total_tokens', 'maxTotalTokens',
+    'token_limit', 'max_prompt_tokens', 'maxPromptTokens', 'context_length_limit',
+    'input_token_limit', 'inputTokenLimit'
+  ];
+  var direct = _capabilityValue(obj, contextFields);
+  if (direct) return direct;
+  direct = _capabilityValue(obj, inputFields);
+  if (direct) return direct;
+  var nests = ['capabilities', 'limits', 'model_info', 'metadata', 'config', 'properties', 'model', 'top_provider'];
   for (var n = 0; n < nests.length; n++) {
     var sub = obj[nests[n]];
-    if (sub && typeof sub === 'object') {
-      for (var j = 0; j < fields.length; j++) {
-        var v2 = sub[fields[j]];
-        if (v2 && typeof v2 === 'number' && v2 > 100) return v2;
-      }
-    }
+    if (!sub || typeof sub !== 'object') continue;
+    var nested = _capabilityValue(sub, contextFields) || _capabilityValue(sub, inputFields);
+    if (nested) return nested;
   }
-  // OpenRouter 特殊格式: context_length 在 top_provider.context_length
-  if (obj.top_provider && obj.top_provider.context_length) return obj.top_provider.context_length;
-  // max_tokens 放最后（有些API的max_tokens是输出上限不是上下文窗口）
-  if (obj.max_tokens && typeof obj.max_tokens === 'number' && obj.max_tokens > 4000) return obj.max_tokens;
   return 0;
 }
 
@@ -251,7 +285,7 @@ async function detectModelContextSize(opts) {
   // 缓存检查
   var _cacheKey = model + '@' + (_aiCfgDet.url || '');
   var _cachedK = P.conf['_detectedContextK' + _sfx];
-  if (!opts.force && _cachedK && P.conf['_ctxCacheKey' + _sfx] === _cacheKey) {
+  if (!opts.force && _cachedK && P.conf['_ctxDetectionVersion' + _sfx] === _CTX_DETECTION_VERSION && P.conf['_ctxCacheKey' + _sfx] === _cacheKey) {
     _ctxLog('[' + _tier + '] 命中缓存: ' + model + ' = ' + _cachedK + 'K');
     return _cachedK;
   }
@@ -259,6 +293,7 @@ async function detectModelContextSize(opts) {
   _ctxDetectLog = []; // 清空日志
   var detectedK = 0;
   var detectedLayer = '';
+  var lowerBoundK = 0;
   var detectedOutputTok = 0;  // 单次最大输出token（0=未知，将由白名单回退）
   var key = _aiCfgDet.key;
   var baseUrl = (_aiCfgDet.url || '').replace(/\/+$/, '');
@@ -269,10 +304,10 @@ async function detectModelContextSize(opts) {
   if (whitelistK > 0) _ctxLog('层0 白名单: ' + model + ' → ' + whitelistK + 'K');
 
   if (!key || !baseUrl) {
-    detectedK = whitelistK || 32;
-    detectedLayer = whitelistK ? 'L0白名单' : '默认';
+    detectedK = whitelistK;
+    detectedLayer = whitelistK ? 'L0白名单' : '未测定（缺少API配置）';
     _finishDetect(detectedK, detectedLayer, _cacheKey, 0, _tier);
-    return detectedK;
+    return detectedK || getModelContextSizeK(_tier);
   }
 
   // ═══ 层1：API /models 元数据查询 ═══
@@ -285,7 +320,7 @@ async function detectModelContextSize(opts) {
     // 1a: /models/{id}
     var modelUrl = modelsBase + '/models/' + encodeURIComponent(model);
     _ctxLog('层1a: GET ' + modelUrl);
-    var resp1 = await fetch(modelUrl, {
+    var resp1 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(modelUrl, {
       method: 'GET',
       headers: { 'Authorization': 'Bearer ' + key, 'x-api-key': key, 'anthropic-version': '2023-06-01' },
       signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
@@ -310,7 +345,7 @@ async function detectModelContextSize(opts) {
     if (!detectedK) {
       var listUrl = modelsBase + '/models';
       _ctxLog('层1b: GET ' + listUrl);
-      var resp1b = await fetch(listUrl, {
+      var resp1b = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(listUrl, {
         method: 'GET',
         headers: { 'Authorization': 'Bearer ' + key, 'x-api-key': key },
         signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
@@ -346,7 +381,7 @@ async function detectModelContextSize(opts) {
     try {
       var chatUrl2 = (typeof _buildAIUrlForTier === 'function') ? _buildAIUrlForTier(_tier) : _buildAIUrl();
       _ctxLog('层2: 发送探测请求提取usage');
-      var resp2 = await fetch(chatUrl2, {
+      var resp2 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl2, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify({ model: model, messages: [{ role: 'user', content: 'Hi' }], temperature: 0, max_tokens: 5 }),
@@ -387,7 +422,7 @@ async function detectModelContextSize(opts) {
     try {
       var chatUrl3 = (typeof _buildAIUrlForTier === 'function') ? _buildAIUrlForTier(_tier) : _buildAIUrl();
       _ctxLog('层3: 双语询问模型');
-      var resp3 = await fetch(chatUrl3, {
+      var resp3 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl3, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify({
@@ -404,10 +439,10 @@ async function detectModelContextSize(opts) {
         var j3 = await resp3.json();
         var answer = (j3.choices && j3.choices[0] && j3.choices[0].message) ? j3.choices[0].message.content : '';
         _ctxLog('层3: 模型回复 "' + answer.slice(0, 60) + '"');
-        // 提取所有数字
-        var nums = answer.match(/[\d,_.]+/g);
+        // 模型常回答 128K / 1M；解析单位，避免把示例数或输出上限当成窗口。
+        var nums = answer.match(/[\d,.]+\s*(?:k|m|b)?/ig);
         if (nums) {
-          var candidates = nums.map(function(n) { return parseInt(n.replace(/[,_.]/g, ''), 10); }).filter(function(n) { return n >= 2000; });
+          var candidates = nums.map(_parseCapabilityTokens).filter(function(n) { return n >= 2000; });
           if (candidates.length > 0) {
             // 取最合理的数字（接近2的幂次或常见上下文值）
             var bestNum = candidates.reduce(function(best, n) {
@@ -420,11 +455,11 @@ async function detectModelContextSize(opts) {
               return nClose < bClose ? n : best;
             });
             var selfK = _normalizeToK(bestNum);
-            // 交叉验证
-            if (whitelistK > 0 && (selfK > whitelistK * 4 || selfK < whitelistK / 4)) {
-              _ctxLog('层3: AI自报' + selfK + 'K vs 白名单' + whitelistK + 'K 差距过大，采用白名单');
-              detectedK = whitelistK;
-              detectedLayer = 'L0白名单(L3偏差修正)';
+            // 交叉验证：白名单是已知模型的下限。模型自报偏低时，不能把偏低值写成有效窗口。
+            if (whitelistK > 0 && (selfK > whitelistK * 4 || selfK < whitelistK)) {
+              detectedK = selfK > whitelistK * 4 ? whitelistK : Math.max(selfK, whitelistK);
+              detectedLayer = selfK > whitelistK * 4 ? 'L0白名单(L3偏差修正)' : 'L0白名单(L3偏低修正)';
+              _ctxLog('层3: AI自报' + selfK + 'K vs 白名单' + whitelistK + 'K，采用' + detectedK + 'K');
             } else {
               detectedK = selfK;
               detectedLayer = 'L3 AI自报';
@@ -453,16 +488,20 @@ async function detectModelContextSize(opts) {
         // 每个汉字约1.5-2 token，每次重复19字 ≈ 30 token
         var repeats = Math.ceil(probe.tokens / 30);
         var testBody = '这是一段用于检测AI模型上下文窗口容量的测试文本。'.repeat(repeats);
-        var resp4 = await fetch(chatUrl4, {
+        var resp4 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl4, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
           body: JSON.stringify({ model: model, messages: [{ role: 'user', content: testBody + '\nReply OK.' }], temperature: 0, max_tokens: 5 }),
           signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined
         });
         if (resp4.ok) {
-          _ctxLog('层4: ' + probe.label + ' 通过 → ≥' + probe.passK + 'K');
-          detectedK = whitelistK || probe.passK;
-          detectedLayer = 'L4 实测(≥' + probe.passK + 'K)';
+          _ctxLog('层4: ' + probe.label + ' 通过 → 仅证明 ≥' + probe.passK + 'K');
+          lowerBoundK = probe.passK;
+          // 未知模型的短探针只能证明下界，不能把 30K 当成最大窗口写入缓存。
+          if (whitelistK > 0) {
+            detectedK = whitelistK;
+            detectedLayer = 'L0白名单（实测≥' + probe.passK + 'K）';
+          }
           break;
         } else {
           var errBody = '';
@@ -488,8 +527,9 @@ async function detectModelContextSize(opts) {
     _ctxLog('回退到白名单: ' + detectedK + 'K');
   }
   if (!detectedK || detectedK < 2) {
-    detectedK = 32;
-    detectedLayer = '默认兜底';
+    detectedK = 0;
+    detectedLayer = lowerBoundK ? '未测定（实测仅证明≥' + lowerBoundK + 'K）' : '未测定';
+    _ctxLog('未得到可确认的上下文上限；保留未知状态，不写入猜测值');
   }
 
   // 输出上限：API未返回时回退白名单
@@ -506,16 +546,19 @@ async function detectModelContextSize(opts) {
   }
 
   _finishDetect(detectedK, detectedLayer, _cacheKey, detectedOutputTok, _tier);
-  return detectedK;
+  return detectedK || getModelContextSizeK(_tier);
 }
 
 function _finishDetect(k, layer, cacheKey, maxOutputTok, tier) {
   // M3·tier 特化·次 API 用 _secondary 后缀字段·不污染主
   var _sfx = (tier === 'secondary') ? '_secondary' : '';
+  // 新模型只探得上下文时，不给旧模型的输出上限盖上新的身份；仍由下方原写口收笔。
+  var _sameOutputOwner = P.conf['_ctxDetectionVersion' + _sfx] === _CTX_DETECTION_VERSION && P.conf['_ctxCacheKey' + _sfx] === cacheKey;
   P.conf['_detectedContextK' + _sfx] = k;
+  P.conf['_ctxDetectionVersion' + _sfx] = _CTX_DETECTION_VERSION; // arch-ok 模型探测缓存版本写口
   P.conf['_ctxCacheKey' + _sfx] = cacheKey;
   P.conf['_ctxDetectLayer' + _sfx] = layer;
-  if (maxOutputTok && maxOutputTok > 0) P.conf['_detectedMaxOutput' + _sfx] = maxOutputTok;
+  if ((maxOutputTok && maxOutputTok > 0) || !_sameOutputOwner) P.conf['_detectedMaxOutput' + _sfx] = maxOutputTok > 0 ? maxOutputTok : 0;
   _ctxLog('最终结果[' + (tier||'primary') + ']: 上下文' + k + 'K, 输出上限' + (maxOutputTok||0) + ' tokens (' + layer + ')');
   _persistProbeConf();
 }
@@ -545,7 +588,7 @@ async function detectModelOutputLimit(opts) {
     var target = tests[ti];
     _prog('实测输出 ' + Math.round(target/1024) + 'K tokens...');
     try {
-      var resp = await fetch(chatUrl, {
+      var resp = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify({
@@ -636,7 +679,7 @@ async function probeModelSelfReport(opts) {
   for (var qi = 0; qi < questions.length; qi++) {
     _prog('询问模型 ' + (qi+1) + '/' + questions.length + '...');
     try {
-      var resp = await fetch(chatUrl, {
+      var resp = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify({
@@ -743,10 +786,12 @@ async function probeModelEvidenceAudit(opts) {
   var chatUrl = (typeof _buildAIUrlForTier === 'function') ? _buildAIUrlForTier(_tier) : _buildAIUrl();
   if (!key || !chatUrl) throw new Error('未配置可用 API');
 
+  var _memoryPolicy = typeof window !== 'undefined' && window.TM && window.TM.MemoryAdaptive;
+  var _memoryLease = _memoryPolicy ? _memoryPolicy.beginProbe(_tier) : null;
   var startedAt = Date.now();
   var report = {
     tier: _tier,
-    profile: 'tm-realistic-evidence-v2',
+    profile: 'tm-realistic-evidence-v3',
     model: _aiCfg.model || '',
     responseModel: '',
     checks: [],
@@ -760,7 +805,7 @@ async function probeModelEvidenceAudit(opts) {
 
   function _addCheck(id, label, ok, detail, extra) {
     extra = extra || {};
-    var weight = Number(extra.weight || 10);
+    var weight = Number(extra.weight == null ? 10 : extra.weight);
     var row = {
       id: id,
       label: label,
@@ -779,18 +824,20 @@ async function probeModelEvidenceAudit(opts) {
     return new Promise(function(resolve){ setTimeout(resolve, ms); });
   }
 
-  async function _chat(label, messages, maxTokens, timeoutMs) {
+  async function _chat(label, messages, maxTokens, timeoutMs, extraBody) {
     var attempt = 0;
     var lastErr = null;
     while (attempt < 2) {
+      if ((_memoryLease && !_memoryPolicy.probeCurrent(_memoryLease)) || (opts.signal && opts.signal.aborted)) throw Object.assign(new Error('probe_cancelled_or_stale'), { code: 'probe_cancelled_or_stale' });
       attempt += 1;
       var t0 = Date.now();
       try {
         _prog(label + (attempt > 1 ? '（重试）' : ''));
-        var resp = await fetch(chatUrl, {
+        var resp = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-          body: JSON.stringify({ model:_aiCfg.model || '', messages:messages, temperature:0, max_tokens:maxTokens || 256, stream:false }),
+          body: JSON.stringify(Object.assign({ model:_aiCfg.model || '', messages:messages, temperature:0, max_tokens:maxTokens || 256, stream:false }, extraBody || {})),
+          timeoutMs: timeoutMs || 30000,
           signal: (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(timeoutMs || 30000) : undefined
         });
         if (!resp.ok) {
@@ -831,52 +878,52 @@ async function probeModelEvidenceAudit(opts) {
     var r1 = await _chat('证据校验 1/6：基础 JSON 遵循', [
       { role:'user', content:'Return ONLY strict JSON. No markdown. Object must be exactly: {"probe":"tm-evidence-v1","sum":1213,"reverse":"gnimnait","items":[2,4,6,8],"truth":true}' }
     ], 160, 20000);
-    var j1 = _tmProbeJsonParse(r1.text);
-    var ok1 = !!(j1 && j1.probe === 'tm-evidence-v1' && j1.sum === 1213 && j1.reverse === 'gnimnait' && Array.isArray(j1.items) && j1.items.length === 4 && j1.truth === true);
+    var j1 = _memoryPolicy ? _memoryPolicy.strictJSON(r1.text) : _tmProbeJsonParse(r1.text);
+    var ok1 = !!(j1 && j1.probe === 'tm-evidence-v1' && j1.sum === 1213 && j1.reverse === 'gnimnait' && Array.isArray(j1.items) && JSON.stringify(j1.items) === "[2,4,6,8]" && j1.truth === true);
     _addCheck('json_schema', '基础严格 JSON/算术/字段', ok1, ok1 ? '字段与数值正确' : (r1.text || '').slice(0, 160), { weight:12, finishReason:r1.finishReason, latencyMs:r1.latencyMs, responseChars:r1.responseChars, attempts:r1.attempts });
-  } catch(e1) { _addCheck('json_schema', '基础严格 JSON/算术/字段', false, e1.message || e1, { weight:12 }); }
+  } catch(e1) { _addCheck('json_schema', '基础严格 JSON/算术/字段', false, e1.message || e1, { weight:0, state:'unavailable' }); }
 
   try {
     var endturnPrompt = '你正在接受《天命》回合推演结构化小样测试。Return ONLY strict JSON, no markdown. 必须返回完全可 JSON.parse 的对象：' +
       '{"probe":"tm-endturn-mini-v1","turn":"天启七年九月","variable_changes":[{"key":"huangquan","delta":-2,"reason":"赈灾诏令动用内帑"}],"character_changes":[{"name":"袁崇焕","field":"loyalty","delta":5,"reason":"升任辽东督师"}],"faction_actions":[{"faction":"后金","action":"整军","target":"辽东"}],"memory_entries":[{"owner":"袁崇焕","text":"因升任辽东督师而忠诚上升"}]}';
     var r2 = await _chat('证据校验 2/6：天命结构小样', [{ role:'user', content:endturnPrompt }], 420, 25000);
-    var j2 = _tmProbeJsonParse(r2.text);
+    var j2 = _memoryPolicy ? _memoryPolicy.strictJSON(r2.text) : _tmProbeJsonParse(r2.text);
     var ok2 = !!(j2 && j2.probe === 'tm-endturn-mini-v1' &&
       Array.isArray(j2.variable_changes) && j2.variable_changes[0] && j2.variable_changes[0].key === 'huangquan' && j2.variable_changes[0].delta === -2 &&
       Array.isArray(j2.character_changes) && j2.character_changes[0] && j2.character_changes[0].name === '袁崇焕' && j2.character_changes[0].delta === 5 &&
       Array.isArray(j2.faction_actions) && j2.faction_actions[0] && j2.faction_actions[0].faction === '后金' &&
       Array.isArray(j2.memory_entries) && j2.memory_entries[0] && /忠诚上升/.test(j2.memory_entries[0].text || ''));
     _addCheck('endturn_schema', '天命回合结构化小样', ok2, ok2 ? '结构化变更字段可用' : (r2.text || '').slice(0, 180), { weight:24, finishReason:r2.finishReason, latencyMs:r2.latencyMs, responseChars:r2.responseChars, attempts:r2.attempts });
-  } catch(e2) { _addCheck('endturn_schema', '天命回合结构化小样', false, e2.message || e2, { weight:24 }); }
+  } catch(e2) { _addCheck('endturn_schema', '天命回合结构化小样', false, e2.message || e2, { weight:0, state:'unavailable' }); }
 
   try {
     var repairPrompt = '把下面坏 JSON 修成严格 JSON。只输出 JSON，不解释，不加 markdown。坏 JSON：{probe:"tm-repair-mini-v1",edict_relations:[{edict:"命户部赈灾",result:"民心+3",},],resource_changes:[{pool:"guoku",delta:-5000,reason:"赈灾"},],note:"keep"}。输出必须保留 probe、edict_relations、resource_changes、note。';
     var r3 = await _chat('证据校验 3/6：坏 JSON 修复', [{ role:'user', content:repairPrompt }], 320, 25000);
-    var j3 = _tmProbeJsonParse(r3.text);
+    var j3 = _memoryPolicy ? _memoryPolicy.strictJSON(r3.text) : _tmProbeJsonParse(r3.text);
     var ok3 = !!(j3 && j3.probe === 'tm-repair-mini-v1' && Array.isArray(j3.edict_relations) && j3.edict_relations[0] && /赈灾/.test(j3.edict_relations[0].edict || '') && Array.isArray(j3.resource_changes) && j3.resource_changes[0] && j3.resource_changes[0].delta === -5000);
     _addCheck('repair_resilience', '坏 JSON 修复能力', ok3, ok3 ? '可修复常见结构错误' : (r3.text || '').slice(0, 180), { weight:14, finishReason:r3.finishReason, latencyMs:r3.latencyMs, responseChars:r3.responseChars, attempts:r3.attempts });
-  } catch(e3) { _addCheck('repair_resilience', '坏 JSON 修复能力', false, e3.message || e3, { weight:14 }); }
+  } catch(e3) { _addCheck('repair_resilience', '坏 JSON 修复能力', false, e3.message || e3, { weight:0, state:'unavailable' }); }
 
   try {
     var nHead = 'TMH' + Math.random().toString(36).slice(2, 8).toUpperCase();
     var nTail = 'TMT' + Math.random().toString(36).slice(2, 8).toUpperCase();
     var fillerUnit = '天命回合资料：朝臣争执、军费奏报、边镇情报、地方灾荒、人物记忆、势力活动。';
-    var filler = fillerUnit.repeat(Math.max(100, Math.floor((opts.contextChars || 10000) / fillerUnit.length)));
+    var filler = fillerUnit.repeat(Math.max(100, Math.floor(Math.min(24000, Math.max(2000, Number(opts.contextChars) || 10000)) / fillerUnit.length)));
     var contextPrompt = 'HEAD_SECRET=' + nHead + '\n旧情报：朝议主题=加税，处理方向=严征。\n' + filler + '\n最新诏令：本回合最终采用 朝议主题=赈灾，处理方向=缓征。TAIL_SECRET=' + nTail + '\nReturn ONLY JSON: {"head":"<HEAD_SECRET>","tail":"<TAIL_SECRET>","latestTopic":"赈灾","discardedTopic":"加税"}';
     var r4 = await _chat('证据校验 4/6：长上下文与新旧信息', [{ role:'user', content:contextPrompt }], 180, 35000);
-    var j4 = _tmProbeJsonParse(r4.text);
+    var j4 = _memoryPolicy ? _memoryPolicy.strictJSON(r4.text) : _tmProbeJsonParse(r4.text);
     var ok4 = !!(j4 && j4.head === nHead && j4.tail === nTail && j4.latestTopic === '赈灾' && j4.discardedTopic === '加税');
     _addCheck('context_recall', '长上下文首尾与新旧信息', ok4, ok4 ? '首尾口令与最新指令一致' : (r4.text || '').slice(0, 180), { weight:20, finishReason:r4.finishReason, latencyMs:r4.latencyMs, responseChars:r4.responseChars, payloadChars:filler.length, attempts:r4.attempts });
-  } catch(e4) { _addCheck('context_recall', '长上下文首尾与新旧信息', false, e4.message || e4, { weight:20 }); }
+  } catch(e4) { _addCheck('context_recall', '长上下文首尾与新旧信息', false, e4.message || e4, { weight:0, state:'unavailable' }); }
 
   try {
     var recordPrompt = '你正在接受《天命》时政记/实录生成小样测试。Return ONLY strict JSON, no markdown. 返回对象字段必须为 probe,title,summary,shiluText,shizhengji。probe 固定为 tm-record-mini-v1。正文必须自然提到 袁崇焕、辽东、赈灾 三个词，shiluText 至少两句，shizhengji 至少一句。';
     var r5 = await _chat('证据校验 5/6：时政记与实录样本', [{ role:'user', content:recordPrompt }], 520, 35000);
-    var j5 = _tmProbeJsonParse(r5.text);
+    var j5 = _memoryPolicy ? _memoryPolicy.strictJSON(r5.text) : _tmProbeJsonParse(r5.text);
     var bundle = j5 ? [j5.title, j5.summary, j5.shiluText, j5.shizhengji].join('\n') : '';
     var ok5 = !!(j5 && j5.probe === 'tm-record-mini-v1' && j5.title && j5.summary && /袁崇焕/.test(bundle) && /辽东/.test(bundle) && /赈灾/.test(bundle) && String(j5.shiluText || '').length >= 40 && String(j5.shizhengji || '').length >= 20);
     _addCheck('narrative_record', '时政记/实录叙事样本', ok5, ok5 ? '叙事字段与关键词完整' : (r5.text || '').slice(0, 180), { weight:18, finishReason:r5.finishReason, latencyMs:r5.latencyMs, responseChars:r5.responseChars, attempts:r5.attempts });
-  } catch(e5) { _addCheck('narrative_record', '时政记/实录叙事样本', false, e5.message || e5, { weight:18 }); }
+  } catch(e5) { _addCheck('narrative_record', '时政记/实录叙事样本', false, e5.message || e5, { weight:0, state:'unavailable' }); }
 
   try {
     var nonce = 'TML' + Math.random().toString(36).slice(2, 7).toUpperCase();
@@ -884,11 +931,12 @@ async function probeModelEvidenceAudit(opts) {
       { role:'user', content:'Return exactly 60 lines. Each line format: TM-PROBE-001-' + nonce + ' through TM-PROBE-060-' + nonce + '. No prose, no markdown.' }
     ], 1200, 45000);
     var re = new RegExp('TM-PROBE-\\d{3}-' + nonce, 'g');
-    var matches = (r6.text.match(re) || []);
+    var matches = Array.from(new Set(r6.text.match(re) || []));
     var ok6 = matches.length >= 50 && r6.text.indexOf('TM-PROBE-050-' + nonce) >= 0;
     _addCheck('output_sustain', '持续输出可控文本', ok6, ok6 ? ('生成 ' + matches.length + '/60 行') : ('仅生成 ' + matches.length + '/60 行'), { weight:12, finishReason:r6.finishReason, usage:r6.usage || null, latencyMs:r6.latencyMs, responseChars:r6.responseChars, attempts:r6.attempts });
-  } catch(e6) { _addCheck('output_sustain', '持续输出可控文本', false, e6.message || e6, { weight:12 }); }
+  } catch(e6) { _addCheck('output_sustain', '持续输出可控文本', false, e6.message || e6, { weight:0, state:'unavailable' }); }
 
+  if (_memoryPolicy) await _memoryPolicy.runProbes(_chat, _addCheck, opts);
   var reqFam = _tmProbeFamily(_aiCfg.model || '');
   var respFam = _tmProbeFamily(report.responseModel || '');
   if (report.responseModel && reqFam && respFam && reqFam !== respFam) {
@@ -902,7 +950,8 @@ async function probeModelEvidenceAudit(opts) {
   report.passed = passed;
   report.total = report.checks.length;
   report.elapsedMs = Date.now() - startedAt;
-  report.reliability = report.score >= 90 ? 'high' : report.score >= 65 ? 'medium' : 'low';
+  report.reliability = totalWeight ? (report.score >= 90 ? 'high' : report.score >= 65 ? 'medium' : 'low') : 'unknown';
+  if (_memoryLease && !_memoryPolicy.commitEvidence(report, _memoryLease)) return report;
   if (!P.conf._probeHistory) P.conf._probeHistory = {};
   var keyName = _tier === 'secondary' ? 'evidence_secondary' : 'evidence';
   P.conf._probeHistory[keyName] = report;
@@ -937,7 +986,7 @@ async function probeModelQuickCheck(opts) {
   // 1/3 连通·延迟·模型回声·usage
   _prog('快检 1/3：连通与模型回声…');
   var t0 = Date.now();
-  var r1 = await fetch(chatUrl, { method: 'POST', headers: _hdrs, signal: _sig(20000),
+  var r1 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl, { method: 'POST', headers: _hdrs, signal: _sig(20000), timeoutMs: 20000,
     body: JSON.stringify({ model: _aiCfg.model || '', messages: [{ role: 'user', content: 'Reply with exactly: OK' }], temperature: 0, max_tokens: 8, stream: false }) });
   if (!r1.ok) { var _et = ''; try { _et = (await r1.text()).slice(0, 200); } catch(_) {} var _he = new Error('HTTP ' + r1.status + (_et ? ' · ' + _et : '')); _he.httpStatus = r1.status; throw _he; }
   var d1 = await r1.json();
@@ -956,11 +1005,15 @@ async function probeModelQuickCheck(opts) {
   if (!report.usageSeen) report.warnings.push('响应缺 usage 用量字段，成本统计与预算档位可能失准');
   if (report.latencyMs > 8000) report.warnings.push('单次往返 ' + Math.round(report.latencyMs / 1000) + ' 秒，偏慢，过回合体感会拖长');
 
-  // 2/3 流式 SSE
+  // 2/3 流式 SSE：原生桥按整包返回，不能当作首包流式测速。
+  var _nativeBuffered = typeof _tmAINativePlatform === 'function' && _tmAINativePlatform();
   _prog('快检 2/3：流式支持…');
-  try {
+  if (_nativeBuffered) {
+    report.stream.buffered = true;
+    report.stream.detail = '手机原生通道为整包响应；不影响推演，不进行首包流式测速';
+  } else try {
     var t1 = Date.now();
-    var r2 = await fetch(chatUrl, { method: 'POST', headers: _hdrs, signal: _sig(20000),
+    var r2 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl, { method: 'POST', headers: _hdrs, signal: _sig(20000), timeoutMs: 20000,
       body: JSON.stringify({ model: _aiCfg.model || '', messages: [{ role: 'user', content: 'Count: 1 2 3' }], temperature: 0, max_tokens: 16, stream: true }) });
     if (r2.ok && r2.body && r2.body.getReader) {
       var _rd = r2.body.getReader(); var _dec = new TextDecoder(); var _buf = ''; var _saw = false; var _reads = 0;
@@ -977,13 +1030,13 @@ async function probeModelQuickCheck(opts) {
       report.stream.detail = r2.ok ? '环境不支持流式读取' : ('HTTP ' + r2.status);
     }
   } catch(_es) { report.stream.detail = _es.message || String(_es); }
-  if (!report.stream.ok) report.warnings.push('流式不可用：' + report.stream.detail + '（不碍推演，问天等逐字显示退化为整段）');
+  if (!report.stream.ok && !report.stream.buffered) report.warnings.push('流式不可用：' + report.stream.detail + '（不碍推演，问天等逐字显示退化为整段）');
 
   // 3/3 严格 JSON mini（回合结算依赖结构化输出·此项不过=大雷）
   _prog('快检 3/3：严格 JSON 遵循…');
   try {
     var t2 = Date.now();
-    var r3 = await fetch(chatUrl, { method: 'POST', headers: _hdrs, signal: _sig(25000),
+    var r3 = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(chatUrl, { method: 'POST', headers: _hdrs, signal: _sig(25000), timeoutMs: 25000,
       body: JSON.stringify({ model: _aiCfg.model || '', messages: [{ role: 'user', content: 'Return ONLY strict JSON. No markdown. Object must be exactly: {"probe":"tm-quick-v1","sum":407,"tags":["shi","nong","gong","shang"],"ok":true}' }], temperature: 0, max_tokens: 120, stream: false }) });
     if (r3.ok) {
       var d3 = await r3.json();
@@ -1022,7 +1075,7 @@ async function listAvailableModels(opts) {
   if (vm) baseUrl = vm[1];
   var listUrl = baseUrl + '/models';
   try {
-    var resp = await fetch(listUrl, {
+    var resp = await (typeof _tmAIFetch === 'function' ? _tmAIFetch : fetch)(listUrl, {
       method: 'GET',
       headers: { 'Authorization': 'Bearer ' + key, 'x-api-key': key, 'anthropic-version': '2023-06-01' },
       signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
@@ -1038,11 +1091,14 @@ async function listAvailableModels(opts) {
       var id = (m.id || m.name || m.model || '') + '';
       var wlCtx = (typeof _matchModelCtx === 'function') ? _matchModelCtx(id) : 0;
       var wlOut = (typeof _matchModelOutput === 'function') ? _matchModelOutput(id) : 0;
+      var metaCtx = _normalizeToK(_extractCtxFromJson(m));
+      var contextK = metaCtx || wlCtx;
       return {
         id: id,
-        contextK: wlCtx,
+        contextK: contextK,
         outputK: wlOut,
-        matched: wlCtx > 0,
+        contextSource: metaCtx ? 'API元数据' : (wlCtx ? '白名单' : ''),
+        matched: contextK > 0,
         ownedBy: m.owned_by || m.organization || '',
         created: m.created || 0
       };
@@ -1058,22 +1114,30 @@ async function listAvailableModels(opts) {
 
 /**
  * 获取当前模型的上下文窗口大小（同步版本，使用缓存）
- * 如果尚未探测，返回保守默认值32K
+ * 如果尚未得到可确认上限，返回256K预算值；这不是模型能力检测结果。
  * @returns {number} K tokens
  */
-function getModelContextSizeK() {
-  if (P.conf.contextSizeK && P.conf.contextSizeK > 0) return P.conf.contextSizeK; // 手动覆写最高
-  // 自动路径:取「探测值」与「按当前模型名查白名单」的较大值——
-  //   不同玩家用不同模型·各取其真实窗口;无须先跑探测即可享受模型真实窗口;
-  //   取较大值防探测自报层偏低(如模型谎报 64K 而实为 128K)。手动覆写仍可强制压低(应对受限代理)。
-  var k = (P.conf._detectedContextK && P.conf._detectedContextK > 0) ? P.conf._detectedContextK : 0;
+function getModelContextSizeK(tier) {
+  tier = tier || 'primary';
+  var player = typeof P !== 'undefined' && P || {}, conf = player.conf || {}, ai = player.ai || {};
+  var suffix = tier === 'secondary' ? '_secondary' : '';
+  var cfg = ai;
+  if (tier === 'secondary' && ai.secondary && ai.secondary.key && ai.secondary.url) cfg = ai.secondary;
+  var manual = Number(conf['contextSizeK' + suffix]);
+  if (Number.isFinite(manual) && manual > 0) return manual;
+  var model = String(cfg.model || '').trim();
+  var currentKey = model + '@' + String(cfg.url || '');
+  var detected = Number(conf['_detectedContextK' + suffix]);
+  var k = conf['_ctxDetectionVersion' + suffix] === _CTX_DETECTION_VERSION
+    && conf['_ctxCacheKey' + suffix] === currentKey
+    && Number.isFinite(detected) && detected > 0 ? detected : 0;
   try {
     if (typeof _matchModelCtx === 'function') {
-      var _mk = _matchModelCtx((P.ai && P.ai.model) || '');
-      if (_mk && _mk > k) k = _mk;
+      var known = Number(_matchModelCtx(model));
+      if (Number.isFinite(known) && known > k) k = known;
     }
-  } catch (_mkE) {}
-  return k > 0 ? k : 32; // 全未知模型的保守默认
+  } catch (_) {}
+  return k > 0 ? k : 256;
 }
 
 /**

@@ -68,13 +68,90 @@
     try { if (typeof global.recordAIDiagnostic === 'function') global.recordAIDiagnostic('write_gate', { label:kind, ref:ref, reason:reason }); } catch (_) {}
     return false;
   }
-  function _tmExactChar(ref) {
-    var G = global.GM;
-    var raw = String(ref == null ? '' : ref).trim();
-    if (!raw || !G || !Array.isArray(G.chars)) return null;
-    return G.chars.find(function(ch) {
-      return ch && ((ch.name != null && String(ch.name).trim() === raw) || (ch.id != null && String(ch.id).trim() === raw));
-    }) || null;
+  function _tmExactEntity(rows, ref) {
+    var raw = String(ref == null ? '' : ref).trim(); if (!raw || !Array.isArray(rows)) return null;
+    var matches=rows.filter(function(entity) { return entity && entity.id != null && String(entity.id).trim()===raw; });
+    if (matches.length) return matches.length===1 ? matches[0] : null;
+    matches=rows.filter(function(entity) { return entity && entity.name != null && String(entity.name).trim()===raw; });
+    return matches.length===1 ? matches[0] : null;
+  }
+  function _tmExactChar(ref) { var G=global.GM; return G ? _tmExactEntity(G.chars,ref) : null; }
+  function _tmExactFaction(ref) { var G=global.GM; return G ? _tmExactEntity(G.facs,ref) : null; }
+  // ── 认区划与任免同步地方主官（2026-11-17 精确认名，行动结算稿 3.4 节）──
+  //   找区划先认 TM.FieldPipes.resolveDivision（编号或全名正好相等，否则去后缀后唯一）；认不到返回候选，调用方写进回执。
+  //   任免同步地方主官：官制里的座和区划对得上才同步。对得上＝
+  //     区划官名就是座名，且全国只有这一个区划用这个官名（天启「浙江巡抚」）；
+  //     或官名相同、座所在衙门就是这个区划（晚唐「京兆府」衙门的「京兆尹」）；
+  //     或座名＝区划名＋官名（「大名府」＋「知府」＝「大名府知府」），区划名去掉行政后缀也算（「陕西」＋「巡抚」）。
+  //   原先只比官名：AI 任一个「知府」，全国主官空着的一百多个府都挂上这个人；座名带地名的（「大名府知府」）又一个都对不上。
+  //   对出来不止一个就不同步。
+  function _tmEachAdminDivision(G, fn) {
+    if (!G || !G.adminHierarchy || typeof G.adminHierarchy !== 'object') return;
+    var seen = typeof Set !== 'undefined' ? new Set() : null;
+    Object.keys(G.adminHierarchy).forEach(function(k) {
+      var fh = G.adminHierarchy[k];
+      if (!fh || !Array.isArray(fh.divisions)) return;
+      (function walk(ds) {
+        ds.forEach(function(d) {
+          if (!d || typeof d !== 'object') return;
+          if (seen) { if (seen.has(d)) return; seen.add(d); }
+          fn(d);
+          if (Array.isArray(d.children)) walk(d.children);
+          if (Array.isArray(d.divisions)) walk(d.divisions);
+        });
+      })(fh.divisions);
+    });
+  }
+  function _tmResolveDivision(G, name) {
+    var FP = global.TM && global.TM.FieldPipes;
+    if (FP && typeof FP.resolveDivision === 'function') return FP.resolveDivision(G, name);
+    var key = String(name == null ? '' : name).trim(), hits = [];
+    if (key) _tmEachAdminDivision(G, function(d) { if ((d.id != null && String(d.id) === key) || String(d.name || '').trim() === key) hits.push(d); });
+    return { div: hits.length === 1 ? hits[0] : null, candidates: hits.length > 1 ? hits.map(function(d) { return String(d.name || d.id || ''); }).slice(0, 5) : [] };
+  }
+  function _tmDivisionMissReason(name, hit) {
+    return '认不到区划「' + name + '」' + (hit && hit.candidates && hit.candidates.length ? '，候选：' + hit.candidates.join('、') : '') + '；须写区划全名';
+  }
+  function _tmStripAdminSuffix(s) {
+    var FP = global.TM && global.TM.FieldPipes;
+    return FP && typeof FP.stripAdminSuffix === 'function' ? FP.stripAdminSuffix(s) : String(s == null ? '' : s).trim();
+  }
+  function _tmOfficialPositionCount(G) {
+    var count = {};
+    _tmEachAdminDivision(G, function(d) { var op = String(d.officialPosition || '').trim(); if (op) count[op] = (count[op] || 0) + 1; });
+    return count;
+  }
+  function _tmSeatMatchesDivision(dv, seatName, nodeName, opCount) {
+    var op = String(dv && dv.officialPosition || '').trim(), sn = String(seatName || '').trim();
+    var dn = String(dv && dv.name || '').trim();
+    if (!op || !sn) return false;
+    if (sn === op) {
+      if (opCount[op] === 1) return true;
+      var nn = String(nodeName || '').trim();
+      return !!(nn && dn && (nn === dn || (_tmStripAdminSuffix(nn).length >= 2 && _tmStripAdminSuffix(nn) === _tmStripAdminSuffix(dn))));
+    }
+    if (!dn) return false;
+    if (sn === dn + op) return true;
+    var sdn = _tmStripAdminSuffix(dn);
+    return sdn.length >= 2 && sdn !== dn && sn === sdn + op;
+  }
+  function _tmDivisionsForSeat(G, seatName, nodeName) {
+    var opCount = _tmOfficialPositionCount(G), out = [];
+    _tmEachAdminDivision(G, function(d) { if (_tmSeatMatchesDivision(d, seatName, nodeName, opCount)) out.push(d); });
+    return out;
+  }
+  function _tmSeatsForDivision(G, dv) {
+    var out = [];
+    if (!G || !Array.isArray(G.officeTree) || !dv) return out;
+    var opCount = _tmOfficialPositionCount(G);
+    (function walk(nodes) {
+      (nodes || []).forEach(function(nd) {
+        if (!nd) return;
+        (nd.positions || []).forEach(function(p) { if (p && _tmSeatMatchesDivision(dv, p.name, nd.name, opCount)) out.push({ node: nd, pos: p }); });
+        if (Array.isArray(nd.subs)) walk(nd.subs);
+      });
+    })(G.officeTree);
+    return out;
   }
   function _tmExactLivingChar(ref) {
     var ch = _tmExactChar(ref);
@@ -84,7 +161,7 @@
     var ch = _tmExactChar(ref);
     if (!ch) return _tmRecordSemanticFailure(kind || 'character_death', ref, 'death target not in active roster');
     if (ch.alive === false || ch.dead === true) return false; // 已由唯一 sink 处理过；调用方不得重复记“死亡”日志
-    var cd = { name:ch.name || String(ref), reason:String(reason || '死亡') };
+    var cd = { name:ch.name || String(ref), characterId:ch.id, reason:String(reason || '死亡') };
     try {
       if (typeof global.applyOneDeath === 'function') global.applyOneDeath(cd);
       else if (typeof global.applyCharacterDeaths === 'function') global.applyCharacterDeaths({ character_deaths:[cd] });
@@ -99,15 +176,15 @@
     if (!living) return _tmRecordSemanticFailure(kind || 'faction_leader', ref, 'leader must be an existing living character');
     var sink = global.TM && global.TM.AIChange && global.TM.AIChange.Narrative && global.TM.AIChange.Narrative.setFactionLeader;
     if (typeof sink !== 'function') return _tmRecordSemanticFailure(kind || 'faction_leader', ref, 'faction leader sink unavailable');
-    sink(fac, living.name, global.GM, reason || '势力首领变更');
-    return fac && fac.leader === living.name ? true : _tmRecordSemanticFailure(kind || 'faction_leader', ref, 'faction leader sink rejected write');
+    sink(fac, living.id || living.name, global.GM, reason || '势力首领变更');
+    return fac && fac.leader === living.name && (!living.id || String(fac.leaderId || '')===String(living.id)) ? true : _tmRecordSemanticFailure(kind || 'faction_leader', ref, 'faction leader sink rejected write');
   }
   function _tmSetPartyLeaderCanonical(party, ref, reason, kind) {
     var living = _tmExactLivingChar(ref);
     if (!living) return _tmRecordSemanticFailure(kind || 'party_leader', ref, 'leader must be an existing living character');
     var sink = global.TM && global.TM.AIChange && global.TM.AIChange.Narrative && global.TM.AIChange.Narrative.setPartyLeader;
     if (typeof sink !== 'function') return _tmRecordSemanticFailure(kind || 'party_leader', ref, 'party leader sink unavailable');
-    sink(party, living.name, global.GM, reason || '党派首领变更');
+    sink(party, living.id || living.name, global.GM, reason || '党派首领变更');
     return party && party.leader === living.name && party.head === living.name ? true : _tmRecordSemanticFailure(kind || 'party_leader', ref, 'party leader sink rejected write');
   }
   function _tmApplyLoyaltyDelta(ch, delta, reason, source, opts) {
@@ -154,10 +231,1175 @@
     return hit ? 0 : sd;
   }
   ns.guardBattleStrengthDelta = _tmGuardBattleStrengthDelta;   // 暴露供单测真代码（smoke-w2a-doublecount-guard）
+  // 势力继承（推演两分·推2b-3 从回写里原样抽出）：过回合的回写照旧逐条调它；裁判的写口「继承」经落账器在一次原子写里调它
+  //   （设 _landFactionSuccession，web/modules/ai-change-applier/core.js）。落了回 true；认不出势力、新首领不是在世的人，不落
+  function _tmLandFactionSuccession(sc) {
+    if (!sc) return '缺继统人选';
+    var roster = TM.AIChange.Narrative.factionRoster;
+    var fObj = _tmExactFaction(sc.factionId || sc.faction);
+    if (!fObj || fObj.destroyed || fObj._dissolvedTurn != null || (sc.factionId && sc.faction && sc.faction !== fObj.name && sc.faction !== fObj.id) || !roster.living(sc.newLeaderId, sc.newLeader)) return '继统身份未能唯一确定';
+    var oldLeader = fObj.leader;
+    if (!_tmSetFactionLeaderCanonical(fObj, sc.newLeaderId || sc.newLeader, sc.narrative || '势力继统', 'faction_succession.newLeader')) return 'faction succession did not apply';
+    if (!fObj.succession) fObj.succession = { rule: 'primogeniture', designatedHeir: '', stability: 60 };
+    var _stBefore = fObj.succession.stability; // 压到 0 的照 0 起算；没记、不是数的照 60
+    if (typeof _stBefore !== 'number' || !isFinite(_stBefore)) _stBefore = 60;
+    fObj.succession.stability = Math.max(0, Math.min(100, _stBefore + (parseInt(sc.stability_delta)||0)));
+    if (!Array.isArray(fObj.historicalEvents)) fObj.historicalEvents = [];
+    fObj.historicalEvents.push({ turn: GM.turn, event: sc.disputeType || '继承', impact: oldLeader + '→' + fObj.leader });
+    addEB('\u7EE7\u627F', '\u3010' + (fObj.name || sc.faction) + '\u3011' + (oldLeader||'?') + '\u2192' + fObj.leader + '(' + ({forced_abdication:'逼宫禅位',contested_succession:'争立',usurpation:'篡位',coup:'政变夺位',regency:'摄政',peaceful:'平稳承袭'}[sc.disputeType]||sc.disputeType||'\u6B63\u5E38\u7EE7\u627F') + ')' + (sc.narrative ? '\uFF1A' + sc.narrative.slice(0,80) : ''));
+    if (GM.qijuHistory) {
+      if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u7EE7\u627F\u4E8B\u3011' + (fObj.name || sc.faction) + '\uFF1A' + sc.narrative, category: '\u52BF\u529B' });
+    }
+    return true;
+  }
+  ns.landFactionSuccession = _tmLandFactionSuccession;
+  // 势力新建（推演两分·推2b-3 从回写里原样抽出）：过回合的回写照旧逐条调它；裁判的写口「立国」经落账器在一次原子写里调它
+  //   （设 _landFactionCreate，web/modules/ai-change-applier/core.js）。made 是写口定下的新势力编号、颜色，不掷骰，续办重办出同一个；
+  //   回写不给，照旧现掷。落了回 true；缺名、同名已在、首领不是在世的人，不落
+  function _tmLandFactionCreate(fc, made) {
+    var plan = TM.AIChange.Narrative.factionRoster.create(fc);
+    if (plan.error) return plan.error;
+    if (made && made.id && GM.facs.some(function(f) { return f && String(f.id) === String(made.id); })) return 'duplicate active faction id';
+    fc = Object.assign({}, fc, { name: plan.name, parentFaction: plan.parent && plan.parent.name });
+    // 与民变成势同一写口；领袖只解析一次，入册、入籍按同一个人办。
+    var _fcMade = TM.FactionMembership.createFaction({
+      name: fc.name, type: fc.type, leader: plan.leader, territory: fc.territory, strength: fc.strength,
+      militaryStrength: fc.militaryStrength, economy: fc.economy, attitude: fc.attitude, playerRelation: fc.playerRelation,
+      cohesion: fc.cohesion, parentFaction: fc.parentFaction, reason: fc.reason, triggerEvent: fc.triggerEvent,
+      color: made && made.color, extra: made && made.id ? { id: made.id } : undefined
+    }, { reason: fc.reason || fc.triggerEvent || '势力新建' });
+    if (!_fcMade.ok) return '立国未落：' + _fcMade.reason;
+    // 若有 parentFaction，母势力凝聚力下降
+    var _par = plan.parent;
+    if (_par) {
+        // 记 0 的照 0 起算，没记、不是数的照 50（同 tm-ai-apply-deaths.js 首领死后减实力）；实力下限 5，不到 5 的不往上抬
+        var _num50 = function(v) { return Number.isFinite(v) || (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) ? Number(v) : 50; };
+        if (_par.cohesion) _par.cohesion.political = Math.max(0, _num50(_par.cohesion.political) - 15);
+        var _parSt = _num50(_par.strength);
+        _par.strength = _parSt > 5 ? Math.max(5, _parSt - 10) : _parSt;
+        if (!Array.isArray(_par.historicalEvents)) _par.historicalEvents = [];
+        _par.historicalEvents.push({ turn: GM.turn, event: fc.name + '脱离', impact: '政治统一度下降' });
+    }
+    addEB('\u52BF\u529B', '\u3010\u65B0\u52BF\u529B\u7AD6\u8D77\u3011' + fc.name + '\u6210\u7ACB\uFF08' + (({military:'军镇',religious:'教门',warlord:'藩镇',foreign:'外藩',dynasty:'王朝',rebel:'义军',tribe:'部族',sect:'会党',separatist:'割据',bandit:'草寇',peasant:'民军'}[fc.type])||fc.type||'') + '\uFF09' + (fc.parentFaction?'\u2014\u2014\u8131\u79BB\u81EA' + fc.parentFaction:'') + (fc.triggerEvent?'\uFF1A' + fc.triggerEvent:''));
+    if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u65B0\u52BF\u529B\u3011' + fc.name + '\u7AD6\u8D77\u3002' + (fc.reason||''), category: '\u52BF\u529B' });
+    return true;
+  }
+  ns.landFactionCreate = _tmLandFactionCreate;
+  // 势力覆灭（推演两分·推2b-3 从回写里原样抽出）：过回合的回写照旧逐条调它；裁判的写口「灭亡」经落账器在一次原子写里调它
+  //   在注销前一次定准两方、成员与出逃人。生命周期入口负责转籍和清理，不再按姓名预搬一遍。
+  function _tmLandFactionDissolve(fd) {
+    var plan = TM.AIChange.Narrative.factionRoster.dissolve(fd);
+    if (plan.protected) return; // 旧裁判的保护性空返回；预检已给出缘由。
+    if (plan.error) return plan.error;
+    var fObj = plan.target, _con = plan.taken ? plan.winner : null;
+    fd = Object.assign({}, fd, { name: fObj.name, conqueror: plan.winner && plan.winner.name });
+    var result = TM.Factions.removeFaction(fObj.id, {
+      world: GM,
+      reason: '势力解散·' + (fd.cause || '') + (_con ? '→' + _con.name : ''),
+      transferTo: _con ? (_con.id || _con) : null,
+      removeArmies: true
+    });
+    if (!result.ok || !result.removed) return '势力注销失败：' + result.reason;
+    // 真正注销后才能记收获和损失。取注销前选定的对象，不回头用已改变的名册反查成员。
+    if (_con) {
+      var _numOr = function(v, d) { return v != null && v !== '' && isFinite(Number(v)) ? Number(v) : d; };
+      _con.strength = Math.min(100, _numOr(_con.strength, 50) + Math.floor(_numOr(fObj.strength, 30) * 0.4));
+      if (fObj.militaryStrength) _con.militaryStrength = _numOr(_con.militaryStrength, 0) + Math.floor(fObj.militaryStrength * 0.3);
+      if (!Array.isArray(_con.historicalEvents)) _con.historicalEvents = [];
+      _con.historicalEvents.push({ turn: GM.turn, event: '吞并' + fd.name, impact: '国力增强' });
+    }
+    plan.members.forEach(function(c) {
+      c._formerFaction = fObj.name;
+      if (_con) {
+        _tmApplyLoyaltyDelta(c, -25, '势力被征服', 'faction-dissolve-conquered');
+        c.stress = Math.min(100, (Number.isFinite(c.stress) ? c.stress : 0) + 30);
+      }
+      if (typeof NpcMemorySystem !== 'undefined') {
+        NpcMemorySystem.remember(c.name, fd.name + '亡国：' + (fd.cause || '') + '——' + (fd.leaderFate || ''), '悲', 8);
+      }
+    });
+    plan.fled.forEach(function(ch) {
+      // 既有裁判约定：随归并、另扣十点；出逃只在本次转籍记一次。
+      TM.FactionMembership.noteFlight(ch, GM.turn);
+      _tmApplyLoyaltyDelta(ch, -10, '势力覆灭出逃', 'faction-dissolve-refugee');
+    });
+    var _fcLbl = {conquered:'被征服',absorbed:'被并入',collapsed:'内部崩解',seceded_all:'分崩离析',replaced:'被取代'}[fd.cause] || fd.cause || '覆灭';
+    addEB('势力', '【势力覆灭】' + fd.name + _fcLbl + (fd.conqueror?'（为' + fd.conqueror + '所终）':'') + (fd.territoryFate?'，疆土:' + fd.territoryFate:'') + (fd.leaderFate?'——首脑:' + fd.leaderFate:'') + (fd.reason?'：' + fd.reason:''));
+    if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【势力覆灭】' + fd.name + _fcLbl + '。' + (fd.reason||''), category: '势力' });
+    return true;
+  }
+  ns.landFactionDissolve = _tmLandFactionDissolve;
+  // 势力消长（推演两分·推2b-3 从回写里原样抽出）：过回合的回写照旧逐条调它；裁判的写口「消长」经落账器在一次原子写里调它
+  //   （设 _landFactionChanges，web/modules/ai-change-applier/core.js）。落了回 true；缺名、认不出势力，不落；
+  //   覆灭注销不了的回具体缘由。how.noFall 是落账器给裁判的写口设的：这一笔把实力压到 0 的
+  //   不落、回 'would fall'（整批回滚）——亡国只经写口「灭亡」；过回合的回写不给，照旧覆灭。
+  //   玩家那一方（_tmIsPlayerFaction，旧档也认资料编号）不因消长覆灭，同灭亡那段不得灭玩家势力（终局只认玩家之死）：实力压不到 0、止于 1，已是 0 的不注销
+  function _tmLandFactionChanges(fc, how) {
+    var roster = TM.AIChange.Narrative.factionRoster;
+    var fac = fc && roster.side(fc.factionId, fc.name);
+    if (!fac) return '势力不在册或身份不明';
+    var protectedSide = roster.player(fac), collapse = null;
+    var movement = fc.playerRelation_delta ? TM.Factions.planObserverShift(fac,fc,how && how.batch) : null;
+    if (movement && movement.error) return movement.error;
+    fc = Object.assign({}, fc, { name: fac.name });
+    // 记 0 的照 0 起算，没记、不是数的照 50（同立国、灭亡那两段）
+    var _numOr = function(v, fallback) {
+      return Number.isFinite(v) || (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) ? Number(v) : fallback;
+    };
+    if (fc.strength_delta) {
+      var oldS = _numOr(fac.strength, 50);
+      var _strClamp = (typeof _getModeParams === 'function') ? _getModeParams().strengthClamp * 2 : 20;
+      var _sd = (typeof fc.strength_delta === 'string' && fc.strength_delta.trim()) || Number.isFinite(fc.strength_delta) ? Math.trunc(Number(fc.strength_delta)) : NaN;
+      if (!Number.isFinite(_sd)) return '实力变动不是数';
+      _sd = clamp(_sd, -_strClamp, _strClamp);
+      // W2a \u786C\u62A4\u680F\uFF1A\u672C\u56DE\u5408\u8BE5\u52BF\u529B\u5B9E\u529B\u5DF2\u7531\u4F1A\u6218 reactor \u7ED3\u7B97\uFF08_battleSettledFactions\u00B7prompt \u5DF2\u544A\u77E5\u300C\u519B\u52A1\u5DF2\u7ED3\u7B97\u00B7\u52FF\u91CD\u590D\u6263\u300D\uFF09\uFF0C
+      //   AI \u82E5\u4ECD\u8D1F\u6263\u5176\u5B9E\u529B\u5373\u53CC\u7B97 \u2192 \u786C\u7F6E 0 \u62E6\u622A\u3002\u8F6F\u9632(prompt)+\u786C\u9632(\u6B64\u5904)\u53CC\u4FDD\u9669\u3002\u8C13\u8BCD\u62BD _tmGuardBattleStrengthDelta \u53EF\u5355\u6D4B\u3002
+      var _sdG = _tmGuardBattleStrengthDelta(GM, fc.name, _sd);
+      if (_sdG === 0 && _sd < 0) {
+        addEB('\u52BF\u529B\u52A8\u6001', fc.name + '\u00B7\u672C\u56DE\u5408\u5B9E\u529B\u5DF2\u7531\u519B\u52A1\u7ED3\u7B97\u00B7\u62E6\u622A AI \u91CD\u590D\u6263' + _sd + '\uFF08\u9632\u53CC\u7B97\uFF09');
+      }
+      _sd = _sdG;
+      if (_sd !== 0) {
+        // 只有这次实际扣实力才会亡国。先查身份、占位与接收方，再走可回滚的注销，成功后方可改数和发事件。
+        if (_sd < 0 && oldS + _sd <= 0 && !protectedSide) {
+          if (how && how.noFall) return 'would fall';
+          var taken = !!(fc.conqueror || fc.conquerorId);
+          collapse = roster.dissolve({ name: fac.name, factionId: fac.id, cause: taken ? 'conquered' : 'collapsed',
+            conqueror: fc.conqueror, conquerorId: fc.conquerorId });
+          if (collapse.error) return collapse.error;
+          var transfer = collapse.winner;
+          collapse.hostile = TM.Factions.relationTo(fac,GM) < 0;
+          var removed = TM.Factions.removeFaction(fac.id, { world: GM, reason: 'strength-collapse', removeArmies: true,
+            transferTo: transfer ? (transfer.id || transfer) : null });
+          if (!removed.ok || !removed.removed) return '势力覆灭注销失败：' + removed.reason;
+          collapse.members.forEach(function(ch) { ch._formerFaction = fac.name; });
+        }
+        fac.strength = clamp(oldS + _sd, protectedSide ? Math.min(1, oldS) : 0, 100); // 玩家那一方止于 1（原已不到 1 的照原数）
+        recordChange('factions', fc.name, 'strength', oldS, fac.strength, fc.reason || 'AI\u63A8\u6F14');
+      }
+    }
+    if (fc.economy_delta) {
+      fac.economy = clamp(_numOr(fac.economy, 50) + clamp(parseInt(fc.economy_delta)||0, -20, 20), 0, 100);
+    }
+    if (movement && !collapse && !TM.Factions.changeObserverRelation(fac,movement.patch,movement.other)) return '对己关系未落';
+    if (collapse) {
+      fac.destroyed = true;
+      addEB('势力动态', fc.name + '已覆灭：' + (fc.reason || ''));
+      // 注销完成才通知；订阅者用原成员位置找人，不能从新归属反推。事件不存人物对象。
+      var original = new Set(collapse.members);
+      var members = [];
+      (GM.chars || []).forEach(function(ch, i) { if (original.has(ch)) members.push(i); });
+      if (typeof GameEventBus !== 'undefined') GameEventBus.emit('faction:defeated', {
+        name: fc.name,
+        factionId: fac.id,
+        reason: fc.reason || '',
+        memberIndices: members,
+        hostile: collapse.hostile
+      });
+      if (GM.armies) {
+        GM.armies.forEach(function(a) {
+          if (!a.destroyed && a._factionHistory && a._factionHistory.length > 0) {
+            var _lastH = a._factionHistory[a._factionHistory.length - 1];
+            if (_lastH.from === fc.name && _lastH.turn === (GM.turn || 0)) {
+              a.morale = Math.max(0, _numOr(a.morale, 50) - 30);
+              addEB('\u519B\u4E8B', a.name + '\u56E0\u52BF\u529B\u8986\u706D\u58EB\u6C14\u5D29\u6E83');
+            }
+          }
+        });
+      }
+    }
+    return true;
+  }
+  ns.landFactionChanges = _tmLandFactionChanges;
+  // 两方关系（推演两分·推2b-3 从回写里原样抽出）：过回合的回写照旧逐条调它；裁判的写口「和战」经落账器在一次原子写里调它
+  //   （设 _landFactionRelationShift，web/modules/ai-change-applier/reconcile.js）。落了回 true；缺两方的不落。
+  //   核实两方在册且不同；一般双向各从本向起算，来自裁判的写口同样依各自现值，不另记一份。
+  function _tmLandFactionRelationShift(rs, policy) {
+    if (!rs || !rs.from || !rs.to) return '两方不全';
+    var raw = rs.relation_delta !== undefined ? rs.relation_delta : rs.delta;
+    var type = rs.new_type !== undefined ? rs.new_type : rs.type;
+    var reason = rs.event || rs.reason;
+    if (raw === undefined && !type && !reason) return '未给关系变化';
+    if (raw !== undefined && !Number.isFinite(raw)) return '关系变化不是数值';
+    var committed = setFactionRelation(rs.from, rs.to, {
+      delta:raw, type:type, event:reason
+    }, { mirror:rs.mirror !== false && !rs.directional, source:policy && policy.source });
+    if (!committed) return '势力未入册、同名、已亡或自指';
+    var what = type || (raw > 0 ? '改善' : raw < 0 ? '恶化' : '记事');
+    if (!policy || !policy.quiet) addEB('外交', rs.from + (rs.directional ? '→' : '↔') + rs.to + ' ' + what + (reason ? '：'+reason : ''));
+    return true;
+  }
+  function _tmLandRelationOnce(row, ledger, field, quiet) {
+    var token = row && (row.actionId || row._actionId || row.sourceActionId);
+    var key = token != null && JSON.stringify([token,row.from,row.to]);
+    if (key && ledger.has(key)) return;
+    var result = _tmLandFactionRelationShift(row,{quiet:quiet,source:'endturn'});
+    if (result !== true) return _tmRecordSemanticFailure(field, row && row.from, result);
+    if (key) ledger.add(key);
+  }
+  ns.landFactionRelationShift = _tmLandFactionRelationShift;
+  // 宣战（推演两分·推2b-3 新写）：裁判的写口「和战」经落账器在一次原子写里调它（设 _landFactionWarDeclare，
+  //   web/modules/ai-change-applier/reconcile.js）；过回合的自治事件也走同一落账体，提交后才报开战。
+  //   攻方 attacker、守方 defender 照名号，理由 casusBelli 照编号或名字（认不出照无端开衅）。两方之间还有约、还在停战期内的，
+  //   宣战就是背约：行上写了 breach 的才落——先毁那几份约（毁约记在攻方名下）、撤停战期，再宣战；没写的不落。
+  //   宣战照 CasusBelliSystem.declareWar：已在交战的不落，守方的同盟应约参战照它。落了回 true；落不了回缘由（落账器照没落记，整批回滚）
+  function _tmCommitFactionWar(row) {
+    if (!row || !row.attacker || !row.defender) return 'missing sides';
+    if (typeof CasusBelliSystem === 'undefined' || typeof WarWeightSystem === 'undefined' || typeof TreatySystem === 'undefined') return 'war system unavailable';
+    var pacts = TreatySystem.between(row.attacker, row.defender), truceUntil = WarWeightSystem.truceUntil(row.attacker, row.defender);
+    if ((pacts.length || truceUntil) && !row.breach) return 'breach not declared';
+    pacts.forEach(function(t) { TreatySystem.breakTreaty(t, row.attacker); }); // 照那份约本身毁（旧档有记同一编号的几份）
+    if (truceUntil && !pacts.some(TreatySystem.isTruce)) {
+      WarWeightSystem.removeTruce(row.attacker, row.defender);
+      addEB('\u8FDD\u7EA6', row.attacker + '\u80CC\u5F03\u4E0E' + row.defender + '的停战之期（本' + WarWeightSystem.truceLabel(truceUntil) + '）');
+    }
+    var r = CasusBelliSystem.declareWar(row.attacker, row.defender, row.casusBelli || 'none');
+    if (!r || r.success !== true) return (r && r.message) || 'declare war failed';
+    if (typeof row.region === 'string' && row.region.trim()) r.war.region = row.region.trim();
+    return true;
+  }
+  function _tmPublishFactionWar(row) {
+    if (typeof GameEventBus !== 'undefined' && GameEventBus && typeof GameEventBus.emit === 'function') {
+      GameEventBus.emit('war:start', { attacker: row.attacker, defender: row.defender, reason: row.reason || '' });
+    }
+  }
+  function _tmLandFactionWarDeclare(row) {
+    var result = _tmCommitFactionWar(row);
+    if (result === true) _tmPublishFactionWar(row);
+    return result;
+  }
+  ns.landFactionWarDeclare = _tmLandFactionWarDeclare;
+  ns.resolveVassalRebellion = function(f,l,ch,cfg) {
+    return global.TM.Vassals.rebellion(f,l,ch,cfg,_tmCommitFactionWar,_tmPublishFactionWar);
+  };
+  // 两方之间的战事（照名号，不分攻守）：讲和了结它们，立约在交战的不立
+  function _tmWarsBetween(a, b) {
+    return (GM.activeWars || []).filter(function(w) {
+      return w && (w.attacker === a && w.defender === b || w.attacker === b && w.defender === a);
+    });
+  }
+  // 讲和（推演两分·推2b-3 新写）：裁判的写口「和战」经落账器在一次原子写里调它（设 _landFactionWarPeace）。
+  //   先立一份按当局模板或明定月数的停战之约，后撤兵。禁战直接读这份约，不另加一份禁战期。
+  //   落了回 true。过回合的回写照字眼转讲和、停战的也调它（routeFactionEventWar）
+  function _tmLandFactionWarPeace(row) {
+    if (!row || !row.from || !row.to) return 'missing sides';
+    if (typeof CasusBelliSystem === 'undefined' || typeof TreatySystem === 'undefined') return 'war system unavailable';
+    var wars = _tmWarsBetween(row.from, row.to);
+    if (!wars.length) return 'no war between them';
+    var side = function(name, id) { return id != null && id !== '' ? { id: id, name: name } : name; };
+    var pact = TreatySystem.createTreaty('truce', side(row.from, row.fromId), side(row.to, row.toId), row.terms != null ? row.terms : { text: row.reason || '' }, row.months);
+    if (!pact) return 'truce pact not made';
+    CasusBelliSystem.endWars(wars);
+    return true;
+  }
+  ns.landFactionWarPeace = _tmLandFactionWarPeace;
+  // 立约（推演两分·推2b-3 新写）：裁判的写口「和战」经落账器在一次原子写里调它（设 _landFactionPactMake）；过回合的自治事件也调它。
+  //   两方照名号（有编号的照 {id,name} 记），约的种类 pact 照本局的
+  //   条约表认（编号或名字），约期 months 几个月（0 不限期），不写照条约表；约文照行上的 terms，没写的是缘由。两方在交战的不落
+  //   （先讲和）。立了约，势力上记的盟友照约那本刷一遍（同议约签成、毁约：TreatySystem.onChange）。落了回 true
+  function _tmLandFactionPactMake(row) {
+    if (!row || !row.from || !row.to) return 'missing sides';
+    if (!row.pact) return 'missing pact';
+    if (typeof TreatySystem === 'undefined') return 'treaty system unavailable';
+    if (_tmWarsBetween(row.from, row.to).length) return 'at war';
+    var months = row.months != null && row.months !== '' ? Number(row.months) : null;
+    if (months != null && !(months >= 0)) return 'bad months';
+    var side = function(name, id) { return id != null && id !== '' ? { id: id, name: name } : name; };
+    var pact = TreatySystem.createTreaty(row.pact, side(row.from, row.fromId), side(row.to, row.toId), row.terms != null ? row.terms : { text: row.reason || '' }, months);
+    if (!pact) return 'pact type unknown';
+    return true;
+  }
+  ns.landFactionPactMake = _tmLandFactionPactMake;
+  // 毁约（推演两分·推2b-3 新写）：裁判的写口「和战」经落账器在一次原子写里调它（设 _landFactionPactBreak）。毁约的一方 from、
+  //   另一方 to 照名号，pact 是约名（照约那本的 nameOf 认）：两方之间还在的约里叫这个名字的都毁，记在 from 名下（breakTreaty：
+  //   事件簿记一笔，势力上记的盟友照约那本刷一遍）。两方之间没有叫这个名字的约不落。落了回 true
+  function _tmLandFactionPactBreak(row) {
+    if (!row || !row.from || !row.to) return 'missing sides';
+    if (!row.pact) return 'missing pact';
+    if (typeof TreatySystem === 'undefined') return 'treaty system unavailable';
+    var pacts = TreatySystem.between(row.from, row.to).filter(function(t) { return TreatySystem.nameOf(t) === row.pact; });
+    if (!pacts.length) return 'no such pact';
+    pacts.forEach(function(t) { TreatySystem.breakTreaty(t, row.from); }); // 照那份约本身毁（旧档有记同一编号的几份）
+    return true;
+  }
+  ns.landFactionPactBreak = _tmLandFactionPactBreak;
+  // 封臣（宗藩，推演两分·推2b-3 从回写里抽出）：过回合的回写照旧逐条调它（vassal_changes）；裁判的写口「和战」（称臣、脱离、改贡）经落账器
+  //   在一次原子写里调它（设 _landFactionVassal，web/modules/ai-change-applier/reconcile.js）。封臣那本（tm-feudal.js）照名号认势力，宗主只记
+  //   liege 一处。一条一件，action 是哪件：
+  //   establish：vassal 奉 liege 为宗主，样子 relationType（不写是封臣），贡率 tributeRate（不写照封臣那本的缺省）。已奉这家的不落，成环的、
+  //     样子认不出的封臣那本不立；原奉别家的改奉（回写照旧，裁判的写口先要脱离）；
+  //   break：vassal 不再奉宗主。写了 liege 的要是它的宗主才落；by 是宗主那一方的，事件簿记宗主断了宗藩，不然记 vassal 脱离；
+  //   change_tribute：改宗藩的条款，贡率 tributeRate、样子 relationType 写了哪样改哪样。写了 liege 的要是它的宗主才落。
+  //   落了回 true；落不了回缘由（落账器照没落记、整批回滚；回写照旧不管）
+  var _TM_VASSAL_KIND = { vassal: '封臣', tributary: '朝贡', jimi: '羁縻', fanzhen: '藩镇' };
+  function _tmVassalTerms(f) {
+    var rate = f.tributeRate != null && f.tributeRate !== '' ? Number(f.tributeRate) : NaN;
+    return (_TM_VASSAL_KIND[f.relationType || 'vassal'] || f.relationType) + (f.vassalType ? '「' + f.vassalType + '」' : '') + '，' +
+      (isFinite(rate) ? '贡' + Math.round(rate * 100) + '%' : '贡率未记');
+  }
+  function _tmLandFactionVassal(vc) {
+    if (!vc || !vc.action) return 'missing action';
+    if (!vc.vassal) return 'missing vassal';
+    if (typeof establishVassalage !== 'function' || typeof breakVassalage !== 'function' || typeof setVassalTerms !== 'function') return 'vassal system unavailable';
+    var V=global.TM.Vassals, v=V.side(GM,vc.vassal);
+    if (!v) return 'vassal unknown';
+    var why = vc.reason ? '(' + vc.reason + ')' : '', had = v.liege || '';
+    if (vc.action === 'establish') {
+      if (!vc.liege) return 'missing liege';
+      var l=V.side(GM,vc.liege);
+      if (!l) return 'liege unknown';
+      if (had===l.name) return 'already vassal';
+      if (vc.tributeRate!==undefined && V.rate(vc.tributeRate,true)===null) return '贡率须为 5% 到 80% 的整数百分点';
+      return V.atomic(GM,v,P,function() {
+        if (!establishVassalage(v.name,l.name,vc.relationType)) return 'establish failed';
+        if (vc.tributeRate!==undefined && !setVassalTerms(v.name,{tributeRate:vc.tributeRate})) return 'tribute not set';
+        addEB('封臣', v.name + (had ? '改奉' : '奉') + l.name + '为宗主（' + (had ? '原奉' + had + '；' : '') + _tmVassalTerms(v) + '）' + why);
+        return true;
+      });
+    }
+    if (vc.action !== 'break' && vc.action !== 'change_tribute') return 'unknown action';
+    if (!had) return 'no liege';
+    if (vc.liege && vc.liege !== had) return 'liege mismatch';
+    var was = _tmVassalTerms(v);
+    if (vc.action === 'break') {
+      if (!breakVassalage(vc.vassal)) return 'break failed';
+      addEB('封臣', (vc.by === had ? had + '与' + vc.vassal + '断了宗藩，' : vc.vassal + '脱离' + had + '，') + vc.vassal + '不再奉' + had + '为宗主（原是' + was + '）' + why);
+      return true;
+    }
+    var terms = {};
+    if (vc.tributeRate !== undefined) terms.tributeRate = vc.tributeRate;
+    if (vc.relationType !== undefined) terms.relationType = vc.relationType;
+    if (!Object.keys(terms).length) return 'missing terms';
+    if (!setVassalTerms(vc.vassal, terms)) return 'terms not set';
+    addEB('封臣', vc.vassal + '奉' + had + '为宗主的条款：' + was + ' → ' + _tmVassalTerms(v) + why);
+    return true;
+  }
+  ns.landFactionVassal = _tmLandFactionVassal;
+  // 人物心性等（推演两分·推2b-3 人物一，从回写里原样抽出 char_updates 扁平的那几个键）：过回合的回写照旧逐条调它，
+  //   缘由写进记忆那句留在回写里，不进落法（人物各自的记忆裁判不写，规划稿 3.19）；裁判的写口「人物」经落账器在一次原子写里调它
+  //   （设 _landCharUpdates，web/modules/ai-change-applier/reconcile.js）。认出了人回 true（哪几样没动，回写本来不报）；缺名、认不出人回一句话。
+  //   how.batch：立场、党派那道来源闸看的那一批（过回合是 p1）；how.referee：裁判的写口那条路——照 characterId 认，没编号的照全名、要只有一个叫这个的（写口认过的人，
+  //   名字要对得上），不照名字模糊找；立场不过来源闸（人物二：写口那一笔有它办的那件，写前先看、结案核管着；过回合照旧过）
+  // 裁判的写口认过的人（人物几段的 how.referee）：照编号认；没编号的照全名，要只有一个叫这个的；认出的名字要对得上（写口认过的那位）。
+  //   不照名字模糊找。认不出回 null
+  function _tmRefereeChar(id, name) {
+    var hits = id != null && String(id) !== ''
+      ? (GM.chars || []).filter(function(c) { return c && c.id != null && String(c.id) === String(id); })
+      : (GM.chars || []).filter(function(c) { return c && c.name === name; });
+    return hits.length === 1 && hits[0].name === name ? hits[0] : null;
+  }
+  function _tmLandCharUpdate(cu, how) {
+    how = how || {};
+    if (!cu) return '缺人';
+    var p1 = how.batch || {};
+    var ch;
+    if (how.referee) {
+      ch = _tmRefereeChar(cu.characterId, cu.name);
+    } else {
+      var ref = _tmLivingWriteTarget(cu.characterId, cu.charId, cu.name);
+      ch = ref.entity;
+      if (!ch) return ref.code === 'ambiguous-reference' ? '同名，须给人物编号' : ref.code === 'target-not-living' ? '人物已殁' : '认不出人';
+    }
+    if (!ch) return '认不出人';
+    var name = ch.name;
+    // 记了数的照原数起算（0 照 0），没记、不是数的照缺省（同势力消长、立国、灭亡那几段）。以前写的是「ch.x||50」：
+    //   野心、八项能力、正统记 0 的当成没记，升的从 50 起（0 加 2 成 52），压的反倒升到 45
+    var _was = function(v, dflt) { return v != null && v !== '' && isFinite(Number(v)) ? Number(v) : dflt; };
+    // ── 玩家保护：玩家角色的决策字段(立场/党派/官职) 不允许 AI 修改 ──
+    var _isPlayerTarget = _tmIsPlayerChar(ch);
+    if (_isPlayerTarget) {
+      // 移除玩家决策字段——只保留状态影响字段(stress/health/能力变化)
+      delete cu.new_stance;
+      delete cu.new_party;
+      delete cu.new_location; // 玩家位置由玩家自行决定
+      delete cu.add_traits;
+      delete cu.remove_traits;
+      // loyalty_delta 对玩家无意义（玩家不会对自己忠诚）
+      delete cu.loyalty_delta;
+      delete cu.legitimacy_delta;
+    }
+    if (cu.loyalty_delta) {
+      var oldL = (typeof ch.loyalty === 'number' && isFinite(ch.loyalty)) ? ch.loyalty : 50;
+      var _loyClamp = (typeof _getModeParams === 'function') ? _getModeParams().loyaltyClamp : 20;
+      var _loyDelta = clamp(parseInt(cu.loyalty_delta)||0, -_loyClamp, _loyClamp);
+      if (typeof adjustCharacterLoyalty === 'function') {
+        adjustCharacterLoyalty(ch, _loyDelta, cu.reason || '', { source:'ai-char-updates', ai:true, defaultReason:'AI\u63A8\u6F14', maxAbs:_loyClamp });
+      } else if (cu.reason) {
+        ch.loyalty = clamp(((typeof ch.loyalty === 'number' && isFinite(ch.loyalty)) ? ch.loyalty : 50) + _loyDelta, 0, 100);
+        if (Math.abs(cu.loyalty_delta) >= 5) recordChange('characters', name, 'loyalty', oldL, ch.loyalty, cu.reason || 'AI推演');
+      }
+    }
+    if (cu.ambition_delta) {
+      ch.ambition = clamp(_was(ch.ambition, 50) + clamp(parseInt(cu.ambition_delta)||0, -15, 15), 0, 100);
+    }
+    if (cu.stress_delta && typeof StressSystem !== 'undefined') {
+      ch.stress = clamp(_was(ch.stress, 0) + clamp(parseInt(cu.stress_delta)||0, -20, 20), 0, 100);
+    }
+    // 外交能力变化
+    if (cu.diplomacy_delta) {
+      ch.diplomacy = clamp(_was(ch.diplomacy, 50) + clamp(parseInt(cu.diplomacy_delta)||0, -15, 15), 0, 100);
+    }
+    // 其余 7 维能力变化（AI可根据经历调整）
+    ['intelligence','valor','military','administration','management','charisma','benevolence'].forEach(function(_dim) {
+      var _deltaKey = _dim + '_delta';
+      if (cu[_deltaKey]) {
+        ch[_dim] = clamp(_was(ch[_dim], 50) + clamp(parseInt(cu[_deltaKey])||0, -15, 15), 0, 100);
+      }
+    });
+    // 特质增删（如经历事件后新获特质/失去特质）
+    if (Array.isArray(cu.add_traits) && cu.add_traits.length) {
+      if (!Array.isArray(ch.traits)) ch.traits = [];
+      cu.add_traits.forEach(function(tid) {
+        if (typeof TRAIT_LIBRARY === 'undefined' || !TRAIT_LIBRARY[tid]) return;
+        // 自动移除冲突特质
+        if (typeof traitsConflict === 'function') {
+          ch.traits = ch.traits.filter(function(x) { return !traitsConflict(x, tid); });
+        }
+        if (ch.traits.indexOf(tid) < 0) ch.traits.push(tid);
+      });
+    }
+    if (Array.isArray(cu.remove_traits) && cu.remove_traits.length && Array.isArray(ch.traits)) {
+      ch.traits = ch.traits.filter(function(tid) { return cu.remove_traits.indexOf(tid) < 0; });
+    }
+    // 正统性变化
+    if (cu.legitimacy_delta) {
+      ch.legitimacy = clamp(_was(ch.legitimacy, 50) + clamp(parseInt(cu.legitimacy_delta)||0, -20, 20), 0, 100);
+    }
+    // 所在地变更（如被外派、流放、召回京城等）
+    if (cu.new_location && typeof cu.new_location === 'string') {
+      var _oldLoc = ch.location || GM._capital || '京城';
+      if (typeof _tmMoveCharToward === 'function') _tmMoveCharToward(ch, cu.new_location, cu.reason || ''); else { ch.location = cu.new_location; if (window.TMMapLocations) window.TMMapLocations.sync(ch, 'character', undefined, cu.new_location); }
+      ch._locationExplicit = false; // AI设置的非编辑器显式
+      if (_oldLoc !== cu.new_location) {
+        recordChange('characters', name, 'location', _oldLoc, cu.new_location, cu.reason || 'AI推演');
+        if (typeof addEB === 'function') addEB('人事', name + '从' + _oldLoc + '赴' + cu.new_location);
+      }
+    }
+    // 立场变化 ── 刀C·返工issue1(2026-07-19)·扁平 new_stance/new_party 是真实 SC1 消费点(此前 C3 只识别嵌套 updates.{}·扁平绕过)。
+    //   过 C3 同款字段级来源判据 _sensitiveCharFieldSourced(无源→跳过该字段+留痕·有源→照落)。玩家目标字段已在上方 1027 行删除·此处只作非玩家。
+    var _wgFlat = global.TM && global.TM.AIChange && global.TM.AIChange.WriteGuards;
+    if (cu.new_stance && typeof cu.new_stance === 'string' && (how.referee || !(_wgFlat && _wgFlat.sensitiveCharFieldSourced) || _wgFlat.sensitiveCharFieldSourced(GM, p1, ch, 'stance', ch.name))) {
+      ch.stance = cu.new_stance;
+    }
+    // 党派变化
+    if (cu.new_party !== undefined && (!(_wgFlat && _wgFlat.sensitiveCharFieldSourced) || _wgFlat.sensitiveCharFieldSourced(GM, p1, ch, 'party', ch.name))) {
+      ch.party = cu.new_party || '';
+    }
+    // 压力-特质挂钩
+    if (cu.action_type && typeof StressTraitSystem !== 'undefined') {
+      var _stressDelta = StressTraitSystem.evaluateStress(ch, cu.action_type);
+      if (_stressDelta !== 0) {
+        ch.stress = clamp(_was(ch.stress, 0) + _stressDelta, 0, 100);
+      }
+    }
+    return ch;
+  }
+  ns.landCharUpdate = function(cu, how) {
+    var outcome = _tmLandCharUpdate(cu, how);
+    return typeof outcome === 'string' ? outcome : true;
+  };
+  // 爵位（推演两分·推2b-3 人物五，从回写里原样抽出 title_changes 那段）：过回合的回写照旧逐条调它；裁判的写口「人物」（封爵、夺爵、晋爵、袭爵）
+  //   经落账器在一次原子写里调它（设 _landTitleChanges，web/modules/ai-change-applier/reconcile.js）。一条一件，action 是哪件：
+  //   grant 册封（已有同名的不封；忠诚 +5）；revoke 剥夺（忠诚 −15、压力 +10）；promote 晋升（忠诚 +3）；inherit 承袭（from 是出处那人：
+  //   他身上这个爵世袭的，或集权不到一半的，照袭；出处那人身上的不去）。爵记在人身上的 titles。落了回 true，没落回一句话（回写照旧不管）。
+  //   how.referee：裁判的写口那条路——照 characterId 认人（出处照 fromId），没编号的照全名、要只有一个叫这个的，不照名字模糊找；晋升只去 fromTitle
+  //   写明的那一个爵（过回合照旧把等级低于新爵的一概去掉，旧毛病交人物旧账 E2）；谁封的照 grantedBy（过回合晋升照旧记「朝廷」）；
+  //   玩家所扮的人忠诚不动（同 char_updates 那段的规矩，压力照动）；外方封的、夺的（foreign：宗主封藩王这类，写口照它写的哪一方定）忠诚不动——忠诚是对本方的
+  function _tmLivingWriteTarget(id, legacyId, name) {
+    return TM.AIChange.PathUtils.resolveLivingCharacter(GM, id, legacyId, name);
+  }
+  function _tmIsPlayerChar(ch) {
+    if (!ch) return false;
+    var player = global.TM && global.TM.Player;
+    return player && typeof player.isCurrentCharacter === 'function' ? player.isCurrentCharacter(ch, GM) : !!ch.isPlayer;
+  }
+  // A name field is not an ID field. A connected person's name can itself be another person's ID.
+  function _tmExactNpcName(label, allowAliases) {
+    if (!label) return null;
+    var chars = GM.chars || [];
+    var matches = chars.filter(function(ch) { return ch && ch.name === label; });
+    if (!matches.length && allowAliases) matches = chars.filter(function(ch) { return ch && _tmNpcAlias(ch, label); });
+    var living = matches.filter(function(ch) { return ch.alive !== false && ch.dead !== true; });
+    return living.length === 1 ? living[0] : null;
+  }
+  function _tmNpcAlias(ch, label) {
+    return !!label && ([ch.zi, ch.haoName, ch.milkName].indexOf(label) >= 0 ||
+      [ch.aliases, ch.formerNames, ch._aliases].some(function(list) { return Array.isArray(list) && list.indexOf(label) >= 0; }));
+  }
+  function _tmResolveNpcPerson(id, legacyId, name) {
+    var label = name == null ? '' : String(name).trim();
+    if (![id, legacyId].some(function(value) { return value != null && String(value).trim(); })) return _tmExactNpcName(label, true);
+    var ch = _tmLivingWriteTarget(id, legacyId, null).entity;
+    if (!ch || !label || label === ch.name || _tmNpcAlias(ch, label)) return ch;
+    // Bare ID echoes are compatible only if that spelling does not identify another person's name or alias.
+    return label === String(ch.id) && !(GM.chars || []).some(function(c) {
+      return c && c !== ch && (c.name === label || _tmNpcAlias(c, label));
+    }) ? ch : null;
+  }
+  // Legacy AffinityMap stores display-name pairs; do not write an ambiguous pair.
+  function _tmNpcUniqueRosterName(ch) {
+    return ch && (GM.chars || []).filter(function(c) { return c && c.name === ch.name; }).length === 1;
+  }
+  function _tmNpcAffinityNameSafe(ch) {
+    if (!_tmNpcUniqueRosterName(ch) || !ch.name || ch.name.indexOf('|') >= 0) return false;
+    if (typeof _tmPlayerCharAliases !== 'function' || typeof _tmFindPlayerCharRaw !== 'function') return true;
+    var player = _tmFindPlayerCharRaw();
+    // If this NPC shares the player's title/alias, the name-only social ledger cannot encode this endpoint.
+    return !player || ch === player || _tmPlayerCharAliases().indexOf(ch.name) < 0;
+  }
+  function _tmRememberResolvedChar(ch, event, emotion, importance, who, senderOnly) {
+    NpcMemorySystem.remember(ch.name, event, emotion, importance, who, { characterRef: ch, _noMirror: senderOnly === true });
+  }
+  function _tmLandTitleChange(tc, how) {
+    how = how || {};
+    if (!tc || !tc.action || !tc.character) return '缺 action 或人';
+    var _tch = how.referee ? _tmRefereeChar(tc.characterId, tc.character) : _tmLivingWriteTarget(tc.characterId, tc.charId, tc.character).entity;
+    if (!_tch) return '认不出人';
+    if (!_tch.titles) _tch.titles = [];
+    var _loy = !_tmIsPlayerChar(_tch) && !(how.referee && tc.foreign === true);
+
+    if (tc.action === 'grant') {
+      // 册封头衔
+      var _tName = tc.titleName || '';
+      var _tLevel = parseInt(tc.titleLevel) || 5;
+      var _existing = _tch.titles.find(function(t) { return t.name === _tName; });
+      if (!_tName) return '缺爵名';
+      if (_existing) return '已有此爵';
+      _tch.titles.push({
+        name: _tName, level: _tLevel,
+        hereditary: tc.hereditary || false,
+        grantedTurn: GM.turn, grantedBy: tc.grantedBy || '朝廷',
+        privileges: tc.privileges || [], _suppressed: []
+      });
+      addEB('册封', tc.character + '被册封为' + _tName + (tc.reason ? '(' + tc.reason + ')' : ''));
+      if (typeof recordCharacterArc === 'function') recordCharacterArc(tc.character, 'title_grant', '册封' + _tName);
+      if (_loy) _tmApplyLoyaltyDelta(_tch, 5, '册封爵位', 'title-grant');
+      return true;
+    }
+    if (tc.action === 'revoke') {
+      // 剥夺头衔
+      var _tIdx = _tch.titles.findIndex(function(t) { return t.name === (tc.titleName || ''); });
+      if (_tIdx === -1) return '没有这个爵';
+      var _removed = _tch.titles.splice(_tIdx, 1)[0];
+      addEB('降爵', tc.character + '的' + _removed.name + '头衔被剥夺' + (tc.reason ? '(' + tc.reason + ')' : ''));
+      if (typeof recordCharacterArc === 'function') recordCharacterArc(tc.character, 'title_revoke', '被夺' + _removed.name);
+      if (_loy) _tmApplyLoyaltyDelta(_tch, -15, '夺去爵位', 'title-revoke');
+      _tch.stress = Math.min(100, (_tch.stress || 0) + 10);
+      return true;
+    }
+    if (tc.action === 'promote') {
+      // 晋升头衔（移除旧最高，授予新的更高头衔）
+      var _tName2 = tc.titleName || '';
+      var _tLevel2 = parseInt(tc.titleLevel) || 3;
+      if (how.referee) {
+        // 写口写明晋的是哪个爵（fromTitle），只去那一个
+        var _fIdx = _tch.titles.findIndex(function(t) { return t.name === (tc.fromTitle || ''); });
+        if (!_tName2) return '缺爵名';
+        if (_fIdx === -1) return '没有原来那个爵';
+        _tch.titles.splice(_fIdx, 1);
+      } else {
+        // 移除同类型的旧头衔（等级更低的）
+        _tch.titles = _tch.titles.filter(function(t) { return t.level <= _tLevel2; });
+      }
+      _tch.titles.push({
+        name: _tName2, level: _tLevel2,
+        hereditary: tc.hereditary || false,
+        grantedTurn: GM.turn, grantedBy: (how.referee && tc.grantedBy) || '朝廷',
+        privileges: tc.privileges || [], _suppressed: []
+      });
+      addEB('晋爵', tc.character + '晋升为' + _tName2 + (tc.reason ? '(' + tc.reason + ')' : ''));
+      if (typeof recordCharacterArc === 'function') recordCharacterArc(tc.character, 'title_promote', '晋升' + _tName2);
+      if (_loy) _tmApplyLoyaltyDelta(_tch, 3, '晋升爵位', 'title-promote');
+      return true;
+    }
+    if (tc.action === 'inherit') {
+      // 继承头衔
+      if (!tc.from) return '缺出处';
+      var _deceased = how.referee ? _tmRefereeChar(tc.fromId, tc.from) : findCharByName(tc.from);
+      if (!_deceased) return '认不出出处那人';
+      var _iTitle = (_deceased.titles || []).find(function(t) { return t.name === (tc.titleName || ''); });
+      if (!_iTitle) return '出处那人没有这个爵';
+      if (!(_iTitle.hereditary || (GM.eraState && (GM.eraState.centralControl || 0.5) < 0.5))) return '这个爵不世袭（集权不低于一半，流爵收回）';
+      _tch.titles.push({
+        name: _iTitle.name, level: _iTitle.level,
+        hereditary: _iTitle.hereditary,
+        grantedTurn: GM.turn, grantedBy: tc.from + '(继承)',
+        privileges: _iTitle.privileges || [], _suppressed: _iTitle._suppressed || []
+      });
+      addEB('继承', tc.character + '继承了' + tc.from + '的' + _iTitle.name + '头衔');
+      return true;
+    }
+    return '不认得的 action';
+  }
+  ns.landTitleChange = _tmLandTitleChange;
+  // 功名出身（推演两分·推2b-3 人物六，从回写里原样抽出 gongming_grants 那段）：过回合的回写照旧逐条调它；裁判的写口「人物」（授出身、加衔）
+  //   经落账器在一次原子写里调它（设 _landGongmingGrants，web/modules/ai-change-applier/reconcile.js）。一条一件：action 是 honor 的加衔
+  //   （出身那本 TMGongming.addHonor，叠在原有的出身上）；是五种预设之一的授出身（grantPreset：menyin 荫叙、nazi 捐纳例监、junggong 录军功、
+  //   lijin 吏员升流、enci 特赐进士出身；整份换成新的出身，tier 写等第）。落了回 true，没落回一句话（回写照旧不管：出错一声不响）。
+  //   过回合照旧：玩家所扮的人不改（大事记记一条「已过滤」），照名字认人。
+  //   how.referee：裁判的写口那条路——照 characterId 认人（没编号的照全名、要只有一个叫这个的），不照名字模糊找；玩家所扮的人照落
+  //   （出身是别人授的，不是他自己定的）；授出身留着身上原有的荣衔（过回合照旧整份换掉，荣衔丢了，旧毛病交人物旧账）
+  var _TM_GONGMING_ACT_LABEL = { menyin: '荫叙', nazi: '捐纳例监', junggong: '录军功', lijin: '吏员升流', enci: '特赐进士出身' };
+  function _tmLandGongmingGrant(gg, how) {
+    how = how || {};
+    if (!gg || !gg.action) return '缺人或 action';
+    if (!global.TMGongming) return '出身那本没装上';
+    var _gch = how.referee ? _tmRefereeChar(gg.characterId, gg.name) : _tmLivingWriteTarget(gg.characterId, gg.charId, gg.name).entity;
+    if (!_gch) return '认不出人';
+    if (!how.referee && _tmIsPlayerChar(_gch)) { addEB('过滤', 'AI 试图改玩家功名出身，已过滤'); return '玩家所扮的人，过回合不改'; }
+    try {
+      if (gg.action === 'honor' && gg.honor) {
+        TMGongming.addHonor(_gch, String(gg.honor), GM);
+        addEB('功名', _gch.name + ' 加衔「' + gg.honor + '」' + (gg.reason ? '·' + gg.reason : ''));
+        return true;
+      } else if (TMGongming.PRODUCTION_PRESETS && TMGongming.PRODUCTION_PRESETS[gg.action]) {
+        var _gmHonors = gg.honor ? [String(gg.honor)] : undefined;
+        if (how.referee) _gmHonors = (TMGongming.ensureGongming(_gch, GM).honors || []).slice();
+        var granted = TMGongming.grantPreset(_gch, gg.action, { tier: gg.tier, honors: _gmHonors, turn: GM.turn }, GM);
+        if (!granted || !granted.tier) return '没有授予出身';
+        var via = gg.action === 'enci' ? '特赐' + granted.tier + '出身' : _TM_GONGMING_ACT_LABEL[gg.action] || gg.action;
+        addEB('功名', _gch.name + ' 由' + via + '授功名' + (gg.reason ? '·' + gg.reason : ''));
+        return true;
+      }
+      return gg.action === 'honor' ? '缺荣衔' : '不认得的 action';
+    } catch (_gge) { return '出身那本出错：' + String((_gge && _gge.message) || _gge).slice(0, 80); }
+  }
+  ns.landGongmingGrant = _tmLandGongmingGrant;
+  // 功过（推演两分·推2b-3 人物六，从回写里原样抽出 merit_changes 那段）：过回合的回写照旧逐条调它；裁判的写口「人物」（记功、记过）经落账器
+  //   在一次原子写里调它（设 _landMeritChanges）。kind 是 failure 的记过：照升迁那本的失职表（TMPromotion.failureDelta，failureType 是哪种）
+  //   直接减功名（CharEconEngine.adjustVirtueMerit，到 0 为止）；其余记功：进近期功绩（addAchievement，amount 至多 20、缺省 8，往后按月化进功名；
+  //   同回合同一人同缘由同数的只收一笔）。落了回 true，没落回一句话（回写照旧不管：出错一声不响）。
+  //   过回合照旧：玩家所扮的人不改（君上功名不受 AI 改），照任官那本认人（OfficeHolderState，没装上照名字）。
+  //   how.referee：照 characterId 认人（没编号的照全名、要只有一个叫这个的）；玩家所扮的人照落（功过是别人评的，不是他自己定的）
+  function _tmLandMeritChange(mc, how) {
+    how = how || {};
+    if (!mc) return '缺人';
+    if (!global.CharEconEngine) return '人物经济那本没装上';
+    var _mch = how.referee ? _tmRefereeChar(mc.characterId, mc.name) : _tmLivingWriteTarget(mc.characterId, mc.charId, mc.name).entity;
+    if (!_mch) return '认不出人';
+    if (!how.referee && _tmIsPlayerChar(_mch)) return '玩家所扮的人，过回合不改';
+    if (how.referee && mc.kind === 'failure' && !global.TMPromotion) return '升迁那本没装上';
+    try {
+      if (mc.kind === 'failure' && window.TMPromotion) {
+        var _fd = TMPromotion.failureDelta(mc.failureType || 'task_botched');
+        if (!_fd) return '不认得的失职';
+        var why = mc.reason || mc.failureType || '失职';
+        var posted = CharEconEngine.adjustVirtueMerit(_mch, _fd, why, { legacyFirstFailure: !how.referee && how.legacyFirstFailure === true });
+        if (posted == null) return '功名数值不明';
+        if (!(posted < 0)) return '功名没有减少';
+        addEB('功名', _mch.name + ' 因「' + why + '」失功名 ' + Math.abs(posted));
+        return true;
+      }
+      var full = typeof CharEconEngine.achievementBalance === 'function' && CharEconEngine.achievementBalance(_mch) === CharEconEngine.ACHIEVEMENT_CAP;
+      if (how.referee && full) return '近期功绩已满';
+      var _awarded = CharEconEngine.addAchievement && CharEconEngine.addAchievement(_mch, Math.min(20, mc.amount == null ? 8 : Number(mc.amount)), mc.reason || '立功', mc);
+      if (!_awarded) return '功没记上（数不是正数，或同回合同一人同缘由同数的已记过一笔）';
+      addEB('功名', _mch.name + ' 以「' + (mc.reason || '功绩') + '」著功名' + (full ? '（近期功绩已满，未增加）' : ''));
+      return true;
+    } catch (_mce) { return '功过那本出错：' + String((_mce && _mce.message) || _mce).slice(0, 80); }
+  }
+  ns.landMeritChange = _tmLandMeritChange;
+  // 目标（推演两分·推2b-3 人物七，从回写里原样抽出 goal_updates 那段，4.1 NPC 动态目标）：过回合的回写照旧逐条调它；裁判的写口「人物」
+  //   （立志、进展、遂志、弃志）经落账器在一次原子写里调它（设 _landGoalUpdates，web/modules/ai-change-applier/reconcile.js）。
+  //   人的目标记在 personalGoals（编号 id、哪类 type、长志 longTerm、近步 shortTerm、进展 progress 0～100、要紧 priority 1～10、缘起 context），
+  //   另有一句 personalGoal 照第一个的长志抄（旧的读法读它）。落了回 true，没落回一句话（回写照旧不管）。
+  //   过回合照旧：action 是 add 立、replace 换（照编号换，编号认不出、没写的添一个）、complete 成（去掉，记一条记忆、一条大事记）、其余是改
+  //   （照编号；没写编号的改第一个；进展到 0、100 为止）；立、换的编号没写的照钟和掷骰起；多过三个照要紧截掉（新立的也会被截）；
+  //   照名字认人，玩家所扮的人也改；只记一句目标的旧档，改了那句就被抹掉（旧毛病，交人物旧账）。
+  //   how.referee：裁判的写口那条路，另走 _tmLandGoalByReferee
+  function _tmLandGoalUpdate(gu, how) {
+    how = how || {};
+    if (how.referee) return _tmLandGoalByReferee(gu);
+    if (!gu || !gu.name) return '缺名';
+    var ch = findCharByName(gu.name);
+    if (!ch) return '认不出人';
+    if (!ch.personalGoals) ch.personalGoals = [];
+    var action = gu.action || 'update', got = true;
+    if (action === 'add' || action === 'replace') {
+      // 添加新目标或替换已完成的目标
+      var newGoal = {
+        id: gu.goalId || ('goal_' + Date.now() + '_' + Math.floor(Math.random()*1000)),
+        type: gu.type || 'power',
+        longTerm: gu.longTerm || gu.goal || '',
+        shortTerm: gu.shortTerm || '',
+        progress: gu.progress || 0,
+        priority: gu.priority || 5,
+        context: gu.context || '',
+        createdTurn: GM.turn,
+        dynamic: true
+      };
+      if (action === 'replace' && gu.goalId) {
+        var idx = ch.personalGoals.findIndex(function(g){return g.id===gu.goalId;});
+        if (idx >= 0) ch.personalGoals[idx] = newGoal;
+        else ch.personalGoals.push(newGoal);
+      } else {
+        ch.personalGoals.push(newGoal);
+      }
+      // 最多3个目标
+      if (ch.personalGoals.length > 3) ch.personalGoals = ch.personalGoals.sort(function(a,b){return (b.priority||5)-(a.priority||5);}).slice(0,3);
+    } else if (action === 'complete') {
+      // 目标达成
+      var gi = ch.personalGoals.findIndex(function(g){return g.id===gu.goalId;});
+      if (gi >= 0) {
+        var completed = ch.personalGoals.splice(gi, 1)[0];
+        if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(ch.name, '达成目标：' + completed.longTerm, '喜', 8);
+        addEB('目标', ch.name + '达成：' + completed.longTerm);
+      } else got = '认不出是哪一个目标';
+    } else {
+      // update: 更新现有目标的短期目标/进度/上下文
+      var existing = gu.goalId ? ch.personalGoals.find(function(g){return g.id===gu.goalId;}) : ch.personalGoals[0];
+      if (existing) {
+        if (gu.shortTerm) existing.shortTerm = gu.shortTerm;
+        if (gu.progress !== undefined) existing.progress = Math.max(0, Math.min(100, gu.progress));
+        if (gu.context) existing.context = gu.context;
+        if (gu.longTerm) existing.longTerm = gu.longTerm;
+      } else got = '认不出是哪一个目标';
+    }
+    // 兼容旧格式
+    ch.personalGoal = ch.personalGoals.length > 0 ? ch.personalGoals[0].longTerm : '';
+    _dbg('[Goal] ' + gu.name + ' ' + action + ': ' + (gu.longTerm || gu.shortTerm || gu.goalId));
+    return got;
+  }
+  ns.landGoalUpdate = _tmLandGoalUpdate;
+  // 只供裁判的目标写前与落账两道闸用。优先认运行态本人，不能把模板里的同名者一并当成玩家。
+  ns.isRefereeGoalPlayer = function(ch) {
+    var player = global.TM.Player, actor = player && typeof player.getCharacter === 'function' && player.getCharacter(GM);
+    if (actor) return actor === ch;
+    var info = GM.playerInfo || {};
+    var id = [GM.playerCharacterId, info.characterId].find(function(ref) {
+      return ref != null && String(ref).trim() && (GM.chars || []).some(function(c) { return c && c.id != null && String(c.id).trim() === String(ref).trim(); });
+    });
+    if (id != null) return ch.id != null && String(ch.id).trim() === String(id).trim();
+    var name = info.characterName || (global.P && P.playerInfo && P.playerInfo.characterName);
+    return !!ch.isPlayer || (!!name && ch.name === name);
+  };
+  // 裁判的写口那条路（how.referee）：照 characterId 认人（没编号的照全名、要只有一个叫这个的）；玩家所扮的人不落（目标是他自己定的）。
+  //   只记一句目标的旧档，先把那句记成一个目标（编号 goal_0，类 custom）再落，不抹。立 add：编号写口定（不掷骰，续办重办出同一个），
+  //   已有三个的不立（不截）。改 update（进展、近步、要紧）、成 complete、弃 abandon 照编号和长志原话一起认（旧档有同号的），
+  //   认不出、认出不止一个的不落。成、弃去掉那一个，记一条大事记；成了不记记忆（人物各自的记忆裁判不写，规划稿 3.19）。
+  //   personalGoal 照旧抄第一个的长志
+  function _tmLandGoalByReferee(gu) {
+    if (!gu || (!gu.name && gu.characterId == null)) return '缺人';
+    var ch = _tmRefereeChar(gu.characterId, gu.name);
+    if (!ch) return '认不出人';
+    if (ns.isRefereeGoalPlayer(ch)) return '玩家所扮的人，目标由他自己定';
+    var list = Array.isArray(ch.personalGoals) ? ch.personalGoals.slice() : [], action = gu.action;
+    if (!list.length && typeof ch.personalGoal === 'string' && ch.personalGoal.trim()) {
+      list.push({ id: 'goal_0', type: 'custom', longTerm: ch.personalGoal, shortTerm: '', progress: 0, priority: 5, context: '', dynamic: false });
+    }
+    var writes = global.TM.Referee && global.TM.Referee.Writes;
+    if (!writes || typeof writes.goalNumbers !== 'function') return '目标读数没装上';
+    var values = writes.goalNumbers(gu, true);
+    if (!values) return '进展或要紧无效';
+    if (action === 'add') {
+      if (values.progress !== 0) return '立志的进展从 0 开始';
+      if (!gu.goalId) return '缺编号';
+      if (!gu.longTerm) return '缺长志';
+      if (list.some(function(g) { return g && String(g.id) === String(gu.goalId); })) return '编号重了';
+      if (list.length >= 3) return '已有三个目标（至多三个）';
+      list.push({ id: String(gu.goalId), type: gu.type || 'custom', longTerm: String(gu.longTerm), shortTerm: gu.shortTerm || '', progress: 0,
+        priority: values.priority, context: gu.context || '', createdTurn: GM.turn, dynamic: true });
+    } else if (action === 'update' || action === 'complete' || action === 'abandon') {
+      var _gid = gu.goalId == null ? '' : String(gu.goalId);
+      var hits = list.filter(function(g) { return g && String(g.id == null ? '' : g.id) === _gid && (gu.goalText == null || g.longTerm === gu.goalText); });
+      if (hits.length !== 1) return hits.length ? '认出的目标不止一个' : '认不出是哪一个目标';
+      var g = hits[0];
+      if (!writes.goalNumbers(g)) return '原目标进展或要紧无效';
+      if (action === 'update') {
+        if (gu.shortTerm != null) g.shortTerm = String(gu.shortTerm);
+        if (gu.progress != null) g.progress = values.progress;
+        if (gu.priority != null) g.priority = values.priority;
+        if (gu.context != null) g.context = String(gu.context);
+      } else {
+        list.splice(list.indexOf(g), 1);
+        addEB('目标', ch.name + (action === 'complete' ? '达成：' : '放弃：') + g.longTerm);
+      }
+    } else return '不认得的 action';
+    ch.personalGoals = list;
+    ch.personalGoal = list.length > 0 ? list[0].longTerm : '';
+    return true;
+  }
+  // 回合回写的亲疏落法原样抽出。旧路径的别名、relType 以及数值处理保持原样；裁判只调整 AffinityMap 实际的双人值。
+  function _tmLandAffinityChange(ac, how) {
+    if (how && how.referee) {
+      var writes = global.TM && global.TM.Referee && global.TM.Referee.Writes;
+      if (!writes || !ac || typeof ac.reason !== 'string' || !ac.reason.trim() || typeof ac.delta !== 'number' || ![2,5,10,18].includes(Math.abs(ac.delta))) return '亲疏写口、缘由或轻重不对';
+      if (ac.relType !== undefined) return '只落双人亲疏，不追加关系类型';
+      var a = _tmRefereeChar(ac.aId, ac.a), b = _tmRefereeChar(ac.bId, ac.b);
+      var was = writes.affinityPair(a,b);
+      if (was.error) return was.error;
+      if (was.value !== ac.expected || was.present !== ac.expectedPresent) return '亲疏现值已变，须先重看';
+      var next = clamp(was.value + ac.delta,-100,100);
+      if (next === was.value) return '亲疏已到限值';
+      AffinityMap.add(a.name,b.name,ac.delta,ac.reason);
+      var now = writes.affinityPair(a,b);
+      return !now.error && now.present && now.value === next ? true : '亲疏账没落成预期实值';
+    }
+    if (!ac.a || !ac.b || !ac.delta) return;
+    var _rawA = ac.a, _rawB = ac.b;
+    if (typeof canonicalizeCharName === 'function') {
+      try {
+        ac.a = canonicalizeCharName(ac.a) || ac.a;
+        ac.b = canonicalizeCharName(ac.b) || ac.b;
+      } catch (_) {}
+    }
+    if (ac.a !== _rawA && !ac.raw_a) ac.raw_a = _rawA;
+    if (ac.b !== _rawB && !ac.raw_b) ac.raw_b = _rawB;
+    if (ac.a === ac.b) return;
+    var delta = clamp(parseInt(ac.delta) || 0, -30, 30);
+    if (delta !== 0 && typeof AffinityMap !== 'undefined') {
+      AffinityMap.add(ac.a, ac.b, delta, ac.reason || 'AI\u63A8\u6F14');
+    }
+    // 4.2: 存储结构化关系类型
+    if (ac.relType) {
+      var ch_a = findCharByName(ac.a);
+      if (ch_a) {
+        if (!ch_a._relationships) ch_a._relationships = {};
+        if (!ch_a._relationships[ac.b]) ch_a._relationships[ac.b] = [];
+        var existingRel = ch_a._relationships[ac.b].find(function(r){return r.type===ac.relType;});
+        if (existingRel) { existingRel.strength = Math.max(-100, Math.min(100, (existingRel.strength||0) + (ac.delta||0))); }
+        else { ch_a._relationships[ac.b].push({type: ac.relType, strength: ac.delta||0, since: GM.turn}); }
+        // 双向
+        var ch_b = findCharByName(ac.b);
+        if (ch_b) {
+          if (!ch_b._relationships) ch_b._relationships = {};
+          if (!ch_b._relationships[ac.a]) ch_b._relationships[ac.a] = [];
+          var existingRel2 = ch_b._relationships[ac.a].find(function(r){return r.type===ac.relType;});
+          if (existingRel2) { existingRel2.strength = Math.max(-100, Math.min(100, (existingRel2.strength||0) + (ac.delta||0))); }
+          else { ch_b._relationships[ac.a].push({type: ac.relType, strength: ac.delta||0, since: GM.turn}); }
+        }
+      }
+    }
+  }
+  ns.landAffinityChange = _tmLandAffinityChange;
+  // 原回写仍发党争消息、可另带影响力；单笔只写议程不发邸报。
+  // 旧整批先按编号或题名找；单笔严核原号与现状后只借这一段，不能触发整册出期或发旁报。
+  function _tmLandCourtFeedback(_cr,fb,silent) {
+    var _st = fb.status;
+    if (_st === 'resolved' || _st === 'completed' || _st === 'done') {
+      _cr.status = 'resolved'; _cr.resolvedTurn = GM.turn;
+      if (fb.note) _cr.followupNote = String(fb.note).slice(0, 80);
+      if (!silent && typeof addEB === 'function') addEB('朝议·落实', String(_cr.topic || '').slice(0, 30) + '·' + String(fb.note || _cr.decision || '').slice(0, 40));
+    } else if (_st === 'stalled' || _st === 'obstructed' || _st === 'blocked') {
+      _cr.status = 'stalled'; _cr.lastUpdateTurn = GM.turn;
+      if (fb.note) _cr.followupNote = String(fb.note).slice(0, 80);
+      if (!silent && typeof addEB === 'function') addEB('朝议·梗阻', String(_cr.topic || '').slice(0, 30) + '·' + String(fb.note || '').slice(0, 40));
+    }
+  }
+  ns.landCourtFeedback = _tmLandCourtFeedback;
+  // 两条管线共用原国策移除动作；消息、记忆、事件仍由旧批负责。
+  function _tmLandPolicyRemoval(g,name,expected) {
+    var i=g.customPolicies.findIndex(function(cp){return cp.name===name||cp.id===name;});
+    if (i<0||expected&&g.customPolicies[i]!==expected) return false;
+    g.customPolicies.splice(i,1);
+    return true;
+  }
+  ns.landPolicyRemoval = _tmLandPolicyRemoval;
+  // 每科取士名额。沿用绝对值优先、旧增减与原上下限；单笔落账期间不发报。
+  function _tmLandExamPlaces(p1, silent) {
+    if (p1.keju_quota_change && typeof p1.keju_quota_change === 'object' && typeof P !== 'undefined' && P && P.keju) {
+      var _kq = p1.keju_quota_change, _kcur = Number(P.keju.quotaPerExam) || 0;
+      var _knv = (_kq.value != null) ? Number(_kq.value) : (_kcur + (Number(_kq.delta) || 0));
+      if (isFinite(_knv)) {
+        _knv = Math.max(50, Math.min(1500, Math.round(_knv)));
+        if (_knv !== _kcur) {
+          // 制度册只由原写主落一次；裁判单笔的防重回合与数值同时入册。
+          var quotaChange = {quotaPerExam: _knv};
+          if (silent) quotaChange._lastQuotaRuling = GM.turn;
+          Object.assign(P.keju, quotaChange);
+          if (!silent && typeof addEB === 'function') addEB('科举', '诏调科举名额 ' + _kcur + '→' + _knv + (_kq.reason ? '·' + _kq.reason : '') + (_knv < _kcur ? '（取士益严·恐激士林怨望）' : '（广开取士·然稀清流增优免）'));
+        }
+      }
+    }
+  }
+  ns.landExamPlaces = _tmLandExamPlaces;
+  function _tmLandEraDelta(p1) {
+    if (p1.era_state_delta && GM.eraState) {
+      ['socialStability','economicProsperity','centralControl','militaryProfessionalism','culturalVibrancy','bureaucracyStrength'].forEach(function(key) {
+        var dk = key + '_delta';
+        if (p1.era_state_delta[dk]) {
+          var d = parseFloat(p1.era_state_delta[dk]) || 0;
+          d = Math.max(-0.1, Math.min(0.1, d)); // 每回合最大±10%
+          var oldV = GM.eraState[key] || 0.5;
+          GM.eraState[key] = Math.max(0, Math.min(1, oldV + d));
+        }
+      });
+      // 朝代阶段可由AI直接调整
+      if (p1.era_state_delta.dynastyPhase) GM.eraState.dynastyPhase = p1.era_state_delta.dynastyPhase;
+    }
+  }
+  ns.landEraDelta = _tmLandEraDelta;
+  function _tmLandGlobalDelta(p1) {
+    if (p1.global_state_delta) {
+      var gsd = p1.global_state_delta;
+      if (gsd.taxPressure_delta) GM.taxPressure = clamp((GM.taxPressure||50) + clamp(parseInt(gsd.taxPressure_delta)||0, -15, 15), 0, 100);
+    }
+  }
+  ns.landGlobalDelta = _tmLandGlobalDelta;
+
+  // 更新既有要务的字段段。旧批保留原归一与连边；单笔只带旧文和一段未核续析。
+  function _tmLandIssueUpdate(_ui,iu,_updatedMeta,supplement) {
+    // 专写把续析放到原文旁边。普通更新没有第四参，不能新建或重置已用的续析槽。
+    if (supplement) _ui._refereeAnalysis = supplement;
+    if (iu.description) _ui.description = iu.description;
+    if (iu.title) _ui.title = iu.title;
+    if (iu.category) _ui.category = iu.category;
+    _ui.sourceType = _updatedMeta.sourceType;
+    _ui.authorityLevel = _updatedMeta.authorityLevel;
+    _ui.confidence = _updatedMeta.confidence;
+    if (Array.isArray(iu.evidenceRefs) || Array.isArray(iu.basisRefs) || !_ui.evidenceRefs || !_ui.evidenceRefs.length) _ui.evidenceRefs = _updatedMeta.evidenceRefs;
+    _ui.basisRefs = _updatedMeta.basisRefs;
+    if (iu.factStatus || !_ui.factStatus || _updatedMeta.factStatus === 'advisory_unverified') _ui.factStatus = _updatedMeta.factStatus;
+  }
+  ns.landIssueUpdate = _tmLandIssueUpdate;
+
+  // 普通推演仍逐行清理十五轮旧账并发报；专写口只共享追加与本阶层的原阈值算法。
+  function _tmEnsurePrecursorBook(GM) {
+    if (!Array.isArray(GM._revoltPrecursors)) GM._revoltPrecursors = [];
+  }
+  function _tmAppendPrecursor(GM,pc) {
+    GM._revoltPrecursors.push({
+      turn: GM.turn, class: pc.class, region: pc.region || '',
+      indicator: pc.indicator, severity: pc.severity || 'mild',
+      detail: pc.detail || '', couldLeadTo: pc.couldLeadTo || ''
+    });
+  }
+  function _tmApplyPrecursorLevel(_cObj,pc) {
+    if (_cObj) {
+      if (!_cObj.unrestLevels) _cObj.unrestLevels = { grievance: 60, petition: 70, strike: 80, revolt: 90 };
+      var _drop = pc.severity === 'critical' ? 10 : pc.severity === 'severe' ? 5 : 2;
+      _cObj.unrestLevels.grievance = Math.max(0, (_cObj.unrestLevels.grievance||60) - _drop);
+      if (pc.severity !== 'mild') _cObj.unrestLevels.petition = Math.max(0, (_cObj.unrestLevels.petition||70) - _drop * 0.7);
+      if (pc.severity === 'critical') _cObj.unrestLevels.revolt = Math.max(0, (_cObj.unrestLevels.revolt||90) - _drop * 0.5);
+    }
+  }
+  ns.appendPrecursor = function(GM,pc) {
+    // 专写仍由本写主建缺册；旧册若有而不明，绝不借旧批清空。
+    if (GM._revoltPrecursors===undefined) _tmEnsurePrecursorBook(GM);
+    _tmAppendPrecursor(GM,pc);
+  };
+  ns.applyPrecursorLevel = _tmApplyPrecursorLevel;
+
+  // 只共享原有阶段追加。原有建档、改革、效果、完成核验与播报仍留在旧批。
+  function _tmAppendEdictStage(entry,u) {
+    var stageEntry = {
+      turn: GM.turn,
+      stage: u.stage || 'execution',
+      progress: u.stageProgress || 0,
+      executor: u.executor || '',
+      executorEffectiveness: u.executorEffectiveness || 0.5,
+      resistanceDescription: u.resistanceDescription || '',
+      narrativeSnippet: u.narrativeSnippet || ''
+    };
+    entry.stages.push(stageEntry);
+  }
+  ns.appendEdictStage = _tmAppendEdictStage;
+
+  function _tmLandPartyAgenda(sh,silent) {
+    if (!sh || !sh.party) return;
+    var pObj = GM.parties.find(function(p){return p.name === sh.party;});
+    if (!pObj) return;
+    var old = pObj.currentAgenda || sh.oldAgenda || '';
+    pObj.currentAgenda = sh.newAgenda || pObj.currentAgenda;
+    if (sh.influence_delta) pObj.influence = Math.max(0, Math.min(100, (pObj.influence||50) + parseFloat(sh.influence_delta)));
+    if (!Array.isArray(pObj.agenda_history)) pObj.agenda_history = [];
+    pObj.agenda_history.push({ turn: GM.turn, agenda: sh.newAgenda || '', outcome: sh.reason || '', prev: old });
+    if (pObj.agenda_history.length > 20) pObj.agenda_history = pObj.agenda_history.slice(-20);
+    if (!silent) addEB('\u515A\u4E89', sh.party + '\u8BAE\u7A0B\u8F6C\u5411\u300C' + (sh.newAgenda || '') + '\u300D' + (sh.reason ? '\uFF08' + sh.reason + '\uFF09' : ''));
+    return true;
+  }
+  ns.landPartyAgenda = _tmLandPartyAgenda;
+  // 党派盟敌仍按旧回写的双方近账和 16 笔上限。裁判单笔由外层另验双方，不代发邸报。
+  function _tmLandPartyRelation(prc,silent) {
+    if (!prc || !prc.party || !prc.target || !GM.partyState) return;
+    var rel = String(prc.relation || '').toLowerCase();
+    var relCn = (rel === 'ally' || rel === '\u76DF') ? '\u7ED3\u76DF' : (rel === 'rival' || rel === '\u654C') ? '\u4EA4\u6076' : '\u5F52\u5E73';
+    function applyOne(selfName, otherName) {
+      var ps = GM.partyState[selfName];
+      if (!ps) return false;
+      function arr(k) { if (!Array.isArray(ps[k])) ps[k] = []; return ps[k]; }
+      function drop(k) { ps[k] = arr(k).filter(function(x) { return String(x) !== otherName; }); }
+      if (relCn === '\u7ED3\u76DF') { drop('conflictWith'); if (arr('alliedWith').indexOf(otherName) < 0) ps.alliedWith.push(otherName); }
+      else if (relCn === '\u4EA4\u6076') { drop('alliedWith'); if (arr('conflictWith').indexOf(otherName) < 0) ps.conflictWith.push(otherName); }
+      else { drop('alliedWith'); drop('conflictWith'); }
+      if (!Array.isArray(ps.historyLog)) ps.historyLog = [];
+      ps.historyLog.push({ turn: GM.turn, field: 'relation', delta: 0, reason: relCn + '\u00B7' + otherName + (prc.reason ? '\u00B7' + String(prc.reason).slice(0, 40) : '') });
+      if (ps.historyLog.length > 16) ps.historyLog = ps.historyLog.slice(-16);
+      return true;
+    }
+    var ok1 = applyOne(String(prc.party), String(prc.target));
+    var ok2 = applyOne(String(prc.target), String(prc.party));
+    if (ok1 && !silent) addEB('\u515A\u6D3E', String(prc.party) + '\u4E0E' + String(prc.target) + relCn + (prc.reason ? '\uFF1A' + String(prc.reason).slice(0, 40) : ''));
+    return ok1 && ok2;
+  }
+  ns.landPartyRelation = _tmLandPartyRelation;
+  // 旧报逐条走原路；裁判只落已核过的单州驿路，复通与立账均不发消息。
+  function _tmLandPostDisruption(rd,detail) {
+    if (!rd.route && !rd.from) return;
+    var route = rd.route || (rd.from + '-' + rd.to);
+    if (!GM._routeDisruptions) GM._routeDisruptions = [];
+    var existing = GM._routeDisruptions.find(function(d) { return d.route === route && !d.resolved; });
+    if (rd.resolved) {
+      if (existing) {
+        existing.resolved = true;
+        if (detail) { existing.resolvedTurn = GM.turn; existing.resolution = rd.reason; }
+      }
+      if (!detail) _dbg('[route_disruptions] 驿路恢复：' + route);
+      return !!existing;
+    }
+    if (existing) return false;
+    var row = { route:route, from:rd.from||'', to:rd.to||'', reason:rd.reason||'', resolved:false, turn:GM.turn };
+    if (detail) Object.assign(row,detail);
+    GM._routeDisruptions.push(row);
+    if (!detail) {
+      _dbg('[route_disruptions] 驿路阻断：' + route + '（' + (rd.reason||'') + '）');
+      if (typeof addEB === 'function') addEB('传书', '⚠ 驿路阻断：' + route + (rd.reason ? '（' + rd.reason + '）' : ''));
+    }
+    return true;
+  }
+  ns.landPostDisruption = _tmLandPostDisruption;
+  // 被俘之人放还（推演两分·推2b-3 人物八，从回写里原样抽出 captive_release 那段，同志 11-22「按你推荐来」甲）：过回合的回写照旧逐条调它；
+  //   裁判的写口「人物」（俘还）经落账器在一次原子写里调它（设 _landCaptiveReleases，web/modules/ai-change-applier/reconcile.js）。
+  //   落账只走 TM.CaptiveCourt.release（全游戏解除被俘的唯一写口：验在俘、执者对得上、赎金付得起；人即刻到去处）。落了回 true，没落回一句话。
+  //   过回合照旧：缺名的不管；照名字认人；落不成的记写回落空（回写照旧不看回的话）。
+  //   how.referee：裁判的写口那条路，另走 _tmLandCaptiveByReferee
+  function _tmLandCaptiveRelease(cr, how) {
+    how = how || {};
+    if (how.referee) return _tmLandCaptiveByReferee(cr);
+    if (!cr || !cr.name) return '缺名';
+    var _CC = (typeof TM !== 'undefined' && TM.CaptiveCourt && typeof TM.CaptiveCourt.release === 'function') ? TM.CaptiveCourt : null;
+    var _crR = _CC ? _CC.release(GM, cr) : { ok: false, why: 'captive court unavailable' };
+    if (_crR && _crR.ok) return true;
+    var why = String((_crR && _crR.why) || '');
+    _tmRecordSemanticFailure('captive_release', String(cr.name), why);
+    return why || '没落';
+  }
+  ns.landCaptiveRelease = _tmLandCaptiveRelease;
+  // 裁判的写口那条路（how.referee）：照 characterId 认人（没编号的照全名、要只有一个叫这个的），认好的人交给放还那本（不再照名字找）。
+  //   赎还只落被俘那人是玩家那一方的：赎金从玩家那一方的国库、内帑出（别的方出钱赎人归各方的账，规划稿推2b-3 人物八）；
+  //   执者要认得出是哪一方、还在、不是玩家那一方（赎金入它的库）。被俘那人不是玩家那一方的要写去处（不写回的是玩家那一方的朝廷所在）。
+  //   不给他记记忆（人物各自的记忆裁判不写，规划稿 3.19）、不记编年；落不成的不记写回落空（写口的账记）
+  function _tmLandCaptiveByReferee(cr) {
+    if (!cr || (!cr.name && cr.characterId == null)) return '缺人';
+    var ch = _tmRefereeChar(cr.characterId, cr.name);
+    if (!ch) return '认不出人';
+    var _CC = (typeof TM !== 'undefined' && TM.CaptiveCourt && typeof TM.CaptiveCourt.release === 'function') ? TM.CaptiveCourt : null;
+    if (!_CC) return '放还被俘之人那本没装';
+    var side = (ch.factionId != null && ch.factionId !== '' ? _tmExactFaction(ch.factionId) : null) || (ch.faction ? _tmExactFaction(ch.faction) : null);
+    var mine = _tmIsPlayerFaction(side, GM, P);
+    if (cr.how === 'ransom') {
+      if (!mine) return '被俘那人不是玩家那一方的，赎还不落';
+      var cap = _tmExactFaction(String(ch._capturedBy || cr.by || '').trim());
+      if (!cap || cap._dissolvedTurn != null || cap.destroyed === true || _tmIsPlayerFaction(cap, GM, P)) return '执者认不出是哪一方，赎金没处入账';
+    }
+    if (!mine && !String(cr.to || '').trim()) return '缺去处';
+    var r = _CC.release(GM, { how: cr.how, by: cr.by, ransom: cr.ransom, from: cr.from, to: cr.to }, { ch: ch, memory: false });
+    return r && r.ok ? true : String((r && r.why) || '没落');
+  }
+  // 物品（推演两分·推2b-3 人物九，从回写里原样抽出 item_changes 那段）：过回合的回写照旧逐条调它；裁判的写口「物品」（易手）经落账器
+  //   在一次原子写里调它（设 _landItemChanges，web/modules/ai-change-applier/reconcile.js）。物品只有一本（GM.items）：持有者 owner 记的是字
+  //   （人名、官署、「为金所掠」），acquired 是玩家已得；玩家已得变了的记一条大事记（获得、失去）。落了回 true，没落回一句话（回写照旧不看）。
+  //   过回合照旧：照名字找物品；owner、acquired 写了哪样改哪样，两样各改各的（可以写成「玩家已得、持有者是皇太极」，旧毛病交人物旧账 D2）。
+  //   how.referee：裁判的写口那条路，另走 _tmLandItemByReferee
+  function _tmLandItemChange(ic, how) {
+    how = how || {};
+    if (how.referee) return _tmLandItemByReferee(ic);
+    if (!ic || !ic.name) return '缺名';
+    var item = GM.items ? GM.items.find(function(it) { return it.name === ic.name; }) : null;
+    if (!item) return '认不出物品';
+    var wasAcquired = item.acquired;
+    if (ic.acquired !== undefined) item.acquired = !!ic.acquired;
+    if (ic.owner !== undefined) item.owner = ic.owner;
+    _tmItemNews(item, wasAcquired, ic.name, ic.reason);
+    return true;
+  }
+  ns.landItemChange = _tmLandItemChange;
+  // 玩家已得变了的记一条大事记：得了「获得」，没了「失去」（照回写那段的旧样子）
+  function _tmItemNews(item, wasAcquired, name, reason) {
+    if (item.acquired && !wasAcquired) {
+      addEB('\u7269\u54C1', '\u83B7\u5F97' + name + (reason ? '\uFF1A' + reason : ''));
+    } else if (!item.acquired && wasAcquired) {
+      addEB('\u7269\u54C1', '\u5931\u53BB' + name + (reason ? '\uFF1A' + reason : ''));
+    }
+  }
+  // 裁判的写口那条路（how.referee）：物品照 itemId 认（没编号的照全名，要只有一件叫这个的；认出的名字要对得上），不照名字模糊找。
+  //   holder 是 char 的归人：照 characterId 认人（没编号的照全名、要只有一个叫这个的），持有者记他的名字；是 place 的落到处所，照写的字记。
+  //   玩家已得跟着持有者改：以当前运行席主为准，其他持有者都不算玩家已得
+  //   （两样说的是一件事，归一交人物旧账 D2）。玩家已得变了的照旧记大事记
+  function _tmLandItemByReferee(ic) {
+    if (!ic || (!ic.name && ic.itemId == null)) return '缺物品';
+    var hits = ic.itemId != null && String(ic.itemId) !== ''
+      ? (GM.items || []).filter(function(it) { return it && it.id != null && String(it.id) === String(ic.itemId); })
+      : (GM.items || []).filter(function(it) { return it && it.name === ic.name; });
+    var item = hits.length === 1 && hits[0].name === ic.name ? hits[0] : null;
+    if (!item) return '认不出物品';
+    var owner = String(ic.owner == null ? '' : ic.owner).trim();
+    if (!owner) return '缺持有者';
+    if (ic.holder !== 'char' && ic.holder !== 'place') return '持有者是人还是处所不明';
+    var ch = ic.holder === 'char' ? _tmRefereeChar(ic.characterId, owner) : null;
+    if (ic.holder === 'char' && !ch) return '认不出人';
+    var wasAcquired = item.acquired;
+    item.owner = owner;
+    item.acquired = !!ch && _tmIsPlayerChar(ch);
+    _tmItemNews(item, wasAcquired, item.name, ic.reason);
+    return true;
+  }
+  // 自治叙事留在事件簿；条约只交给选定种类的原写主，未成不挡整回合。
+  var _TM_FE_NOWAR = /(?:避免|免于|不敢|不愿|不欲|不肯|不再|无意|拒绝|拒不|反对|劝阻|谏阻|阻止|暂缓|推迟|尚未|并未|未曾|未敢|勿|欲|拟|图谋|谋划|密谋|筹划|请求|奏请|主张|力主|扬言|威胁)[^，。；,;！!？?]{0,6}(?:宣战|开战)/;
+  function _tmRouteFactionEventWar(fe) {
+    if (!fe) return;
+    var events = global.TM.FactionWarEvents;
+    var hasOutcome = Object.prototype.hasOwnProperty.call(fe, 'diplomaticOutcome');
+    // 明确的条约结构优先于叙事。未决、矛盾或不认得的结构不能回退猜约/猜战。
+    if (hasOutcome && fe.diplomaticOutcome !== null) {
+      var confirmed = events.pactOutcome(fe);
+      return confirmed ? events.pact(fe, confirmed, _tmWarsBetween) : 'pact not agreed';
+    }
+    // 含宣战字样但未成的，不能把来由中的“同盟、停战”再当成立约。
+    var act = String(fe.action || '');
+    if (/宣战|开战/.test(act)) {
+      var canonical = events.declaringAction(fe);
+      if (!/宣战|开战/.test(canonical) || _TM_FE_NOWAR.test(canonical)) return 'war not declared';
+      return events.declare(fe, _tmCommitFactionWar, _tmPublishFactionWar);
+    }
+    // 旧推演结果兼容；显式 null 不是旧格式，不再从文本推断。
+    var legacy = hasOutcome ? null : events.pactOutcome(fe);
+    if (legacy) return events.pact(fe, legacy, _tmWarsBetween);
+    // 遣使朝贡只记叙事；宗藩变更另走 vassal_changes。
+    if (act.indexOf('朝贡') >= 0) return 'tribute requires vassal_changes';
+  }
+  ns.routeFactionEventWar = _tmRouteFactionEventWar;
+  // 确定性到期任务的共同账头。旧模式用原先次序；试验先按同一事实立案，再把其余原待办交旧写主。
+  ns.advancePoliticalLedger = function(strict) {
+    var ledger = global.TM && global.TM.NPC && global.TM.NPC.ActionLedger;
+    if (strict && (!ledger || !TM.PoliticalActions)) throw Error('原行动账或政治账未装载');
+    if (ledger) {
+      var advanced = ledger.advance(GM);
+      if (strict && (!advanced || advanced.ok !== true)) throw Error(advanced && advanced.reason || '原行动账未能结转');
+      ledger.flushDeferred();
+    }
+    if (global.TM && TM.PoliticalActions) {
+      var migrated = TM.PoliticalActions.migrate(GM);
+      if (!migrated.ok) throw Error(migrated.reason || 'political-migration-failed');
+    }
+  };
+  ns.settlePoliticalLedger = function(intake) {
+    if (global.TM && TM.PoliticalActions) {
+      if (intake) TM.PoliticalActions.flushUnreviewed(intake);
+      else TM.PoliticalActions.flush();
+      if (TM.FactionDiplomacy) TM.FactionDiplomacy.advance();
+    }
+  };
   ns.writeBack = async function(ctx) {
     ensureGroups(ctx);
+    var checkMain = TM.Endturn.Validity && TM.Endturn.Validity.assertMainOwner;
+    if (checkMain) checkMain(ctx);
     var _applyStart = Date.now();
     var p1 = ctx.results.sc1 || null;
+    var submittedBattle = p1 && p1.battleResult; // 即使预检剔掉战果，也不从同批改军偷扣。
+    ns.advancePoliticalLedger();
+    ns.settlePoliticalLedger();
+    if (global.TM && TM.AIResultContract) { TM.AIResultContract.normalizeOutput(p1); TM.AIResultContract.normalizeRecord(ctx.record); }
     var sc = ctx.prompt.sc;
     var shizhengji = ctx.record.shizhengji || "";
     var zhengwen = ctx.record.zhengwen || "";
@@ -174,7 +1416,22 @@
       // §4 sc1 写回（applyAITurnChanges + 各字段族 GM 落地·~4000 行）
       // ═══════════════════════════════════════════════════════════
       if(p1){
-        await ns.stages._applyCore_reconcile(ctx);
+        if (TM.EdictEffects) TM.EdictEffects.begin(GM, P, ctx, p1);
+        if (!TM.BuildingOrders && ctx.input.buildingOrders && ctx.input.buildingOrders.ids.length) throw new Error('营造案写回模块未加载，未执行旧版兼容写法');
+        if (TM.BuildingOrders) TM.BuildingOrders.protectOutput(GM, P, ctx.input.buildingOrders, p1);
+        var buildingTransaction = TM.BuildingOrders && TM.BuildingOrders.begin(GM, P, ctx.input.buildingOrders);
+        try {
+          if (TM.BuildingOrders) ctx.apply.buildingReceipts = TM.BuildingOrders.apply(GM, P, ctx.input.buildingOrders, p1, false);
+          var _officePlan = typeof _offPlayerAppointmentPlan === 'function' && _offPlayerAppointmentPlan(GM);
+          await ns.stages._applyCore_reconcile(ctx, _officePlan);
+          if (checkMain) checkMain(ctx);
+          p1 = ctx.results.sc1 || p1; // Use the detached, revalidated repair for every remaining consumer.
+          if (buildingTransaction) buildingTransaction.commit();
+        } catch (buildingApplyError) {
+          if (checkMain) checkMain(ctx);
+          if (buildingTransaction) buildingTransaction.rollback();
+          throw buildingApplyError;
+        }
 
         // v5·人物生成 B · 取消每回合 API 调用·改为玩家手动点击 pending 名时按需生成
         // scanMentionedCharacters 只允许登记 pending，不允许在回合推演中自动调用 AI 生成人物
@@ -205,11 +1462,15 @@
           }
         } catch(_faiBridgeE) { try { console.warn('[faction-ai-mainloop] apply failed', _faiBridgeE); } catch(_) {} }
         // 将主角内省记入角色记忆（兼容旧逻辑）
-        if (playerInner && typeof NpcMemorySystem !== 'undefined' && P.playerInfo && P.playerInfo.characterName) {
-          var _innerEmo = /痛|苦|忧|恨|怒|惧|恐|悲|泪/.test(playerInner) ? '忧' : /喜|乐|慰|畅|笑/.test(playerInner) ? '喜' : '平';
-          NpcMemorySystem.remember(P.playerInfo.characterName, playerInner, _innerEmo, 6);
+        if (playerInner && typeof NpcMemorySystem !== 'undefined') {
+          var _innerChar = (GM.chars || []).find(_tmIsPlayerChar);
+          if (_innerChar) {
+            var _innerEmo = /痛|苦|忧|恨|怒|惧|恐|悲|泪/.test(playerInner) ? '忧' : /喜|乐|慰|畅|笑/.test(playerInner) ? '喜' : '平';
+            _tmRememberResolvedChar(_innerChar, playerInner, _innerEmo, 6);
+          }
         }
-        if(p1.resource_changes){
+        if (TM.EdictEffects) TM.EdictEffects.applyAuxiliary(GM, ctx);
+        if(!TM.EdictEffects && p1.resource_changes){
           Object.entries(p1.resource_changes).forEach(function(e){
             var d=parseFloat(e[1]);if(isNaN(d))return;
             if(GM.vars[e[0]]){
@@ -235,30 +1496,48 @@
           }
         }
 
-        // 应用 AI 返回的地图变化
-        if(p1.map_changes && P.map) {
-          try {
-            applyAIMapChanges(p1, P.map);
-          } catch(e) {
-            console.error('应用地图变化失败:', e);
-          }
-        }
+        // 地图变化在本响应的新势力登记后统一应用，见下方 map_changes。
         // 处理 NPC 自主行为（AI 报告的 NPC 独立行动）
         if (p1.npc_actions && Array.isArray(p1.npc_actions)) {
           p1.npc_actions.forEach(function(act) {
-            if (!act.name || !act.action) return;
-            // 2.3: 模糊匹配名称（防止AI用字/号/略称导致匹配失败）
-            var _ff = typeof _fuzzyFindChar === 'function' ? _fuzzyFindChar : null;
-            if (_ff && act.name && !findCharByName(act.name)) {
-              var _fm = _ff(act.name);
-              if (_fm) act.name = _fm.name;
+            if (!act || !act.action) return;
+            var _actionLedger = global.TM && global.TM.NPC && global.TM.NPC.ActionLedger;
+            if (_actionLedger && _actionLedger.owns(act.behaviorType || act.type)) {
+              _actionLedger.ingest(act, 'main_ai:npc_actions');
+              return;
             }
-            if (_ff && act.target && !findCharByName(act.target)) {
-              var _ft = _ff(act.target);
-              if (_ft) act.target = _ft.name;
+            var _directHarm = act.behaviorType === 'slander' || act.behaviorType === 'frame_up' || act.behaviorType === 'expose_secret';
+            var _harmActor, _harmTarget, _harmUniquePair;
+            if (_directHarm) {
+              _harmActor = _tmResolveNpcPerson(act.actorId, act.characterId, act.name);
+              _harmTarget = _tmResolveNpcPerson(act.targetId, null, act.target);
+              if (!_harmActor || !_harmTarget || _tmIsPlayerChar(_harmActor)) {
+                act._hallucinated = true; // Exclude rejected acts from downstream inference and reports, too.
+                return;
+              }
+              act.name = _harmActor.name;
+              act.target = _harmTarget.name;
+              _harmUniquePair = _tmNpcAffinityNameSafe(_harmActor) && _tmNpcAffinityNameSafe(_harmTarget);
+            } else {
+              var _officeIdentity = global.TM && global.TM.OfficeHolderState;
+              if (_officeIdentity && (act.characterId != null || act.actorId != null)) {
+                var _stableActor = _officeIdentity.identity(GM, act.characterId != null ? act.characterId : act.actorId, '').char;
+                if (!_stableActor) return;
+                act.name = _stableActor.name;
+              }
+              if (!act.name) return;
+              // 2.3: 模糊匹配名称（防止AI用字/号/略称导致匹配失败）
+              var _ff = typeof _fuzzyFindChar === 'function' ? _fuzzyFindChar : null;
+              if (_ff && act.name && !findCharByName(act.name)) {
+                var _fm = _ff(act.name);
+                if (_fm) act.name = _fm.name;
+              }
+              if (_ff && act.target && !findCharByName(act.target)) {
+                var _ft = _ff(act.target);
+                if (_ft) act.target = _ft.name;
+              }
             }
-
-            if (!_tmNpcLedgerPreflight({ source: 'main_ai:npc_actions', kind: 'npc_action', actor: act.name, behaviorType: act.behaviorType || act.type || 'unknown', type: act.type || act.behaviorType || 'unknown', target: act.target || '', action: act.action || '' }, 'AI NPC行动已阻止')) return;
+            if (!_tmNpcLedgerPreflight({ source: 'main_ai:npc_actions', kind: 'npc_action', actor: act.name, characterId: _harmActor ? _harmActor.id : (act.characterId != null ? act.characterId : act.actorId), behaviorType: act.behaviorType || act.type || 'unknown', type: act.type || act.behaviorType || 'unknown', target: act.target || '', targetId: _harmTarget ? _harmTarget.id : act.targetId, action: act.action || '' }, 'AI NPC行动已阻止')) return;
 
             // 官制活化 ④B·npc_action → 履职反哺（开 officeDutyStateEnabled·官的本回合行止定性回调其履职度·与才五常基线漂移叠加·关则零回归）
             try {
@@ -376,14 +1655,14 @@
             } else if (act.behaviorType === 'slander') {
               // NPC 造谣中伤
               if (act.target) {
-                var _slCh = findCharByName(act.target);
+                var _slCh = _harmTarget;
                 if (_slCh) {
                   if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(_slCh, -5, (act.name || 'NPC') + '\u9020\u8C23\u4E2D\u4F24', { source:'npc-action-slander' });
                   else _slCh.loyalty = Math.max(0, ((typeof _slCh.loyalty === 'number' && isFinite(_slCh.loyalty)) ? _slCh.loyalty : 50) - 5);
                   _slCh.stress = Math.min(100, (_slCh.stress||0) + 10);
                 }
-                if (typeof AffinityMap !== 'undefined') AffinityMap.add(act.target, act.name, -12, '被中伤');
-                if (typeof FaceSystem !== 'undefined' && _slCh) FaceSystem.loseFace(_slCh, 10, act.name + '造谣');
+                if (typeof AffinityMap !== 'undefined' && _harmUniquePair) AffinityMap.add(act.target, act.name, -12, '被中伤');
+                if (typeof FaceSystem !== 'undefined' && typeof FaceSystem.changeFace === 'function' && _slCh) FaceSystem.changeFace(_slCh, -10, act.name + '造谣');
               }
               mechanicallyExecuted = true;
             } else if (act.behaviorType === 'reconcile' || act.behaviorType === 'mentor') {
@@ -410,7 +1689,7 @@
               // NPC 出逃/告老/游历——移动位置
               if (act.new_location) {
                 var _flCh = findCharByName(act.name);
-                if (_flCh) { _flCh.location = act.new_location; _flCh._locationExplicit = false; }
+                if (_flCh) { if (typeof _tmMoveCharToward === 'function') _tmMoveCharToward(_flCh, act.new_location, act.description || act.behaviorType || ''); else { _flCh.location = act.new_location; if (window.TMMapLocations) window.TMMapLocations.sync(_flCh, 'character', undefined, act.new_location); } _flCh._locationExplicit = false; }
               }
               if (act.behaviorType === 'flee') {
                 var _flCh2 = findCharByName(act.name);
@@ -429,7 +1708,7 @@
                         else p.holder = '';
                       }
                     });
-                    if (n.subs) _rmHolder(n.subs);
+                    if (Array.isArray(n.subs)) _rmHolder(n.subs);
                   });
                 })(GM.officeTree);
               }
@@ -465,14 +1744,14 @@
             } else if (act.behaviorType === 'frame_up' || act.behaviorType === 'expose_secret') {
               // 构陷/揭发——重于中伤:损忠诚/加压力/掉面子/亲疏崩
               if (act.target) {
-                var _fuCh = findCharByName(act.target);
+                var _fuCh = _harmTarget;
                 if (_fuCh) {
                   if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(_fuCh, -6, (act.name || 'NPC') + _npcBehaviorVerbCN(act.behaviorType), { source: 'npc-action-frameup' });
                   _fuCh.stress = Math.min(100, (_fuCh.stress || 0) + 12);
-                  if (typeof FaceSystem !== 'undefined') FaceSystem.loseFace(_fuCh, 12, act.name + _npcBehaviorVerbCN(act.behaviorType));
+                  if (typeof FaceSystem !== 'undefined' && typeof FaceSystem.changeFace === 'function') FaceSystem.changeFace(_fuCh, -12, act.name + _npcBehaviorVerbCN(act.behaviorType));
                 }
-                if (typeof AffinityMap !== 'undefined') AffinityMap.add(act.target, act.name, -15, '被' + _npcBehaviorVerbCN(act.behaviorType));
-                if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(act.target, '遭' + act.name + _npcBehaviorVerbCN(act.behaviorType), '怒', 7, act.name);
+                if (typeof AffinityMap !== 'undefined' && _harmUniquePair) AffinityMap.add(act.target, act.name, -15, '被' + _npcBehaviorVerbCN(act.behaviorType));
+                if (typeof NpcMemorySystem !== 'undefined') _tmRememberResolvedChar(_fuCh, '遭' + act.name + _npcBehaviorVerbCN(act.behaviorType), '怒', 7, _harmActor, true);
               }
               mechanicallyExecuted = true;
             } else if (act.behaviorType === 'confront' || act.behaviorType === 'rival_compete') {
@@ -530,7 +1809,7 @@
             if (act.new_location && !mechanicallyExecuted) {
               var _nlCh = findCharByName(act.name);
               if (_nlCh && !_isSameLocation(_nlCh.location, act.new_location)) {
-                _nlCh.location = act.new_location;
+                if (typeof _tmMoveCharToward === 'function') _tmMoveCharToward(_nlCh, act.new_location, act.description || act.behaviorType || ''); else { _nlCh.location = act.new_location; if (window.TMMapLocations) window.TMMapLocations.sync(_nlCh, 'character', undefined, act.new_location); }
                 _nlCh._locationExplicit = false;
               }
             }
@@ -563,7 +1842,8 @@
               var _isCovert = act.behaviorType === 'slander' || act.behaviorType === 'betray' || act.behaviorType === 'frame_up' || act.behaviorType === 'expose_secret';
               // 行动者自己的记忆(显式写 B 或 covert 时关自动镜像)
               var _actEmo = (act.behaviorType === 'reward' || act.behaviorType === 'appoint') ? '喜' : (act.behaviorType === 'punish' || act.behaviorType === 'dismiss') ? '平' : (act.behaviorType === 'declare_war') ? '怒' : '平';
-              NpcMemorySystem.remember(act.name, act.action, _actEmo, 5, act.target || '', (_hasBKnow || _isCovert) ? { _noMirror: true } : undefined);
+              if (_harmActor) _tmRememberResolvedChar(_harmActor, act.action, _actEmo, 5, _harmTarget, true);
+              else NpcMemorySystem.remember(act.name, act.action, _actEmo, 5, act.target || '', (_hasBKnow || _isCovert) ? { _noMirror: true } : undefined);
               // 当事人(B)按 B 视角留一条 imp6 知情记忆
               if (_hasBKnow) {
                 try { NpcMemorySystem.remember(act.target, _bKnow[act.behaviorType][0], _bKnow[act.behaviorType][1], 6, act.name, { _noMirror: true, source: 'witnessed', type: 'general' }); } catch(_bkE) {}
@@ -586,13 +1866,13 @@
             var _pubReason = act.publicReason || act.intent || '';
             var _evtText = act.name + '：' + act.action + (act.target ? '（对象：' + act.target + '）' : '') + (act.result ? ' → ' + act.result : '');
             if (_pubReason) _evtText += '（' + _pubReason + '）';
-            _tmNpcLedgerRecord({ source: 'main_ai:npc_actions', kind: 'npc_action', actor: act.name, behaviorType: act.behaviorType || act.type || 'unknown', type: act.type || act.behaviorType || 'unknown', target: act.target || '', action: act.action || '', result: act.result || '', publicReason: _pubReason, motivePrivate: act.privateMotiv || act.innerThought || '', intent: act.intent || '', status: mechanicallyExecuted ? 'applied' : 'narrative_only', uiRoutes: ['event', 'memory'] });
+            _tmNpcLedgerRecord({ source: 'main_ai:npc_actions', kind: 'npc_action', actor: act.name, characterId: _harmActor ? _harmActor.id : (act.characterId != null ? act.characterId : act.actorId), behaviorType: act.behaviorType || act.type || 'unknown', type: act.type || act.behaviorType || 'unknown', target: act.target || '', targetId: _harmTarget ? _harmTarget.id : act.targetId, action: act.action || '', result: act.result || '', publicReason: _pubReason, motivePrivate: act.privateMotiv || act.innerThought || '', intent: act.intent || '', status: mechanicallyExecuted ? 'applied' : 'narrative_only', uiRoutes: ['event', 'memory'] });
             addEB('NPC自主', _evtText);
             // 角色弧线记录真实动机（玩家通过人物志可窥见深层故事）
             var _arcDesc = act.action;
             if (act.privateMotiv) _arcDesc += '——' + act.privateMotiv;
             else if (act.innerThought) _arcDesc += '——' + act.innerThought;
-            if (typeof recordCharacterArc === 'function') recordCharacterArc(act.name, 'autonomous', _arcDesc);
+            if (typeof recordCharacterArc === 'function' && (!_directHarm || _tmNpcUniqueRosterName(_harmActor))) recordCharacterArc(act.name, 'autonomous', _arcDesc);
 
             if (!mechanicallyExecuted && act.behaviorType && act.behaviorType !== 'none') {
               _dbg('[npc_actions] ' + act.name + ' 行为 ' + act.behaviorType + ' 无法机械执行，仅记录叙事');
@@ -600,18 +1880,28 @@
 
             // 3.1: 涟漪效应——与被影响者关系密切的人额外触发记忆
             if (act.target && typeof NpcMemorySystem !== 'undefined' && GM.chars) {
-              var _targetCh = findCharByName(act.target);
+              var _targetCh = _harmTarget || findCharByName(act.target);
               if (_targetCh && _targetCh._impressions) {
                 for (var _rpn in _targetCh._impressions) {
-                  if (_rpn === act.name || _rpn === act.target) continue;
+                  if (!_directHarm && (_rpn === act.name || _rpn === act.target)) continue;
                   var _rpImp = _targetCh._impressions[_rpn];
                   if (Math.abs(_rpImp.favor) >= 15) {
-                    var _rpCh = findCharByName(_rpn);
+                    var _rpCh = !_directHarm ? findCharByName(_rpn) : GM.startContext && TM.StartContracts
+                      ? _tmLivingWriteTarget(_rpn, null, null).entity : _tmExactNpcName(_rpn, false);
+                    if (_directHarm && (!_rpCh || _tmIsPlayerChar(_rpCh) || _rpCh === _harmActor || _rpCh === _harmTarget)) continue;
                     if (_rpCh && _rpCh.alive !== false) {
                       var _rpEmo = _rpImp.favor > 0 ? (act.behaviorType === 'punish' || act.behaviorType === 'dismiss' || act.behaviorType === 'slander' ? '\u6012' : '\u559C') : '\u5E73';
                       var _rpDelta = _rpImp.favor > 0 ? -3 : 2; // 友被害→怨施害者；敌被害→对施害者好感
-                      NpcMemorySystem.remember(_rpn, act.target + '\u88AB' + act.name + _npcBehaviorVerbCN(act.behaviorType), _rpEmo, 4, act.name);
-                      if (typeof AffinityMap !== 'undefined') AffinityMap.add(_rpn, act.name, _rpDelta, act.target + '\u88AB' + _npcBehaviorVerbCN(act.behaviorType));
+                      var _rippleText = act.target + '\u88AB' + act.name + _npcBehaviorVerbCN(act.behaviorType);
+                      if (_directHarm) {
+                        // A bystander's recollection must not mirror to a namesake or create an ambiguous impression.
+                        _tmRememberResolvedChar(_rpCh, _rippleText, _rpEmo, 4, _harmActor, true);
+                      } else {
+                        NpcMemorySystem.remember(_rpn, _rippleText, _rpEmo, 4, act.name);
+                      }
+                      if (typeof AffinityMap !== 'undefined' && (!_directHarm || (_tmNpcAffinityNameSafe(_harmActor) && _tmNpcAffinityNameSafe(_rpCh)))) {
+                        AffinityMap.add(_directHarm ? _rpCh.name : _rpn, act.name, _rpDelta, act.target + '\u88AB' + _npcBehaviorVerbCN(act.behaviorType));
+                      }
                     }
                   }
                 }
@@ -625,13 +1915,26 @@
           if (!GM._pendingNpcLetters) GM._pendingNpcLetters = [];
           var _nlAccepted = 0, _nlSkipNoChar = 0, _nlSkipCapital = 0, _nlSkipMissing = 0;
           p1.npc_letters.forEach(function(nl) {
-            if (!nl.from || !nl.content) { _nlSkipMissing++; return; }
-            // 验证from是远方NPC
-            var _nlCh = findCharByName(nl.from);
-            var _cap = GM._capital || '京城';
-            if (!_nlCh) { _nlSkipNoChar++; _dbg('[npc_letters] 找不到角色: ' + nl.from + '·跳过'); return; }
-            if (_nlCh.isPlayer) { _nlSkipMissing++; return; }
+            if (!nl || typeof nl.content !== 'string' || !nl.content.trim()) { _nlSkipMissing++; return; }
+            // fromId 是来信身份；兼容旧编号和唯一全名。两条落地路线共用同一位发信者。
+            var ids = [nl.fromId, nl.actorId, nl.characterId].map(function(id) { return String(id == null ? '' : id).trim(); }).filter(Boolean);
+            var fromId = ids[0];
+            var sender = ids.some(function(id) { return id !== fromId; })
+              ? { entity:null, code:'conflicting-identity' }
+              : TM.AIChange.PathUtils.resolveExactCharacter(GM, fromId, null, nl.from, true);
+            var _nlCh = sender.entity;
+            if (!_nlCh) { _nlSkipNoChar++; _dbg('[npc_letters] 发信人无法确认: ' + sender.code); return; }
+            if (_tmIsPlayerChar(_nlCh)) { _nlSkipMissing++; return; }
             if (_nlCh.alive === false || _nlCh.dead) { _nlSkipMissing++; return; }
+            nl = Object.assign({}, nl, { from:_nlCh.name, fromId:_nlCh.id });
+            if (global.TM.NPC && global.TM.NPC.ActionLedger) {
+              var mailType = typeof _npcIsAtPlayerLocation === 'function' && _npcIsAtPlayerLocation(_nlCh) ? 'petition' : 'send_letter';
+              global.TM.NPC.ActionLedger.ingest(Object.assign(nl, {
+                name:_nlCh.name, actor:_nlCh.name, actorId:_nlCh.id, characterId:_nlCh.id, behaviorType:mailType
+              }), 'main_ai:npc_letters');
+              return;
+            }
+            var _cap = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
             if (_isSameLocation(_nlCh.location, _cap)) {
               // 在京 NPC 不应走鸿雁——但 AI 已生成内容·改投奏疏避免内容浪费
               _nlSkipCapital++;
@@ -642,33 +1945,35 @@
               _dbg('[npc_letters] 在京NPC ' + nl.from + ' 写信·改投奏疏');
               if (!GM.memorials) GM.memorials = [];
               GM.memorials.push({
-                id: uid(), from: nl.from, title: _nlCh.officialTitle||_nlCh.title||'',
+                id: uid(), from: nl.from, fromId: nl.fromId, title: _nlCh.officialTitle||_nlCh.title||'',
                 type: nl.type === 'impeach' ? '人事' : (nl.type === 'warning' ? '军务' : '政务'),
                 subtype: nl.type === 'intelligence' ? '密折' : '题本',
                 content: nl.content, status: 'pending', turn: GM.turn, reply: '',
                 reliability: 'medium', bias: 'none', priority: nl.urgency === 'extreme' ? 'urgent' : 'normal',
                 _convertedFromLetter: true
               });
-              _tmNpcLedgerRecord({ source: 'main_ai:npc_letters', kind: 'npc_letter', actor: nl.from, type: nl.type || 'report', behaviorType: nl.type || 'report', target: '天子', action: nl.content || '', result: nl.suggestion || '', status: 'converted_to_memorial', uiRoutes: ['memorials', 'memory'] });
+              _tmNpcLedgerRecord({ source: 'main_ai:npc_letters', kind: 'npc_letter', actor: nl.from, characterId: nl.fromId, type: nl.type || 'report', behaviorType: nl.type || 'report', target: '天子', action: nl.content || '', result: nl.suggestion || '', status: 'converted_to_memorial', uiRoutes: ['memorials', 'memory'] });
               return;
             }
             _nlAccepted++;
-            GM._pendingNpcLetters.push({
-              from: nl.from,
+            var pendingLetter = {
+              from: nl.from, fromId: _nlCh.id, toId: GM.playerCharacterId,
               type: nl.type || 'report',
               urgency: nl.urgency || 'normal',
               content: nl.content,
               suggestion: nl.suggestion || '',
               replyExpected: nl.replyExpected !== false
-            });
-            _tmNpcLedgerRecord({ source: 'main_ai:npc_letters', kind: 'npc_letter', actor: nl.from, type: nl.type || 'report', behaviorType: nl.type || 'report', target: '天子', action: nl.content || '', result: nl.suggestion || '', status: 'queued', uiRoutes: ['letters', 'memory'] });
+            };
+            GM._pendingNpcLetters.push(pendingLetter);
+            _tmNpcLedgerRecord({ source: 'main_ai:npc_letters', kind: 'npc_letter', actor: nl.from, characterId: nl.fromId, type: nl.type || 'report', behaviorType: nl.type || 'report', target: '天子', action: nl.content || '', result: nl.suggestion || '', status: 'queued', uiRoutes: ['letters', 'memory'] });
             // NPC 记一笔·"我写过这封信"·以备日后推演时保持一致
             try {
               if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.remember) {
                 var emoMap = { warning: '忧', plea: '忧', report: '敬', intelligence: '惧', thanks: '敬', impeach: '怒', condolence: '哀', personal: '平', recommend: '敬', greeting: '平' };
                 var emo = emoMap[nl.type] || '平';
                 var memTxt = '自' + (_nlCh.location || '远方') + '上书天子：' + (nl.subjectLine ? '《'+nl.subjectLine.slice(0,20)+'》' : '') + String(nl.content).slice(0, 60);
-                NpcMemorySystem.remember(nl.from, memTxt, emo, nl.urgency === 'extreme' ? 9 : nl.urgency === 'urgent' ? 7 : 5, '天子');
+                _tmRememberResolvedChar(_nlCh, memTxt, emo, nl.urgency === 'extreme' ? 9 : nl.urgency === 'urgent' ? 7 : 5, '天子', true);
+                pendingLetter._senderMemoryRecorded = true;
               }
             } catch(_memE) {}
             _dbg('[npc_letters] ' + nl.from + ' 主动来书（' + (nl.type||'report') + '）');
@@ -680,6 +1985,10 @@
         if (p1.npc_correspondence && Array.isArray(p1.npc_correspondence)) {
           if (!GM._pendingNpcCorrespondence) GM._pendingNpcCorrespondence = [];
           p1.npc_correspondence.forEach(function(nc) {
+            if (global.TM && global.TM.NPC && global.TM.NPC.ActionLedger) {
+              global.TM.NPC.ActionLedger.ingest(Object.assign(nc, { behaviorType:'private_correspondence' }), 'main_ai:npc_correspondence');
+              return;
+            }
             if (!nc.from || !nc.to) return;
             var _ncF = findCharByName(nc.from), _ncT = findCharByName(nc.to);
             if ((_ncF && (_ncF.alive === false || _ncF.dead)) || (_ncT && (_ncT.alive === false || _ncT.dead))) return; // 死者不参与密信
@@ -697,119 +2006,17 @@
         // 处理驿路阻断
         if (p1.route_disruptions && Array.isArray(p1.route_disruptions)) {
           if (!GM._routeDisruptions) GM._routeDisruptions = [];
-          p1.route_disruptions.forEach(function(rd) {
-            if (!rd.route && !rd.from) return;
-            var route = rd.route || (rd.from + '-' + rd.to);
-            // 检查是否已有该路线的阻断记录
-            var existing = GM._routeDisruptions.find(function(d) { return d.route === route && !d.resolved; });
-            if (rd.resolved) {
-              // 恢复驿路
-              if (existing) existing.resolved = true;
-              _dbg('[route_disruptions] 驿路恢复：' + route);
-            } else if (!existing) {
-              GM._routeDisruptions.push({
-                route: route, from: rd.from||'', to: rd.to||'',
-                reason: rd.reason||'', resolved: false, turn: GM.turn
-              });
-              _dbg('[route_disruptions] 驿路阻断：' + route + '（' + (rd.reason||'') + '）');
-              if (typeof addEB === 'function') addEB('传书', '⚠ 驿路阻断：' + route + (rd.reason ? '（' + rd.reason + '）' : ''));
-            }
-          });
+          p1.route_disruptions.forEach(function(rd) { _tmLandPostDisruption(rd); });
         }
 
         // 处理 NPC 间亲疏变化（AI 推演的人际关系变动）
         if (p1.affinity_changes && Array.isArray(p1.affinity_changes)) {
-          p1.affinity_changes.forEach(function(ac) {
-            if (!ac.a || !ac.b || !ac.delta) return;
-            var _rawA = ac.a, _rawB = ac.b;
-            if (typeof canonicalizeCharName === 'function') {
-              try {
-                ac.a = canonicalizeCharName(ac.a) || ac.a;
-                ac.b = canonicalizeCharName(ac.b) || ac.b;
-              } catch (_) {}
-            }
-            if (ac.a !== _rawA && !ac.raw_a) ac.raw_a = _rawA;
-            if (ac.b !== _rawB && !ac.raw_b) ac.raw_b = _rawB;
-            if (ac.a === ac.b) return;
-            var delta = clamp(parseInt(ac.delta) || 0, -30, 30);
-            if (delta !== 0 && typeof AffinityMap !== 'undefined') {
-              AffinityMap.add(ac.a, ac.b, delta, ac.reason || 'AI\u63A8\u6F14');
-            }
-            // 4.2: 存储结构化关系类型
-            if (ac.relType) {
-              var ch_a = findCharByName(ac.a);
-              if (ch_a) {
-                if (!ch_a._relationships) ch_a._relationships = {};
-                if (!ch_a._relationships[ac.b]) ch_a._relationships[ac.b] = [];
-                var existingRel = ch_a._relationships[ac.b].find(function(r){return r.type===ac.relType;});
-                if (existingRel) { existingRel.strength = Math.max(-100, Math.min(100, (existingRel.strength||0) + (ac.delta||0))); }
-                else { ch_a._relationships[ac.b].push({type: ac.relType, strength: ac.delta||0, since: GM.turn}); }
-                // 双向
-                var ch_b = findCharByName(ac.b);
-                if (ch_b) {
-                  if (!ch_b._relationships) ch_b._relationships = {};
-                  if (!ch_b._relationships[ac.a]) ch_b._relationships[ac.a] = [];
-                  var existingRel2 = ch_b._relationships[ac.a].find(function(r){return r.type===ac.relType;});
-                  if (existingRel2) { existingRel2.strength = Math.max(-100, Math.min(100, (existingRel2.strength||0) + (ac.delta||0))); }
-                  else { ch_b._relationships[ac.a].push({type: ac.relType, strength: ac.delta||0, since: GM.turn}); }
-                }
-              }
-            }
-          });
+          p1.affinity_changes.forEach(function(ac) { _tmLandAffinityChange(ac); });
         }
 
-        // 处理角色目标更新（4.1: NPC动态目标系统）
+        // 处理角色目标更新（4.1: NPC动态目标系统）：那段抽成了落法 landGoalUpdate（推演两分·推2b-3 人物七），这里逐条调它
         if (p1.goal_updates && Array.isArray(p1.goal_updates)) {
-          p1.goal_updates.forEach(function(gu) {
-            if (!gu.name) return;
-            var ch = findCharByName(gu.name);
-            if (!ch) return;
-            if (!ch.personalGoals) ch.personalGoals = [];
-            var action = gu.action || 'update';
-            if (action === 'add' || action === 'replace') {
-              // 添加新目标或替换已完成的目标
-              var newGoal = {
-                id: gu.goalId || ('goal_' + Date.now() + '_' + Math.floor(Math.random()*1000)),
-                type: gu.type || 'power',
-                longTerm: gu.longTerm || gu.goal || '',
-                shortTerm: gu.shortTerm || '',
-                progress: gu.progress || 0,
-                priority: gu.priority || 5,
-                context: gu.context || '',
-                createdTurn: GM.turn,
-                dynamic: true
-              };
-              if (action === 'replace' && gu.goalId) {
-                var idx = ch.personalGoals.findIndex(function(g){return g.id===gu.goalId;});
-                if (idx >= 0) ch.personalGoals[idx] = newGoal;
-                else ch.personalGoals.push(newGoal);
-              } else {
-                ch.personalGoals.push(newGoal);
-              }
-              // 最多3个目标
-              if (ch.personalGoals.length > 3) ch.personalGoals = ch.personalGoals.sort(function(a,b){return (b.priority||5)-(a.priority||5);}).slice(0,3);
-            } else if (action === 'complete') {
-              // 目标达成
-              var gi = ch.personalGoals.findIndex(function(g){return g.id===gu.goalId;});
-              if (gi >= 0) {
-                var completed = ch.personalGoals.splice(gi, 1)[0];
-                if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(ch.name, '达成目标：' + completed.longTerm, '喜', 8);
-                addEB('目标', ch.name + '达成：' + completed.longTerm);
-              }
-            } else {
-              // update: 更新现有目标的短期目标/进度/上下文
-              var existing = gu.goalId ? ch.personalGoals.find(function(g){return g.id===gu.goalId;}) : ch.personalGoals[0];
-              if (existing) {
-                if (gu.shortTerm) existing.shortTerm = gu.shortTerm;
-                if (gu.progress !== undefined) existing.progress = Math.max(0, Math.min(100, gu.progress));
-                if (gu.context) existing.context = gu.context;
-                if (gu.longTerm) existing.longTerm = gu.longTerm;
-              }
-            }
-            // 兼容旧格式
-            ch.personalGoal = ch.personalGoals.length > 0 ? ch.personalGoals[0].longTerm : '';
-            _dbg('[Goal] ' + gu.name + ' ' + action + ': ' + (gu.longTerm || gu.shortTerm || gu.goalId));
-          });
+          p1.goal_updates.forEach(function(gu) { _tmLandGoalUpdate(gu); });
         }
 
         // 6.1: 伏笔/回收系统处理
@@ -934,6 +2141,8 @@
           p1.current_issues_update.forEach(function(iu) {
             if (!iu.action) return;
             if (iu.action === 'add' && iu.title) {
+              var _issues = global.TM && global.TM.MemoryIssueGovernance;
+              if (_issues && _issues.repeatedBrief && _issues.repeatedBrief(GM, iu)) return;
               var _issueMeta = _normalizeIssueUpdate(iu, null);
               var newIssue = {
                 id: 'issue_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
@@ -973,15 +2182,7 @@
               var _ui = GM.currentIssues.find(function(i) { return i.id === iu.id; });
               if (_ui) {
                 var _updatedMeta = _normalizeIssueUpdate(iu, _ui);
-                if (iu.description) _ui.description = iu.description;
-                if (iu.title) _ui.title = iu.title;
-                if (iu.category) _ui.category = iu.category;
-                _ui.sourceType = _updatedMeta.sourceType;
-                _ui.authorityLevel = _updatedMeta.authorityLevel;
-                _ui.confidence = _updatedMeta.confidence;
-                if (Array.isArray(iu.evidenceRefs) || Array.isArray(iu.basisRefs) || !_ui.evidenceRefs || !_ui.evidenceRefs.length) _ui.evidenceRefs = _updatedMeta.evidenceRefs;
-                _ui.basisRefs = _updatedMeta.basisRefs;
-                if (iu.factStatus || !_ui.factStatus || _updatedMeta.factStatus === 'advisory_unverified') _ui.factStatus = _updatedMeta.factStatus;
+                _tmLandIssueUpdate(_ui,iu,_updatedMeta);
                 if (iu.supersedes || iu.replacesId) {
                   _recordIssueEdge({ type: 'supersedes', src: _ui.id, dst: iu.supersedes || iu.replacesId, reason: iu.reason || iu.edgeReason || 'current issue update' });
                 }
@@ -1010,179 +2211,28 @@
 
         // 处理角色属性变化（AI直接调整个体角色忠诚/野心等）
         if (p1.char_updates && Array.isArray(p1.char_updates)) {
-          var _pNameCU = (P.playerInfo && P.playerInfo.characterName) || '';
+          // 落法抽成了 landCharUpdate（推演两分·推2b-3 人物一，见文件开头），这里逐条调它；记忆那句照旧留在这里
           p1.char_updates.forEach(function(cu) {
-            if (!cu.name) return;
-            var _rawCuName = cu.name;
-            if (typeof canonicalizeCharName === 'function') {
-              try { cu.name = canonicalizeCharName(cu.name) || cu.name; } catch (_) {}
-            }
-            if (cu.name !== _rawCuName && !cu.raw_name) cu.raw_name = _rawCuName;
-            var ch = (typeof _fuzzyFindChar === 'function' ? _fuzzyFindChar(cu.name) : null) || findCharByName(cu.name);
-            if (!ch) return;
-            // ── 玩家保护：玩家角色的决策字段(立场/党派/官职) 不允许 AI 修改 ──
-            var _isPlayerTarget = (_pNameCU && (cu.name === _pNameCU || _rawCuName === _pNameCU)) || ch.isPlayer;
-            if (_isPlayerTarget) {
-              // 移除玩家决策字段——只保留状态影响字段(stress/health/能力变化)
-              delete cu.new_stance;
-              delete cu.new_party;
-              delete cu.new_location; // 玩家位置由玩家自行决定
-              delete cu.add_traits;
-              delete cu.remove_traits;
-              // loyalty_delta 对玩家无意义（玩家不会对自己忠诚）
-              delete cu.loyalty_delta;
-              delete cu.legitimacy_delta;
-            }
-            if (cu.loyalty_delta) {
-              var oldL = (typeof ch.loyalty === 'number' && isFinite(ch.loyalty)) ? ch.loyalty : 50;
-              var _loyClamp = (typeof _getModeParams === 'function') ? _getModeParams().loyaltyClamp : 20;
-              var _loyDelta = clamp(parseInt(cu.loyalty_delta)||0, -_loyClamp, _loyClamp);
-              if (typeof adjustCharacterLoyalty === 'function') {
-                adjustCharacterLoyalty(ch, _loyDelta, cu.reason || '', { source:'ai-char-updates', ai:true, defaultReason:'AI\u63A8\u6F14', maxAbs:_loyClamp });
-              } else if (cu.reason) {
-                ch.loyalty = clamp(((typeof ch.loyalty === 'number' && isFinite(ch.loyalty)) ? ch.loyalty : 50) + _loyDelta, 0, 100);
-                if (Math.abs(cu.loyalty_delta) >= 5) recordChange('characters', cu.name, 'loyalty', oldL, ch.loyalty, cu.reason || 'AI推演');
-              }
-            }
-            if (cu.ambition_delta) {
-              ch.ambition = clamp((ch.ambition||50) + clamp(parseInt(cu.ambition_delta)||0, -15, 15), 0, 100);
-            }
-            if (cu.stress_delta && typeof StressSystem !== 'undefined') {
-              ch.stress = clamp((ch.stress||0) + clamp(parseInt(cu.stress_delta)||0, -20, 20), 0, 100);
-            }
-            // 外交能力变化
-            if (cu.diplomacy_delta) {
-              ch.diplomacy = clamp((ch.diplomacy||50) + clamp(parseInt(cu.diplomacy_delta)||0, -15, 15), 0, 100);
-            }
-            // 其余 7 维能力变化（AI可根据经历调整）
-            ['intelligence','valor','military','administration','management','charisma','benevolence'].forEach(function(_dim) {
-              var _deltaKey = _dim + '_delta';
-              if (cu[_deltaKey]) {
-                ch[_dim] = clamp((ch[_dim]||50) + clamp(parseInt(cu[_deltaKey])||0, -15, 15), 0, 100);
-              }
-            });
-            // 特质增删（如经历事件后新获特质/失去特质）
-            if (Array.isArray(cu.add_traits) && cu.add_traits.length) {
-              if (!Array.isArray(ch.traits)) ch.traits = [];
-              cu.add_traits.forEach(function(tid) {
-                if (typeof TRAIT_LIBRARY === 'undefined' || !TRAIT_LIBRARY[tid]) return;
-                // 自动移除冲突特质
-                if (typeof traitsConflict === 'function') {
-                  ch.traits = ch.traits.filter(function(x) { return !traitsConflict(x, tid); });
-                }
-                if (ch.traits.indexOf(tid) < 0) ch.traits.push(tid);
-              });
-            }
-            if (Array.isArray(cu.remove_traits) && cu.remove_traits.length && Array.isArray(ch.traits)) {
-              ch.traits = ch.traits.filter(function(tid) { return cu.remove_traits.indexOf(tid) < 0; });
-            }
-            // 正统性变化
-            if (cu.legitimacy_delta) {
-              ch.legitimacy = clamp((ch.legitimacy||50) + clamp(parseInt(cu.legitimacy_delta)||0, -20, 20), 0, 100);
-            }
-            // 所在地变更（如被外派、流放、召回京城等）
-            if (cu.new_location && typeof cu.new_location === 'string') {
-              var _oldLoc = ch.location || GM._capital || '京城';
-              ch.location = cu.new_location;
-              ch._locationExplicit = false; // AI设置的非编辑器显式
-              if (_oldLoc !== cu.new_location) {
-                recordChange('characters', cu.name, 'location', _oldLoc, cu.new_location, cu.reason || 'AI推演');
-                if (typeof addEB === 'function') addEB('人事', cu.name + '从' + _oldLoc + '赴' + cu.new_location);
-              }
-            }
-            // 立场变化 ── 刀C·返工issue1(2026-07-19)·扁平 new_stance/new_party 是真实 SC1 消费点(此前 C3 只识别嵌套 updates.{}·扁平绕过)。
-            //   过 C3 同款字段级来源判据 _sensitiveCharFieldSourced(无源→跳过该字段+留痕·有源→照落)。玩家目标字段已在上方 1027 行删除·此处只作非玩家。
-            var _wgFlat = global.TM && global.TM.__acaParts;
-            if (cu.new_stance && typeof cu.new_stance === 'string' && (!(_wgFlat && _wgFlat._sensitiveCharFieldSourced) || _wgFlat._sensitiveCharFieldSourced(GM, p1, ch, 'stance', ch.name))) {
-              ch.stance = cu.new_stance;
-            }
-            // 党派变化
-            if (cu.new_party !== undefined && (!(_wgFlat && _wgFlat._sensitiveCharFieldSourced) || _wgFlat._sensitiveCharFieldSourced(GM, p1, ch, 'party', ch.name))) {
-              ch.party = cu.new_party || '';
-            }
-            // 压力-特质挂钩
-            if (cu.action_type && typeof StressTraitSystem !== 'undefined') {
-              var _stressDelta = StressTraitSystem.evaluateStress(ch, cu.action_type);
-              if (_stressDelta !== 0) {
-                ch.stress = clamp((ch.stress||0) + _stressDelta, 0, 100);
-              }
-            }
-            // NPC记忆：记录重大变化
+            var ch = _tmLandCharUpdate(cu, { batch: p1 });
+            if (typeof ch === 'string') return;
+            // NPC记忆只交给这一笔真正写入的角色，不再解析模型提供的名字或编号。
             if (typeof NpcMemorySystem !== 'undefined' && cu.reason) {
               var _emo = '平';
               if (cu.loyalty_delta && cu.loyalty_delta < -5) _emo = '怒';
               else if (cu.loyalty_delta && cu.loyalty_delta > 5) _emo = '喜';
               else if (cu.stress_delta && cu.stress_delta > 5) _emo = '忧';
               var _imp = Math.min(10, Math.max(1, Math.abs(cu.loyalty_delta||0) + Math.abs(cu.stress_delta||0)));
-              if (_imp >= 3) NpcMemorySystem.remember(cu.name, cu.reason, _emo, _imp, '天子');
+              if (_imp >= 3) _tmRememberResolvedChar(ch, cu.reason, _emo, _imp, '天子');
             }
           });
         }
 
         // 处理势力变化
         if (p1.faction_changes && Array.isArray(p1.faction_changes)) {
-          p1.faction_changes.forEach(function(fc) {
-            if (!fc.name) return;
-            var fac = (typeof _fuzzyFindFac === 'function' ? _fuzzyFindFac(fc.name) : null) || findFacByName(fc.name);
-            if (!fac) return;
-            if (fc.strength_delta) {
-              var oldS = fac.strength || 50;
-              var _strClamp = (typeof _getModeParams === 'function') ? _getModeParams().strengthClamp * 2 : 20;
-              var _sd = clamp(parseInt(fc.strength_delta)||0, -_strClamp, _strClamp);
-              // W2a \u786C\u62A4\u680F\uFF1A\u672C\u56DE\u5408\u8BE5\u52BF\u529B\u5B9E\u529B\u5DF2\u7531\u4F1A\u6218 reactor \u7ED3\u7B97\uFF08_battleSettledFactions\u00B7prompt \u5DF2\u544A\u77E5\u300C\u519B\u52A1\u5DF2\u7ED3\u7B97\u00B7\u52FF\u91CD\u590D\u6263\u300D\uFF09\uFF0C
-              //   AI \u82E5\u4ECD\u8D1F\u6263\u5176\u5B9E\u529B\u5373\u53CC\u7B97 \u2192 \u786C\u7F6E 0 \u62E6\u622A\u3002\u8F6F\u9632(prompt)+\u786C\u9632(\u6B64\u5904)\u53CC\u4FDD\u9669\u3002\u8C13\u8BCD\u62BD _tmGuardBattleStrengthDelta \u53EF\u5355\u6D4B\u3002
-              var _sdG = _tmGuardBattleStrengthDelta(GM, fc.name, _sd);
-              if (_sdG === 0 && _sd < 0) {
-                try { addEB('\u52BF\u529B\u52A8\u6001', fc.name + '\u00B7\u672C\u56DE\u5408\u5B9E\u529B\u5DF2\u7531\u519B\u52A1\u7ED3\u7B97\u00B7\u62E6\u622A AI \u91CD\u590D\u6263' + _sd + '\uFF08\u9632\u53CC\u7B97\uFF09'); } catch(_wgd){}
-              }
-              _sd = _sdG;
-              if (_sd !== 0) {
-                fac.strength = clamp(oldS + _sd, 0, 100);
-                recordChange('factions', fc.name, 'strength', oldS, fac.strength, fc.reason || 'AI\u63A8\u6F14');
-              }
-            }
-            if (fc.economy_delta) {
-              fac.economy = clamp((fac.economy || 50) + clamp(parseInt(fc.economy_delta)||0, -20, 20), 0, 100);
-            }
-            if (fc.playerRelation_delta) {
-              fac.playerRelation = clamp((fac.playerRelation || 0) + clamp(parseInt(fc.playerRelation_delta)||0, -30, 30), -100, 100);
-            }
-            // 势力覆灭级联（在所有delta处理完毕后检查）
-            // [Slice D/F\u00B72026-05-10] \u8D70 TM.FactionMembership.dissolveFaction \u4E09\u6863\u8F6C\u5C01\u7B56\u7565
-            if (fac.strength <= 0 && !fac.destroyed) {
-              fac.destroyed = true;
-              addEB('\u52BF\u529B\u52A8\u6001', fc.name + '\u5DF2\u8986\u706D\uFF1A' + (fc.reason || ''));
-              if (typeof GameEventBus !== 'undefined') GameEventBus.emit('faction:defeated', { name: fc.name, reason: fc.reason || '' });
-              // \u2605\u6279\u4E19 C2 \u53BB\u91CD\u88C1\u5B9A(2026-07-22)\uFF1A\u6210\u5458\u6811\u5012\u7300\u72F2\u6563\u53CD\u5E94(\u54C0 imp7+loyalty-3+stress+8\u00B7\u4EAC\u4E2D\u4FA7\u76EE)
-              //   \u5DF2\u6536\u53E3\u5230 _factionCollapseRipple(tm-endturn-helpers.js\u00B7faction:defeated \u8BA2\u9605\u00B7\u4E0A\u884C emit \u540C\u6B65\u8DD1)\u3002
-              //   \u539F\u6B64\u5904\u5185\u8054\u7ED9\u5168\u4F53\u6210\u5458\u5199\u300C\u6240\u5C5E\u52BF\u529B\u8986\u706D\u00B7\u5FE7imp8\u300D\u8BB0\u5FC6\u00B7\u4E0E\u6D9F\u6F2A\u6210\u5458\u8BB0\u5FC6\u91CD\u53E0=\u53CC\u6CE8\u5165\u00B7\u6545\u4E0D\u518D\u5185\u8054\u5199(\u5355 chokepoint\u6536\u53E3)\u3002
-              if (typeof window !== 'undefined' && window.TM && TM.FactionMembership && TM.FactionMembership.dissolveFaction) {
-                TM.FactionMembership.dissolveFaction(fc.name, { reason: fc.reason || '\u5176\u529B\u8870\u7AF8', conqueror: fc.conqueror || '' });
-              } else if (GM.chars) {
-                GM.chars.forEach(function(c) {
-                  if (c.alive !== false && c.faction === fc.name) c.faction = '';
-                });
-              }
-              if (GM.armies) {
-                GM.armies.forEach(function(a) {
-                  if (!a.destroyed && a._factionHistory && a._factionHistory.length > 0) {
-                    var _lastH = a._factionHistory[a._factionHistory.length - 1];
-                    if (_lastH.from === fc.name && _lastH.turn === (GM.turn || 0)) {
-                      a.morale = Math.max(0, (a.morale || 50) - 30);
-                      addEB('\u519B\u4E8B', a.name + '\u56E0\u52BF\u529B\u8986\u706D\u58EB\u6C14\u5D29\u6E83');
-                    }
-                  }
-                });
-              }
-            }
-          });
+          p1.faction_changes.forEach(function(fc) { var r = _tmLandFactionChanges(fc,{batch:p1}); if (r !== true) _tmRecordSemanticFailure('faction_changes', fc.name, r); });
         }
 
-        // ── 处理势力自治事件 ──
-        // 条约违约检测
-        if (p1.faction_events && typeof TreatySystem !== 'undefined' && TreatySystem.checkViolations) {
-          TreatySystem.checkViolations(p1.faction_events);
-        }
+        // ── 处理势力自治事件 ──（照约查违约挪进 routeFactionEventWar：真宣战的那一件才查）
         if (p1.faction_events && Array.isArray(p1.faction_events)) {
           p1.faction_events.forEach(function(fe) {
             if (!fe.actor || !fe.action) return;
@@ -1206,19 +2256,8 @@
 
             // ── 机械系统自动路由 ──
             var _act = (fe.action || '').toLowerCase();
-            // 宣战 → CasusBelliSystem
-            if ((_act.indexOf('宣战') >= 0 || _act.indexOf('开战') >= 0) && fe.target) {
-              if (typeof CasusBelliSystem !== 'undefined') CasusBelliSystem.declareWar(fe.actor, fe.target, fe.casusBelli || 'none');
-              if (typeof GameEventBus !== 'undefined') GameEventBus.emit('war:start', {attacker: fe.actor, defender: fe.target, reason: fe.action});
-            }
-            // 结盟/和亲/朝贡/互市 → TreatySystem
-            if (typeof TreatySystem !== 'undefined') {
-              if (_act.indexOf('结盟') >= 0 || _act.indexOf('同盟') >= 0) TreatySystem.createTreaty('alliance', fe.actor, fe.target || '', fe.terms);
-              else if (_act.indexOf('和亲') >= 0) TreatySystem.createTreaty('marriage', fe.actor, fe.target || '', fe.terms);
-              else if (_act.indexOf('朝贡') >= 0) TreatySystem.createTreaty('tribute', fe.actor, fe.target || '', fe.terms);
-              else if (_act.indexOf('互市') >= 0) TreatySystem.createTreaty('trade', fe.actor, fe.target || '', fe.terms);
-              else if (_act.indexOf('停战') >= 0 || _act.indexOf('讲和') >= 0) TreatySystem.createTreaty('truce', fe.actor, fe.target || '', fe.terms);
-            }
+            // 宣战、立约 → 战事、盟约那本（照字眼转的那几样抽成 routeFactionEventWar）
+            _tmRouteFactionEventWar(fe);
             // 行军 → MarchSystem
             if ((_act.indexOf('行军') >= 0 || _act.indexOf('调军') >= 0 || _act.indexOf('进军') >= 0) && typeof MarchSystem !== 'undefined' && MarchSystem._getConfig().enabled) {
               var _marchArmy = (GM.armies||[]).find(function(a) { return a.name === fe.actor || a.faction === fe.actor; });
@@ -1259,8 +2298,8 @@
                 var _geo = fe.geoData || {};
                 var _divFort = 0;
                 try { // 2026-06-12: 建筑工役引擎写的 division.fortLevel（城墙/敌台完工档位）进围城读链
-                  if (P.adminHierarchy) Object.keys(P.adminHierarchy).forEach(function(_fk){
-                    var _fh = P.adminHierarchy[_fk]; if (!_fh || !_fh.divisions) return;
+                  if (GM.adminHierarchy) Object.keys(GM.adminHierarchy).forEach(function(_fk){
+                    var _fh = GM.adminHierarchy[_fk]; if (!_fh || !_fh.divisions) return;
                     (function _wk(_ds){ _ds.forEach(function(_d){
                       if (_d && _d.name === fe.target && _d.fortLevel > _divFort) _divFort = _d.fortLevel;
                       if (_d && _d.children) _wk(_d.children); if (_d && _d.divisions) _wk(_d.divisions);
@@ -1276,47 +2315,24 @@
         }
 
         // ── 处理势力间关系变化 ──
-        if (p1.faction_relation_changes && Array.isArray(p1.faction_relation_changes)) {
-          if (!GM.factionRelations) GM.factionRelations = [];
+        var relationActions = new Set();
+        if (Array.isArray(p1.faction_relation_changes)) {
           p1.faction_relation_changes.forEach(function(rc) {
-            if (!rc.from || !rc.to) return;
-            var delta = parseInt(rc.delta) || 0;
-            // 查找已有关系
-            var existing = GM.factionRelations.find(function(r) { return r.from === rc.from && r.to === rc.to; });
-            if (existing) {
-              if (rc.type) existing.type = rc.type;
-              existing.value = clamp((existing.value || 0) + delta, -100, 100);
-              if (rc.reason) existing.desc = rc.reason;
-            } else {
-              GM.factionRelations.push({ from: rc.from, to: rc.to, type: rc.type || '中立', value: clamp(delta, -100, 100), desc: rc.reason || '' });
-            }
-            // 双向：自动创建反向关系（如果不存在）
-            var reverse = GM.factionRelations.find(function(r) { return r.from === rc.to && r.to === rc.from; });
-            if (!reverse) {
-              GM.factionRelations.push({ from: rc.to, to: rc.from, type: rc.type || '中立', value: clamp(delta, -100, 100), desc: rc.reason || '' });
-            } else {
-              // 反向也受影响（幅度减半）
-              reverse.value = clamp((reverse.value || 0) + Math.round(delta * 0.5), -100, 100);
-            }
-            _dbg('[FactionRelChange] ' + rc.from + '→' + rc.to + ' ' + (rc.type || '') + ' ' + delta + ' ' + (rc.reason || ''));
+            // 未定义的旧字段不是增量，不能按增量造一条中立记录。
+            if (rc && rc.delta === undefined && !rc.type && !rc.reason) return;
+            _tmLandRelationOnce(rc,relationActions,'faction_relation_changes',true);
           });
-          // 防止无限增长——合并重复关系对，保留最新值
-          if (GM.factionRelations && GM.factionRelations.length > 200) {
-            var _relMap = {};
-            GM.factionRelations.forEach(function(r) { _relMap[r.from + '→' + r.to] = r; });
-            GM.factionRelations = Object.values(_relMap);
-          }
-          if (typeof syncFactionRelationsFromList === 'function') syncFactionRelationsFromList(GM.factionRelations);
         }
-
         // 处理党派变化
         if (p1.party_changes && Array.isArray(p1.party_changes)) {
           p1.party_changes.forEach(function(pc) {
-            if (!pc.name) return;
-            var party = null;
-            if (GM.parties) GM.parties.forEach(function(p) { if (p.name === pc.name) party = p; });
+            if (!pc) return;
+            var party = TM.EdictEffects ? TM.EdictEffects.socialTarget(GM,'parties',pc)
+              : _tmExactEntity(GM.parties,pc.name);
             if (!party) return;
-            if (pc.influence_delta) {
+            if (TM.EdictEffects && pc.cohesion_delta) TM.EdictEffects.partyNumeric(GM, party, 'cohesion', Number(pc.cohesion_delta), pc.reason || '诏令推演', pc);
+            if (TM.EdictEffects && pc.influence_delta) TM.EdictEffects.partyNumeric(GM, party, 'influence', Number(pc.influence_delta), pc.reason || '诏令推演', pc);
+            if (!TM.EdictEffects && pc.influence_delta) {
               var oldI = party.influence || 50;
               party.influence = clamp(oldI + clamp(parseInt(pc.influence_delta)||0, -20, 20), 0, 100);
               recordChange('parties', pc.name, 'influence', oldI, party.influence, pc.reason || 'AI\u63A8\u6F14');
@@ -1341,35 +2357,15 @@
 
         // 党派结盟/交恶（2026-06-12 backlog）：对称写入双方 partyState 盟敌名册 + 近账
         if (p1.party_relation_changes && Array.isArray(p1.party_relation_changes)) {
-          p1.party_relation_changes.forEach(function(prc) {
-            if (!prc || !prc.party || !prc.target || !GM.partyState) return;
-            var rel = String(prc.relation || '').toLowerCase();
-            var relCn = (rel === 'ally' || rel === '\u76DF') ? '\u7ED3\u76DF' : (rel === 'rival' || rel === '\u654C') ? '\u4EA4\u6076' : '\u5F52\u5E73';
-            function applyOne(selfName, otherName) {
-              var ps = GM.partyState[selfName];
-              if (!ps) return false;
-              function arr(k) { if (!Array.isArray(ps[k])) ps[k] = []; return ps[k]; }
-              function drop(k) { ps[k] = arr(k).filter(function(x) { return String(x) !== otherName; }); }
-              if (relCn === '\u7ED3\u76DF') { drop('conflictWith'); if (arr('alliedWith').indexOf(otherName) < 0) ps.alliedWith.push(otherName); }
-              else if (relCn === '\u4EA4\u6076') { drop('alliedWith'); if (arr('conflictWith').indexOf(otherName) < 0) ps.conflictWith.push(otherName); }
-              else { drop('alliedWith'); drop('conflictWith'); }
-              if (!Array.isArray(ps.historyLog)) ps.historyLog = [];
-              ps.historyLog.push({ turn: GM.turn, field: 'relation', delta: 0, reason: relCn + '\u00B7' + otherName + (prc.reason ? '\u00B7' + String(prc.reason).slice(0, 40) : '') });
-              if (ps.historyLog.length > 16) ps.historyLog = ps.historyLog.slice(-16);
-              return true;
-            }
-            var ok1 = applyOne(String(prc.party), String(prc.target));
-            applyOne(String(prc.target), String(prc.party));
-            if (ok1) addEB('\u515A\u6D3E', String(prc.party) + '\u4E0E' + String(prc.target) + relCn + (prc.reason ? '\uFF1A' + String(prc.reason).slice(0, 40) : ''));
-          });
+          p1.party_relation_changes.forEach(function(prc) { _tmLandPartyRelation(prc); });
         }
 
         // 处理阶层变化
         if (p1.class_changes && Array.isArray(p1.class_changes)) {
           p1.class_changes.forEach(function(cc) {
-            if (!cc.name) return;
-            var cls = null;
-            if (GM.classes) GM.classes.forEach(function(c) { if (c.name === cc.name) cls = c; });
+            if (!cc) return;
+            var cls = TM.EdictEffects ? TM.EdictEffects.socialTarget(GM,'classes',cc)
+              : _tmExactEntity(GM.classes,cc.name);
             if (!cls) return;
             var _classWrite = null;
             if (TM && TM.ClassEngine && typeof TM.ClassEngine.applyClassChange === 'function') {
@@ -1380,6 +2376,7 @@
               }
             }
             if (_classWrite && _classWrite.ok) {
+              if (TM.EdictEffects) ['satisfaction','influence'].forEach(function(k){TM.EdictEffects.recordApplied(GM,cc,{ok:true,old:_classWrite.before[k],new:_classWrite.after[k]},'classes.'+(cls.id||cls.name)+'.'+k);});
               recordChange('classes', cc.name, 'satisfaction', _classWrite.before.satisfaction, _classWrite.after.satisfaction, cc.reason || 'AI\u63A8\u6F14');
               recordChange('classes', cc.name, 'influence', _classWrite.before.influence, _classWrite.after.influence, cc.reason || 'AI\u63A8\u6F14');
             } else {
@@ -1429,18 +2426,18 @@
           p1.army_changes.forEach(function(ac) {
             if (!ac.name) return;
             if (typeof global.applyAIArmyChange === 'function') {
-              global.applyAIArmyChange(ac, { source: 'endturn.army_changes', recordChange: recordChange });
+              var armyResult = global.applyAIArmyChange(ac, { source: 'endturn.army_changes', recordChange: recordChange, lossBattles:[p1.battleResult || submittedBattle] });
+              // 同回合战果也会改变兵数；诏令回执不能把整回合的差额算作改军这一笔。
+              if (armyResult && armyResult.lossReceipt && ac._edictRef && TM.EdictEffects && TM.EdictEffects.recordApplied) {
+                var lr = armyResult.lossReceipt, target = armyResult.army;
+                var effect = lr.reason || lr.duplicate ? { ok:false, old:target.soldiers, new:target.soldiers, reason:lr.reason || '同笔减员，未重复扣兵' } : lr;
+                TM.EdictEffects.recordApplied(GM, ac, effect, 'armies.' + (target.id || target.name) + '.soldiers');
+              }
               return;
             }
             var army = GM.armies ? GM.armies.find(function(a) { return a.name === ac.name; }) : null;
             if (!army) return;
-            if (ac.soldiers_delta) {
-              var oldS = army.soldiers || 0;
-              army.soldiers = Math.max(0, oldS + (parseInt(ac.soldiers_delta) || 0));
-              recordChange('military', ac.name, 'soldiers', oldS, army.soldiers, ac.reason || 'AI推演');
-              // 部队全灭
-              if (army.soldiers <= 0) { army.destroyed = true; addEB('军事', ac.name + '全军覆没：' + (ac.reason || '')); }
-            }
+            if (ac.soldiers_delta) _tmRecordSemanticFailure('army_changes', ac.name, '军队写口未加载，未改兵数');
             if (ac.morale_delta) {
               var oldM = army.morale || 50;
               army.morale = clamp(oldM + clamp(parseInt(ac.morale_delta) || 0, -30, 30), 0, 100);
@@ -1459,43 +2456,14 @@
           });
         }
 
-        // 处理物品变动
-        if (p1.item_changes && Array.isArray(p1.item_changes)) {
-          p1.item_changes.forEach(function(ic) {
-            if (!ic.name) return;
-            var item = GM.items ? GM.items.find(function(it) { return it.name === ic.name; }) : null;
-            if (!item) return;
-            var wasAcquired = item.acquired;
-            if (ic.acquired !== undefined) item.acquired = !!ic.acquired;
-            if (ic.owner !== undefined) item.owner = ic.owner;
-            if (item.acquired && !wasAcquired) {
-              addEB('\u7269\u54C1', '\u83B7\u5F97' + ic.name + (ic.reason ? '\uFF1A' + ic.reason : ''));
-            } else if (!item.acquired && wasAcquired) {
-              addEB('\u7269\u54C1', '\u5931\u53BB' + ic.name + (ic.reason ? '\uFF1A' + ic.reason : ''));
-            }
-          });
-        }
+        // 处理物品变动（推演两分·推2b-3 人物九）：逐条调抽出的那段（_tmLandItemChange）
+        if (p1.item_changes && Array.isArray(p1.item_changes)) p1.item_changes.forEach(function(ic) { _tmLandItemChange(ic); });
 
         // 处理时代状态变动
-        if (p1.era_state_delta && GM.eraState) {
-          ['socialStability','economicProsperity','centralControl','militaryProfessionalism','culturalVibrancy','bureaucracyStrength'].forEach(function(key) {
-            var dk = key + '_delta';
-            if (p1.era_state_delta[dk]) {
-              var d = parseFloat(p1.era_state_delta[dk]) || 0;
-              d = Math.max(-0.1, Math.min(0.1, d)); // 每回合最大±10%
-              var oldV = GM.eraState[key] || 0.5;
-              GM.eraState[key] = Math.max(0, Math.min(1, oldV + d));
-            }
-          });
-          // 朝代阶段可由AI直接调整
-          if (p1.era_state_delta.dynastyPhase) GM.eraState.dynastyPhase = p1.era_state_delta.dynastyPhase;
-        }
+        _tmLandEraDelta(p1);
 
         // 处理全局状态指标变动（税压）
-        if (p1.global_state_delta) {
-          var gsd = p1.global_state_delta;
-          if (gsd.taxPressure_delta) GM.taxPressure = clamp((GM.taxPressure||50) + clamp(parseInt(gsd.taxPressure_delta)||0, -15, 15), 0, 100);
-        }
+        _tmLandGlobalDelta(p1);
 
         // 处理官制占位实体化（将 generated:false 占位变成真角色）
         if (p1.office_spawn && Array.isArray(p1.office_spawn) && GM.officeTree) {
@@ -1518,7 +2486,7 @@
                   var found = n.positions.find(function(p){ return p && p.name === sp.position; });
                   if (found && !targetPos) { targetPos = found; targetDept = n; }
                 }
-                if (n.subs) walk(n.subs, chain);
+                if (Array.isArray(n.subs)) walk(n.subs, chain);
               });
             })(GM.officeTree, '');
             if (!targetPos) {
@@ -1554,7 +2522,7 @@
               officialTitle: sp.position,
               age: parseInt(sp.age, 10) || 35,
               gender: 'male',
-              faction: (P.playerInfo && P.playerInfo.factionName) || '',
+              faction: _tmPlayerFactionName(GM,P),
               stance: sp.stance || '中立',
               loyalty: Math.max(0, Math.min(100, parseInt(sp.loyalty, 10) || 50)),
               intelligence: Math.max(1, Math.min(100, parseInt(abilities.intelligence, 10) || 50)),
@@ -1569,14 +2537,14 @@
               _spawnedFromOffice: { dept: targetDept.name, position: sp.position, turn: GM.turn, reason: sp.reason || '' }
             };
             if (!Array.isArray(GM.chars)) GM.chars = [];
-            (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })(newChar);
+            createRuntimeCharacter(newChar);
             _spawnedCount++;
             addEB('\u5B98\u5236', '\u3010\u5B9E\u4F53\u5316\u3011' + sp.holderName + '\u5C31\u4EFB' + targetDept.name + sp.position + (sp.reason ? '\uFF08' + sp.reason + '\uFF09' : ''));
             if (GM.qijuHistory) {
               if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({
                 turn: GM.turn,
                 date: typeof getTSText === 'function' ? getTSText(GM.turn) : '',
-                content: '\u3010\u5B98\u5236\u5B9E\u4F53\u3011\u900F\u8FC7\u63A8\u6F14\u6D89\u53CA\uFF0C' + targetDept.name + sp.position + '\u4E4B\u4F4D\u4E4B\u4EFB\u804C\u8005' + sp.holderName + '\u6D6E\u51FA\u53F2\u4E0B\u3002' + (sp.reason || ''),
+                content: '【官制实体】透过推演涉及，' + targetDept.name + sp.position + '之位之任职者' + sp.holderName + '浮出水面。' + (sp.reason || ''),
                 category: '\u5B98\u5236'
               });
             }
@@ -1585,18 +2553,7 @@
 
         // ── 党派议程演进 ──
         if (p1.party_agenda_shift && Array.isArray(p1.party_agenda_shift) && GM.parties) {
-          p1.party_agenda_shift.forEach(function(sh) {
-            if (!sh || !sh.party) return;
-            var pObj = GM.parties.find(function(p){return p.name === sh.party;});
-            if (!pObj) return;
-            var old = pObj.currentAgenda || sh.oldAgenda || '';
-            pObj.currentAgenda = sh.newAgenda || pObj.currentAgenda;
-            if (sh.influence_delta) pObj.influence = Math.max(0, Math.min(100, (pObj.influence||50) + parseFloat(sh.influence_delta)));
-            if (!Array.isArray(pObj.agenda_history)) pObj.agenda_history = [];
-            pObj.agenda_history.push({ turn: GM.turn, agenda: sh.newAgenda || '', outcome: sh.reason || '', prev: old });
-            if (pObj.agenda_history.length > 20) pObj.agenda_history = pObj.agenda_history.slice(-20);
-            addEB('\u515A\u4E89', sh.party + '\u8BAE\u7A0B\u8F6C\u5411\u300C' + (sh.newAgenda || '') + '\u300D' + (sh.reason ? '\uFF08' + sh.reason + '\uFF09' : ''));
-          });
+          p1.party_agenda_shift.forEach(function(sh) { _tmLandPartyAgenda(sh); });
         }
 
         // ── 党派分裂 ──
@@ -1658,182 +2615,12 @@
 
         // ── 势力继承事件 ──
         if (p1.faction_succession && Array.isArray(p1.faction_succession) && GM.facs) {
-          p1.faction_succession.forEach(function(sc) {
-            if (!sc || !sc.faction || !sc.newLeader) return;
-            var fObj = GM.facs.find(function(f){return f.name === sc.faction;});
-            if (!fObj) return;
-            var oldLeader = fObj.leader;
-            if (!_tmSetFactionLeaderCanonical(fObj, sc.newLeader, sc.narrative || '势力继统', 'faction_succession.newLeader')) return;
-            if (!fObj.succession) fObj.succession = { rule: 'primogeniture', designatedHeir: '', stability: 60 };
-            fObj.succession.stability = Math.max(0, Math.min(100, (fObj.succession.stability||60) + (parseInt(sc.stability_delta)||0)));
-            if (!Array.isArray(fObj.historicalEvents)) fObj.historicalEvents = [];
-            fObj.historicalEvents.push({ turn: GM.turn, event: sc.disputeType || '继承', impact: oldLeader + '→' + sc.newLeader });
-            addEB('\u7EE7\u627F', '\u3010' + sc.faction + '\u3011' + (oldLeader||'?') + '\u2192' + sc.newLeader + '(' + ({forced_abdication:'逼宫禅位',contested_succession:'争立',usurpation:'篡位',coup:'政变夺位',regency:'摄政',peaceful:'平稳承袭'}[sc.disputeType]||sc.disputeType||'\u6B63\u5E38\u7EE7\u627F') + ')' + (sc.narrative ? '\uFF1A' + sc.narrative.slice(0,80) : ''));
-            if (GM.qijuHistory) {
-              if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u7EE7\u627F\u4E8B\u3011' + sc.faction + '\uFF1A' + sc.narrative, category: '\u52BF\u529B' });
-            }
-          });
+          p1.faction_succession.forEach(_tmLandFactionSuccession);
         }
 
-        // ★2026-07-01 W2b硬版·记忆确定性影响办事:信重之臣(对朕好感≥40且心绪不恶)判逾期时多给1回合宽限(benefit of the doubt)。
-        //   仅正向(绝不缩短任何人的宽限=对谁都不会更严·安全无平衡风险)·点亮零调用的 getImpression/getMood·让记忆真正影响办事判定。
-        var _tmCommitGrace = function(npcName){
-          if (!npcName || typeof NpcMemorySystem === 'undefined') return 0;
-          var _pn = (typeof P !== 'undefined' && P.playerInfo && P.playerInfo.characterName) || '';
-          var _fv = (_pn && NpcMemorySystem.getImpression) ? NpcMemorySystem.getImpression(npcName, _pn) : 0;
-          var _md = NpcMemorySystem.getMood ? NpcMemorySystem.getMood(npcName) : '';
-          var _bad = (_md === '怒' || _md === '恨' || _md === '惧' || _md === '怨');
-          return (_fv >= 40 && !_bad) ? 1 : 0;
-        };
-
-        // Codex修·MED:承诺履成的 canonical 结构化后果(query降腐败/intel入情报/finance提实征率)抽为共享·commitment_update 与 dialogue_commitment_feedback 两条完成路径都调·_canonFired 防双计。
-        function _fireCommitCanon(found, foundNpc, _ckW, feedbackText) {
-          if (!found || found._canonFired) return;
-          if (found.category === 'query') {
-            var _ckFE = (typeof FiscalEngine !== 'undefined' && FiscalEngine) || (typeof window !== 'undefined' && window.FiscalEngine) || null;
-            if (_ckFE && typeof _ckFE.adjustPlayerDivisionCorruption === 'function') {
-              var _ckPFac = (typeof P !== 'undefined' && P && P.playerInfo && P.playerInfo.factionName) || '';
-              var _ckCorrDrop = Math.max(2, Math.min(5, Math.round(2 * _ckW)));
-              var _ckNDiv = _ckFE.adjustPlayerDivisionCorruption(_ckPFac, -_ckCorrDrop, 0, 100);
-              if (_ckNDiv === 0) _ckFE.adjustPlayerDivisionCorruption('', -_ckCorrDrop, 0, 100); // 势力 key 对不上→不过滤兜底
-              if (typeof addEB === 'function') addEB('问对·实绩', foundNpc + '查办履成·吏治浊度降' + _ckCorrDrop);
-            }
-          } else if (found.category === 'intel') {
-            if (!Array.isArray(GM._interceptedIntel)) GM._interceptedIntel = [];
-            GM._interceptedIntel.push({ turn: GM.turn, interceptor: foundNpc, from: '密查', to: '皇帝', content: '奉旨密查所得：' + String(found.task || '').slice(0,30) + (feedbackText ? '——' + String(feedbackText).slice(0,60) : ''), urgency: 'report' });
-            if (GM._interceptedIntel.length > 40) GM._interceptedIntel.shift();
-            if (typeof addEB === 'function') addEB('问对·实绩', foundNpc + '密查复命·情报入风闻');
-          } else if (found.category === 'finance') {
-            var _ckFE2 = (typeof FiscalEngine !== 'undefined' && FiscalEngine) || (typeof window !== 'undefined' && window.FiscalEngine) || null;
-            if (_ckFE2 && typeof _ckFE2.adjustPlayerCompliance === 'function') {
-              var _ckPFac2 = (typeof P !== 'undefined' && P && P.playerInfo && P.playerInfo.factionName) || '';
-              var _ckCompUp = Math.min(0.05, 0.02 * _ckW);
-              var _ckNC = _ckFE2.adjustPlayerCompliance(_ckPFac2, _ckCompUp, 0.1, 1);
-              if (_ckNC === 0) _ckFE2.adjustPlayerCompliance('', _ckCompUp, 0.1, 1); // 势力 key 对不上→不过滤兜底
-              if (typeof addEB === 'function') addEB('问对·实绩', foundNpc + '理财履成·实征率升' + (Math.round(_ckCompUp*1000)/10) + '%');
-            }
-          }
-          found._canonFired = true;
-        }
-
-        // ── 问对承诺进展更新 ──
-        if (p1.commitment_update && Array.isArray(p1.commitment_update) && GM._npcCommitments) {
-          var _commitmentUpdateSeen = {};
-          p1.commitment_update.forEach(function(cu) {
-            if (!cu || !cu.id) return;
-            var _cuIdKey = String(cu.id);
-            if (_commitmentUpdateSeen[_cuIdKey]) return;
-            _commitmentUpdateSeen[_cuIdKey] = true;
-            // 遍历找到对应承诺
-            var found = null, foundNpc = null;
-            Object.keys(GM._npcCommitments).forEach(function(nm) {
-              (GM._npcCommitments[nm]||[]).forEach(function(c) {
-                if (c.id === cu.id) { found = c; foundNpc = nm; }
-              });
-            });
-            if (!found) return;
-            if (found._terminalSettled && (found.status === 'completed' || found.status === 'failed' || found.status === 'obstructed')) return;
-            // 若 AI 指定了 npcName 但与实际不符，以实际为准
-            var npcActual = cu.npcName || foundNpc;
-            found.progress = Math.max(0, Math.min(100, (found.progress||0) + (parseInt(cu.progress_delta,10)||0)));
-            if (cu.status) found.status = cu.status;
-            if (cu.feedback) found.feedback = cu.feedback;
-            found.lastUpdateTurn = GM.turn;
-            // 完成/失败处理
-            var _ckW = ({dispatch:2.0,diplomacy:2.0,finance:1.8,intel:1.6,query:1.3,write:1.1,other:1.0})[found.category||'other']||1.0;
-            var _ckWill = (typeof found.willingness === 'number') ? found.willingness : 0.6;
-            if (found.status === 'completed' || found.consequenceType === 'success') {
-              found.status = 'completed';
-              found._terminalSettled = true;
-              found._terminalSettledTurn = GM.turn;
-              found._terminalSettledKind = 'completed';
-              addEB('问对·履行', foundNpc + '享息：' + found.task.slice(0,30) + '——' + (cu.feedback||'').slice(0, 40));
-              if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(foundNpc, '履命完成：' + found.task + '——' + (cu.feedback||''), '慰', Math.min(8, 4 + Math.round(_ckW)));
-              var _cch = findCharByName(foundNpc);
-              if (_cch) {
-                _cch._promiseKept = (_cch._promiseKept || 0) + 1;   // P-commit-calib·累积履约(治『恩德不累积』同源)
-                var _ckGain = Math.max(1, Math.min(8, Math.round(
-                  ((cu.consequenceType === 'partial') ? 1.5 : 3) * _ckW          // 基础×category权重
-                  + ((_ckWill < 0.4) ? 1.5 : 0)                                  // 勉强应承却办成→意外受信
-                  + Math.min(2, (_cch._promiseKept - 1) * 0.5)                   // 屡次履约累积信任(封顶+2)
-                )));
-                if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(_cch, _ckGain, '问对履命完成', { source:'wendui-task-completed' });
-                else _cch.loyalty = Math.min(100, ((typeof _cch.loyalty === 'number' && isFinite(_cch.loyalty)) ? _cch.loyalty : 50) + _ckGain);
-              }
-              // P-commit-calib·(b-稳) 硬产出承诺履成→确定性结构化后果（canonical 通道·有界·prompt 已去重防双计）·Codex修·MED:抽为 _fireCommitCanon 两条完成路径共用
-              _fireCommitCanon(found, foundNpc, _ckW, cu.feedback);
-            } else if (found.status === 'failed' || cu.consequenceType === 'abandoned') {
-              found.status = 'failed';
-              found._terminalSettled = true;
-              found._terminalSettledTurn = GM.turn;
-              found._terminalSettledKind = 'npc_duty_failed';
-              found._failReason = String(cu.failReason || '').slice(0, 12) || found._failReason || '';   // ★2026-07-01 打磨·结构化失败归因(供交办面板显「为何办砸」)
-              found._loyaltyPenaltyBlocked = true;
-              addEB('问对·失诺', foundNpc + '未履：' + found.task.slice(0,30) + '——' + (cu.feedback||'').slice(0,40));
-              if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(foundNpc, '未履命：' + found.task + '——' + (cu.feedback||''), '忧', Math.min(8, 4 + Math.round(_ckW)));
-              var _fch = findCharByName(foundNpc);
-              if (_fch) {
-                _fch._promiseBroken = (_fch._promiseBroken || 0) + 1;   // NPC 奉旨差事未闭环·只记履约信用，不视为玩家违约
-                _fch._dutyFailures = (_fch._dutyFailures || 0) + 1;
-                _fch._lastDutyFailureTurn = GM.turn;
-                _fch.stress = Math.min(100, (_fch.stress||0) + Math.min(12, Math.round(5 * _ckW)));
-              }
-            } else if (cu.feedback) {
-              addEB('问对·进展', foundNpc + '：' + (cu.feedback||'').slice(0,50));
-            }
-            // 写入起居注
-            if (GM.qijuHistory && cu.feedback) {
-              if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({
-                turn: GM.turn,
-                date: typeof getTSText==='function'?getTSText(GM.turn):'',
-                content: '【问对·履命】' + foundNpc + '就「' + found.task + '」：' + cu.feedback,
-                category: '问对'
-              });
-            }
-            // 完成/失败的承诺保留在 list 但状态终结；deadline 过期未完成自动标 failed
-            if (found.status === 'pending' || found.status === 'executing' || found.status === 'delayed') {
-              var elapsed = GM.turn - found.assignedTurn;
-              if (elapsed > (found.deadline || 3) + 2 + _tmCommitGrace(foundNpc) && found.progress < 50) {
-                found.status = 'failed';
-                found._terminalSettled = true;
-                found._terminalSettledTurn = GM.turn;
-                found._terminalSettledKind = 'npc_duty_overdue';
-                found._failReason = found._failReason || '迟延无果';   // ★打磨·确定性兜底归因
-                found._loyaltyPenaltyBlocked = true;
-                addEB('\u95EE\u5BF9\u00B7\u8FC7\u671F', foundNpc + '迟迟未办：' + found.task.slice(0,30));
-              }
-            }
-          });
-        }
-
-        // P-commit-calib·静默失约兜底：NPC 奉旨差事过期(deadline+2)且进度<50 → 判未办成+记履约信用，不扣忠诚
-        if (GM._npcCommitments && typeof GM._npcCommitments === 'object') {
-          Object.keys(GM._npcCommitments).forEach(function(_swNm) {
-            (GM._npcCommitments[_swNm] || []).forEach(function(_swC) {
-              if (!_swC || _swC.status === 'completed' || _swC.status === 'failed' || _swC._terminalSettled) return;
-              if (_swC.lastUpdateTurn === GM.turn) return;
-              var _swEl = (GM.turn || 0) - (_swC.assignedTurn || GM.turn || 0);
-              if (_swEl > ((_swC.deadline || 3) + 2 + _tmCommitGrace(_swNm)) && (_swC.progress || 0) < 50) {
-                _swC.status = 'failed';
-                _swC.lastUpdateTurn = GM.turn;
-                _swC._terminalSettled = true;
-                _swC._terminalSettledTurn = GM.turn;
-                _swC._terminalSettledKind = 'npc_duty_lapsed';
-                _swC._failReason = _swC._failReason || '搁置未办';   // ★打磨·确定性兜底归因
-                _swC._loyaltyPenaltyBlocked = true;
-                if (!_swC.feedback) _swC.feedback = '迟迟未办，无声搁置';
-                var _swCh = findCharByName(_swNm);
-                if (_swCh) {
-                  var _swW = ({dispatch:2.0,diplomacy:2.0,finance:1.8,intel:1.6,query:1.3,write:1.1,other:1.0})[_swC.category||'other']||1.0;
-                  _swCh._promiseBroken = (_swCh._promiseBroken || 0) + 1;
-                  _swCh._dutyFailures = (_swCh._dutyFailures || 0) + 1;
-                  _swCh._lastDutyFailureTurn = GM.turn;
-                  _swCh.stress = Math.min(100, (_swCh.stress||0) + Math.min(10, Math.round(4 * _swW)));
-                }
-                if (typeof addEB === 'function') addEB('问对·搁置', _swNm + '搁置未办：' + String(_swC.task||'').slice(0,30));
-              }
-            });
-          });
+        if (p1.commitment_update && Array.isArray(p1.commitment_update)) {
+          if (!(TM && TM.ImperialOrders)) throw new Error('交办核验模块未加载，已停止不安全的完成写回');
+          TM.ImperialOrders.updates(GM, p1.commitment_update);
         }
 
         // #1·帝王治术 court-level 涟漪：本回合问对赏罚的集体后果（滥刑→在京群臣震恐离心·广恩→归心；有界封顶·经 canonical adjustCharacterLoyalty·prompt 已去重）
@@ -1848,7 +2635,7 @@
             if (_ccDelta !== 0) {
               var _ccN = 0;
               (GM.chars || []).forEach(function(c) {
-                if (!c || c.isPlayer || c.alive === false || _ccTargets[c.name]) return;
+                if (!c || _tmIsPlayerChar(c) || c.alive === false || _ccTargets[c.name]) return;
                 if (typeof _wdIsAtCapital === 'function' && !_wdIsAtCapital(c)) return;
                 if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(c, _ccDelta, '帝王治术·' + _ccTag, { source:'wendui-court-conduct' });
                 else c.loyalty = Math.max(0, Math.min(100, ((typeof c.loyalty === 'number') ? c.loyalty : 50) + _ccDelta));
@@ -1866,7 +2653,7 @@
           if (_rcThis.length >= 2) {
             var _silN = 0;
             (GM.chars || []).forEach(function(c){
-              if (!c || c.isPlayer || c.alive === false) return;
+              if (!c || _tmIsPlayerChar(c) || c.alive === false) return;
               if (typeof _wdIsAtCapital === 'function' && !_wdIsAtCapital(c)) return;
               if ((c.loyalty || 50) < 55) return;  // 只忠正之臣会因"进言无用"心灰
               if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(c, -1, '帝屡拒忠谏·群臣噤声自保', { source:'wendui-counsel-chill' });
@@ -1879,138 +2666,14 @@
           }
         }
 
-        // Phase 2.5·dialogue_commitment_feedback apply (与 commitment_update 故意分离·source_conv_id 关联)
-        // SC1 输出此字段·sc1q→SC1→apply 闭环·apply 时根据 source_conv_id 找对应 commit·非命中则新建 (sc1q-only commit)
-        if (p1.dialogue_commitment_feedback && Array.isArray(p1.dialogue_commitment_feedback)) {
-          if (!GM._npcCommitments || typeof GM._npcCommitments !== 'object') GM._npcCommitments = {};
-          var _sc1qResults = (GM._turnAiResults && GM._turnAiResults.subcall1q) || {};
-          var _sc1qCommits = Array.isArray(_sc1qResults.dialogue_commitments) ? _sc1qResults.dialogue_commitments : [];
-          p1.dialogue_commitment_feedback.forEach(function(dcf) {
-            if (!dcf || !dcf.npc) return;
-            // 查匹配 sc1q commit (R-D dedup·source_conv_id 优先)
-            var srcCommit = null;
-            if (dcf.source_conv_id) {
-              srcCommit = _sc1qCommits.find(function(c) { return c && c.source_conv_id === dcf.source_conv_id; });
-            }
-            // Codex修·MED:source_conv_id 未回带时按 npc+task 相似度兜底找回 sc1q commit(取回 category 触发结构化后果·防误落 dialogue)
-            if (!srcCommit && dcf.npc) {
-              var _dcfT = String(dcf.task || '').slice(0, 12);
-              srcCommit = _sc1qCommits.find(function(c) {
-                if (!c || c.npc !== dcf.npc) return false;
-                var _ct = String(c.task || '');
-                return !_dcfT || _ct.indexOf(_dcfT) >= 0 || (_ct.slice(0, 12) && String(dcf.task || '').indexOf(_ct.slice(0, 12)) >= 0);
-              });
-            }
-            var nm = dcf.npc;
-            if (!Array.isArray(GM._npcCommitments[nm])) GM._npcCommitments[nm] = [];
-            var arr = GM._npcCommitments[nm];
-            var _curT = GM.turn || 1;
-            var taskRef = (srcCommit && srcCommit.task) || dcf.task || '';
-            // dedup·当前回合 assignedTurn 且 task 相似度视为重复
-            var dup = arr.find(function(c) {
-              if (!c || c.assignedTurn !== _curT) return false;
-              if (!c.task || !taskRef) return false;
-              return c.task.indexOf(taskRef.slice(0, 10)) >= 0 || taskRef.indexOf(c.task.slice(0, 10)) >= 0;
-            });
-            var target = dup;
-            if (!target) {
-              target = {
-                id: 'sc1q_' + _curT + '_' + nm + '_' + arr.length,
-                task: taskRef,
-                category: (srcCommit && srcCommit.category) || dcf.category || 'dialogue',   // 【Q4】用 sc1q 分类·让财赋/查办/侦查履成能触发 canonical 结构化后果(原硬编码 dialogue 恒落 other 权重·饿死结构化效应)
-                assignedTurn: _curT,
-                deadline: parseInt(srcCommit && srcCommit.deadline, 10) || 3,   // Codex修·HIGH:sc1q deadline 是字符串"3回合内"·须解析为数字·否则过期结算(:2338)串接为 NaN 永不触发+面板渲染 NaN
-
-                status: dcf.status || 'pending',
-                progress: parseInt(dcf.progressPercent, 10) || 0,
-                willingness: (srcCommit && srcCommit.willingness) || 0.5,
-                npcPromise: (srcCommit && srcCommit.required_npc_action) || '',
-                feedback: dcf.feedback || '',
-                lastUpdateTurn: _curT,
-                _sc1qSource: dcf.source_type || (srcCommit && srcCommit.source_type) || '',
-                _sc1qSourceConvId: dcf.source_conv_id || '',
-                _sc1qTarget: (srcCommit && srcCommit.required_npc_action) || '',
-                _sc1qPlayerEmphasis: (srcCommit && srcCommit.player_emphasis) || '',
-                sourceRefs: [{ type: 'dialogueCommitment', id: dcf.source_conv_id || (srcCommit && srcCommit.source_conv_id) || ('sc1q-' + _curT + '-' + nm + '-' + arr.length), authority: 'court_report', turn: _curT, role: 'commitment_source' }],
-                basisRefs: []
-              };
-              target.basisRefs = target.sourceRefs;
-              arr.push(target);
-            } else {
-              if (dcf.status) target.status = dcf.status;
-              if (dcf.feedback) target.feedback = dcf.feedback;
-              if (dcf.progressPercent != null) target.progress = Math.max(0, Math.min(100, parseInt(dcf.progressPercent, 10) || 0));
-              target.lastUpdateTurn = _curT;
-              if (!Array.isArray(target.sourceRefs) || !target.sourceRefs.length) {
-                target.sourceRefs = [{ type: 'dialogueCommitment', id: dcf.source_conv_id || (srcCommit && srcCommit.source_conv_id) || target.id, authority: 'court_report', turn: _curT, role: 'commitment_source' }];
-              }
-              if (!Array.isArray(target.basisRefs) || !target.basisRefs.length) target.basisRefs = target.sourceRefs;
-            }
-            if (target.status === 'completed') {
-              target._terminalSettled = true;
-              target._terminalSettledTurn = _curT;
-              target._terminalSettledKind = 'completed';
-              addEB('对话·履行', nm + '·' + String(taskRef).slice(0, 30) + '·' + String(dcf.feedback || '').slice(0, 40));
-              if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(nm, '对话承诺已履行·' + String(taskRef).slice(0, 40), '慰', 4);
-              // Codex修·MED:feedback 完成路径也触发 canonical 结构化后果(财赋/查办/侦查)·原先只 commitment_update 路径有→sc1q 承诺常走 feedback 完成却拿不到效应
-              _fireCommitCanon(target, nm, ({dispatch:2.0,diplomacy:2.0,finance:1.8,intel:1.6,query:1.3,write:1.1,other:1.0})[target.category||'other']||1.0, dcf.feedback);
-            } else if (target.status === 'failed' || target.status === 'obstructed') {
-              target._terminalSettled = true;
-              target._terminalSettledTurn = _curT;
-              target._terminalSettledKind = target.status === 'obstructed' ? 'npc_duty_obstructed' : 'npc_duty_failed';
-              target._loyaltyPenaltyBlocked = true;
-              addEB('对话·失诺', nm + '·' + String(taskRef).slice(0, 30) + '·' + String(dcf.feedback || '').slice(0, 40));
-              if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(nm, '对话承诺失诺·' + String(taskRef).slice(0, 40), '愧', 4);
-            }
-          });
-          _dbg('[dialogue_commitment_feedback] applied ' + p1.dialogue_commitment_feedback.length + ' feedbacks');
+        // dialogue_commitment_feedback remains distinct from commitment_update.
+        // Every sc1q source is reconciled, including sources for which SC1 emitted no feedback.
+        var _sc1qCommits = (GM._turnAiResults && GM._turnAiResults.subcall1q && GM._turnAiResults.subcall1q.dialogue_commitments) || [];
+        if (_sc1qCommits.length || (p1.dialogue_commitment_feedback || []).length) {
+          if (!(TM && TM.ImperialOrders)) throw new Error('交办核验模块未加载');
+          TM.ImperialOrders.fromDialogue(GM, _sc1qCommits, p1.dialogue_commitment_feedback || []);
+          _dbg('[dialogue_commitment_feedback] applied with source-bound verification');
         }
-
-        // 【sc1q 升级·Q1·修承诺蒸发洞】无条件把每条 sc1q dialogue_commitment reconcile 进 _npcCommitments。
-        //   原逻辑仅当 sc1 回吐 dialogue_commitment_feedback 才建 commit → sc1 漏吐则玩家听到的承诺静默蒸发、永不追责。
-        //   此处补建缺失的(pending)·不覆盖 feedback 已处理的(同回合 source_conv_id/task 相似即视为已建)·让每句承诺都进问责闭环。
-        try {
-          var _q1Commits = (GM._turnAiResults && GM._turnAiResults.subcall1q && Array.isArray(GM._turnAiResults.subcall1q.dialogue_commitments)) ? GM._turnAiResults.subcall1q.dialogue_commitments : [];
-          if (_q1Commits.length) {
-            if (!GM._npcCommitments || typeof GM._npcCommitments !== 'object') GM._npcCommitments = {};
-            var _q1T = GM.turn || 1, _q1New = 0;
-            _q1Commits.forEach(function(c) {
-              if (!c || !c.npc || !c.task) return;
-              var nm = c.npc, _task = String(c.task || '');
-              if (!Array.isArray(GM._npcCommitments[nm])) GM._npcCommitments[nm] = [];
-              var arr = GM._npcCommitments[nm];
-              var exists = arr.find(function(e) {
-                if (!e || e.assignedTurn !== _q1T) return false;
-                if (c.source_conv_id && e._sc1qSourceConvId === c.source_conv_id) return true;
-                if (e.task && _task) return e.task.indexOf(_task.slice(0, 10)) >= 0 || _task.indexOf(e.task.slice(0, 10)) >= 0;
-                return false;
-              });
-              if (exists) return;   // feedback 已建·不重复
-              arr.push({
-                id: 'sc1qAuto_' + _q1T + '_' + nm + '_' + arr.length,
-                task: _task,
-                category: c.category || 'dialogue',
-                assignedTurn: _q1T,
-                deadline: parseInt(c.deadline, 10) || 3,   // Codex修·HIGH:同 feedback 路径·sc1q deadline 字符串→数字·否则过期结算 NaN
-                status: 'pending',
-                progress: 0,
-                willingness: (typeof c.willingness === 'number') ? c.willingness : 0.5,
-                npcPromise: c.required_npc_action || '',
-                feedback: '',
-                lastUpdateTurn: _q1T,
-                _sc1qSource: c.source_type || '',
-                _sc1qSourceConvId: c.source_conv_id || '',
-                _sc1qTarget: c.required_npc_action || '',
-                _sc1qPlayerEmphasis: c.player_emphasis || '',
-                _sc1qAutoReconciled: true,
-                sourceRefs: [{ type: 'dialogueCommitment', id: c.source_conv_id || ('sc1qAuto-' + _q1T + '-' + nm + '-' + arr.length), authority: 'court_report', turn: _q1T, role: 'commitment_source' }],
-                basisRefs: []
-              });
-              _q1New++;
-            });
-            if (_q1New) _dbg('[sc1q·Q1 reconcile] 无条件补建 ' + _q1New + ' 条承诺(防 sc1 漏吐蒸发)');
-          }
-        } catch(_q1E) { _dbg('[sc1q·Q1 reconcile] fail:', _q1E); }
 
         // 【sc1q 升级·Q2·修死车道】collective_resolutions(朝议决议)原只进 prompt、从不持久化 → 朝堂决议零跟进问责。
         //   存进 GM._courtResolutions(滚动·带 turn/status)·给决议一个状态之家·可被下回合承接与追责(不像 per-NPC 承诺那样有闭环)。
@@ -2022,7 +2685,7 @@
             _q2Res.forEach(function(r) {
               if (!r || !r.topic || !r.decision) return;
               if (GM._courtResolutions.some(function(e){ return e && e.turn === _q2T && e.topic === String(r.topic).slice(0, 60); })) return;   // 同回合同议题去重(Codex修·MED:比存储的截断版·否则>60字议题一回合重复入两条)
-              GM._courtResolutions.push({
+              var _projection = {
                 id: 'cr_' + _q2T + '_' + GM._courtResolutions.length,   // 【Q2闭环】稳定 id·供下回合 court_resolution_feedback 匹配
                 topic: String(r.topic).slice(0, 60),
                 forum: String(r.forum || '').slice(0, 12),
@@ -2031,7 +2694,15 @@
                 requiredActions: Array.isArray(r.required_actions) ? r.required_actions.slice(0, 6).map(function(a){ return String(a).slice(0, 60); }) : [],
                 turn: _q2T,
                 status: 'pending'
-              });
+              };
+              // 只为带正式号与真布尔的输入保存来源，旧摘要仍照旧；专写还须反查原公开议事正册。
+              if (r.adopted_by_emperor===true && r.topic===_projection.topic && r.forum===_projection.forum &&
+                  r.decision===_projection.decision && Array.isArray(r.required_actions) &&
+                  r.required_actions.length===1 && r.required_actions[0]===_projection.requiredActions[0] &&
+                  typeof r.source_court_id==='string' && /^cc3_[0-9]+_[0-9]+$/.test(r.source_court_id)) {
+                _projection.sourceCourtId=r.source_court_id;
+              }
+              GM._courtResolutions.push(_projection);
             });
             if (GM._courtResolutions.length > 40) GM._courtResolutions = GM._courtResolutions.slice(-40);
             _dbg('[sc1q·Q2] 持久化 ' + _q2Res.length + ' 条朝议决议进 GM._courtResolutions');
@@ -2050,16 +2721,7 @@
                 _cr = GM._courtResolutions.find(function(e){ return e && (e.status === 'pending' || e.status === 'stalled') && e.topic && (e.topic.indexOf(_ft) >= 0 || String(fb.topic).indexOf(e.topic.slice(0, 10)) >= 0); });
               }
               if (!_cr || (_cr.status !== 'pending' && _cr.status !== 'stalled')) return;
-              var _st = fb.status;
-              if (_st === 'resolved' || _st === 'completed' || _st === 'done') {
-                _cr.status = 'resolved'; _cr.resolvedTurn = GM.turn;
-                if (fb.note) _cr.followupNote = String(fb.note).slice(0, 80);
-                if (typeof addEB === 'function') addEB('朝议·落实', String(_cr.topic || '').slice(0, 30) + '·' + String(fb.note || _cr.decision || '').slice(0, 40));
-              } else if (_st === 'stalled' || _st === 'obstructed' || _st === 'blocked') {
-                _cr.status = 'stalled'; _cr.lastUpdateTurn = GM.turn;
-                if (fb.note) _cr.followupNote = String(fb.note).slice(0, 80);
-                if (typeof addEB === 'function') addEB('朝议·梗阻', String(_cr.topic || '').slice(0, 30) + '·' + String(fb.note || '').slice(0, 40));
-              }
+              _tmLandCourtFeedback(_cr,fb);
             });
           }
         } catch(_crfE) { _dbg('[sc1q·Q2 feedback] fail:', _crfE); }
@@ -2081,408 +2743,131 @@
 
         // ── 起义前兆（酝酿期） ──
         if (p1.revolt_precursor && Array.isArray(p1.revolt_precursor)) {
-          if (!Array.isArray(GM._revoltPrecursors)) GM._revoltPrecursors = [];
+          _tmEnsurePrecursorBook(GM);
           p1.revolt_precursor.forEach(function(pc) {
             if (!pc || !pc.class || !pc.indicator) return;
-            GM._revoltPrecursors.push({
-              turn: GM.turn, class: pc.class, region: pc.region || '',
-              indicator: pc.indicator, severity: pc.severity || 'mild',
-              detail: pc.detail || '', couldLeadTo: pc.couldLeadTo || ''
-            });
+            _tmAppendPrecursor(GM,pc);
             // 老前兆自动过期（>15 回合）
             GM._revoltPrecursors = GM._revoltPrecursors.filter(function(p){return GM.turn - p.turn < 15;});
             // 推动 unrestLevels 下降（对应阶层）
             var _cObj = (GM.classes||[]).find(function(c){return c.name === pc.class;});
-            if (_cObj) {
-              if (!_cObj.unrestLevels) _cObj.unrestLevels = { grievance: 60, petition: 70, strike: 80, revolt: 90 };
-              var _drop = pc.severity === 'critical' ? 10 : pc.severity === 'severe' ? 5 : 2;
-              _cObj.unrestLevels.grievance = Math.max(0, (_cObj.unrestLevels.grievance||60) - _drop);
-              if (pc.severity !== 'mild') _cObj.unrestLevels.petition = Math.max(0, (_cObj.unrestLevels.petition||70) - _drop * 0.7);
-              if (pc.severity === 'critical') _cObj.unrestLevels.revolt = Math.max(0, (_cObj.unrestLevels.revolt||90) - _drop * 0.5);
-            }
+            _tmApplyPrecursorLevel(_cObj,pc);
             var _indLbl = {famine:'饥荒',landConcentration:'土地兼并',heavyTax:'苛税',corvee:'繁役',officialCorruption:'吏治腐败',propheticOmen:'谶纬异象',secretSociety:'教门密谋'}[pc.indicator] || pc.indicator;
             addEB('\u524D\u5146', '\u3010' + (pc.region||'') + '\u3011' + pc.class + '——' + _indLbl + '(' + (pc.severity||'') + ')' + (pc.detail?'：' + pc.detail.slice(0,80):''));
           });
         }
 
-        // ── 阶层起义爆发——长周期生命周期起点 ──
-        if (p1.class_revolt && Array.isArray(p1.class_revolt) && GM.classes) {
-          if (!Array.isArray(GM._activeRevolts)) GM._activeRevolts = [];
+        // ── 阶层起义爆发 ──
+        // 民变重做·民2b（同志 11-14 定）：落在本朝一州的并进民变案（TM.RevoltCases.riseFromAI）——该州有案当「起」、没案立案并起，
+        //   首领、骨干按 AI 给的名字先在档里找，找不到用这名字按出身新生；人数按户口算，不取 AI 报的兵数；游击不挂战事。
+        //   之后的剿、抚、自散、成势都在民变案那一套里（tm-revolt-band.js）。
+        // 11-21 删旧（同志「按你推荐来」）：落不到本朝州县的（别家境内、地名对不上），首领是在任官员、将帅、宗室、别家人的，
+        //   民族、边疆、宗室起事的，不再记进旧账 GM._activeRevolts（旧账连同 revolt_update 删了），记一笔写回落空。
+        //   兵变、割据、土司起事不是民变：推演照通用的 faction_create（领袖须是档里在世的人）＋ map_changes 易主＋ army_changes 写。
+        if (p1.class_revolt && Array.isArray(p1.class_revolt)) {
           p1.class_revolt.forEach(function(rv) {
-            if (!rv || !rv.class || !rv.leaderName) return;
-            var cObj = GM.classes.find(function(c){return c.name === rv.class;});
-            if (!cObj) return;
-            var _rid = rv.revoltId || ('revolt_' + GM.turn + '_' + Math.random().toString(36).slice(2, 8));
-            if (GM._activeRevolts.some(function(r){return r.id === _rid;})) return; // 重复ID
-            // 生成起义领袖角色（若不存在）
-            if (GM.chars && !findCharByName(rv.leaderName)) {
-              var _abBase = { intelligence: 50, administration: 40, military: 55, valor: 65, charisma: 75, diplomacy: 40, benevolence: 50 };
-              // 根据 ideology 调整能力倾向
-              if (rv.ideology === 'religious') { _abBase.charisma += 15; _abBase.intelligence += 10; _abBase.diplomacy += 5; }
-              else if (rv.ideology === 'warlord' || rv.organizationType === 'militaryMutiny') { _abBase.military += 15; _abBase.valor += 10; }
-              else if (rv.ideology === 'nobleClaim') { _abBase.administration += 15; _abBase.intelligence += 10; _abBase.charisma += 10; }
-              else if (rv.ideology === 'populist') { _abBase.benevolence += 15; _abBase.charisma += 10; }
-              (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })({
-                name: rv.leaderName,
-                title: rv.class + '领袖',
-                faction: rv.class + '起义军',
-                class: rv.class,
-                alive: true,
-                age: 35,
-                loyalty: 0,
-                stance: '反对',
-                intelligence: Math.min(100, _abBase.intelligence),
-                administration: Math.min(100, _abBase.administration),
-                military: Math.min(100, _abBase.military),
-                valor: Math.min(100, _abBase.valor),
-                charisma: Math.min(100, _abBase.charisma),
-                diplomacy: Math.min(100, _abBase.diplomacy),
-                benevolence: Math.min(100, _abBase.benevolence),
-                personality: '起义领袖——' + (rv.slogan || (rv.demands ? rv.demands.join('、') : '')),
-                _spawnedFromRevolt: { revoltId: _rid, class: rv.class, region: rv.region, turn: GM.turn }
-              });
-            }
-            // 生成副将（若指定且不存在）
-            if (Array.isArray(rv.secondaryLeaders) && GM.chars) {
-              rv.secondaryLeaders.forEach(function(sln) {
-                if (!sln || findCharByName(sln)) return;
-                (typeof TM !== 'undefined' && TM.Roster ? TM.Roster.addChar : function(_c){ GM.chars.push(_c); })({
-                  name: sln, title: rv.class + '义军副将', faction: rv.class + '起义军', class: rv.class, alive: true,
-                  age: 32, loyalty: 70, stance: '反对',
-                  intelligence: 45, administration: 35, military: 60, valor: 65, charisma: 50, diplomacy: 35, benevolence: 45,
-                  _spawnedFromRevolt: { revoltId: _rid, class: rv.class, region: rv.region, turn: GM.turn, role: 'secondary' }
+            if (!rv) return;
+            var _rise = null;
+            if (typeof TM !== 'undefined' && TM.RevoltCases && typeof TM.RevoltCases.riseFromAI === 'function') {
+              try {
+                _rise = TM.RevoltCases.riseFromAI(GM, {
+                  by: 'class_revolt', region: rv.region, leaderName: rv.leaderName, secondaryLeaders: rv.secondaryLeaders,
+                  className: rv.class, ideology: rv.ideology, organizationType: rv.organizationType, religiousSect: rv.religiousSect,
+                  slogan: rv.slogan, demands: rv.demands, historicalArchetype: rv.historicalArchetype, reason: rv.reason
                 });
-              });
-            }
-            // 构建 revolt 实体
-            var revolt = {
-              id: _rid,
-              class: rv.class, region: rv.region || '',
-              leaderName: rv.leaderName,
-              secondaryLeaders: Array.isArray(rv.secondaryLeaders) ? rv.secondaryLeaders : [],
-              ideology: rv.ideology || 'populist',
-              organizationType: rv.organizationType || 'flowingBandit',
-              slogan: rv.slogan || '',
-              religiousSect: rv.religiousSect || '',
-              historicalArchetype: rv.historicalArchetype || '',
-              scale: rv.scale || '中',
-              militaryStrength: parseInt(rv.militaryStrength, 10) || 5000,
-              composition: rv.composition || '',
-              supplyStatus: 50,
-              phase: rv.phase || 'uprising',
-              demands: Array.isArray(rv.demands) ? rv.demands : [],
-              grievances: Array.isArray(rv.grievances) ? rv.grievances : [],
-              spreadPattern: rv.spreadPattern || 'mobile',
-              territoryControl: rv.region ? [rv.region] : [],
-              absorbedForces: [],
-              externalSupport: [],
-              defectedOfficials: [],
-              startTurn: GM.turn,
-              history: [{ turn: GM.turn, phase: rv.phase || 'uprising', event: '首义：' + (rv.reason || rv.slogan || '') }],
-              outcome: null
-            };
-            GM._activeRevolts.push(revolt);
-
-            // 更新阶层领袖
-            if (!Array.isArray(cObj.leaders)) cObj.leaders = [];
-            if (cObj.leaders.indexOf(rv.leaderName) < 0) cObj.leaders.push(rv.leaderName);
-            // 加入 activeWars
-            if (!Array.isArray(GM.activeWars)) GM.activeWars = [];
-            GM.activeWars.push({
-              enemy: rv.class + '起义军', leader: rv.leaderName, region: rv.region,
-              militaryStrength: revolt.militaryStrength, turn: GM.turn,
-              demands: revolt.demands, revoltId: _rid
-            });
-            // 清理关联前兆（已爆发）
-            if (Array.isArray(GM._revoltPrecursors)) {
-              GM._revoltPrecursors = GM._revoltPrecursors.filter(function(pc){return !(pc.class === rv.class && pc.region === rv.region);});
-            }
-            addEB('\u8D77\u4E49', '\u3010' + (rv.region||'') + '\u3011' + rv.class + '\u8D77\u4E49\uFF01\u9886\u8896' + rv.leaderName + (rv.slogan?'\u6253\u300C' + rv.slogan + '\u300D':'') + '\u2014\u2014' + (rv.historicalArchetype?'\u5F62\u5982' + rv.historicalArchetype + '\uFF0C':'') + '\u89C4\u6A21' + (rv.scale||'\u4E2D') + (rv.reason ? '\u56E0\u2014\u2014' + rv.reason : ''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【起义爆发】' + rv.leaderName + '起兵于' + (rv.region||'?') + (rv.slogan?'，号"' + rv.slogan + '"':'') + '。' + (rv.reason||''), category: '起义' });
-          });
-        }
-
-        // 拒抚反消失闸（2026-07-22·玩家立案「谈和被拒→叛军蒸发」）：刚拒抚的义军 3 回合内、
-        // 期间无一场真镇压（history 无「镇压:」条目）时，禁被 dissolved/decline 静默收走——
-        // 拒抚是变强信号·须先经真战斗才能消亡。P.conf.revoltRejectionEscalation===false 整体关闭。
-        function _revoltAmnestyShield(r) {
-          if (!r || r._amnestyRejectedTurn == null) return false;
-          if (P.conf && P.conf.revoltRejectionEscalation === false) return false;
-          if ((GM.turn - r._amnestyRejectedTurn) >= 3) return false;
-          var fought = (r.history || []).some(function(h) { return h && h.turn >= r._amnestyRejectedTurn && /^镇压:/.test(String(h.event || '')); });
-          return !fought;
-        }
-
-        // ── 起义进展更新 ──
-        if (p1.revolt_update && Array.isArray(p1.revolt_update) && GM._activeRevolts) {
-          p1.revolt_update.forEach(function(ru) {
-            if (!ru || !ru.revoltId) return;
-            var r = GM._activeRevolts.find(function(x){return x.id === ru.revoltId;});
-            if (!r || r.outcome) return;
-            var oldPhase = r.phase;
-            if (ru.newPhase) {
-              if ((ru.newPhase === 'decline' || ru.newPhase === 'ending') && _revoltAmnestyShield(r)) {
-                addEB('起义', '【' + r.leaderName + '】拒抚方炽·其势未衰（未经真镇压不得自衰）');
-              } else {
-                r.phase = ru.newPhase;
+              } catch (_riseE) {
+                _rise = null;
+                (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_riseE, 'endturn] class_revolt riseFromAI:') : console.warn('[endturn] class_revolt riseFromAI:', _riseE);
               }
             }
-            if (Array.isArray(ru.territoryGained)) ru.territoryGained.forEach(function(t){ if(t && r.territoryControl.indexOf(t)<0) r.territoryControl.push(t); });
-            if (Array.isArray(ru.territoryLost)) ru.territoryLost.forEach(function(t){ r.territoryControl = r.territoryControl.filter(function(tt){return tt !== t;}); });
-            if (ru.strength_delta) { var _rsd = parseInt(ru.strength_delta, 10) || 0; if (_rsd < 0 && _revoltAmnestyShield(r)) _rsd = 0; r.militaryStrength = Math.max(0, (r.militaryStrength||0) + _rsd); } // ||0·AI给非数字曾写NaN入档(2026-07-04 审查定罪)·拒抚闸内负增量归零(兵力衰减须经真镇压)
-            if (ru.supplyStatus_delta) r.supplyStatus = Math.max(0, Math.min(100, (r.supplyStatus||50) + (parseInt(ru.supplyStatus_delta, 10) || 0)));
-            if (Array.isArray(ru.absorbedForces)) ru.absorbedForces.forEach(function(f){ if (r.absorbedForces.indexOf(f) < 0) r.absorbedForces.push(f); });
-            if (Array.isArray(ru.externalSupport)) ru.externalSupport.forEach(function(s){ if (r.externalSupport.indexOf(s) < 0) r.externalSupport.push(s); });
-            if (Array.isArray(ru.defectedOfficials)) {
-              ru.defectedOfficials.forEach(function(nm) {
-                if (r.defectedOfficials.indexOf(nm) < 0) r.defectedOfficials.push(nm);
-                var _och = findCharByName(nm);
-                if (_och) {
-                  // [Slice J·2026-05-10] 走 Membership API
-                  if (typeof window !== 'undefined' && window.TM && TM.FactionMembership) {
-                    TM.FactionMembership.assignChar(_och, r.class + '起义军', { reason: '官员投奔起义军' });
-                  } else {
-                    _och.faction = r.class + '起义军';
-                  }
-                  _tmApplyLoyaltySet(_och, 80, '\u6295\u5954\u8D77\u4E49\u519B', 'revolt-defect');
-                  _och._defectedTurn = GM.turn;
-                  if (typeof NpcMemorySystem !== 'undefined') NpcMemorySystem.remember(nm, '投奔起义军：' + (r.slogan||''), '决', 8);
+            if (_rise && (_rise.landed || _rise.already)) {
+              if (_rise.landed) {
+                var _rCls = rv.class && Array.isArray(GM.classes) ? GM.classes.find(function(c){return c.name === rv.class;}) : null;
+                if (_rCls) {
+                  if (!Array.isArray(_rCls.leaders)) _rCls.leaders = [];
+                  if (_rCls.leaders.indexOf(_rise.leaderName) < 0) _rCls.leaders.push(_rise.leaderName);
                 }
-              });
-            }
-            // 领袖伤亡
-            if (ru.leaderCasualty) {
-              var _fatalLeaderCasualty = /\u6B7B|\u6218\u6B7B|\u88AB\u6740|\u906E\u6BD9/.test(ru.leaderCasualty);
-              var _leaderCasualtyApplied = !_fatalLeaderCasualty || _tmApplyCanonicalDeath(r.leaderName, ru.leaderCasualty, 'revolt_update.leaderCasualty');
-              if (_leaderCasualtyApplied) addEB('\u8D77\u4E49', '\u3010' + r.leaderName + '\u3011' + ru.leaderCasualty);
-              if (_fatalLeaderCasualty && _leaderCasualtyApplied) {
-                // 领袖死亡通常推向 decline（除非已转 establishment）
-                if (r.phase !== 'establishment') r.phase = 'decline';
+                if (Array.isArray(GM._revoltPrecursors)) {
+                  GM._revoltPrecursors = GM._revoltPrecursors.filter(function(pc){return !(pc.class === rv.class && pc.region === rv.region);});
+                }
               }
+              return;
             }
-            r.history.push({ turn: GM.turn, phase: r.phase, event: ru.keyEvent || ru.narrative || '推进' });
-            // 同步 activeWars 的 militaryStrength
-            if (Array.isArray(GM.activeWars)) {
-              GM.activeWars.forEach(function(w){ if (w.revoltId === r.id) w.militaryStrength = r.militaryStrength; });
-            }
-            // 自动建政提示——若进入 establishment 而未转化，AI 下回合应 revolt_transform to faction_create
-            if (r.phase === 'establishment' && oldPhase !== 'establishment') {
-              r._needTransform = true;
-            }
-            addEB('\u8D77\u4E49', '\u3010' + r.leaderName + '\u3011' + (oldPhase!==r.phase?'\u8F6C\u5165' + r.phase + '\uFF1A':'\u63A8\u8FDB\uFF1A') + (ru.keyEvent||'') + (ru.narrative?'\u2014\u2014' + ru.narrative.slice(0,80):''));
-            if (GM.qijuHistory && (ru.keyEvent || ru.narrative)) {
-              if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【起义·' + r.phase + '】' + r.leaderName + '：' + (ru.keyEvent||ru.narrative||''), category: '起义' });
-            }
+            _tmRecordSemanticFailure('class_revolt', String(rv.leaderName || rv.region || ''), (_rise && _rise.why) ? String(_rise.why) : 'revolt cases unavailable');
           });
         }
 
-        // ── 镇压行动 ──
-        if (p1.revolt_suppress && Array.isArray(p1.revolt_suppress) && GM._activeRevolts) {
+        // ── 民变案的各股（民变重做·收口，同志 11-15「民变是治理的一部分」）──
+        //   剿平、受抚、自散由推演判，按编号落到这一股（TM.RevoltBand.conclude）：首领去向取它给的 leaderFate（没给当脱身），
+        //   剿平的接皇威（平乱），人数在过回合 6.1455 善后。下面三段原先还管旧账 GM._activeRevolts，那半 11-21 删旧时删了。
+        //   交战照常走 battleResult（这股的军在军册里）；剿而未平（partial/stalemate/defeat）不在这里记。
+        var _bandConclude = function(id, status, extra) {
+          if (!id || typeof TM === 'undefined' || !TM.RevoltBand || typeof TM.RevoltBand.conclude !== 'function') return null;
+          var _bd = null;
+          try { _bd = TM.RevoltBand.conclude(GM, Object.assign({ revoltId: id, status: status, endedBy: 'ai' }, extra || {})); }
+          catch (_bdE) { _bd = null; (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_bdE, 'endturn] revolt band conclude:') : console.warn('[endturn] revolt band conclude:', _bdE); }
+          return _bd && _bd.handled ? _bd : null;
+        };
+        var _bandQiju = function(tag, text, narrative) {
+          if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【' + tag + '】' + text + '。' + (narrative || ''), category: '起义' });
+        };
+
+        // ── 剿平（民变案的一股；旧账 GM._activeRevolts 那半 11-21 删旧时删了）──
+        //   victory 才了结；剿而未平（partial/stalemate/defeat）不在这里记，交战照常写 battleResult
+        if (p1.revolt_suppress && Array.isArray(p1.revolt_suppress)) {
           p1.revolt_suppress.forEach(function(sp) {
-            if (!sp || !sp.revoltId) return;
-            var r = GM._activeRevolts.find(function(x){return x.id === sp.revoltId;});
-            if (!r || r.outcome) return;
-            var cas = sp.casualties || {};
-            if (cas.rebel) r.militaryStrength = Math.max(0, (r.militaryStrength||0) - (parseInt(cas.rebel, 10) || 0)); // ||0·同上防NaN
-            if (sp.tactic === '坚壁清野') r.supplyStatus = Math.max(0, (r.supplyStatus||50) - 15);
-            if (sp.tactic === '分化瓦解') { r.absorbedForces = r.absorbedForces.slice(0, Math.max(0, r.absorbedForces.length - 2)); }
-            if (sp.outcome === 'victory') {
-              r.outcome = 'suppressed';
-              r.phase = 'ending';
-              // 移除 activeWars
-              if (Array.isArray(GM.activeWars)) GM.activeWars = GM.activeWars.filter(function(w){return w.revoltId !== r.id;});
-              // 领袖被杀
-              _tmApplyCanonicalDeath(r.leaderName, '起义失败被剿', 'revolt_suppress.leader');
-            } else if (sp.outcome === 'defeat') {
-              // 官军反被击溃——起义壮大
-              r.militaryStrength = Math.min(999999, (r.militaryStrength||0) + 3000);
-            }
-            r.history.push({ turn: GM.turn, phase: r.phase, event: '镇压:' + (sp.suppressor||'官军') + '-' + (sp.outcome||'相持') });
-            addEB('\u9547\u538B', '【' + (sp.suppressor||'官军') + '】' + (sp.tactic||'') + '→' + r.leaderName + '之乱' + (sp.outcome==='victory'?'\u5E73\u5B9A':sp.outcome==='defeat'?'\u53CD\u88AB\u51FB\u6E83':'') + (sp.narrative?'\u2014\u2014' + sp.narrative.slice(0,80):''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【镇压】' + (sp.suppressor||'?') + '战' + r.leaderName + '，结' + (sp.outcome||'?') + '。' + (sp.narrative||''), category: '起义' });
+            if (!sp || !sp.revoltId || sp.outcome !== 'victory') return;
+            var _bdS = _bandConclude(sp.revoltId, 'suppressed', { by: sp.suppressor, leaderFate: sp.leaderFate });
+            if (_bdS) _bandQiju('镇压', (sp.suppressor || '官军') + '剿平' + _bdS.leaderName + '一股', sp.narrative);
+            else _tmRecordSemanticFailure('revolt_suppress', String(sp.revoltId), 'no ongoing revolt band with this id');
           });
         }
 
-        // ── 招安行动 ──
-        if (p1.revolt_amnesty && Array.isArray(p1.revolt_amnesty) && GM._activeRevolts) {
+        // ── 受抚（民变案的一股）：首领与骨干归顺朝廷——照旧账招安同一个办法，归入玩家势力、忠诚 45；
+        //   授什么官、赏多少走 office_changes、fiscal_adjustments。拒抚、分化没有可落的账，不记（这股照旧在）
+        if (p1.revolt_amnesty && Array.isArray(p1.revolt_amnesty)) {
           p1.revolt_amnesty.forEach(function(am) {
-            if (!am || !am.revoltId) return;
-            var r = GM._activeRevolts.find(function(x){return x.id === am.revoltId;});
-            if (!r || r.outcome) return;
-            if (am.outcome === 'accepted') {
-              r.outcome = 'coopted';
-              r.phase = 'ending';
-              if (Array.isArray(GM.activeWars)) GM.activeWars = GM.activeWars.filter(function(w){return w.revoltId !== r.id;});
-              // 领袖归顺：faction 改回朝廷，loyalty 恢复
-              var _acLeaders = Array.isArray(am.acceptedLeaders) && am.acceptedLeaders.length ? am.acceptedLeaders : [r.leaderName];
-              _acLeaders.forEach(function(nm) {
-                var _ch = findCharByName(nm);
-                if (_ch) {
-                  // [Slice J\u00B72026-05-10] \u8D70 Membership API
-                  var _newFac = (P.playerInfo && P.playerInfo.factionName) || _ch.faction;
-                  if (typeof window !== 'undefined' && window.TM && TM.FactionMembership && _newFac !== _ch.faction) {
-                    TM.FactionMembership.assignChar(_ch, _newFac, { reason: '\u62DB\u5B89\u5F52\u9644' });
-                  } else {
-                    _ch.faction = _newFac;
-                  }
-                  _tmApplyLoyaltySet(_ch, 45, '\u62DB\u5B89\u5F52\u9644', 'revolt-amnesty-accepted');
-                  _ch._cooptedTurn = GM.turn;
-                  _ch.title = '归附·' + (_ch.title || '将领');
-                }
-              });
-            } else if (am.outcome === 'split') {
-              // 分化：接受者归顺，拒绝者继续
-              if (Array.isArray(am.acceptedLeaders)) {
-                am.acceptedLeaders.forEach(function(nm) {
-                  var _ch = findCharByName(nm);
-                  if (_ch) {
-                    // [Slice J\u00B72026-05-10] \u8D70 Membership API
-                    var _newFac = (P.playerInfo && P.playerInfo.factionName) || _ch.faction;
-                    if (typeof window !== 'undefined' && window.TM && TM.FactionMembership && _newFac !== _ch.faction) {
-                      TM.FactionMembership.assignChar(_ch, _newFac, { reason: '\u5206\u5316\u5F52\u9644' });
-                    } else {
-                      _ch.faction = _newFac;
-                    }
-                    _tmApplyLoyaltySet(_ch, 40, '\u5206\u5316\u5F52\u9644', 'revolt-amnesty-split');
-                    _ch._cooptedTurn = GM.turn;
-                  }
-                });
-              }
-              r.militaryStrength = Math.floor((r.militaryStrength||0) * 0.5);
-              r.phase = 'decline';
-            } else if (am.outcome === 'rejected') {
-              // 拒抚接线（2026-07-22·玩家立案）：旧版此分支缺失=纯 no-op·回合 prompt 又催 AI 收束
-              // →下回合义军被 dissolved/decline 静默收档·玩家看「叛军蒸发」。现打标+反消失闸+prompt 引导·
-              // 升级演绎(打哪/进逼何城)交 AI。P.conf.revoltRejectionEscalation===false 恢复旧行为(设置有开关)。
-              if (!(P.conf && P.conf.revoltRejectionEscalation === false)) {
-                r._amnestyRejectedTurn = GM.turn;
-                r._warPrep = true;
-                if (Array.isArray(am.rejectedLeaders) && am.rejectedLeaders.length) r._rejectedLeaders = am.rejectedLeaders.slice(0, 8);
-              }
-            }
-            r.history.push({ turn: GM.turn, phase: r.phase, event: '招安:' + (am.envoy||'') + '-' + (am.outcome||'') });
-            addEB('\u62DB\u5B89', '【' + (am.envoy||'?') + '】招安' + r.leaderName + '：' + (am.outcome||'?') + (am.terms?'；条件：' + am.terms.slice(0,60):''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【招安】' + (am.envoy||'?') + '抚' + r.leaderName + '，' + (am.outcome||'?') + '。' + (am.narrative||''), category: '起义' });
+            if (!am || !am.revoltId || am.outcome !== 'accepted') return;
+            var _bdA = _bandConclude(am.revoltId, 'appeased', { by: am.envoy });
+            if (!_bdA) { _tmRecordSemanticFailure('revolt_amnesty', String(am.revoltId), 'no ongoing revolt band with this id'); return; }
+            var _bdNames = Array.isArray(am.acceptedLeaders) && am.acceptedLeaders.length ? am.acceptedLeaders : [_bdA.leaderName];
+            _bdNames.forEach(function(nm) {
+              var _ch = findCharByName(nm);
+              if (!_ch || _ch.alive === false) return;
+              var _pi = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getInfo === 'function') ? TM.Player.getInfo() : ((GM.playerInfo && typeof GM.playerInfo === 'object') ? GM.playerInfo : {});
+              var _nf = _pi.factionName || _ch.faction;
+              if (_nf !== _ch.faction && typeof TM !== 'undefined' && TM.FactionMembership && typeof TM.FactionMembership.assignChar === 'function') TM.FactionMembership.assignChar(_ch, _nf, { reason: '招安归附' });
+              _tmApplyLoyaltySet(_ch, 45, '招安归附', 'revolt-amnesty-accepted');
+              _ch._cooptedTurn = GM.turn;
+            });
+            _bandQiju('招安', (am.envoy || '朝廷') + '抚' + _bdA.leaderName + '一股，受抚' + (am.terms ? '；条件：' + String(am.terms).slice(0, 60) : ''), am.narrative);
           });
         }
 
-        // ── 起义转化（建政 / 招安编入 / 融入他派 / 改朝） ──
-        if (p1.revolt_transform && Array.isArray(p1.revolt_transform) && GM._activeRevolts) {
+        // ── 自散、建政名号（民变案的一股）──
+        //   dissolved：这股自行溃散；toFaction：只记下推演起的名号，这股的军攻下城才立成势力（同志 11-15「攻下一座城就算成势」，
+        //   tm-revolt-band.js 成势）。旧账那半（并入他部、招安编入、改朝换代、直接立势力）11-21 删旧时删了：割据立国照通用的 faction_create 写
+        if (p1.revolt_transform && Array.isArray(p1.revolt_transform)) {
           p1.revolt_transform.forEach(function(tr) {
             if (!tr || !tr.revoltId) return;
-            var r = GM._activeRevolts.find(function(x){return x.id === tr.revoltId;});
-            if (!r || r.outcome) return;
-            if (tr.transformType === 'toFaction' && tr.newFactionName) {
-              // 自动创建 faction
-              if (!Array.isArray(GM.facs)) GM.facs = [];
-              if (!GM.facs.some(function(f){return f.name === tr.newFactionName;})) {
-                GM.facs.push({
-                  id: 'faction_' + Date.now() + '_' + Math.random().toString(36).slice(2,6),
-                  name: tr.newFactionName,
-                  type: r.organizationType === 'builtState' ? '主权国' : '起义军',
-                  leader: r.leaderName,
-                  territory: (tr.finalTerritory || r.territoryControl.join('、')),
-                  strength: Math.min(100, 20 + Math.floor((r.militaryStrength||0) / 5000)),
-                  militaryStrength: r.militaryStrength || 10000,
-                  economy: 30,
-                  attitude: '敌对',
-                  playerRelation: -50,
-                  cohesion: { political: 40, military: 70, economic: 30, cultural: r.ideology === 'religious' ? 80 : 50, ethnic: r.ideology === 'ethnic' ? 90 : 60, loyalty: 70 },
-                  militaryBreakdown: { standingArmy: Math.floor((r.militaryStrength||0) * 0.6), militia: Math.floor((r.militaryStrength||0) * 0.4), elite: 0, fleet: 0 },
-                  succession: { rule: 'strongest', designatedHeir: '', stability: 30 },
-                  historicalEvents: [{ turn: r.startTurn, event: '起义立国', impact: r.slogan||'' }, { turn: GM.turn, event: '正式建政', impact: tr.narrative||'' }],
-                  internalParties: [],
-                  description: '自' + r.class + '起义（' + (r.historicalArchetype||'') + '）升级',
-                  color: '#' + Math.floor(Math.random()*16777215).toString(16).padStart(6,'0'),
-                  _createdTurn: GM.turn,
-                  _fromRevolt: r.id
-                });
-                // 更新角色 faction·走 Membership API
-                if (GM.chars) {
-                  if (typeof window !== 'undefined' && window.TM && TM.FactionMembership) {
-                    TM.FactionMembership.bulkReassignChars(function(c){return c.faction === r.class + '起义军';}, tr.newFactionName, { reason: '起义军建政·' + tr.newFactionName });
-                  } else {
-                    GM.chars.filter(function(c){return c.faction === r.class + '起义军';}).forEach(function(c){ c.faction = tr.newFactionName; });
-                  }
-                }
-                // activeWars 更新
-                if (Array.isArray(GM.activeWars)) {
-                  GM.activeWars.forEach(function(w){ if (w.revoltId === r.id) w.enemy = tr.newFactionName; });
-                }
-              }
-              r.outcome = 'seceded';
-              r.phase = 'ending';
-            } else if (tr.transformType === 'dynastyReplaced') {
-              r.outcome = 'dynastyReplaced';
-              r.phase = 'ending';
-              // 游戏结束信号——让上层 UI 处理
-              GM._gameOverPending = { reason: 'dynasty_replaced_by_revolt', revoltId: r.id, newDynasty: tr.newFactionName, narrative: tr.narrative };
-              addEB('\u6539\u671D', '【改朝换代】' + r.leaderName + '之乱颠覆旧朝，' + (tr.newFactionName||'新朝') + '立。');
-            } else if (tr.transformType === 'merged' && tr.mergedInto) {
-              r.outcome = 'merged';
-              r.phase = 'ending';
-              if (Array.isArray(GM.activeWars)) GM.activeWars = GM.activeWars.filter(function(w){return w.revoltId !== r.id;});
-              if (GM.chars) {
-                if (typeof window !== 'undefined' && window.TM && TM.FactionMembership) {
-                  TM.FactionMembership.bulkReassignChars(function(c){return c.faction === r.class + '起义军';}, tr.mergedInto, { reason: '起义军并入·' + tr.mergedInto });
-                } else {
-                  GM.chars.filter(function(c){return c.faction === r.class + '起义军';}).forEach(function(c){ c.faction = tr.mergedInto; });
-                }
-              }
-            } else if (tr.transformType === 'coopted') {
-              r.outcome = 'coopted';
-              r.phase = 'ending';
-              if (Array.isArray(GM.activeWars)) GM.activeWars = GM.activeWars.filter(function(w){return w.revoltId !== r.id;});
-            } else if (tr.transformType === 'dissolved') {
-              if (_revoltAmnestyShield(r)) {
-                // 拒抚方炽·未经真镇压不得自散（反消失闸·2026-07-22 玩家立案）
-                addEB('起义', '【' + r.leaderName + '】拒抚未几岂能自散——其众仍聚·战守待决');
-                return;
-              }
-              r.outcome = 'dissolved';
-              r.phase = 'ending';
-              if (Array.isArray(GM.activeWars)) GM.activeWars = GM.activeWars.filter(function(w){return w.revoltId !== r.id;});
+            if (tr.transformType === 'dissolved') {
+              var _bdT = _bandConclude(tr.revoltId, 'dispersed', {});
+              if (_bdT) { _bandQiju('起义', _bdT.leaderName + '一股自行溃散', tr.narrative); return; }
+            } else if (tr.transformType === 'toFaction' && typeof TM !== 'undefined' && TM.RevoltBand && typeof TM.RevoltBand.nameHint === 'function') {
+              if (TM.RevoltBand.nameHint(GM, tr.revoltId, tr.newFactionName).handled) return;
             }
-            r.history.push({ turn: GM.turn, phase: r.phase, event: '转化:' + tr.transformType });
-            addEB('\u8D77\u4E49', '【转化】' + r.leaderName + '之乱→' + ({toFaction:'据地立帜',dynastyReplaced:'改朝换代',merged:'并入他部',coopted:'招安受抚',dissolved:'溃散平定'}[tr.transformType]||tr.transformType) + (tr.newFactionName?'：立' + tr.newFactionName:'') + (tr.narrative?'——' + tr.narrative.slice(0,80):''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【起义转化】' + r.leaderName + '：' + tr.transformType + '。' + (tr.narrative||''), category: '起义' });
+            _tmRecordSemanticFailure('revolt_transform', String(tr.revoltId), 'not applicable: ' + String(tr.transformType || ''));
           });
         }
 
-        // ── 党派新建 ──
-        if (p1.party_create && Array.isArray(p1.party_create)) {
-          if (!Array.isArray(GM.parties)) GM.parties = [];
-          p1.party_create.forEach(function(pc) {
-            if (!pc || !pc.name) return;
-            if (GM.parties.some(function(p){return p.name === pc.name;})) return;
-            var newP = {
-              name: pc.name,
-              ideology: pc.ideology || '',
-              leader: '',
-              head: '',
-              influence: parseInt(pc.influence, 10) || 20,
-              status: pc.status || '活跃',
-              cohesion: parseInt(pc.cohesion, 10) || 70,
-              memberCount: parseInt(pc.memberCount, 10) || 0,
-              crossFaction: !!pc.crossFaction,
-              currentAgenda: pc.currentAgenda || '',
-              socialBase: Array.isArray(pc.socialBase) ? pc.socialBase : [],
-              agenda_history: [{ turn: GM.turn, agenda: '立党', outcome: pc.reason || pc.trigger || '' }],
-              focal_disputes: [],
-              officePositions: [],
-              description: pc.reason || '',
-              _createdTurn: GM.turn
-            };
-            if (pc.leader && !_tmSetPartyLeaderCanonical(newP, pc.leader, pc.reason || pc.trigger || '党派新建', 'party_create.leader')) return;
-            GM.parties.push(newP);
-            // 党魁如是已有角色，则标记其 party
-            if (newP.leader) {
-              var _ldr = _tmExactLivingChar(newP.leader);
-              if (_ldr) _ldr.party = pc.name;
-            }
-            addEB('\u515A\u4E89', '\u3010\u65B0\u515A\u5D1B\u8D77\u3011' + pc.name + (newP.leader ? '\uFF08\u9996\uFF1A' + newP.leader + '\uFF09' : '') + (pc.trigger ? '\u2014\u2014' + pc.trigger : '') + (pc.reason ? '\uFF1A' + pc.reason : ''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u65B0\u515A\u3011' + pc.name + '\u6210\u7ACB\u3002' + (pc.reason||''), category: '\u515A\u6D3E' });
-          });
+        // ── 被俘之人放还（同志 11-22「按你推荐来」甲）：推演判谁回来、怎么回来（ransom 赎还／release 放还／escape 逃归／rescue 救回），
+        //   逐条调抽出的那段（_tmLandCaptiveRelease：落账只走 TM.CaptiveCourt.release）；落不成的记写回落空
+        if (p1.captive_release && Array.isArray(p1.captive_release)) p1.captive_release.forEach(function(cr) { _tmLandCaptiveRelease(cr); });
+
+        // ── 新群体形成：先建阶层再建党派，共用与 Agent/校准一致的写口 ──
+        if ((p1.party_create && p1.party_create.length) || (p1.class_emerge && p1.class_emerge.length)) {
+          if (!(TM && TM.SocialFormation)) throw new Error('新群体登记模块未加载，未虚报创建');
+          TM.SocialFormation.apply(GM, p1, {source:'endturn.social-formation'});
         }
 
         // ── 党派覆灭 ──
@@ -2514,190 +2899,29 @@
             // 从列表中移除（保留 _dissolvedTurn 供历史追溯）
             GM.parties = GM.parties.filter(function(p){return p.name !== pd.name;});
             var _cLbl = {banned:'被查禁',liquidated:'被肃清',faded:'自然消亡',leaderKilled:'领袖被杀而散',absorbed:'被吞并'}[pd.cause] || pd.cause || '覆灭';
-            addEB('\u515A\u4E89', '\u3010\u515A\u6D3E\u89E6\u706D\u3011' + pd.name + _cLbl + (pd.perpetrator?'\uFF08' + pd.perpetrator + '\u4E3B\u7F16\uFF09':'') + (pd.reason?'\uFF1A' + pd.reason:''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u515A\u6D3E\u89E6\u706D\u3011' + pd.name + _cLbl + '\u3002' + (pd.reason||''), category: '\u515A\u6D3E' });
+            addEB('党争', '【党派覆灭】' + pd.name + _cLbl + (pd.perpetrator?'（' + pd.perpetrator + '主使）':'') + (pd.reason?'：' + pd.reason:''));
+            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '【党派覆灭】' + pd.name + _cLbl + '。' + (pd.reason||''), category: '党派' });
           });
         }
 
         // ── 势力新建 ──
         if (p1.faction_create && Array.isArray(p1.faction_create)) {
           if (!Array.isArray(GM.facs)) GM.facs = [];
-          p1.faction_create.forEach(function(fc) {
-            if (!fc || !fc.name) return;
-            if (GM.facs.some(function(f){return f.name === fc.name;})) return;
-            var newF = {
-              id: 'faction_' + Date.now() + '_' + Math.random().toString(36).slice(2,6),
-              name: fc.name,
-              type: fc.type || '起义军',
-              leader: '',
-              territory: fc.territory || '',
-              strength: parseInt(fc.strength, 10) || 30,
-              militaryStrength: parseInt(fc.militaryStrength, 10) || 10000,
-              economy: parseInt(fc.economy, 10) || 40,
-              attitude: fc.attitude || '敌对',
-              playerRelation: parseInt(fc.playerRelation, 10) || -30,
-              cohesion: fc.cohesion || { political: 50, military: 60, economic: 40, cultural: 50, ethnic: 60, loyalty: 50 },
-              militaryBreakdown: { standingArmy: parseInt(fc.militaryStrength, 10)||10000, militia: 0, elite: 0, fleet: 0 },
-              succession: { rule: 'strongest', designatedHeir: '', stability: 40 },
-              historicalEvents: [{ turn: GM.turn, event: '立国', impact: fc.triggerEvent || fc.reason || '' }],
-              internalParties: [],
-              parentFaction: fc.parentFaction || '',
-              description: fc.reason || '',
-              color: '#' + Math.floor(Math.random()*16777215).toString(16).padStart(6,'0'),
-              _createdTurn: GM.turn
-            };
-            if (fc.leader && !_tmSetFactionLeaderCanonical(newF, fc.leader, fc.reason || fc.triggerEvent || '势力新建', 'faction_create.leader')) return;
-            GM.facs.push(newF);
-            if (typeof addToIndex === 'function') addToIndex('fac', newF.name, newF);
-            // 关联现有角色·新势力立国·领袖入籍·走 Membership API (Slice J)
-            if (newF.leader) {
-              var _fLdr = _tmExactLivingChar(newF.leader);
-              if (_fLdr) {
-                if (typeof window !== 'undefined' && window.TM && TM.FactionMembership) {
-                  TM.FactionMembership.assignChar(_fLdr, fc.name, { reason: '新势力立国·领袖入籍' });
-                } else {
-                  _fLdr.faction = fc.name;
-                }
-              }
-            }
-            // 若有 parentFaction，母势力凝聚力下降
-            if (fc.parentFaction) {
-              var _par = GM.facs.find(function(f){return f.name === fc.parentFaction;});
-              if (_par) {
-                if (_par.cohesion) _par.cohesion.political = Math.max(0, (_par.cohesion.political||50) - 15);
-                _par.strength = Math.max(5, (_par.strength||50) - 10);
-                if (!Array.isArray(_par.historicalEvents)) _par.historicalEvents = [];
-                _par.historicalEvents.push({ turn: GM.turn, event: fc.name + '脱离', impact: '政治统一度下降' });
-              }
-            }
-            addEB('\u52BF\u529B', '\u3010\u65B0\u52BF\u529B\u7AD6\u8D77\u3011' + fc.name + '\u6210\u7ACB\uFF08' + (({military:'军镇',religious:'教门',warlord:'藩镇',foreign:'外藩',dynasty:'王朝',rebel:'义军',tribe:'部族',sect:'会党',separatist:'割据',bandit:'草寇',peasant:'民军'}[fc.type])||fc.type||'') + '\uFF09' + (fc.parentFaction?'\u2014\u2014\u8131\u79BB\u81EA' + fc.parentFaction:'') + (fc.triggerEvent?'\uFF1A' + fc.triggerEvent:''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u65B0\u52BF\u529B\u3011' + fc.name + '\u7AD6\u8D77\u3002' + (fc.reason||''), category: '\u52BF\u529B' });
-          });
+          p1.faction_create.forEach(function(fc) { var r = _tmLandFactionCreate(fc); if (r !== true) _tmRecordSemanticFailure('faction_create', fc.name, r); });
+        }
+
+        // 当前世界拥有地图；错误交回回合事务，不得吞掉后继续提交。
+        if(p1.map_changes) {
+          if (typeof applyAIMapChanges !== 'function') throw new Error('地图变更模块未加载，本回合未能完成写入');
+          ctx.apply.mapChanges = applyAIMapChanges(p1, GM.mapData || GM.map);
         }
 
         // ── 势力覆灭 ──
         if (p1.faction_dissolve && Array.isArray(p1.faction_dissolve) && GM.facs) {
-          p1.faction_dissolve.forEach(function(fd) {
-            if (!fd || !fd.name) return;
-            var fObj = GM.facs.find(function(f){return f.name === fd.name;});
-            if (!fObj) return;
-            if (fObj.isPlayer) { addEB('势力', '【拒绝】不得在 faction_dissolve 中灭玩家势力'); return; }
-            fObj._dissolvedTurn = GM.turn;
-            fObj._dissolveCause = fd.cause;
-            // 征服者处理
-            if (fd.conqueror && (fd.cause === 'conquered' || fd.cause === 'absorbed')) {
-              var _con = GM.facs.find(function(f){return f.name === fd.conqueror;});
-              if (_con) {
-                _con.strength = Math.min(100, (_con.strength||50) + Math.floor((fObj.strength||30) * 0.4));
-                if (fObj.militaryStrength) _con.militaryStrength = (_con.militaryStrength||0) + Math.floor(fObj.militaryStrength * 0.3);
-                if (!Array.isArray(_con.historicalEvents)) _con.historicalEvents = [];
-                _con.historicalEvents.push({ turn: GM.turn, event: '吞并' + fd.name, impact: '国力增强' });
-              }
-            }
-            // 角色处理·走 Membership API (Slice D/F)
-            if (GM.chars) {
-              var _affected = GM.chars.filter(function(c){return c.faction === fd.name;});
-              _affected.forEach(function(c){ c._formerFaction = fd.name; });
-              var _newFac = (fd.cause === 'conquered' || fd.cause === 'absorbed') ? (fd.conqueror || '') : '';
-              if (typeof window !== 'undefined' && window.TM && TM.FactionMembership) {
-                TM.FactionMembership.bulkReassignChars(function(c){return c.faction === fd.name;}, _newFac, {
-                  reason: '势力解散·' + (fd.cause||'') + (_newFac?'→' + _newFac:'')
-                });
-              } else {
-                _affected.forEach(function(c){ c.faction = _newFac; });
-              }
-              if (_newFac) {
-                _affected.forEach(function(c){
-                  _tmApplyLoyaltyDelta(c, -25, '势力被征服', 'faction-dissolve-conquered');
-                  c.stress = Math.min(100, (c.stress||0) + 30);
-                });
-              }
-              if (typeof NpcMemorySystem !== 'undefined') {
-                _affected.forEach(function(c){
-                  NpcMemorySystem.remember(c.name, fd.name + '亡国：' + (fd.cause||'') + '——' + (fd.leaderFate||''), '悲', 8);
-                });
-              }
-            }
-            // 出逃核心人物
-            if (Array.isArray(fd.refugees)) {
-              fd.refugees.forEach(function(nm) {
-                var _r = findCharByName(nm);
-                if (_r) { _r._refugee = true; _r._refugeeTurn = GM.turn; _tmApplyLoyaltyDelta(_r, -10, '\u52BF\u529B\u8986\u706D\u51FA\u9003', 'faction-dissolve-refugee'); }
-              });
-            }
-            // 从 activeWars 移除相关条目（该势力已灭）——条目形状多样(enemy/attacker/defender/faction)·
-            // 只滤 enemy 曾让 declare_war 形战争成幽灵条目(2026-07-04 审查定罪)
-            if (Array.isArray(GM.activeWars)) {
-              GM.activeWars = GM.activeWars.filter(function(w) {
-                return !(w && (w.enemy === fd.name || w.attacker === fd.name || w.defender === fd.name || w.faction === fd.name));
-              });
-            }
-            // 从 factions 中移除
-            GM.facs = GM.facs.filter(function(f){return f.name !== fd.name;});
-            if (typeof removeFromIndex === 'function') removeFromIndex('fac', fd.name);
-            // 关系矩阵清理
-            if (typeof removeFactionRelationsForFaction === 'function') {
-              removeFactionRelationsForFaction(fd.name);
-            } else if (GM.factionRelationsMap) {
-              delete GM.factionRelationsMap[fd.name];
-              Object.keys(GM.factionRelationsMap).forEach(function(k) {
-                if (GM.factionRelationsMap[k] && typeof GM.factionRelationsMap[k] === 'object') delete GM.factionRelationsMap[k][fd.name];
-                if (k.indexOf(fd.name + '->') === 0 || k.indexOf('->' + fd.name) > 0) delete GM.factionRelationsMap[k];
-              });
-            }
-            var _fcLbl = {conquered:'被征服',absorbed:'被并入',collapsed:'内部崩解',seceded_all:'分崩离析',replaced:'被取代'}[fd.cause] || fd.cause || '覆灭';
-            addEB('\u52BF\u529B', '\u3010\u52BF\u529B\u89E6\u706D\u3011' + fd.name + _fcLbl + (fd.conqueror?'\uFF08\u4E3A' + fd.conqueror + '\u6240\u7EC8\uFF09':'') + (fd.territoryFate?'\uFF0C\u7586\u571F:' + fd.territoryFate:'') + (fd.leaderFate?'\u2014\u2014\u9996\u8111:' + fd.leaderFate:'') + (fd.reason?'\uFF1A' + fd.reason:''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u52BF\u529B\u89E6\u706D\u3011' + fd.name + _fcLbl + '\u3002' + (fd.reason||''), category: '\u52BF\u529B' });
-          });
+          p1.faction_dissolve.forEach(function(fd) { var r = _tmLandFactionDissolve(fd); if (r !== true) _tmRecordSemanticFailure('faction_dissolve', fd.name, r === undefined ? '玩家一方受保护' : r); });
         }
 
-        // ── 阶层兴起 ──
-        if (p1.class_emerge && Array.isArray(p1.class_emerge)) {
-          if (!Array.isArray(GM.classes)) GM.classes = [];
-          p1.class_emerge.forEach(function(ce) {
-            if (!ce || !ce.name) return;
-            if (GM.classes.some(function(c){return c.name === ce.name;})) return;
-            var newC = {
-              name: ce.name,
-              size: ce.size || '约5%',
-              mobility: ce.mobility || '中',
-              economicRole: ce.economicRole || '其他',
-              status: ce.status || '良民',
-              privileges: ce.privileges || '',
-              obligations: ce.obligations || '',
-              satisfaction: parseInt(ce.satisfaction, 10) || 50,
-              influence: parseInt(ce.influence, 10) || 15,
-              demands: ce.demands || '',
-              unrestThreshold: parseInt(ce.unrestThreshold, 10) || 30,
-              representativeNpcs: [],
-              leaders: [],
-              supportingParties: [],
-              regionalVariants: [],
-              internalFaction: [],
-              unrestLevels: { grievance: 60, petition: 70, strike: 80, revolt: 90 },
-              economicIndicators: { wealth: 40, taxBurden: 40, landHolding: 20 },
-              description: '【新兴阶层】' + (ce.origin || '') + (ce.reason ? '——' + ce.reason : ''),
-              _emergeTurn: GM.turn,
-              _origin: ce.origin,
-              descriptor: (ce.descriptor && typeof ce.descriptor === 'object') ? ce.descriptor : undefined
-            };
-            GM.classes.push(newC); if (typeof TM !== 'undefined' && TM.ClassEngine && TM.ClassEngine.ensureClassPopulationCell) TM.ClassEngine.ensureClassPopulationCell(newC, GM); if (typeof TM !== 'undefined' && TM.SocialFoundation && TM.SocialFoundation.reconcileClassDescriptor) TM.SocialFoundation.reconcileClassDescriptor(newC, GM);
-            if (newC.descriptor && newC.descriptor._needsAdjudication && typeof callAI === 'function') {
-              // ⑤·硬骨头升 secondary-LLM 裁：现生阶层带表外 novel 标签→低优先 AI 归一通用词表(fire-and-forget·失败保确定性兜底)
-              (function (_c) {
-                var _ap = '【阶层定性·归一】新兴阶层「' + _c.name + '」(治生:' + (_c.economicRole || '') + '·特权:' + String(_c.privileges || '无').slice(0, 30) + '·影响' + (_c.influence || '') + ')现有标签 fiscalStatus=' + (_c.descriptor.fiscalStatus || '') + '·unrestArchetype=' + (_c.descriptor.unrestArchetype || '') + '(或为表外原词)。请归一到通用词表后输出：stratum(上/中/下)、fiscalStatus(优免/编户/受饷/法外)、unrestArchetype(暴烈/撤离/不合作/哗变/倒戈)。只输出 JSON {"stratum":"","fiscalStatus":"","unrestArchetype":""}·勿输出其他。';
-                Promise.resolve(callAI(_ap, 300, undefined, 'secondary', { priority: 'low', timeoutMs: 40000, maxRetries: 1 })).then(function (_ar) {
-                  try {
-                    var _aj = JSON.parse(String(_ar || '').replace(/```json|```/g, '').trim());
-                    if (_aj && TM.SocialFoundation && TM.SocialFoundation.applyAdjudicatedDescriptor && TM.SocialFoundation.applyAdjudicatedDescriptor(_c, _aj) && typeof addEB === 'function') addEB('阶层', '【定性】' + _c.name + '·' + _c.descriptor.stratum + '/' + _c.descriptor.fiscalStatus + '/' + _c.descriptor.unrestArchetype);
-                  } catch (_pe) {}
-                }).catch(function () {});
-              })(newC);
-            }
-            addEB('\u9636\u5C42', '\u3010\u65B0\u9636\u5C42\u5174\u8D77\u3011' + ce.name + (ce.origin?'\u2014\u2014' + ce.origin:'') + (ce.reason?'\uFF1A' + ce.reason:''));
-            if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({ turn: GM.turn, date: typeof getTSText==='function'?getTSText(GM.turn):'', content: '\u3010\u9636\u5C42\u5174\u66BF\u3011' + ce.name + '\u5174\u8D77\u3002' + (ce.reason||''), category: '\u9636\u5C42' });
-          });
-        }
+        // 新阶层已在新群体形成写口处理；此处继续处理消亡与关系。
 
         // ── 阶层消亡 ──
         if (p1.class_dissolve && Array.isArray(p1.class_dissolve) && GM.classes) {
@@ -2741,27 +2965,7 @@
         }
 
         if (p1.faction_relation_shift && Array.isArray(p1.faction_relation_shift)) {
-          p1.faction_relation_shift.forEach(function(rs) {
-            if (!rs || !rs.from || !rs.to) return;
-            var delta = parseFloat(rs.relation_delta) || 0;
-            if (typeof setFactionRelation === 'function') {
-              setFactionRelation(rs.from, rs.to, {
-                delta: delta,
-                new_type: rs.new_type,
-                event: rs.event || rs.reason || ''
-              }, { mirror: true });
-            } else if (typeof ensureFactionRelation === 'function') {
-              [ensureFactionRelation(rs.from, rs.to), ensureFactionRelation(rs.to, rs.from)].forEach(function(r) {
-                if (!r) return;
-                if (delta) r.value = Math.max(-100, Math.min(100, (r.value||0) + delta));
-                if (rs.new_type) r.type = rs.new_type;
-                if (!Array.isArray(r.historicalEvents)) r.historicalEvents = [];
-                r.historicalEvents.push({ turn: GM.turn, event: rs.event || rs.reason || '', delta: delta });
-                if (r.historicalEvents.length > 20) r.historicalEvents = r.historicalEvents.slice(-20);
-              });
-            }
-            addEB('\u5916\u4EA4', rs.from + '\u2194' + rs.to + ' ' + (rs.new_type||(delta>0?'\u6539\u5584':'\u6076\u5316')) + (rs.event ? '\uFF1A' + rs.event : ''));
-          });
+          p1.faction_relation_shift.forEach(function(rs) { _tmLandRelationOnce(rs,relationActions,'faction_relation_shift',false); });
         }
 
         // 官制活化 Slice④ 改制裁定 pass：拟制满一回合→裁定（开关 officeReformAdjudicationEnabled·默认关零回归）
@@ -2769,13 +2973,23 @@
           try { adjudicatePendingReforms(GM, { aiVerdicts: (p1 && p1.reform_verdicts) || null }); } catch (_arpE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_arpE, 'apply] reform adjudicate:') : console.warn('[apply] reform adjudicate:', _arpE); }
         }
         // 处理官制变动（AI可任命/罢免官员）
-        if (p1.office_changes && Array.isArray(p1.office_changes) && GM.officeTree) {
+        if (p1.office_changes && Array.isArray(p1.office_changes) && p1.office_changes.length) {
+          if (GM.officeTree == null && window.TM && TM.OfficeCreation && p1.office_changes.some(function(oc){return TM.OfficeCreation.isCreation(oc);})) GM.officeTree = [];
+          if (!Array.isArray(GM.officeTree)) throw new Error('官制名册结构无效');
+          if (window.TM && TM.OfficeCreation) p1.office_changes = p1.office_changes.map(function (oc) { return TM.OfficeCreation.normalize(oc) || oc; });
           // 官制活化 Slice④ 拟制态捕获：adjudication 开时·reform oc 入队(拟制中)·不即落·关则原样(3340 即落·零回归)
           if (typeof officeFlagOn === 'function' && officeFlagOn('officeReformAdjudicationEnabled') && typeof enqueuePendingReform === 'function') {
             p1.office_changes = p1.office_changes.filter(function (oc) { if (oc && oc.action === 'reform' && oc.reformDetail) { enqueuePendingReform(GM, oc); return false; } return true; });
           }
           var _officeMoveExitMap = _tmBuildOfficeMoveExitMap(GM, p1);
           p1.office_changes.forEach(function(oc) {
+            if (!oc || typeof oc !== 'object') return;
+            if (window.TM && TM.OfficeCreation && TM.OfficeCreation.isCreation(oc)) {
+              var _createdOffice = typeof applyReformToTree === 'function' ? applyReformToTree(GM, oc) : { applied: false, summary: '官制创建入口未加载' };
+              addEB(_createdOffice.applied ? '官制改革' : (_createdOffice.unchanged ? '官制核对' : '官制未施行'), _createdOffice.summary);
+              if (!_createdOffice.applied && !_createdOffice.unchanged && typeof _tmRecordSemanticFailure === 'function') _tmRecordSemanticFailure('office_creation', oc.newDept || oc.dept || '', _createdOffice.summary);
+              return;
+            }
             if (!oc.dept || !oc.position || !oc.action) return;
             var _ocMatchedTree = false; // 单一真相源:树是否精确匹配·未匹配则回退写人物 officialTitle
             // 单一真相源·robust 解析:AI 官衔常啰嗦(如"内阁首辅·建极殿大学士"·树座名"首辅·建极殿大学士"),
@@ -2808,8 +3022,12 @@
                         var ch = findCharByName(oc.person);
                         if (ch) {
                           _tmApplyLoyaltyDelta(ch, 5, '\u83B7\u4EFB\u5B98\u804C', 'office-change-appoint');
-                          ch.officialTitle = _ocSeat ? pos.name : oc.position;  // 解析到正座→落 canonical 座名(derive 精确落座·免啰嗦衔/重名病)
-                          ch.title = _ocSeat ? pos.name : (oc.dept + oc.position);
+                          if (typeof _offIsConcurrentAppointment === 'function' && _offIsConcurrentAppointment(oc, oc.position)) {
+                            _offAddCharOfficeTitle(ch, pos.name, {concurrent:true});
+                          } else {
+                            ch.officialTitle = _ocSeat ? pos.name : oc.position;
+                            ch.title = _ocSeat ? pos.name : (oc.dept + oc.position);
+                          }
                           // 举主追踪——从reason中提取"由某某举荐"
                           if (oc.reason) {
                             var _jzMatch = (oc.reason||'').match(/由(.{1,6})举荐|(.{1,6})推荐/);
@@ -2821,6 +3039,9 @@
                           if (typeof recordCharacterArc === 'function') recordCharacterArc(oc.person, 'appointment', '\u4EFB' + oc.dept + oc.position);
                           if (typeof CorruptionEngine !== 'undefined' && CorruptionEngine.markAsRecentAppointment) {
                             CorruptionEngine.markAsRecentAppointment(ch);
+                          }
+                          if (window.TM && TM.OfficeTenure && typeof TM.OfficeTenure.notifyOfficeChange === 'function') {
+                            TM.OfficeTenure.notifyOfficeChange(GM, ch, { kind: 'appointment', positionId: pos.id || '', organizationId: node.id || node.organizationId || '', appointmentId: pos.appointmentId || '', intent: '任职已有变化', content: '官署通知：你已被任用' + oc.dept + oc.position + '，请按收到的现行安排重新考虑后续。' });
                           }
                         }
                         // 单一真相源·让位:仅单编制座位自动腾退被顶替的现任(多编制靠 vacancy 容纳)·robust 按座撤衔治 ghost
@@ -2836,23 +3057,13 @@
                           var _mp = GM.postSystem.posts.find(function(p) { return p.name === oc.position || p.name === oc.dept + oc.position; });
                           if (_mp && oc.person) PostTransfer.seat(_mp.id, oc.person, 'AI\u63A8\u6F14');
                         }
-                        // 同步行政区划governor（如果该官职对应某个行政单位的主官）
-                        if (P.adminHierarchy) {
-                          (function _syncAdmGov(ah) {
-                            var _aks = Object.keys(ah);
-                            _aks.forEach(function(k) {
-                              if (!ah[k] || !ah[k].divisions) return;
-                              (function _walk(divs) {
-                                divs.forEach(function(dv) {
-                                  if (dv.officialPosition === oc.position && (!dv.governor || dv.governor === oldHolder)) {
-                                    dv.governor = oc.person;
-                                    if (GM.provinceStats && GM.provinceStats[dv.name]) GM.provinceStats[dv.name].governor = oc.person;
-                                  }
-                                  if (dv.children) _walk(dv.children);
-                                });
-                              })(ah[k].divisions);
-                            });
-                          })(P.adminHierarchy);
+                        // 同步行政区划主官：只同步和这个座对得上的那一个区划（2026-11-17，对法见 _tmSeatMatchesDivision）
+                        if (GM.adminHierarchy) {
+                          var _govDivs = _tmDivisionsForSeat(GM, pos.name, node.name);
+                          if (_govDivs.length === 1) {
+                            _govDivs[0].governor = oc.person;
+                            if (GM.provinceStats && GM.provinceStats[_govDivs[0].name]) GM.provinceStats[_govDivs[0].name].governor = oc.person;
+                          }
                         }
                       } else if (oc.action === 'promote' && pos.holder) {
                         // 晋升——品级提升，可能调任新职
@@ -2888,7 +3099,7 @@
                                   }
                                 });
                               }
-                              if (nd.subs) _findNewPos(nd.subs);
+                              if (Array.isArray(nd.subs)) _findNewPos(nd.subs);
                             });
                           })(GM.officeTree);
                         }
@@ -2928,7 +3139,7 @@
                                 }
                               });
                             }
-                            if (nd2.subs) _findTP(nd2.subs);
+                            if (Array.isArray(nd2.subs)) _findTP(nd2.subs);
                           });
                         })(GM.officeTree);
                         var _tch = findCharByName(_tPerson);
@@ -3003,11 +3214,14 @@
                           if (_isRetire) dch.title = '致仕';
                           else if (!_dchVacated && typeof _offRemoveCharOfficeTitle !== 'function' && !_isMoveExit) dch.title = '';
                           if (typeof recordCharacterArc === 'function') recordCharacterArc(dismissed, _isRetire ? 'retirement' : (_isMoveExit ? 'transfer' : 'dismissal'), (_isRetire ? '\u6069\u51C6\u81F4\u4ED5' : (_isMoveExit ? '\u8F6C\u4EFB\u5378\u804C' : '\u88AB\u514D\u53BB')) + oc.dept + oc.position + (oc.reason ? '：' + oc.reason : ''));
+                          if (typeof TM !== 'undefined' && TM.OfficeTenure && typeof TM.OfficeTenure.notifyOfficeChange === 'function') {
+                            TM.OfficeTenure.notifyOfficeChange(GM, dch, { kind: 'dismissal', positionId: pos.id || '', organizationId: node.id || node.organizationId || '', intent: '任职已有变化', content: '官署通知：你已离开' + oc.dept + oc.position + '，请按收到的现行安排重新考虑后续。' });
+                          }
                           }
                           // 同步PostSystem
                           if (typeof PostTransfer !== 'undefined') PostTransfer.cascadeVacate(dismissed);
                           // 同步行政区划：清除被免职者的governor
-                          if (P.adminHierarchy) {
+                          if (GM.adminHierarchy) {
                             (function _clearAdmGov(ah) {
                               var _aks2 = Object.keys(ah);
                               _aks2.forEach(function(k) {
@@ -3022,14 +3236,14 @@
                                   });
                                 })(ah[k].divisions);
                               });
-                            })(P.adminHierarchy);
+                            })(GM.adminHierarchy);
                           }
                         }
                       }
                     }
                   });
                 }
-                if (node.subs) walkTree(node.subs);
+                if (Array.isArray(node.subs)) walkTree(node.subs);
               });
             })(GM.officeTree);
             // 单一真相源:树无精确匹配的人事变动·仍把意图写入人物 officialTitle(派生据此落座/卸座)·
@@ -3065,7 +3279,7 @@
                       };
                       n.positions.push(_newPos);
                     }
-                    if (n.subs) _addPos(n.subs);
+                    if (Array.isArray(n.subs)) _addPos(n.subs);
                   });
                 })(GM.officeTree);
                 addEB('官制改革', oc.dept + '增设' + oc.position + (oc.reason ? '（' + oc.reason + '）' : ''));
@@ -3076,10 +3290,10 @@
                   (function _addSub(ns) {
                     ns.forEach(function(n) {
                       if (n.name === oc.dept) {
-                        if (!n.subs) n.subs = [];
+                        if (!Array.isArray(n.subs)) n.subs = [];
                         n.subs.push({ name: oc.newDept, desc: oc.reason||'', positions: [], subs: [], functions: [] });
                       }
-                      if (n.subs) _addSub(n.subs);
+                      if (Array.isArray(n.subs)) _addSub(n.subs);
                     });
                   })(GM.officeTree);
                   addEB('官制改革', oc.dept + '下增设' + oc.newDept);
@@ -3102,38 +3316,38 @@
                         });
                         n.positions = n.positions.filter(function(p) { return p.name !== oc.position; });
                       }
-                      if (n.subs) _delPos(n.subs);
+                      if (Array.isArray(n.subs)) _delPos(n.subs);
                     });
                   })(GM.officeTree);
                   addEB('官制改革', '裁撤' + oc.dept + oc.position);
                 } else {
                   // 裁撤部门
                   GM.officeTree = GM.officeTree.filter(function(d) { return d.name !== oc.dept; });
-                  (function _delSub(ns) { ns.forEach(function(n) { if (n.subs) { n.subs = n.subs.filter(function(s) { return s.name !== oc.dept; }); _delSub(n.subs); } }); })(GM.officeTree);
+                  (function _delSub(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (Array.isArray(n.subs)) { n.subs = n.subs.filter(function(s) { return s.name !== oc.dept; }); _delSub(n.subs); } }); })(GM.officeTree);
                   addEB('官制改革', '裁撤' + oc.dept + (oc.reason ? '（' + oc.reason + '）' : ''));
                 }
               } else if (_rd.indexOf('改名') >= 0 || _rd.indexOf('更名') >= 0) {
-                (function _rename(ns) { ns.forEach(function(n) { if (n.name === oc.dept && oc.newDept) n.name = oc.newDept; if (n.subs) _rename(n.subs); }); })(GM.officeTree);
+                (function _rename(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (n.name === oc.dept && oc.newDept) n.name = oc.newDept; if (Array.isArray(n.subs)) _rename(n.subs); }); })(GM.officeTree);
                 addEB('官制改革', oc.dept + '更名为' + (oc.newDept||''));
               } else if (_rd.indexOf('合并') >= 0) {
                 // 合并：将oc.dept合并入oc.newDept（职位转移）
                 var _srcDept = null;
-                (function _findSrc(ns) { ns.forEach(function(n) { if (n.name === oc.dept) _srcDept = n; if (n.subs) _findSrc(n.subs); }); })(GM.officeTree);
+                (function _findSrc(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (n.name === oc.dept) _srcDept = n; if (Array.isArray(n.subs)) _findSrc(n.subs); }); })(GM.officeTree);
                 if (_srcDept) {
                   (function _findDst(ns) {
                     ns.forEach(function(n) {
                       if (n.name === oc.newDept) {
                         if (!n.positions) n.positions = [];
                         (_srcDept.positions||[]).forEach(function(p) { n.positions.push(p); });
-                        if (!n.subs) n.subs = [];
-                        (_srcDept.subs||[]).forEach(function(s) { n.subs.push(s); });
+                        if (!Array.isArray(n.subs)) n.subs = [];
+                        (Array.isArray(_srcDept.subs) ? _srcDept.subs : []).forEach(function(s) { n.subs.push(s); });
                       }
-                      if (n.subs) _findDst(n.subs);
+                      if (Array.isArray(n.subs)) _findDst(n.subs);
                     });
                   })(GM.officeTree);
                   // 删除源部门
                   GM.officeTree = GM.officeTree.filter(function(d) { return d.name !== oc.dept; });
-                  (function _delMerged(ns) { ns.forEach(function(n) { if (n.subs) { n.subs = n.subs.filter(function(s) { return s.name !== oc.dept; }); _delMerged(n.subs); } }); })(GM.officeTree);
+                  (function _delMerged(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (Array.isArray(n.subs)) { n.subs = n.subs.filter(function(s) { return s.name !== oc.dept; }); _delMerged(n.subs); } }); })(GM.officeTree);
                   addEB('官制改革', oc.dept + '并入' + oc.newDept);
                 }
               } else if (_rd.indexOf('拆分') >= 0 && Array.isArray(oc.splitInto) && oc.splitInto.length > 0) {
@@ -3142,7 +3356,7 @@
                 (function _findSp(ns, parent) {
                   ns.forEach(function(n) {
                     if (n.name === oc.dept) { _splitSrc = n; _splitParent = parent; }
-                    if (n.subs) _findSp(n.subs, n);
+                    if (Array.isArray(n.subs)) _findSp(n.subs, n);
                   });
                 })(GM.officeTree, null);
                 if (_splitSrc) {
@@ -3195,14 +3409,14 @@
                           establishedCount: 1, vacancyCount: 1, actualHolders: []
                         });
                       }
-                      if (n.subs) _ap(n.subs);
+                      if (Array.isArray(n.subs)) _ap(n.subs);
                     }); })(GM.officeTree);
                     _restructureCount++;
                   } else if (atom.action === '裁撤' && subOC.position && subOC.dept) {
-                    (function _dp(ns) { ns.forEach(function(n) { if (n.name === subOC.dept && n.positions) n.positions = n.positions.filter(function(p) { return p.name !== subOC.position; }); if (n.subs) _dp(n.subs); }); })(GM.officeTree);
+                    (function _dp(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (n.name === subOC.dept && n.positions) n.positions = n.positions.filter(function(p) { return p.name !== subOC.position; }); if (Array.isArray(n.subs)) _dp(n.subs); }); })(GM.officeTree);
                     _restructureCount++;
                   } else if (atom.action === '改名' && subOC.dept && subOC.newDept) {
-                    (function _rn(ns) { ns.forEach(function(n) { if (n.name === subOC.dept) n.name = subOC.newDept; if (n.subs) _rn(n.subs); }); })(GM.officeTree);
+                    (function _rn(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (n.name === subOC.dept) n.name = subOC.newDept; if (Array.isArray(n.subs)) _rn(n.subs); }); })(GM.officeTree);
                     _restructureCount++;
                   }
                 });
@@ -3227,44 +3441,24 @@
                       }
                     });
                   }
-                  if (n.subs) _recHistory(n.subs);
+                  if (Array.isArray(n.subs)) _recHistory(n.subs);
                 });
               })(GM.officeTree);
             }
           });
         }
 
-        // ── 官制树确定性任命·过回合权威落地（斩断“UI 任命还要过 AI 识别”依赖·根治反复掉职 bug·2026-07-01）──
-        // 玩家在官制树上任命的官员(_offPickerConfirm·带 _offTreeAppoint 标记)是确定性事实·此处在下面 sync 前
-        // 权威重申 char.officialTitle(压过 AI 识别链的漏识别/误覆盖)·再交 sync 从正确 char 重建 holder。
-        // 手打诏令任命(无 _offTreeAppoint·未进此支)不受影响·仍走 AI 识别。
+        // ── 官制树确定性任命·过回合权威落地：不再只改官衔后就宣布已办。先同步，等写回结束再逐座核对。
+        var _officeSyncFailed = false;
         try {
-          var _oteFind = (typeof findCharByName === 'function') ? findCharByName : function (nm) { return (GM.chars || []).find(function (c) { return c && c.name === nm; }); };
-          (GM._edictTracker || []).forEach(function (_ote) {
-            if (!_ote || !_ote._offTreeAppoint || _ote._offApplied) return;
-            var _oaa = _ote._appointmentAction;
-            if (!_oaa || !_oaa.character || !_oaa.position) return;
-            var _oteNew = _oteFind(_oaa.character);
-            if (_oteNew) {
-              if (_oaa.mode === 'concurrent') {
-                if (!Array.isArray(_oteNew.concurrentTitles)) _oteNew.concurrentTitles = [];
-                if (_oteNew.concurrentTitles.indexOf(_oaa.position) < 0) _oteNew.concurrentTitles.push(_oaa.position);
-              } else {
-                _oteNew.officialTitle = _oaa.position;   // 权威重申·压过 AI 识别链
-                if (!_oteNew.title) _oteNew.title = _oaa.position;
-                if (_oaa.oldHolder && _oaa.oldHolder !== _oaa.character) {   // 辞旧就新·旧任离座(若 AI 未处理)
-                  var _oteOld = _oteFind(_oaa.oldHolder);
-                  if (_oteOld && _oteOld.officialTitle === _oaa.position) { _oteOld.officialTitle = ''; _oteOld.title = ''; }
-                }
-              }
-            }
-            _ote._offApplied = true;    // 防重复落地
-            _ote.status = 'executed';   // 确定性完成·不再交 AI/督察
-          });
-        } catch (_oteErr) {}
-
-        // 单一真相源:office_changes 处理后从人物 officialTitle 重建官制树任职者
-        try { if (typeof _offSyncHoldersFromChars === 'function') _offSyncHoldersFromChars({ force: true }); } catch (_e) {}
+          if (typeof _offSyncHoldersFromChars === 'function') {
+            var _officeSync = _offSyncHoldersFromChars({ force:true });
+            _officeSyncFailed = !_officeSync || !_officeSync.ok;
+          } else _officeSyncFailed = true;
+        } catch (_syncError) {
+          _officeSyncFailed = true;
+          _tmRecordSemanticFailure('office_sync', '', _syncError.message || '官制名册同步失败');
+        }
 
         // 处理部门聚合事件（双层模型）
         if (p1.office_aggregate && Array.isArray(p1.office_aggregate) && GM.officeTree) {
@@ -3272,7 +3466,7 @@
             if (!oa.dept) return;
             // 找到对应部门
             var _targetDept = null;
-            (function _fd(ns) { ns.forEach(function(n) { if (n.name === oa.dept) _targetDept = n; if (n.subs) _fd(n.subs); }); })(GM.officeTree);
+            (function _fd(ns) { if (!Array.isArray(ns)) return; ns.forEach(function(n) { if (n.name === oa.dept) _targetDept = n; if (Array.isArray(n.subs)) _fd(n.subs); }); })(GM.officeTree);
             if (!_targetDept) return;
             // actualCount变动（递补/离职）
             if (oa.actualCount_delta) {
@@ -3341,103 +3535,17 @@
           });
         }
 
-        // 处理封臣关系变动（AI新通道）
+        // 处理封臣关系变动（AI新通道）：一条一件，落法见 landFactionVassal（裁判的写口「和战」照它落）
         if (p1.vassal_changes && Array.isArray(p1.vassal_changes)) {
           p1.vassal_changes.forEach(function(vc) {
-            if (!vc.action) return;
-            if (vc.action === 'establish' && vc.vassal && vc.liege) {
-              if (typeof establishVassalage === 'function') {
-                var ok = establishVassalage(vc.vassal, vc.liege);
-                if (ok) {
-                  if (vc.tributeRate !== undefined) {
-                    var _vFac = GM._indices.facByName ? GM._indices.facByName.get(vc.vassal) : null;
-                    if (_vFac) _vFac.tributeRate = clamp(parseFloat(vc.tributeRate) || 0.3, 0.05, 0.8);
-                  }
-                  addEB('\u5C01\u81E3', vc.vassal + '\u6210\u4E3A' + vc.liege + '\u7684\u5C01\u81E3' + (vc.reason ? '(' + vc.reason + ')' : ''));
-                }
-              }
-            } else if (vc.action === 'break' && vc.vassal) {
-              if (typeof breakVassalage === 'function') {
-                var ok2 = breakVassalage(vc.vassal);
-                if (ok2) addEB('\u5C01\u81E3', vc.vassal + '\u8131\u79BB\u5C01\u81E3\u5173\u7CFB' + (vc.reason ? '(' + vc.reason + ')' : ''));
-              }
-            } else if (vc.action === 'change_tribute' && vc.vassal && vc.tributeRate !== undefined) {
-              var _vf = GM._indices.facByName ? GM._indices.facByName.get(vc.vassal) : null;
-              if (_vf && _vf.liege) {
-                var oldRate = _vf.tributeRate || 0.3;
-                _vf.tributeRate = clamp(parseFloat(vc.tributeRate) || 0.3, 0.05, 0.8);
-                addEB('\u5C01\u81E3', vc.vassal + '\u8D21\u8D4B\u6BD4\u4F8B\u8C03\u6574\uFF1A' + Math.round(oldRate*100) + '%\u2192' + Math.round(_vf.tributeRate*100) + '%' + (vc.reason ? '(' + vc.reason + ')' : ''));
-              }
-            }
+            var result=_tmLandFactionVassal(vc);
+            if (result!==true) _tmRecordSemanticFailure('vassal_changes',vc && vc.vassal,result);
           });
         }
 
-        // 处理头衔爵位变动（AI新通道）
+        // 处理头衔爵位变动（AI新通道）：一条一件，落法见 landTitleChange（裁判的写口「人物」封爵、夺爵、晋爵、袭爵照它落）
         if (p1.title_changes && Array.isArray(p1.title_changes)) {
-          p1.title_changes.forEach(function(tc) {
-            if (!tc.action || !tc.character) return;
-            var _tch = findCharByName(tc.character);
-            if (!_tch) return;
-            if (!_tch.titles) _tch.titles = [];
-
-            if (tc.action === 'grant') {
-              // 册封头衔
-              var _tName = tc.titleName || '';
-              var _tLevel = parseInt(tc.titleLevel) || 5;
-              var _existing = _tch.titles.find(function(t) { return t.name === _tName; });
-              if (!_existing && _tName) {
-                _tch.titles.push({
-                  name: _tName, level: _tLevel,
-                  hereditary: tc.hereditary || false,
-                  grantedTurn: GM.turn, grantedBy: tc.grantedBy || '\u671D\u5EF7',
-                  privileges: tc.privileges || [], _suppressed: []
-                });
-                addEB('\u518C\u5C01', tc.character + '\u88AB\u518C\u5C01\u4E3A' + _tName + (tc.reason ? '(' + tc.reason + ')' : ''));
-                if (typeof recordCharacterArc === 'function') recordCharacterArc(tc.character, 'title_grant', '\u518C\u5C01' + _tName);
-                _tmApplyLoyaltyDelta(_tch, 5, '\u518C\u5C01\u7235\u4F4D', 'title-grant');
-              }
-            } else if (tc.action === 'revoke') {
-              // 剥夺头衔
-              var _tIdx = _tch.titles.findIndex(function(t) { return t.name === (tc.titleName || ''); });
-              if (_tIdx !== -1) {
-                var _removed = _tch.titles.splice(_tIdx, 1)[0];
-                addEB('\u964D\u7235', tc.character + '\u7684' + _removed.name + '\u5934\u8854\u88AB\u5265\u593A' + (tc.reason ? '(' + tc.reason + ')' : ''));
-                if (typeof recordCharacterArc === 'function') recordCharacterArc(tc.character, 'title_revoke', '\u88AB\u593A' + _removed.name);
-                _tmApplyLoyaltyDelta(_tch, -15, '\u593A\u53BB\u7235\u4F4D', 'title-revoke');
-                _tch.stress = Math.min(100, (_tch.stress || 0) + 10);
-              }
-            } else if (tc.action === 'promote') {
-              // 晋升头衔（移除旧最高，授予新的更高头衔）
-              var _tName2 = tc.titleName || '';
-              var _tLevel2 = parseInt(tc.titleLevel) || 3;
-              // 移除同类型的旧头衔（等级更低的）
-              _tch.titles = _tch.titles.filter(function(t) { return t.level <= _tLevel2; });
-              _tch.titles.push({
-                name: _tName2, level: _tLevel2,
-                hereditary: tc.hereditary || false,
-                grantedTurn: GM.turn, grantedBy: '\u671D\u5EF7',
-                privileges: tc.privileges || [], _suppressed: []
-              });
-              addEB('\u664B\u7235', tc.character + '\u664B\u5347\u4E3A' + _tName2 + (tc.reason ? '(' + tc.reason + ')' : ''));
-              if (typeof recordCharacterArc === 'function') recordCharacterArc(tc.character, 'title_promote', '\u664B\u5347' + _tName2);
-              _tmApplyLoyaltyDelta(_tch, 3, '\u664B\u5347\u7235\u4F4D', 'title-promote');
-            } else if (tc.action === 'inherit' && tc.from) {
-              // 继承头衔
-              var _deceased = findCharByName(tc.from);
-              if (_deceased && _deceased.titles) {
-                var _iTitle = _deceased.titles.find(function(t) { return t.name === (tc.titleName || ''); });
-                if (_iTitle && (_iTitle.hereditary || (GM.eraState && (GM.eraState.centralControl || 0.5) < 0.5))) {
-                  _tch.titles.push({
-                    name: _iTitle.name, level: _iTitle.level,
-                    hereditary: _iTitle.hereditary,
-                    grantedTurn: GM.turn, grantedBy: tc.from + '(\u7EE7\u627F)',
-                    privileges: _iTitle.privileges || [], _suppressed: _iTitle._suppressed || []
-                  });
-                  addEB('\u7EE7\u627F', tc.character + '\u7EE7\u627F\u4E86' + tc.from + '\u7684' + _iTitle.name + '\u5934\u8854');
-                }
-              }
-            }
-          });
+          p1.title_changes.forEach(function(tc) { _tmLandTitleChange(tc); });
         }
 
         // 处理建筑变动（AI新通道）
@@ -3456,11 +3564,11 @@
               // 影子根治刀1(2026-07-04)：P/GM 双源搜地块——真机存档 P.adminHierarchy 常为空{}·活树在 GM。
               // 旧只搜 P 树→他档真记录(名/描述/工期)静默没建·掉进下方旧兼容通道铸「未知建筑」影子。
               // 镜像 _adminSources 范式：P 先·GM 树非同一对象才补·顶层 divisions||children 都认。
-              if (P.adminHierarchy || GM.adminHierarchy) {
+              if (GM.adminHierarchy) {
                 var _targetDiv = null;
                 var _bcRoots = [];
-                if (P.adminHierarchy && typeof P.adminHierarchy === 'object') _bcRoots.push(P.adminHierarchy);
-                if (GM.adminHierarchy && typeof GM.adminHierarchy === 'object' && GM.adminHierarchy !== P.adminHierarchy) _bcRoots.push(GM.adminHierarchy);
+                // 2026-11-15 区划只留游戏里那份（GM）：营造不再落剧本库那份（落那边完工效果算税看不到）。
+                if (typeof GM.adminHierarchy === 'object') _bcRoots.push(GM.adminHierarchy);
                 _bcRoots.forEach(function(_ahRoot) {
                   if (_targetDiv) return;
                   Object.keys(_ahRoot).forEach(function(fk) {
@@ -3618,26 +3726,17 @@
         }
 
         // 处理行政区划变动（AI新通道）
-        if (p1.admin_changes && Array.isArray(p1.admin_changes) && P.adminHierarchy) {
+        if (p1.admin_changes && Array.isArray(p1.admin_changes) && GM.adminHierarchy) {
           p1.admin_changes.forEach(function(ac) {
             if (!ac.action || !ac.division) return;
 
-            // 在行政区划树中查找目标节点
-            var _targetDiv = null;
-            function _findDiv(divs) {
-              for (var i = 0; i < divs.length; i++) {
-                if (divs[i].name === ac.division) { _targetDiv = divs[i]; return; }
-                if (divs[i].children) _findDiv(divs[i].children);
-              }
+            // 在行政区划树中查找目标节点：精确认名，认不到记未落地、写明候选（2026-11-17）
+            var _acHit = _tmResolveDivision(GM, ac.division);
+            var _targetDiv = _acHit.div;
+            if (!_targetDiv) {
+              _tmRecordSemanticFailure('admin_changes.' + ac.action, ac.division, _tmDivisionMissReason(ac.division, _acHit));
+              return;
             }
-            var _adminKeys = Object.keys(P.adminHierarchy);
-            for (var _ak = 0; _ak < _adminKeys.length; _ak++) {
-              var _ah = P.adminHierarchy[_adminKeys[_ak]];
-              if (_ah && _ah.divisions) _findDiv(_ah.divisions);
-              if (_targetDiv) break;
-            }
-
-            if (!_targetDiv) return;
 
             if (ac.action === 'appoint_governor' && ac.person) {
               var oldGov = _targetDiv.governor || '';
@@ -3645,20 +3744,15 @@
               addEB('\u4EFB\u547D', ac.person + '\u88AB\u4EFB\u547D\u4E3A' + ac.division + '\u4E3B\u5B98' + (ac.reason ? '(' + ac.reason + ')' : ''));
               var _govCh = findCharByName(ac.person);
               if (_govCh) _tmApplyLoyaltyDelta(_govCh, 3, '\u4EFB\u5730\u65B9\u4E3B\u5B98', 'admin-governor-appoint');
-              // 同步到officeTree：如果该行政单位有officialPosition，同步到对应position.holder
-              if (_targetDiv.officialPosition && GM.officeTree) {
-                (function _syncOffPos(nodes) {
-                  nodes.forEach(function(nd) {
-                    if (nd.positions) {
-                      nd.positions.forEach(function(p) {
-                        if (p.name === _targetDiv.officialPosition && (!p.holder || p.holder === oldGov)) {
-                          p.holder = ac.person;
-                        }
-                      });
-                    }
-                    if (nd.subs) _syncOffPos(nd.subs);
-                  });
-                })(GM.officeTree);
+              // 同步到官制：只同步和这个区划对得上的那一个座（2026-11-17，对法见 _tmSeatMatchesDivision），走官制任免接口
+              var _govSeats = _tmSeatsForDivision(GM, _targetDiv);
+              if (_govSeats.length === 1) {
+                var _gsPos = _govSeats[0].pos, _gsOld = _gsPos.holder || '';
+                if (_gsOld && _gsOld !== ac.person && typeof _offDismissPerson === 'function') _offDismissPerson(_gsPos, _gsOld);
+                if (_gsOld !== ac.person) {
+                  if (typeof _offAppointPerson === 'function') _offAppointPerson(_gsPos, ac.person);
+                  else _gsPos.holder = ac.person;
+                }
               }
             } else if (ac.action === 'remove_governor') {
               var _removedGov = _targetDiv.governor;
@@ -3667,14 +3761,11 @@
                 addEB('\u7F62\u514D', _removedGov + '\u88AB\u514D\u53BB' + ac.division + '\u4E3B\u5B98' + (ac.reason ? '(' + ac.reason + ')' : ''));
                 var _rCh = findCharByName(_removedGov);
                 if (_rCh) { _tmApplyLoyaltyDelta(_rCh, -8, '\u514D\u53BB\u5730\u65B9\u4E3B\u5B98', 'admin-governor-remove'); _rCh.stress = Math.min(100, (_rCh.stress || 0) + 10); }
-                // 同步清除officeTree中的holder
-                if (_targetDiv.officialPosition && GM.officeTree) {
-                  (function _clrOffPos(nodes) {
-                    nodes.forEach(function(nd) {
-                      if (nd.positions) nd.positions.forEach(function(p) { if (p.name === _targetDiv.officialPosition && p.holder === _removedGov) p.holder = ''; });
-                      if (nd.subs) _clrOffPos(nd.subs);
-                    });
-                  })(GM.officeTree);
+                // 同步清除官制里的任职：只动和这个区划对得上的那一个座（2026-11-17）
+                var _rmSeats = _tmSeatsForDivision(GM, _targetDiv);
+                if (_rmSeats.length === 1 && _rmSeats[0].pos.holder === _removedGov) {
+                  if (typeof _offDismissPerson === 'function') _offDismissPerson(_rmSeats[0].pos, _removedGov);
+                  else _rmSeats[0].pos.holder = '';
                 }
               }
             } else if (ac.action === 'adjust') {
@@ -3699,7 +3790,18 @@
               _targetDiv.prosperity = clamp((_targetDiv.prosperity || 50) + clamp(_s6Scale(ac.prosperity_delta), -20, 20), 0, 100);
             }
             if (ac.population_delta) {
-              _targetDiv.population = Math.max(0, (_targetDiv.population || 50000) + clamp(_s6Scale(ac.population_delta), -50000, 50000));
+              // 人口是户口系统的账（populationDetail 与户、丁、全国总数连着），这里不直接改数字（2026-11-15）：
+              //   减口走 HujiEngine.applyPopulationLoss（按州记死亡逃散账）；增口没说从哪来（迁来、招抚逃户），不收，记未落地。
+              //   旧写法把剧本库那份的人口对象当数字加，算出 NaN 还抄进省份统计，从没生效过。
+              var _popDelta = clamp(_s6Scale(ac.population_delta), -50000, 50000);
+              if (_popDelta < 0) {
+                var _popLoss = (typeof HujiEngine !== 'undefined' && HujiEngine && typeof HujiEngine.applyPopulationLoss === 'function')
+                  ? HujiEngine.applyPopulationLoss({ cause: 'admin_changes:' + (ac.reason || ac.action), regionId: _targetDiv.id || _targetDiv.name, regionName: _targetDiv.name, mouths: -_popDelta })
+                  : null;
+                if (!_popLoss || _popLoss.ok === false) _tmRecordSemanticFailure('admin_changes.population_delta', ac.division, '户口账未落：' + ((_popLoss && _popLoss.reason) || '户口引擎未就绪'));
+              } else if (_popDelta > 0) {
+                _tmRecordSemanticFailure('admin_changes.population_delta', ac.division, '人口只随迁徙、招抚逃户等有来处的事增加，admin_changes 不凭空加口');
+              }
             }
 
             // 同步到地方区划
@@ -3715,53 +3817,75 @@
           });
         }
 
-        // 处理地块状态变更（2026-06-12·状态系统）：奇观/灾异/风云/圣裁落地块持续境况·
-        // 效果硬闸（econPct ±25%·民心 ±2/回合·工期 ≤24·每地 ≤12 条）在 TM.RegionStatus.normalize
-        if (p1.region_status_changes && Array.isArray(p1.region_status_changes) && P.adminHierarchy) {
+        // 处理地块状态变更（2026-06-12·状态系统）：奇观/灾异/风云/圣裁落地块持续境况。
+        // 只拦物理上不可能的（岁入至多减尽，见 TM.RegionStatus.invalidReason），立不起来的记未落地、写明原因；
+        // 期限按日（durationDays）；旧写法 durationTurns 按每回合天数折成日（2026-11-17，行动结算稿 3.4 节）。
+        if (p1.region_status_changes && Array.isArray(p1.region_status_changes) && GM.adminHierarchy) {
           p1.region_status_changes.forEach(function(sc) {
             if (!sc || !sc.region) return;
             var _rsApi = (typeof TM !== 'undefined' && TM.RegionStatus) || null;
             var _fpApi = (typeof TM !== 'undefined' && TM.FieldPipes) || null;
             if (!_rsApi || !_fpApi) return;
-            var _scDiv = _fpApi.findDivisionByName(P, sc.region);
-            if (!_scDiv) return;
+            var _scHit = _tmResolveDivision(GM, sc.region);
+            var _scDiv = _scHit.div;
+            if (!_scDiv) {   // 精确认名，认不到记未落地、写明候选（2026-11-17）
+              _tmRecordSemanticFailure('region_status_changes.' + (sc.action || 'add'), sc.region, _tmDivisionMissReason(sc.region, _scHit));
+              return;
+            }
             if (sc.action === 'remove') {
               if (_rsApi.remove(_scDiv, sc.name || sc.id, undefined, GM)) {
                 addEB('地方', sc.region + '状态消解：' + (sc.name || sc.id) + (sc.reason ? '——' + sc.reason : ''));
+              } else {   // 名字对不上原先一声不吭；现在记未落地，列出该地现有的状态
+                var _scHave = (Array.isArray(_scDiv.statusEffects) ? _scDiv.statusEffects : []).map(function(e) { return e && e.name; }).filter(Boolean);
+                _tmRecordSemanticFailure('region_status_changes.remove', sc.region, '「' + (_scDiv.name || sc.region) + '」没有状态「' + (sc.name || sc.id || '') + '」' + (_scHave.length ? '，现有：' + _scHave.slice(0, 8).join('、') : '，该地眼下没有状态'));
               }
             } else {
-              var _scFx = _rsApi.add(_scDiv, { kind: sc.kind, name: sc.name, desc: sc.desc || sc.reason || '', econPct: sc.econPct, minxinPerTurn: sc.minxinPerTurn, durationTurns: sc.durationTurns, source: 'ai' }, GM);
+              var _scRaw = { kind: sc.kind, name: sc.name, desc: sc.desc || sc.reason || '', econPct: sc.econPct, minxinPerTurn: sc.minxinPerTurn, source: 'ai' };
+              if (sc.durationDays != null && sc.durationDays !== '') _scRaw.durationDays = sc.durationDays;
+              else if (Number(sc.durationTurns) > 0) {
+                var _scST = (typeof TM !== 'undefined' && TM.SimTime) || null;
+                var _scPer = (_scST && typeof _scST.configuredDays === 'function') ? Number(_scST.configuredDays()) : ((typeof _getDaysPerTurn === 'function') ? Number(_getDaysPerTurn()) : 30);
+                _scRaw.durationDays = Number(sc.durationTurns) * (_scPer > 0 ? _scPer : 30);
+              }
+              var _scWhy = typeof _rsApi.invalidReason === 'function' ? _rsApi.invalidReason(_scRaw) : '';
+              var _scFx = _scWhy ? null : _rsApi.add(_scDiv, _scRaw, GM);
               if (_scFx) {
                 addEB('地方', sc.region + '现状态【' + _scFx.name + '】' + (_scFx.econPct ? '·岁入 ' + (_scFx.econPct > 0 ? '+' : '') + Math.round(_scFx.econPct * 100) + '%' : '') + (sc.reason ? '——' + sc.reason : ''));
+              } else {
+                _tmRecordSemanticFailure('region_status_changes.add', sc.region, '状态「' + (sc.name || '') + '」未立：' + (_scWhy || '规整后为空'));
               }
             }
           });
         }
 
         // 处理中国化管辖层级变更（封建/削藩/改土归流等）
-        if (p1.autonomy_changes && Array.isArray(p1.autonomy_changes) && P.adminHierarchy) {
+        if (p1.autonomy_changes && Array.isArray(p1.autonomy_changes) && GM.adminHierarchy) {
           p1.autonomy_changes.forEach(function(ac) {
             if (!ac || !ac.action || !ac.division) return;
             // 查找区划
-            var _targetAutDiv = null;
-            Object.keys(P.adminHierarchy).forEach(function(fk) {
-              var fh = P.adminHierarchy[fk];
+            var _targetAutDiv = null, foundDivisions=new Set();
+            Object.keys(GM.adminHierarchy).forEach(function(fk) {
+              var fh = GM.adminHierarchy[fk];
               if (!fh || !fh.divisions) return;
               (function _w(ds) {
-                ds.forEach(function(d) { if (d.name === ac.division) _targetAutDiv = d; if (d.divisions) _w(d.divisions); });
+                ds.forEach(function(d) { if (d.name === ac.division) foundDivisions.add(d); if (d.children) _w(d.children); if (d.divisions) _w(d.divisions); });
               })(fh.divisions);
             });
-            if (!_targetAutDiv) return;
+            if (foundDivisions.size!==1) return _tmRecordSemanticFailure('autonomy_changes',ac.division,'区划不存在或同名，未授封');
+            _targetAutDiv=foundDivisions.values().next().value;
+            var grantRate=ac.tributeRate==null ? null : global.TM.Vassals.rate(ac.tributeRate,false);
+            if (grantRate==null && ac.tributeRate!=null) return _tmRecordSemanticFailure('autonomy_changes',ac.division,'授封贡率无效');
             // 按动作分支
             if (ac.action === 'enfeoff_prince' || ac.action === 'enfeoff_duke') {
               _targetAutDiv.autonomy = {
+                source: 'autonomy_changes',
                 type: 'fanguo',
                 subtype: ac.subtype || (ac.action === 'enfeoff_prince' ? 'real' : 'nominal'),
                 holder: ac.holder || '',
-                suzerain: (P.playerInfo && P.playerInfo.factionName) || '',
+                suzerain: _tmPlayerFactionName(GM,P),
                 titleType: ac.titleName || '',
                 loyalty: ac.loyalty !== undefined ? ac.loyalty : 80,
-                tributeRate: ac.tributeRate || (ac.subtype === 'real' ? 0.5 : 0.15),
+                tributeRate: grantRate!=null ? grantRate : (ac.subtype === 'real' ? 0.5 : 0.15),
                 grantedTurn: GM.turn
               };
               addEB('\u518C\u5C01', (ac.holder || '某人') + ' 受封为' + (ac.titleName || '王') + '，封地 ' + ac.division);
@@ -3771,46 +3895,52 @@
               }
             } else if (ac.action === 'enfeoff_tusi') {
               _targetAutDiv.autonomy = {
+                source: 'autonomy_changes',
                 type: 'jimi', subtype: null,
                 holder: ac.holder || '',
-                suzerain: (P.playerInfo && P.playerInfo.factionName) || '',
+                suzerain: _tmPlayerFactionName(GM,P),
                 titleType: ac.titleName || '宣慰使',
                 loyalty: ac.loyalty !== undefined ? ac.loyalty : 70,
-                tributeRate: ac.tributeRate || 0.1
+                tributeRate: grantRate!=null ? grantRate : 0.1
               };
               addEB('\u6388\u7F81\u7E3B', (ac.holder || '某部') + ' 授' + (ac.titleName || '宣慰使') + '，镇守 ' + ac.division);
             } else if (ac.action === 'invest_tributary') {
               _targetAutDiv.autonomy = {
+                source: 'autonomy_changes',
                 type: 'chaogong', subtype: null,
                 holder: ac.holder || '',
-                suzerain: (P.playerInfo && P.playerInfo.factionName) || '',
+                suzerain: _tmPlayerFactionName(GM,P),
                 loyalty: ac.loyalty !== undefined ? ac.loyalty : 60,
-                tributeRate: ac.tributeRate || 0.05
+                tributeRate: grantRate!=null ? grantRate : 0.05
               };
               addEB('\u518C\u5C01\u5C5E\u56FD', (ac.holder || '某国') + ' 受册为属国，朝贡 ' + ac.division);
             } else if (ac.action === 'establish_fanzhen') {
               _targetAutDiv.autonomy = {
+                source: 'autonomy_changes',
                 type: 'fanzhen', subtype: null,
                 holder: ac.holder || '',
-                suzerain: (P.playerInfo && P.playerInfo.factionName) || '',
+                suzerain: _tmPlayerFactionName(GM,P),
                 titleType: ac.titleName || '节度使',
                 loyalty: ac.loyalty !== undefined ? ac.loyalty : 50,
-                tributeRate: ac.tributeRate || 0.1
+                tributeRate: grantRate!=null ? grantRate : 0.1
               };
               addEB('\u8BBE\u7F6E\u85E9\u9547', (ac.holder || '') + ' 任' + (ac.titleName || '节度使') + '，镇守 ' + ac.division);
             } else if (ac.action === 'grace_edict') {
               // 推恩令——分封子弟后逐代分薄
               if (_targetAutDiv.autonomy) {
+                _targetAutDiv.autonomy.source='autonomy_changes';
+                delete _targetAutDiv.autonomy._fromLiege;
                 _targetAutDiv.autonomy.gracePartitions = (_targetAutDiv.autonomy.gracePartitions || 0) + 1;
                 var _holder = _targetAutDiv.autonomy.holder;
                 if (_targetAutDiv.autonomy.gracePartitions >= 5) {
                   // 五代后自动回收
-                  _targetAutDiv.autonomy = { type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
+                  _targetAutDiv.autonomy = { source: 'autonomy_changes', type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
                   addEB('\u63A8\u6069\u4EE4', ac.division + ' 五代分封完毕，自然回归直辖');
                 } else {
                   // 削弱藩王实力
-                  _targetAutDiv.autonomy.loyalty = Math.min(100, (_targetAutDiv.autonomy.loyalty || 70) + 5);
-                  _targetAutDiv.autonomy.tributeRate = Math.max(0.05, (_targetAutDiv.autonomy.tributeRate || 0.3) - 0.05);
+                  _targetAutDiv.autonomy.loyalty = Math.min(100, (_targetAutDiv.autonomy.loyalty==null ? 70 : _targetAutDiv.autonomy.loyalty) + 5);
+                  var oldRate=global.TM.Vassals.rate(_targetAutDiv.autonomy.tributeRate,false);
+                  if (oldRate!=null) _targetAutDiv.autonomy.tributeRate=Math.min(oldRate,Math.max(0.05,oldRate-0.05));
                   addEB('\u63A8\u6069\u4EE4', ac.division + ' 行推恩（第' + _targetAutDiv.autonomy.gracePartitions + '代），藩权逐代分薄');
                 }
                 // NPC记忆：持爵者忧虑
@@ -3821,7 +3951,7 @@
             } else if (ac.action === 'abolish_fief') {
               // 削藩——直接回收，引发忠诚暴跌
               var _hld = _targetAutDiv.autonomy && _targetAutDiv.autonomy.holder || '';
-              _targetAutDiv.autonomy = { type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
+              _targetAutDiv.autonomy = { source: 'autonomy_changes', type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
               addEB('\u524A\u85E9', '回收' + _hld + '之封地 ' + ac.division + '，改为直辖');
               // 如果该 holder 对应一个势力，忠诚度暴跌 + 初始化 rebellionRisk
               var _hldFac = (GM.facs || []).find(function(f) { return f.name === _hld; });
@@ -3839,7 +3969,7 @@
             } else if (ac.action === 'tusi_to_liuguan') {
               // 改土归流
               var _oldTusi = _targetAutDiv.autonomy && _targetAutDiv.autonomy.holder || '';
-              _targetAutDiv.autonomy = { type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
+              _targetAutDiv.autonomy = { source: 'autonomy_changes', type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
               addEB('\u6539\u571F\u5F52\u6D41', ac.division + ' 改土归流，设流官');
               if (_oldTusi && typeof NpcMemorySystem !== 'undefined') {
                 NpcMemorySystem.remember(_oldTusi, '祖传土司之位被改流官夺去，族人散失', '恨', 9);
@@ -3847,7 +3977,7 @@
             } else if (ac.action === 'conquer_as_prefecture') {
               // 征讨设郡
               var _oldKing = _targetAutDiv.autonomy && _targetAutDiv.autonomy.holder || '';
-              _targetAutDiv.autonomy = { type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
+              _targetAutDiv.autonomy = { source: 'autonomy_changes', type: 'zhixia', subtype: null, holder: null, suzerain: null, loyalty: 100, tributeRate: 0 };
               addEB('\u5F81\u4F10\u8BBE\u90E1', '征讨' + ac.division + '，于其地置郡');
               if (_oldKing && typeof NpcMemorySystem !== 'undefined') {
                 NpcMemorySystem.remember(_oldKing, '国破家亡，宗社沦丧于 ' + ac.division, '恨', 10);
@@ -3857,254 +3987,35 @@
         }
 
         // 处理行政区划树结构变更（P1/P2/P4）
-        if (p1.admin_division_updates && Array.isArray(p1.admin_division_updates) && P.adminHierarchy) {
-          // 确定玩家行政区划数据
-          var _ahPlayerKey = P.adminHierarchy.player ? 'player' : null;
-          if (!_ahPlayerKey) {
-            var _ahks = Object.keys(P.adminHierarchy);
-            for (var _ki = 0; _ki < _ahks.length; _ki++) {
-              if (P.adminHierarchy[_ahks[_ki]] && P.adminHierarchy[_ahks[_ki]].divisions) { _ahPlayerKey = _ahks[_ki]; break; }
-            }
-          }
-          var _ahPlayer = _ahPlayerKey ? P.adminHierarchy[_ahPlayerKey] : null;
-          if (_ahPlayer) {
-            // 辅助：在树中查找节点（返回 { node, parent, index }）
-            function _findAdminNode(name, divs, parent) {
-              for (var i = 0; i < divs.length; i++) {
-                if (divs[i].name === name) return { node: divs[i], parent: parent, arr: divs, index: i };
-                if (divs[i].children && divs[i].children.length > 0) {
-                  var r = _findAdminNode(name, divs[i].children, divs[i]);
-                  if (r) return r;
-                }
+        if (p1.admin_division_updates && Array.isArray(p1.admin_division_updates)) {
+          // 2026-11-15 区划只留游戏里那份（GM.adminHierarchy），剧本库那份（P）只给开局与编辑器。
+          //   旧写法全改在剧本库那份上：增设的府不收税、撤掉的照收、改名不进游戏，只给 AI 看。
+          //   而游戏那份的户口是严格对账的（上级＝下级之和、全国＝末级之和），旧的增设、撤销、合并、拆分
+          //   只改一个人口数字或凭空给五万口，改名也不同步势力辖地、驻军、地图——搬过来会弄乱户口、税基与名册。
+          //   故这几样先不收、记未落地，待接上户口账与改隶式多处同步后另开写口（行2）；
+          //   得地、失地改走统一领地模块（与地图易主同一个写口）。改制（如四级变三级）旧写法只往事件流写一句、区划不动，
+          //   是假事件，同样记未落地。
+          p1.admin_division_updates.forEach(function(adu) {
+            if (!adu || !adu.action) return;
+            var act = adu.action;
+            if (act === 'territory_gain' || act === 'territory_loss') {
+              var _tfOwner = act === 'territory_gain'
+                ? (_tmPlayerFactionName(GM,P))
+                : (adu.lostTo || adu.newOwner || adu.toFaction || adu.to_faction || adu.owner || adu.faction || adu.to || '');
+              var _tfApi = (typeof TM !== 'undefined' && TM.FactionMembership && typeof TM.FactionMembership.applyProvinceTransfers === 'function') ? TM.FactionMembership : null;
+              if (!adu.division || !_tfOwner || !_tfApi) {
+                _tmRecordSemanticFailure('admin_division_updates.' + act, adu.division || '', !_tfApi ? '统一领地模块未就绪' : (!adu.division ? '缺区划名' : '失地须写明落入哪个势力（lostTo）'));
+                return;
               }
-              return null;
-            }
-
-            p1.admin_division_updates.forEach(function(adu) {
-              if (!adu.action) return;
-              var act = adu.action;
-
-              if (act === 'add') {
-                // 新增行政区到指定上级下
-                var newDiv = {
-                  id: 'div_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9),
-                  name: adu.division || '未命名',
-                  level: adu.level || '',
-                  officialPosition: adu.officialPosition || '',
-                  governor: adu.governor || '',
-                  description: adu.description || '',
-                  population: parseInt(adu.population) || 50000,
-                  prosperity: parseInt(adu.prosperity) || 50,
-                  terrain: adu.terrain || '',
-                  specialResources: adu.specialResources || '',
-                  taxLevel: adu.taxLevel || '\u4E2D',
-                  children: []
-                };
-                if (adu.parentDivision) {
-                  var parentFound = _findAdminNode(adu.parentDivision, _ahPlayer.divisions, null);
-                  if (parentFound) {
-                    if (!parentFound.node.children) parentFound.node.children = [];
-                    parentFound.node.children.push(newDiv);
-                  } else {
-                    _ahPlayer.divisions.push(newDiv); // 找不到上级则添加为顶级
-                  }
-                } else {
-                  _ahPlayer.divisions.push(newDiv);
-                }
-                // 同步到provinceStats
-                if (!GM.provinceStats) GM.provinceStats = {};
-                var _playerFacName = (P.playerInfo && P.playerInfo.factionName) || '';
-                GM.provinceStats[newDiv.name] = {
-                  name: newDiv.name, owner: _playerFacName,
-                  population: newDiv.population, wealth: newDiv.prosperity,
-                  stability: 60, development: Math.round(newDiv.prosperity * 0.8),
-                  taxRevenue: 0, militaryRecruits: 0,
-                  unrest: 15, corruption: 25,
-                  terrain: newDiv.terrain, specialResources: newDiv.specialResources,
-                  governor: newDiv.governor, taxLevel: newDiv.taxLevel
-                };
-                addEB('\u884C\u653F', '\u65B0\u589E\u884C\u653F\u533A\u5212\uFF1A' + newDiv.name + (adu.reason ? '(' + adu.reason + ')' : ''));
-
-              } else if (act === 'remove') {
-                var found = _findAdminNode(adu.division, _ahPlayer.divisions, null);
-                if (found) {
-                  found.arr.splice(found.index, 1);
-                  if (GM.provinceStats && GM.provinceStats[adu.division]) delete GM.provinceStats[adu.division];
-                  addEB('\u884C\u653F', '\u64A4\u9500\u884C\u653F\u533A\u5212\uFF1A' + adu.division + (adu.reason ? '(' + adu.reason + ')' : ''));
-                }
-
-              } else if (act === 'rename') {
-                var found = _findAdminNode(adu.division, _ahPlayer.divisions, null);
-                if (found && adu.newName) {
-                  var oldName = found.node.name;
-                  found.node.name = adu.newName;
-                  // 同步provinceStats
-                  if (GM.provinceStats && GM.provinceStats[oldName]) {
-                    GM.provinceStats[adu.newName] = GM.provinceStats[oldName];
-                    GM.provinceStats[adu.newName].name = adu.newName;
-                    delete GM.provinceStats[oldName];
-                  }
-                  addEB('\u884C\u653F', oldName + '\u6539\u540D\u4E3A' + adu.newName + (adu.reason ? '(' + adu.reason + ')' : ''));
-                }
-
-              } else if (act === 'merge') {
-                // 合并：将源节点数据并入目标节点，删除源节点
-                if (adu.division === adu.mergeInto) return; // 防止自我合并
-                var src = _findAdminNode(adu.division, _ahPlayer.divisions, null);
-                var dst = adu.mergeInto ? _findAdminNode(adu.mergeInto, _ahPlayer.divisions, null) : null;
-                if (src && dst && src.node !== dst.node) {
-                  // 合并人口
-                  dst.node.population = (dst.node.population || 0) + (src.node.population || 0);
-                  // 合并子节点
-                  if (src.node.children && src.node.children.length > 0) {
-                    if (!dst.node.children) dst.node.children = [];
-                    dst.node.children = dst.node.children.concat(src.node.children);
-                  }
-                  src.arr.splice(src.index, 1);
-                  // 同步provinceStats
-                  if (GM.provinceStats) {
-                    var _srcPS = GM.provinceStats[adu.division];
-                    var _dstPS = GM.provinceStats[adu.mergeInto];
-                    if (_srcPS && _dstPS) {
-                      _dstPS.population += _srcPS.population || 0;
-                      _dstPS.taxRevenue += _srcPS.taxRevenue || 0;
-                      _dstPS.militaryRecruits += _srcPS.militaryRecruits || 0;
-                    }
-                    delete GM.provinceStats[adu.division];
-                  }
-                  addEB('\u884C\u653F', adu.division + '\u5E76\u5165' + adu.mergeInto + (adu.reason ? '(' + adu.reason + ')' : ''));
-                }
-
-              } else if (act === 'split') {
-                // 拆分：原节点保留，创建新节点分走部分人口
-                var orig = _findAdminNode(adu.division, _ahPlayer.divisions, null);
-                if (orig && adu.splitResult && Array.isArray(adu.splitResult) && adu.splitResult.length > 0) {
-                  var parentArr = orig.parent ? orig.parent.children : _ahPlayer.divisions;
-                  var splitCount = adu.splitResult.length;
-                  var popPerSplit = Math.floor((orig.node.population || 50000) / (splitCount + 1));
-                  orig.node.population = popPerSplit; // 原节点保留一份
-                  adu.splitResult.forEach(function(newName) {
-                    var newDiv = {
-                      id: 'div_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9),
-                      name: newName, level: orig.node.level || '',
-                      officialPosition: orig.node.officialPosition || '',
-                      governor: '', description: '\u62C6\u5206\u81EA' + adu.division,
-                      population: popPerSplit, prosperity: orig.node.prosperity || 50,
-                      terrain: orig.node.terrain || '', specialResources: '',
-                      taxLevel: orig.node.taxLevel || '\u4E2D', children: []
-                    };
-                    parentArr.push(newDiv);
-                  });
-                  addEB('\u884C\u653F', adu.division + '\u62C6\u5206\u4E3A' + adu.splitResult.join('\u3001') + (adu.reason ? '(' + adu.reason + ')' : ''));
-                }
-
-              } else if (act === 'territory_gain') {
-                // P2: 获得领土 → 创建"未定行政区"临时顶级节点
-                var undetermined = _findAdminNode('\u672A\u5B9A\u884C\u653F\u533A', _ahPlayer.divisions, null);
-                if (!undetermined) {
-                  var undNode = {
-                    id: 'div_undetermined', name: '\u672A\u5B9A\u884C\u653F\u533A',
-                    level: '\u4E34\u65F6', officialPosition: '',
-                    description: '\u65B0\u83B7\u5F97\u9886\u571F\uFF0C\u7B49\u5F85\u7BA1\u7406\u65B9\u6848',
-                    population: 0, prosperity: 30, terrain: '', taxLevel: '\u4E2D',
-                    children: []
-                  };
-                  _ahPlayer.divisions.push(undNode);
-                  undetermined = { node: undNode };
-                }
-                // 添加获得的行政区到未定行政区下
-                var gainDiv = {
-                  id: 'div_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9),
-                  name: adu.division || '\u65B0\u9886\u571F',
-                  level: adu.level || '', officialPosition: adu.officialPosition || '',
-                  governor: '', description: '\u4ECE' + (adu.gainedFrom || '\u654C\u65B9') + '\u83B7\u5F97',
-                  population: parseInt(adu.population) || 30000, prosperity: parseInt(adu.prosperity) || 30,
-                  terrain: adu.terrain || '', specialResources: adu.specialResources || '',
-                  taxLevel: adu.taxLevel || '\u4E2D', children: []
-                };
-                if (!undetermined.node.children) undetermined.node.children = [];
-                undetermined.node.children.push(gainDiv);
-                undetermined.node.population += gainDiv.population;
-                // 同步provinceStats
-                if (!GM.provinceStats) GM.provinceStats = {};
-                var _pfn = (P.playerInfo && P.playerInfo.factionName) || '';
-                GM.provinceStats[gainDiv.name] = {
-                  name: gainDiv.name, owner: _pfn,
-                  population: gainDiv.population, wealth: gainDiv.prosperity,
-                  stability: 40, development: 30,
-                  taxRevenue: 0, militaryRecruits: 0,
-                  unrest: 30, corruption: 30,
-                  terrain: gainDiv.terrain, specialResources: gainDiv.specialResources,
-                  governor: '', taxLevel: gainDiv.taxLevel
-                };
-                addEB('\u9886\u571F', '\u83B7\u5F97\u9886\u571F\uFF1A' + gainDiv.name + '\uFF0C\u7EB3\u5165\u672A\u5B9A\u884C\u653F\u533A' + (adu.reason ? '(' + adu.reason + ')' : ''));
-                // 触发上奏/议程
-                if (GM.memorials) {
-                  GM.memorials.push({
-                    type: 'territory', priority: 'urgent', turn: GM.turn, status: 'pending',
-                    title: '\u65B0\u83B7\u9886\u571F' + gainDiv.name + '\u7BA1\u7406\u65B9\u6848',
-                    content: '\u81E3\u5949\u8868\uFF1A\u65B0\u83B7' + gainDiv.name + '\u5C1A\u672A\u8BBE\u7F6E\u884C\u653F\u533A\u5212\u548C\u5730\u65B9\u5B98\uFF0C\u8BF7\u965B\u4E0B\u5B9A\u593A\u7BA1\u7406\u65B9\u6848\u3002',
-                    from: '\u6709\u53F8', reply: ''
-                  });
-                }
-
-              } else if (act === 'territory_loss') {
-                // P2: 丢失领土 → 数据对玩家清零
-                var lost = _findAdminNode(adu.division, _ahPlayer.divisions, null);
-                if (lost) {
-                  // 记录丢失前数据（供侨置用）
-                  if (!GM._lostTerritories) GM._lostTerritories = {};
-                  GM._lostTerritories[adu.division] = {
-                    node: JSON.parse(JSON.stringify(lost.node)),
-                    lostTo: adu.lostTo || '\u654C\u65B9',
-                    turn: GM.turn
-                  };
-                  // 从玩家树中移除
-                  lost.arr.splice(lost.index, 1);
-                  // 从provinceStats中移除
-                  if (GM.provinceStats && GM.provinceStats[adu.division]) {
-                    delete GM.provinceStats[adu.division];
-                  }
-                  // 递归移除所有子节点的provinceStats
-                  function _removeChildPS(children) {
-                    if (!children) return;
-                    children.forEach(function(c) {
-                      if (GM.provinceStats && GM.provinceStats[c.name]) delete GM.provinceStats[c.name];
-                      if (c.children) _removeChildPS(c.children);
-                    });
-                  }
-                  _removeChildPS(lost.node.children);
-                  addEB('\u9886\u571F', '\u4E22\u5931\u9886\u571F\uFF1A' + adu.division + '\uFF0C\u5F52\u5C5E' + (adu.lostTo || '\u654C\u65B9') + (adu.reason ? '(' + adu.reason + ')' : ''));
-                  // 地方官受影响 + NPC记忆
-                  var _lostGov = lost.node.governor;
-                  if (_lostGov) {
-                    var _lgCh = findCharByName(_lostGov);
-                    if (_lgCh) {
-                      _tmApplyLoyaltyDelta(_lgCh, -10, '\u4EFB\u6240\u5931\u5730', 'admin-territory-lost-governor');
-                      _lgCh.stress = Math.min(100, (_lgCh.stress || 0) + 15);
-                      if (typeof NpcMemorySystem !== 'undefined' && NpcMemorySystem.remember) {
-                        NpcMemorySystem.remember(_lostGov, '\u6240\u8F96' + adu.division + '\u5931\u9677\u4E8E' + (adu.lostTo || '\u654C\u65B9') + '\uFF0C\u5BF9\u6B64\u6DF1\u611F\u7126\u8651\u548C\u7F9A\u803B', '\u5FE7', 7, undefined, { type: 'trauma' }); // \u53C2\u6570\u9519\u4F4D\u4FEE:'trauma'\u66FE\u5360emotion\u4F4D\u00B7importance\u843D\u9ED8\u8BA45\u6C38\u4E0D\u6210\u4F24\u75A4(2026-07-04 \u5BA1\u67E5\u5B9A\u7F6A)
-                      }
-                    }
-                  }
-                  // 触发侨置决策上奏
-                  if (GM.memorials) {
-                    GM.memorials.push({
-                      type: 'territory', priority: 'urgent', turn: GM.turn, status: 'pending',
-                      title: adu.division + '\u5931\u9677\uFF0C\u662F\u5426\u4FA8\u7F6E\uFF1F',
-                      content: '\u81E3\u5949\u8868\uFF1A' + adu.division + '\u5DF2\u5931\u9677\u4E8E' + (adu.lostTo || '\u654C\u65B9') + '\uFF0C\u8BF7\u965B\u4E0B\u5B9A\u593A\u662F\u5426\u4FA8\u7F6E\u6B64\u5730\u884C\u653F\u533A\u5212\u3002',
-                      from: '\u6709\u53F8', reply: '',
-                      _qiaozhiTarget: adu.division
-                    });
-                  }
-                }
-
-              } else if (act === 'reform') {
-                // P4: 行政改革
-                addEB('\u884C\u653F', '\u884C\u653F\u6539\u9769\uFF1A' + (adu.division || '') + ' ' + (adu.description || adu.reason || ''));
+              try {
+                _tfApi.applyProvinceTransfers([{ regionRef: adu.division, newOwner: _tfOwner, reason: adu.reason || (act === 'territory_gain' ? '得地' : '失地') }]);
+              } catch (_tfE) {
+                _tmRecordSemanticFailure('admin_division_updates.' + act, adu.division, String((_tfE && _tfE.message) || _tfE));
               }
-            });
-          }
+              return;
+            }
+            _tmRecordSemanticFailure('admin_division_updates.' + act, adu.division || '', '区划增设、撤销、合并、拆分、改名、改层级须接户口账与多处同步，写口未开，暂不受理');
+          });
         }
 
         // 处理后宫事件
@@ -4285,21 +4196,25 @@
         // 处理文事作品（诗词文赋画等）
         if (p1.cultural_works && Array.isArray(p1.cultural_works) && p1.cultural_works.length > 0) {
           if (!GM.culturalWorks) GM.culturalWorks = [];
-          var _pNameW = (P.playerInfo && P.playerInfo.characterName) || '';
           p1.cultural_works.forEach(function(w) {
             if (!w || !w.author || !w.content || !w.title) return;
+            if (typeof _tmFindPresetCulturalWork === 'function' && _tmFindPresetCulturalWork(GM,w)) return;
             // ── 玩家保护：作者是玩家——除非玩家在本回合诏令中明确命自己作，否则过滤 ──
-            if (_pNameW && w.author === _pNameW) {
+            var authorRef = _tmLivingWriteTarget(w.authorId, null, w.author);
+            var authorCh = authorRef.entity;
+            // Do not credit an unnamed choice among living namesakes or a dead/incorrect ID.
+            if (!authorCh && (authorRef.code !== 'character-not-found' || (w.authorId != null && String(w.authorId).trim()))) return;
+            if (_tmIsPlayerChar(authorCh)) {
               // 检查 motivation 是否 commissioned（由玩家诏令命作）
               if (w.motivation !== 'commissioned' && w.motivation !== 'duty') {
-                addEB('\u8FC7\u6EE4', 'AI 试图让玩家 ' + _pNameW + ' 擅自代行 ' + w.title + '，已过滤');
+                addEB('\u8FC7\u6EE4', 'AI 试图让玩家 ' + authorCh.name + ' 擅自代行 ' + w.title + '，已过滤');
                 return;
               }
             }
             // 补全字段
             var work = {
               id: 'work_T' + GM.turn + '_' + Math.random().toString(36).slice(2, 8),
-              author: w.author,
+              author: authorCh ? authorCh.name : w.author,
               turn: GM.turn,
               date: (typeof getTSText === 'function' ? getTSText(GM.turn) : (w.date || '')),  // engine-deterministic year for this-turn works; ignore AI-hallucinated dates
               location: w.location || '',
@@ -4331,7 +4246,6 @@
               authorTraits: []
             };
             // 记录作者特质快照
-            var authorCh = (typeof _fuzzyFindChar === 'function' ? _fuzzyFindChar(w.author) : null) || findCharByName(w.author);
             if (authorCh) {
               work.authorTraits = Array.isArray(authorCh.traits) ? authorCh.traits.slice() : [];
               // 作者索引
@@ -4346,7 +4260,7 @@
                 var _memText = '作《' + work.title + '》于' + (work.location || '此地') + '——' +
                                (work.mood ? work.mood + '之作' : '') +
                                (work.narrativeContext ? '：' + work.narrativeContext.substring(0, 50) : '');
-                NpcMemorySystem.remember(authorCh.name, _memText, _authorMood, _importance);
+                _tmRememberResolvedChar(authorCh, _memText, _authorMood, _importance);
               }
             }
             GM.culturalWorks.push(work);
@@ -4481,16 +4395,7 @@
               GM._edictLifecycle.push(entry);
             }
             // 推进阶段
-            var stageEntry = {
-              turn: GM.turn,
-              stage: u.stage || 'execution',
-              progress: u.stageProgress || 0,
-              executor: u.executor || '',
-              executorEffectiveness: u.executorEffectiveness || 0.5,
-              resistanceDescription: u.resistanceDescription || '',
-              narrativeSnippet: u.narrativeSnippet || ''
-            };
-            entry.stages.push(stageEntry);
+            _tmAppendEdictStage(entry,u);
             if (u.reformPhase) entry.reformPhase = u.reformPhase;
             if (u.pilotRegion && !entry.pilotRegion) entry.pilotRegion = u.pilotRegion;
             if (Array.isArray(u.expansionRegions)) {
@@ -4509,23 +4414,30 @@
               });
             }
             // 阶段 = sedimentation 标为完成
-            if (u.stage === 'sedimentation') entry.isCompleted = true;
+            if (u.stage === 'sedimentation') {
+              var verdict = TM && TM.ImperialOrders ? TM.ImperialOrders.guardEdict(GM,{edictId:u.edictId,status:'completed'}) : null;
+              entry.reportedCompleted = true;
+              entry.isCompleted = !verdict || verdict.status === 'completed';
+              entry.verificationStatus = verdict && verdict.completionVerified === true ? 'verified' : entry.isCompleted ? 'reported_stage' : 'pending_review';
+            }
 
             // 应用 currentEffects 到资源/阶层
-            if (u.currentEffects && typeof u.currentEffects === 'object') {
+            if (!u._effectsRouted && u.currentEffects && typeof u.currentEffects === 'object') {
               Object.keys(u.currentEffects).forEach(function(k) {
+                if (/^(stateTreasury|privateTreasury|guoku|neitang)(?:\.(money|grain|cloth))?$/.test(k)) {
+                  _tmRecordSemanticFailure('fiscal',u.edictId,'诏令收支须另具财务凭据，本项尚未入账');
+                  return;
+                }
                 var v = parseFloat(u.currentEffects[k]) || 0;
                 entry.totalEffects[k] = (entry.totalEffects[k] || 0) + v;
                 // 已有变量：直接应用
                 if (GM.vars && GM.vars[k]) {
                   GM.vars[k].value = Math.max(GM.vars[k].min || 0, Math.min(GM.vars[k].max || 999999999, (GM.vars[k].value || 0) + v));
-                } else if (k === 'stateTreasury' && typeof GM.stateTreasury === 'number') {
-                  GM.stateTreasury = Math.max(0, GM.stateTreasury + v);
                 }
               });
             }
             // 阶层影响 → classSatisfaction / unrest 联动
-            if (u.classesAffected && typeof u.classesAffected === 'object' && GM.classes) {
+            if (!u._effectsRouted && u.classesAffected && typeof u.classesAffected === 'object' && GM.classes) {
               Object.keys(u.classesAffected).forEach(function(cls) {
                 var info = u.classesAffected[cls] || {};
                 var impact = parseFloat(info.impact) || 0;
@@ -4555,25 +4467,12 @@
                 }
               });
             }
-            // 势力影响 → factionRelations / playerRelation 联动
+            // 诏令只改变受影响一方对发令方的态度，不虚构反向。
             if (u.factionsAffected && typeof u.factionsAffected === 'object' && GM.facs) {
               Object.keys(u.factionsAffected).forEach(function(fn) {
-                var info = u.factionsAffected[fn] || {};
-                var delta = parseFloat(info.relation_delta) || 0;
-                var fObj = (GM.facs || []).find(function(f) { return f.name === fn; });
-                if (fObj) {
-                  if (delta) fObj.playerRelation = Math.max(-100, Math.min(100, (fObj.playerRelation || 0) + delta));
-                  if (info.attitude_shift && info.attitude_shift !== fObj.attitude) {
-                    fObj.attitude = info.attitude_shift;
-                    addEB('外交', fn + '因诏令转向' + info.attitude_shift + (info.reason ? '（' + info.reason + '）' : ''));
-                  }
-                  // 存入势力历史大事
-                  if (!Array.isArray(fObj.historicalEvents)) fObj.historicalEvents = [];
-                  if (Math.abs(delta) >= 5) {
-                    fObj.historicalEvents.push({ turn: GM.turn, event: '对' + ((P.playerInfo && P.playerInfo.factionName) || '我方') + '诏令的反应', impact: (delta > 0 ? '关系+' : '关系') + delta });
-                    if (fObj.historicalEvents.length > 30) fObj.historicalEvents = fObj.historicalEvents.slice(-30);
-                  }
-                }
+                var info = u.factionsAffected[fn];
+                var effect = info && TM.Factions.edictEffect(GM,fn,info);
+                if (effect !== true) _tmRecordSemanticFailure('edict_lifecycle_update.factionsAffected',fn,effect || '缺少势力影响');
               });
             }
             // 党派影响 → influence / agenda_history 联动
@@ -4583,7 +4482,7 @@
                 var infDelta = parseFloat(info.influence_delta) || 0;
                 var pObj = (GM.parties || []).find(function(pp) { return pp.name === pn; });
                 if (pObj) {
-                  if (infDelta) pObj.influence = Math.max(0, Math.min(100, (pObj.influence || 50) + infDelta));
+                  if (!u._effectsRouted && infDelta) pObj.influence = Math.max(0, Math.min(100, (pObj.influence || 50) + infDelta));
                   // 写入议程演进
                   if (info.agenda_impact || info.reason) {
                     if (!Array.isArray(pObj.agenda_history)) pObj.agenda_history = [];
@@ -4634,78 +4533,51 @@
           });
         }
 
-        // 处理 AI 授功名出身（门荫/捐纳/军功/吏进/特赐/加衔）——结构化出身生成路径
+        // 处理 AI 授功名出身（门荫/捐纳/军功/吏进/特赐/加衔）——结构化出身生成路径；逐条调落法 landGongmingGrant（推演两分·推2b-3 人物六抽出）
         if (p1.gongming_grants && Array.isArray(p1.gongming_grants) && p1.gongming_grants.length > 0 && window.TMGongming) {
-          var _gmPName = (P.playerInfo && P.playerInfo.characterName) || '';
-          var _gmActLbl = { menyin: '荫叙', nazi: '捐纳例监', junggong: '录军功', lijin: '吏员升流', enci: '特赐进士出身' };
-          p1.gongming_grants.forEach(function(gg) {
-            if (!gg || !gg.name || !gg.action) return;
-            if (_gmPName && gg.name === _gmPName) { addEB('过滤', 'AI 试图改君上功名出身，已过滤'); return; }
-            var _gch = (typeof findCharByName === 'function') ? findCharByName(gg.name) : null;
-            if (!_gch) return;
-            try {
-              if (gg.action === 'honor' && gg.honor) {
-                TMGongming.addHonor(_gch, String(gg.honor), GM);
-                addEB('功名', gg.name + ' 加衔「' + gg.honor + '」' + (gg.reason ? '·' + gg.reason : ''));
-              } else if (TMGongming.PRODUCTION_PRESETS && TMGongming.PRODUCTION_PRESETS[gg.action]) {
-                TMGongming.grantPreset(_gch, gg.action, { tier: gg.tier, honors: gg.honor ? [String(gg.honor)] : undefined, turn: GM.turn }, GM);
-                addEB('功名', gg.name + ' 由' + (_gmActLbl[gg.action] || gg.action) + '授功名' + (gg.reason ? '·' + gg.reason : ''));
-              }
-            } catch (_gge) {}
-          });
+          p1.gongming_grants.forEach(function(gg) { _tmLandGongmingGrant(gg); });
         }
 
-        // ①·C4 流寇处置（AI roving_actions→剿/抚·走 PhaseF3 API·邸报由 API 出·单行避混 CRLF）
-        if (p1.roving_actions && Array.isArray(p1.roving_actions) && typeof PhaseF3 !== 'undefined') { p1.roving_actions.forEach(function(ra){ if(!ra||!ra.action) return; try { var _rid=ra.id||ra.name; if(/suppress|剿|镇压|平叛|围剿/.test(ra.action)) PhaseF3.suppressRovingRebel(_rid, Number(ra.force)||30000); else if(/pacify|抚|招抚|招安|赦/.test(ra.action)) PhaseF3.pacifyRovingRebel(_rid); } catch(_re){} }); }
 
-        // ④·G 名额杠杆（AI keju_quota_change→调 quotaPerExam·夹50-1500·下一科 _kejuMobilityFlow 据此 throttle 士人受阻·单行避混 CRLF）
-        if (p1.keju_quota_change && typeof p1.keju_quota_change === 'object' && typeof P !== 'undefined' && P && P.keju) { var _kq = p1.keju_quota_change, _kcur = Number(P.keju.quotaPerExam) || 0, _knv = (_kq.value != null) ? Number(_kq.value) : (_kcur + (Number(_kq.delta) || 0)); if (isFinite(_knv)) { _knv = Math.max(50, Math.min(1500, Math.round(_knv))); if (_knv !== _kcur) { P.keju.quotaPerExam = _knv; if (typeof addEB === 'function') addEB('科举', '诏调科举名额 ' + _kcur + '→' + _knv + (_kq.reason ? '·' + _kq.reason : '') + (_knv < _kcur ? '（取士益严·恐激士林怨望）' : '（广开取士·然稀清流增优免）')); } } }
+        // ④·G 名额杠杆（AI keju_quota_change→调 quotaPerExam·夹50-1500·下一科 _kejuMobilityFlow 据此 throttle 士人受阻）
+        _tmLandExamPlaces(p1);
 
-        // 处理 AI 功名升降（立功涨/失职减·失败全表由 AI 按情节报责任人·激活既有 FAILURE_DELTA 全表）
+        // 处理 AI 功名升降（立功涨/失职减·失败全表由 AI 按情节报责任人·激活既有 FAILURE_DELTA 全表）；逐条调落法 landMeritChange（推演两分·推2b-3 人物六抽出）
         if (p1.merit_changes && Array.isArray(p1.merit_changes) && p1.merit_changes.length > 0 && window.CharEconEngine) {
-          var _mcPName = (P.playerInfo && P.playerInfo.characterName) || '';
-          p1.merit_changes.forEach(function(mc) {
-            if (!mc || !mc.name) return;
-            if (_mcPName && mc.name === _mcPName) return; // 君上功名不受 AI 改
-            var _mch = (typeof findCharByName === 'function') ? findCharByName(mc.name) : null;
-            if (!_mch) return;
-            try {
-              if (mc.kind === 'failure' && window.TMPromotion) {
-                var _fd = TMPromotion.failureDelta(mc.failureType || 'task_botched');
-                if (_fd) { CharEconEngine.adjustVirtueMerit(_mch, _fd, mc.reason || mc.failureType || '失职'); addEB('功名', mc.name + ' 因「' + (mc.reason || mc.failureType || '失职') + '」失功名 ' + Math.abs(_fd)); }
-              } else {
-                if (CharEconEngine.addAchievement) CharEconEngine.addAchievement(_mch, Math.min(20, Number(mc.amount) || 8), mc.reason || '立功');
-                addEB('功名', mc.name + ' 以「' + (mc.reason || '功绩') + '」著功名');
-              }
-            } catch (_mce) {}
-          });
+          p1.merit_changes.forEach(function(mc) { _tmLandMeritChange(mc, { legacyFirstFailure: true }); });
         }
 
         // 处理 NPC 互动
         if (p1.npc_interactions && Array.isArray(p1.npc_interactions) && p1.npc_interactions.length > 0) {
-          var _pName = (P.playerInfo && P.playerInfo.characterName) || '';
           p1.npc_interactions.forEach(function(it) {
             if (!it || !it.type || !it.actor || !it.target) return;
-            // ── 玩家保护：actor=玩家的 autonomous 互动一律过滤（玩家应通过诏令/批奏疏/问对自行操作）──
-            if (_pName && (it.actor === _pName)) {
-              addEB('\u8FC7\u6EE4', 'AI 试图替玩家 ' + _pName + ' 擅自互动(' + it.type + '→' + it.target + ')，已过滤');
+            var _interactionLedger = global.TM && global.TM.NPC && global.TM.NPC.ActionLedger;
+            if (_interactionLedger && _interactionLedger.owns(it.type)) {
+              _interactionLedger.ingest(it, 'main_ai:npc_interactions');
               return;
             }
-            if (!_tmNpcLedgerPreflight({ source: 'main_ai:npc_interactions', kind: 'npc_interaction', actor: it.actor, type: it.type, behaviorType: it.type, target: it.target, action: it.description || '' }, 'AI NPC互动已阻止')) return;
+            // ── 玩家保护：actor=玩家的 autonomous 互动一律过滤（玩家应通过诏令/批奏疏/问对自行操作）──
+            // The old relations writer uses names; do not let it guess between namesakes.
+            var _actorCh = _tmResolveNpcPerson(it.actorId, it.characterId, it.actor);
+            var _targetCh = _tmResolveNpcPerson(it.targetId, null, it.target);
+            if (!_actorCh || !_targetCh) return;
+            if (_tmIsPlayerChar(_actorCh)) {
+              addEB('\u8FC7\u6EE4', 'AI 试图替玩家 ' + _actorCh.name + ' 擅自互动(' + it.type + '→' + it.target + ')，已过滤');
+              return;
+            }
+            if (!_tmNpcLedgerPreflight({ source: 'main_ai:npc_interactions', kind: 'npc_interaction', actor: _actorCh.name, characterId: _actorCh.id, type: it.type, behaviorType: it.type, target: _targetCh.name, targetId: _targetCh.id, action: it.description || '' }, 'AI NPC互动已阻止')) return;
             if (typeof applyNpcInteraction !== 'function') return;
-            var extra = { description: it.description || '' };
-            var ok = applyNpcInteraction(it.actor, it.target, it.type, extra);
+            var extra = { description: it.description || '', actorRef: _actorCh, targetRef: _targetCh };
+            var ok = applyNpcInteraction(_actorCh.name, _targetCh.name, it.type, extra);
             if (ok) {
               var typeInfo = (typeof NPC_INTERACTION_TYPES !== 'undefined' && NPC_INTERACTION_TYPES[it.type]) ? NPC_INTERACTION_TYPES[it.type].label : it.type;
-              _tmNpcLedgerRecord({ source: 'main_ai:npc_interactions', kind: 'npc_interaction', actor: it.actor, type: it.type, behaviorType: it.type, target: it.target, action: it.description || typeInfo || '', result: it.result || '', status: 'applied', uiRoutes: ['relations', 'memory'] });
+              _tmNpcLedgerRecord({ source: 'main_ai:npc_interactions', kind: 'npc_interaction', actor: _actorCh.name, characterId: _actorCh.id, type: it.type, behaviorType: it.type, target: _targetCh.name, targetId: _targetCh.id, action: it.description || typeInfo || '', result: it.result || '', status: 'applied', uiRoutes: ['relations', 'memory'] });
               addEB('\u4EBA\u7269', it.actor + '→' + it.target + ' ' + typeInfo + (it.description ? '：' + it.description : ''));
               // ── 名望/贤能涨跌（由行为定义查询）──
               try {
                 var _typeDef = (typeof NPC_INTERACTION_TYPES !== 'undefined' && NPC_INTERACTION_TYPES[it.type]) ? NPC_INTERACTION_TYPES[it.type] : null;
                 var _cEng = (typeof CharEconEngine !== 'undefined') ? CharEconEngine : null;
                 if (_typeDef && _cEng) {
-                  var _actorCh = (typeof findCharByName==='function') ? findCharByName(it.actor) : null;
-                  var _targetCh = (typeof findCharByName==='function') ? findCharByName(it.target) : null;
                   if (_actorCh && _typeDef.fameActor) _cEng.adjustFame(_actorCh, _typeDef.fameActor, typeInfo+'→'+it.target);
                   if (_targetCh && _typeDef.fameTarget) _cEng.adjustFame(_targetCh, _typeDef.fameTarget, '被'+it.actor+typeInfo);
                   // 功名×SCALE 对齐 0-15000 尺度·仅正政绩(举荐/调和/师徒等)入功名;负的(构陷/背叛)属政治品行·#3 功名=政绩不直接扣
@@ -4719,28 +4591,28 @@
                 var _friendly = ['recommend','guarantee','petition_jointly','private_visit','invite_banquet','gift_present','duel_poetry','celebrate_birthday','propose_match','seek_instruction','gift_medicine','welcome_feast','express_gratitude'].indexOf(it.type) >= 0;
                 var _emo = _aggressive ? '怒' : (_friendly ? '喜' : '平');
                 var _wt = _aggressive ? 6 : (_friendly ? 4 : 3);
-                if (it.actor && it.actor !== _pName) {
-                  NpcMemorySystem.remember(it.actor, '我对 ' + it.target + ' ' + typeInfo + (it.description ? '：' + it.description.slice(0,30) : ''), _emo, _wt);
-                }
-                if (it.target && it.target !== _pName) {
-                  NpcMemorySystem.remember(it.target, ' ' + it.actor + ' 对我 ' + typeInfo + (it.description ? '——' + it.description.slice(0,30) : ''), _aggressive ? '恨' : _emo, _wt);
+                _tmRememberResolvedChar(_actorCh, '我对 ' + it.target + ' ' + typeInfo + (it.description ? '：' + it.description.slice(0,30) : ''), _emo, _wt);
+                if (!_tmIsPlayerChar(_targetCh)) {
+                  _tmRememberResolvedChar(_targetCh, ' ' + it.actor + ' 对我 ' + typeInfo + (it.description ? '——' + it.description.slice(0,30) : ''), _aggressive ? '恨' : _emo, _wt);
                 }
               }
               // 涉及第三方——记入他们的记忆·并与 actor 结轻社交纽带（批辛·多人雅集：宴集/诗会/饯行的与会者同席之谊）
               if (Array.isArray(it.involvedOthers) && typeof NpcMemorySystem !== 'undefined') {
                 var _tieN = 0;   // 走 AffinityMap 因其为玩家可见系统(图志关系页读)·+2 轻纽带·封顶6人·死者/玩家跳过
+                var _seenWitnesses = new Set();
                 it.involvedOthers.forEach(function(n) {
-                  if (!n || n === _pName) return;
-                  NpcMemorySystem.remember(n, '见 ' + it.actor + ' 对 ' + it.target + ' ' + typeInfo, '平', 3);
-                  if (n !== it.actor && _tieN < 6 && typeof AffinityMap !== 'undefined') {
-                    var _invCh = (typeof findCharByName === 'function') ? findCharByName(n) : null;
-                    if (!_invCh || _invCh.alive !== false) { AffinityMap.add(it.actor, n, 2, '同席·' + typeInfo); _tieN++; }
+                  var _invCh = _tmExactNpcName(n, false);
+                  if (!_invCh || _tmIsPlayerChar(_invCh) || _seenWitnesses.has(_invCh)) return;
+                  _seenWitnesses.add(_invCh);
+                  _tmRememberResolvedChar(_invCh, '见 ' + it.actor + ' 对 ' + it.target + ' ' + typeInfo, '平', 3);
+                  if (_invCh !== _actorCh && _tieN < 6 && typeof AffinityMap !== 'undefined' && _tmNpcAffinityNameSafe(_invCh) && _tmNpcAffinityNameSafe(_actorCh)) {
+                    AffinityMap.add(_actorCh.name, _invCh.name, 2, '同席·' + typeInfo); _tieN++;
                   }
                 });
               }
               // ── NPC 对玩家行为的分发 ──
-              if (_pName && it.target === _pName) {
-                _dispatchNpcActionToPlayer(it, typeInfo);
+              if (_tmIsPlayerChar(_targetCh) && _tmNpcUniqueRosterName(_actorCh)) {
+                _dispatchNpcActionToPlayer(it, typeInfo, _actorCh);
               }
               // ── publicKnown 的 NPC 间互动 → 起居注风闻 + 风闻录事 ──
               if (it.publicKnown) {
@@ -4782,14 +4654,14 @@
         }
 
         // 辅助：NPC 对玩家的互动分发到相应 tab
-        function _dispatchNpcActionToPlayer(it, typeInfo) {
+        function _dispatchNpcActionToPlayer(it, typeInfo, actorCh) {
           if (!GM) return;
-          var actor = it.actor, desc = it.description || typeInfo;
+          var actor = actorCh.name, desc = it.description || typeInfo;
           var turn = GM.turn;
           var date = typeof getTSText==='function'?getTSText(turn):'';
           // 势力守卫(owner 2026-06)：弹章/荐表=臣→君奏疏·须本朝臣子。异势力角色不上奏疏给玩家(其私信/通报仍可走鸿雁·见下分支)。
           // actor 解析为真实角色且非本朝→视为「非本朝臣」;无名职衔(解析为 null)属本朝官·放行。
-          var _actorChDp = (typeof findCharByName==='function') ? findCharByName(actor) : null;
+          var _actorChDp = actorCh;
           var _actorNonCourt = !!(_actorChDp && typeof _memSameFactionAsPlayer === 'function' && !_memSameFactionAsPlayer(_actorChDp));
           // 按 type 分发
           if (it.type === 'impeach' || it.type === 'slander' || it.type === 'expose_secret') {
@@ -4823,14 +4695,14 @@
             // R: 旧版只填 from/to/letterType/content/turn/status·缺 _npcInitiated/sentTurn/deliveryTurn/
             //    fromLocation·导致 Section 3 不接管·UI 不显示「回书/摘入」按钮·日期渲染异常
             if (!GM.letters) GM.letters = [];
-            var _actorCh = (typeof findCharByName === 'function') ? findCharByName(actor) : null;
-            var _capital = GM._capital || '京城';
+            var _actorCh = actorCh;
+            var _capital = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
             var _fromLoc = (_actorCh && _actorCh.location) || '远方';
             var _dpv1 = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
             var _nowD1 = (typeof getCurrentGameDay === 'function') ? getCurrentGameDay() : (turn-1)*_dpv1;
             GM.letters.push({
               id: 'letter_auto_'+Date.now()+'_'+Math.random().toString(36).slice(2,5),
-              from: actor, to: '玩家',
+              from: actor, to: '玩家', toId: GM.playerCharacterId,
               fromLocation: _fromLoc, toLocation: _capital,
               letterType: it.type === 'gift_present' ? 'gift' : 'intelligence',
               content: (it.giftPurpose ? '（' + it.giftPurpose + '之礼）' : '') + desc,   // 批辛·giftPurpose(贺寿/求情/谢恩)进鸿雁文案
@@ -4852,11 +4724,11 @@
           } else if (it.type === 'condole' || it.type === 'celebrate_birthday' || it.type === 'farewell_feast' || it.type === 'welcome_feast') {
             // 批辛·吊唁/贺寿/饯行/接风 → 在京者阶下求见·在外者鸿雁附书（按在京与否路由）
             if (_actorChDp && typeof _tmIsForeignCourtChar === 'function' && _tmIsForeignCourtChar(_actorChDp)) return;
-            var _feCap = GM._capital || '京城', _feLoc = _actorChDp && _actorChDp.location;
+            var _feCap = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城')), _feLoc = _actorChDp && _actorChDp.location;
             if (!_feLoc || (typeof _isSameLocation === 'function' ? _isSameLocation(_feLoc, _feCap) : String(_feLoc) === String(_feCap))) {
               (GM._pendingAudiences = GM._pendingAudiences || []).push({ name: actor, reason: desc, turn: turn });   // arch-ok·dispatch 既有玩家求见队列写口(镜像 private_visit 分支)
             } else {
-              (GM.letters = GM.letters || []).push({ id: 'letter_auto_'+Date.now()+'_'+Math.random().toString(36).slice(2,5), from: actor, to: '玩家', fromLocation: _feLoc||'远方', toLocation: _feCap, letterType: 'personal', content: desc, sentTurn: turn, deliveryTurn: turn, _sentDay: 0, _deliveryDay: 0, _travelDays: 0, status: 'delivered', urgency: 'normal', _npcInitiated: true, _replyExpected: false, _playerRead: false, _sendMode: 'multi_courier' });   // arch-ok·dispatch 既有鸿雁写口(镜像 gift_present 分支)
+              (GM.letters = GM.letters || []).push({ id: 'letter_auto_'+Date.now()+'_'+Math.random().toString(36).slice(2,5), from: actor, to: '玩家', toId: GM.playerCharacterId, fromLocation: _feLoc||'远方', toLocation: _feCap, letterType: 'personal', content: desc, sentTurn: turn, deliveryTurn: turn, _sentDay: 0, _deliveryDay: 0, _travelDays: 0, status: 'delivered', urgency: 'normal', _npcInitiated: true, _replyExpected: false, _playerRead: false, _sendMode: 'multi_courier' });   // arch-ok·dispatch 既有鸿雁写口(镜像 gift_present 分支)
             }
           } else if (it.type === 'express_gratitude' || it.type === 'intercede' || it.type === 'petition_retire') {
             // 批辛·谢恩→谢表·求情→讼冤·乞休→乞休疏（本朝臣工上奏疏·pending·乞休疏批红接线见 tm-memorials._commitMemorialDecisions）
@@ -4877,7 +4749,7 @@
 
         // 处理势力深度互动
         if (p1.faction_interactions_advanced && Array.isArray(p1.faction_interactions_advanced) && p1.faction_interactions_advanced.length > 0) {
-          var _pFac = (P.playerInfo && P.playerInfo.factionName) || '';
+          var _pFac = _tmPlayerFactionName(GM,P);
           p1.faction_interactions_advanced.forEach(function(it) {
             if (!it || !it.type || !it.from || !it.to) return;
             // ── 玩家势力保护：from=玩家势力的主动宣战/结盟/毁约等一律过滤——这些只能由玩家诏令触发 ──
@@ -4968,12 +4840,12 @@
           if (diplomaticTypes.indexOf(it.type) >= 0) {
             if (!GM.letters) GM.letters = [];
             // R: 旧版缺 _npcInitiated/sentTurn/deliveryTurn·to 用"朝廷"与其它路径不一致·补齐
-            var _capital2 = GM._capital || '京城';
+            var _capital2 = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
             var _dpv2 = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 30;
             var _nowD2 = (typeof getCurrentGameDay === 'function') ? getCurrentGameDay() : (turn-1)*_dpv2;
             GM.letters.push({
               id: 'letter_diplomatic_'+Date.now()+'_'+Math.random().toString(36).slice(2,5),
-              from: from, to: '玩家',
+              from: from, to: '玩家', toId: GM.playerCharacterId,
               fromLocation: from + '·使节', toLocation: _capital2,
               letterType: 'diplomatic',
               subtype: it.type,
@@ -5091,7 +4963,7 @@
                 // NPC记忆：所有在朝NPC记住新国策
                 if (typeof NpcMemorySystem !== 'undefined') {
                   (GM.chars || []).forEach(function(c) {
-                    if (c.alive !== false && !c.isPlayer && c.officialTitle) {
+                    if (c.alive !== false && !_tmIsPlayerChar(c) && c.officialTitle) {
                       NpcMemorySystem.remember(c.name, '朝廷推行新国策：' + pc.name, '平', 4);
                     }
                   });
@@ -5099,14 +4971,12 @@
                 if (typeof GameEventBus !== 'undefined') GameEventBus.emit('policy:enacted', { name: pc.name, reason: pc.reason });
               }
             } else if (pc.action === 'remove') {
-              var _idx = GM.customPolicies.findIndex(function(cp) { return cp.name === pc.name || cp.id === pc.name; });
-              if (_idx >= 0) {
-                GM.customPolicies.splice(_idx, 1);
+              if (_tmLandPolicyRemoval(GM, pc.name)) {
                 addEB('国策', '废除国策：' + pc.name + (pc.reason ? '（' + pc.reason + '）' : ''));
                 // NPC记忆：在朝NPC记住国策废除
                 if (typeof NpcMemorySystem !== 'undefined') {
                   (GM.chars || []).forEach(function(c) {
-                    if (c.alive !== false && !c.isPlayer && c.officialTitle) {
+                    if (c.alive !== false && !_tmIsPlayerChar(c) && c.officialTitle) {
                       NpcMemorySystem.remember(c.name, '朝廷废除国策：' + pc.name, '平', 4);
                     }
                   });
@@ -5194,7 +5064,7 @@
           if (P.timeline) {
             var _allTL = [].concat(P.timeline.past||[]).concat(P.timeline.future||[]);
             p1.timeline_triggers.forEach(function(tt) {
-              if (!tt.name) return;
+              if (!tt || !tt.name) return;
               var evt = _allTL.find(function(t) { return (t.name === tt.name || t.event === tt.name) && !t.triggered; });
               if (evt) {
                 evt.triggered = true;
@@ -5206,14 +5076,16 @@
             });
           }
           // 2. 也查找编辑器定义的事件（GM.events）
-          if (GM.events && GM.events.length > 0) {
+          if ((GM.events && GM.events.length > 0) || (GM.nativeWorld && GM.nativeWorld.events && GM.nativeWorld.events.length)) {
             p1.timeline_triggers.forEach(function(tt) {
-              if (!tt.name) return;
-              var gmEvt = GM.events.find(function(e) { return e.name === tt.name && !e.triggered; });
+              if (!tt || (!tt.name && !tt.eventId)) return;
+              var gmEvt = (global.TM && global.TM.NativeWorld && global.TM.NativeWorld.enabled(GM)) ? global.TM.NativeWorld.resolveEvent(GM,tt) : GM.events.find(function(e) { return e.name === tt.name && !e.triggered; });
+              if(gmEvt&&gmEvt.triggered)return;
               if (gmEvt) {
                 gmEvt.triggered = true;
                 gmEvt.triggeredTurn = GM.turn;
                 gmEvt.triggeredResult = tt.result || '';
+                if(global.TM&&global.TM.NativeWorld&&global.TM.NativeWorld.enabled(GM)&&!global.TM.NativeWorld.eventVisible(GM,gmEvt))return;
                 // v0.2\u00B7\u4E8B\u4EF6\u5E76\u5165\u5FA1\u6848\u65F6\u653F:\u88AB AI \u89E6\u53D1\u7684\u7F16\u8F91\u5668\u4E8B\u4EF6\u82E5\u5E26 choices(\u5F85\u73A9\u5BB6\u51B3\u65AD)\u2192 \u8FDB currentIssues \u5FA1\u6848\u65F6\u653F\u00B7\u8BA9\u73A9\u5BB6\u5728\u90A3\u91CC\u6289\u62E9(\u5F00\u5173\u5F00\u00B7\u590D\u7528\u5F00\u5C40\u4E8B\u4EF6 issue \u7ED3\u6784)\u3002
                 //   \u65E0 choices(\u7EAF\u53D9\u4E8B/\u7EAF effect \u4E8B\u4EF6)\u2192 \u8D70\u539F addEB \u4E8B\u4EF6\u680F\u64AD\u62A5(\u8FD1\u4E8B\u901A\u77E5)\u3002\u5F00\u5173\u5173 \u2192 \u5168\u8D70\u539F addEB(\u96F6\u56DE\u5F52)\u3002
                 // 选项来源:choices(开局/史实式·tianqi7 用此)优先·playerChoices(剧本作者玩家选项·{label,consequence})兜底映射→choice 结构。
@@ -5231,7 +5103,7 @@
                       id: _evIid, sourceEventId: gmEvt.id || '',
                       title: gmEvt.name || '\u4E8B\u4EF6', description: gmEvt.narrative || gmEvt.description || '',
                       category: gmEvt.importance === '\u5173\u952E' ? '\u5173\u952E\u51B3\u7B56' : '\u8981\u4E8B',
-                      status: 'pending', raisedTurn: GM.turn, raisedDate: GM._gameDate || '',
+                      status: 'pending', raisedTurn: GM.turn, raisedDate: typeof getTSText === 'function' ? getTSText(GM.turn) : '',
                       choices: _evChoices.slice(),
                       linkedChars: gmEvt.linkedChars || [], linkedFactions: gmEvt.linkedFactions || [],
                       longTermConsequences: gmEvt.longTermConsequences || null,
@@ -5251,78 +5123,16 @@
             });
           }
         }
-        // 1.1: 处理诏令执行反馈——支持跨回合长期诏令的追报+连锁效应累积
-        if (p1.edict_feedback && Array.isArray(p1.edict_feedback) && GM._edictTracker) {
-          p1.edict_feedback.forEach(function(ef) {
-            if (!ef.content && !ef.edictId) return;
-            var tracker = null;
-            // Path 1: 按 edictId 精确匹配（AI 若遵循指示会填 edictId）
-            if (ef.edictId) {
-              tracker = GM._edictTracker.find(function(t) { return t.id === ef.edictId; });
-            }
-            // Path 2: 按 content 模糊匹配本回合 pending
-            if (!tracker && ef.content) {
-              tracker = GM._edictTracker.find(function(t) {
-                return t.turn === GM.turn && t.status === 'pending' && t.content.indexOf(ef.content.slice(0, 10)) >= 0;
-              });
-            }
-            // Path 3: 跨回合匹配·对前回合未收束诏令追报
-            if (!tracker && ef.content) {
-              tracker = GM._edictTracker.find(function(t) {
-                return t.turn < GM.turn && (t.status==='executing'||t.status==='partial'||t.status==='obstructed'||t.status==='pending_delivery')
-                  && t.content.indexOf(ef.content.slice(0, 10)) >= 0;
-              });
-            }
-            // Path 4: 按类别匹配本回合 pending
-            if (!tracker) {
-              tracker = GM._edictTracker.find(function(t) { return t.turn === GM.turn && t.status === 'pending'; });
-            }
-            if (tracker) {
-              // 远方诏令——信使未送达前强制pending_delivery
-              if (tracker._remoteTargets && tracker._letterIds && tracker._letterIds.length > 0) {
-                var _allDelivered = tracker._letterIds.every(function(lid) {
-                  var lt = (GM.letters||[]).find(function(l){ return l.id === lid; });
-                  return lt && (lt.status === 'delivered' || lt.status === 'returned' || lt.status === 'replying');
-                });
-                if (!_allDelivered) {
-                  tracker.status = 'pending_delivery';
-                  tracker.feedback = ef.feedback || '信使尚在途中，目标NPC未收到诏令';
-                  tracker.progressPercent = 0;
-                  return;
-                }
-              }
-              // 旧回合追报·连锁效应累积（不覆盖·累加）
-              if (tracker.turn < GM.turn) {
-                if (!tracker._chainEffects) tracker._chainEffects = [];
-                tracker._chainEffects.push({
-                  turn: GM.turn, status: ef.status || 'executing',
-                  effect: ef.feedback || ef.content || '',
-                  progress: parseInt(ef.progressPercent) || tracker.progressPercent || 0
-                });
-                // 累积进度·不倒退
-                var newProg = parseInt(ef.progressPercent) || 0;
-                if (newProg > (tracker.progressPercent || 0)) tracker.progressPercent = newProg;
-                tracker.status = ef.status || tracker.status;
-                tracker.feedback = ef.feedback || tracker.feedback;
-              } else {
-                // 本回合新诏令·初次设置
-                tracker.status = ef.status || 'executing';
-                tracker.assignee = ef.assignee || tracker.assignee || '';
-                tracker.feedback = ef.feedback || '';
-                tracker.progressPercent = parseInt(ef.progressPercent) || (ef.status === 'completed' ? 100 : 50);
-              }
-              // 受阻/完成推送到 eventBus 供 数值变化说明立即展示
-              if (ef.status === 'obstructed') {
-                addEB('\u8BCF\u4EE4\u53D7\u963B', tracker.category + '\uFF1A' + tracker.content.slice(0,40) + ' \u2014 ' + (ef.feedback || '\u6267\u884C\u53D7\u963B'));
-              } else if (ef.status === 'completed') {
-                addEB('\u8BCF\u4EE4\u529F\u6210', tracker.category + '\uFF1A' + tracker.content.slice(0,40) + ' \u2014 ' + (ef.feedback || '\u5DF2\u8F7D\u65BD\u884C'));
-              } else if (ef.status === 'partial') {
-                addEB('\u8BCF\u4EE4\u90E8\u884C', tracker.category + '\uFF1A' + tracker.content.slice(0,40) + ' \u2014 ' + (ef.feedback || '\u90E8\u5206\u6267\u884C'));
-              } else if (tracker.turn < GM.turn) {
-                addEB('\u8BCF\u4EE4\u8FDB\u5C55', tracker.category + '\uFF1A' + tracker.content.slice(0,30) + ' \u8FDB\u5C55 ' + (tracker.progressPercent||0) + '% \u2014 ' + (ef.feedback || ''));
-              }
-            }
-          });
+        // 人事记录只供展示，不反喂给已结算的 personnel_changes 兜底写口。
+        if (_officePlan) {
+          personnelChanges = personnelChanges.slice();
+          _officePlan.finish(personnelChanges, _tmRecordSemanticFailure, _officeSyncFailed);
+        }
+        // Same-turn execution receipts are derived after all domain writers finish.
+        if (TM.EdictOutcomes) {
+          var _edictEffects = TM.EdictEffects ? TM.EdictEffects.finish(GM, ctx, p1) : [];
+          ctx.record.edictReports = TM.EdictOutcomes.receive(GM, p1, ctx.input.edicts || {}, GM.turn, _edictEffects,
+            ctx.input.edictActions && ctx.input.edictActions.payArrears);
         }
       }else{
         shizhengji="\u63A8\u6F14\u5B8C\u6210";
@@ -5399,7 +5209,7 @@
   function _tmNpcLedgerRecord(raw) {
     try {
       var L = _tmNpcLedger();
-      if (L && L.record) L.record(raw, { markHandled: true });
+      if (L && L.record) L.record(raw, { markHandled: false });
     } catch(_npcLedgerRecordErr) {}
   }
 

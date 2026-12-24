@@ -49,17 +49,19 @@
     personnel_changes: 'array',
     gongming_grants: 'array',
     merit_changes: 'array',
-    vassal_changes: 'array', title_changes: 'array', building_changes: 'array',
+    vassal_changes: 'array', title_changes: 'array', building_changes: 'array', building_decisions: 'array',
     region_status_changes: 'array',
     admin_changes: 'array', admin_division_updates: 'array',
     harem_events: 'array', tech_civic_unlocks: 'array', policy_changes: 'array',
     scheme_actions: 'array', timeline_triggers: 'array',
     current_issues_update: 'array',
     character_memory_updates: 'array',
+    long_term_memory_updates: 'array',
     // 生灭周期
     party_create: 'array', party_splinter: 'array', party_merge: 'array', party_dissolve: 'array',
     faction_create: 'array', faction_succession: 'array', faction_dissolve: 'array',
     class_emerge: 'array', class_revolt: 'array', class_dissolve: 'array',
+    captive_release: 'array',
     // 行动类
     npc_actions: 'array', npc_interactions: 'array',
     npc_letters: 'array', npc_correspondence: 'array', cultural_works: 'array',
@@ -73,13 +75,34 @@
     hidden_moves: 'array', fengwen_snippets: 'array', call_court_works: 'array',
     anyPathChanges: 'array', events: 'array', changes: 'array',
     appointments: 'array', institutions: 'array', regions: 'array', localActions: 'array',
+    // ── 2026-09-18 补全·玩家实测 AI 经常输出但 schema 没认的字段 ──
+    // 这些都是 AI 在 sc1/sc1b/sc1c 主提示中被告知可以输出的字段·schema 漏认会被误判幻觉警告刷屏
+    turn_summary: 'string',           // 回合总结（SC1 常用）
+    shizhengji_basis: 'string',       // 时政记参考依据
+    resource_changes: 'object',        // 资源调整·走 fiscal/population 类通道
+    faction_ai_outcomes: 'array',     // 势力 AI 推演结果（sc1c 主产）
+    // ── 2026-09-18 补全·SC1 主提示史记字段（prompt 已引导·schema 漏认会误判幻觉）──
+    player_status: 'string',          // 玩家角色政治/生存状态（截图实测被误报 unknown）
+    player_inner: 'string',           // 玩家角色内心独白
+    szj_title: 'string',              // 时政记副标题（sc1d 主产）
+    szj_summary: 'string',            // 时政记一句话总结（sc1d 主产）
+    zhengwen: 'string',               // 政文/史臣曰（sc1d 可选）
+    houren_xishuo: 'string',          // 后人戏说（sc2 可选）
+    basis_refs: 'array',              // sc1d 依据列表（只读追溯）
     // 其他
+    relation_changes: 'object', affinity_changes: 'array', goal_updates: 'array',
+    office_aggregate: 'array', party_agenda_shift: 'array', revolt_precursor: 'array',
+    revolt_suppress: 'array', revolt_amnesty: 'array', commitment_update: 'array',
+    revolt_transform: 'array', autonomy_changes: 'array', palace_changes: 'array',
+    edict_relations: 'array', economic_advice: 'string',
     geoData: 'object', memorials: 'array', letters: 'array',
     bigyear: 'object', bigYearEvent: 'object'
   };
 
   // ─── 已废弃字段（fallback） ───
-  var DEPRECATED_FIELDS_FALLBACK = {};
+  var DEPRECATED_FIELDS_FALLBACK = {
+    office_dismissals: 'office_assignments（action 填 dismiss）'
+  };
 
   // ─── 关键子字段必填检查（fallback） ───
   var REQUIRED_SUBFIELDS_FALLBACK = {
@@ -89,6 +112,7 @@
     harem_events: ['type'],
     current_issues_update: ['action'],
     character_memory_updates: ['actor', 'memory', 'confidence', 'source_refs'],
+    long_term_memory_updates: ['kind', 'memory', 'confidence', 'source_refs'],
     party_changes: ['name'],
     party_relation_changes: ['party', 'target'],
     class_changes: ['name'],
@@ -112,6 +136,10 @@
     if (v === null || v === undefined) return 'null';
     if (Array.isArray(v)) return 'array';
     return typeof v;
+  }
+
+  function usableRef(v) {
+    return typeof v === 'string' ? v.trim().length > 0 : Number.isSafeInteger(v);
   }
 
   function validate(output, tag, mode) {
@@ -155,6 +183,8 @@
       stats.knownKeys++;
 
       var actual = _typeOf(output[key]);
+      // Current SC1 uses text/object; older responses used basis objects and resource arrays.
+      if (key === 'shizhengji_basis' && actual === 'object' || key === 'resource_changes' && actual === 'array') expected = actual;
       if (expected === 'array' && actual !== 'array') {
         errors.push('[type] `' + key + '` 应为 array，实际为 ' + actual);
         return;
@@ -183,6 +213,13 @@
             return;
           }
           required.forEach(function(sub) {
+            if (sub === 'name' && (key === 'class_changes' || key === 'party_changes')) {
+              var idKey = key === 'class_changes' ? 'classId' : 'partyId';
+              if (!usableRef(item.name) && !usableRef(item[idKey]) && !usableRef(item.id)) {
+                warnings.push('[missing] ' + key + '[' + idx + '] 缺在册 name 或 ' + idKey);
+              }
+              return;
+            }
             if (item[sub] === undefined || item[sub] === null || item[sub] === '') {
               warnings.push('[missing] ' + key + '[' + idx + '].' + sub + ' 缺失');
             }

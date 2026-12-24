@@ -21,13 +21,16 @@
     costFactor: 0.12, costCap: 8
   };
 
+  var HS = (global.TM && global.TM.OfficeHolderState) || (typeof require === 'function' ? require('./tm-office-holder-state.js') : null);
   function _fn(n) { return (typeof global[n] === 'function') ? global[n] : null; }
-  function _holderChar(GM, name) { if (!name) return null; var f = _fn('findCharByName'); if (f) return f(name); return (GM.chars || []).find(function (c) { return c && c.name === name; }) || null; }
+  function _holderChar(GM, p) { return HS ? HS.read(GM,p).primary : null; }
   function _rankLvl(p) { var g = _fn('getRankLevel'); return g ? g(p.rank) : 99; }
   function _countPowers(p) { var n = 0, pw = p && p.powers; if (pw) POWER_KEYS.forEach(function (k) { if (pw[k]) n++; }); return n; }
 
   function _reformKind(reform) {
+    if (global.TM && global.TM.OfficeCreation && global.TM.OfficeCreation.isCreation(reform)) return 'add';
     var d = String((reform && reform.reformDetail) || (reform && reform.kind) || '');
+    if (reform && (reform.kind === 'authority_transfer' || reform.kind === 'tenure_policy' || /权责|职权|权限转移|任职地域|离任/.test(d))) return 'authorityTransfer';
     if (/增设|新设|增置|创设/.test(d)) return 'add';
     if (/裁撤|废除|罢省|省并|裁/.test(d)) return (reform && reform.position) ? 'abolishPos' : 'abolishDept';
     if (/改名|更名/.test(d)) return 'rename';
@@ -39,11 +42,11 @@
   function _affectedHolders(GM, reform, kind) {
     var out = [];
     if (!GM || !GM.officeTree) return out;
-    function collectAll(nd) { (nd.positions || []).forEach(function (p) { if (p.holder) out.push({ dept: nd.name, p: p }); }); (nd.subs || []).forEach(collectAll); }
+    function collectAll(nd) { (nd.positions || []).forEach(function (p) { if (HS && HS.read(GM,p).occupied) out.push({ dept: nd.name, p: p }); }); (nd.subs || []).forEach(collectAll); }
     (function walk(ns) {
       (ns || []).forEach(function (n) {
         if ((kind === 'abolishDept' || kind === 'merge') && n.name === reform.dept) collectAll(n);
-        else if (kind === 'abolishPos' && n.name === reform.dept) (n.positions || []).forEach(function (p) { if (p.name === reform.position && p.holder) out.push({ dept: n.name, p: p }); });
+        else if (kind === 'abolishPos' && n.name === reform.dept) (n.positions || []).forEach(function (p) { if (p.name === reform.position && HS && HS.read(GM,p).occupied) out.push({ dept: n.name, p: p }); });
         if (n.subs) walk(n.subs);
       });
     })(GM.officeTree);
@@ -83,10 +86,10 @@
         (function walkOv(ns) {
           (ns || []).forEach(function (n) {
             (n.positions || []).forEach(function (p) {
-              if (!p || !p.holder || !p.powers) return;
+              if (!p || !p.powers || !HS || !HS.read(GM,p).occupied) return;
               var taken = newKeys.filter(function (k) { return p.powers[k]; });
               if (!taken.length) return;
-              var ch = _holderChar(GM, p.holder), w = 0;
+              var ch = _holderChar(GM, p), w = 0;
               var lvl = _rankLvl(p); if (lvl <= 3) w += F.headHigh; else if (lvl <= 6) w += F.headMid;
               w += taken.length * F.perPower;
               var loy = ch && ch.loyalty;
@@ -95,7 +98,7 @@
               w = Math.round(w * F.addOverlapMul);
               if (w <= 0) return;
               overlapSum += w;
-              affected.push({ dept: n.name, pos: p.name, holder: p.holder, weight: w, powersTaken: taken });
+              affected.push({ dept: n.name, pos: p.name, holder: HS.read(GM,p).label, weight: w, powersTaken: taken });
             });
             if (n.subs) walkOv(n.subs);
           });
@@ -106,7 +109,7 @@
     if (kind === 'abolishPos' || kind === 'abolishDept' || kind === 'merge') {
       var mul = (kind === 'merge') ? F.mergeMul : 1;
       _affectedHolders(GM, reform, kind).forEach(function (it) {
-        var p = it.p, ch = _holderChar(GM, p.holder), w = 0;
+        var p = it.p, ch = _holderChar(GM, p), w = 0;
         var lvl = _rankLvl(p); if (lvl <= 3) w += F.headHigh; else if (lvl <= 6) w += F.headMid;
         w += _countPowers(p) * F.perPower;
         var loy = ch && ch.loyalty;
@@ -114,7 +117,7 @@
         else if (loy != null && loy > F.loyalAbove) w -= F.loyalSub;
         w = Math.round(w * mul);
         resistance += w;
-        affected.push({ dept: it.dept, pos: p.name, holder: p.holder, weight: w });
+        affected.push({ dept: it.dept, pos: p.name, holder: HS.read(GM,p).label, weight: w });
       });
     }
     // 典章·祖制副作用（Wave5 双刃·副作用侧·王朝越僵）：典章越厚→朝野守成·改制普遍阻力↑（count-based·封顶+20）。
@@ -160,7 +163,7 @@
     try { if (typeof global.GuokuEngine !== 'undefined' && typeof global.GuokuEngine.ensureModel === 'function') global.GuokuEngine.ensureModel(); } catch (e) {}
     var g = GM.guoku;
     if (!g || (Number(g.balance) || 0) < amount) return false;
-    g.balance -= amount;   // arch-ok 开办费国库真扣·镜像 GuokuEngine.Actions.openGranary 支出范式(与 tm-revolt-inference._spendSilver 同款裁定)
+    g.balance -= amount;   // arch-ok 开办费国库真扣·镜像 GuokuEngine.Actions.openGranary 支出范式
     try { if (g.ledgers && g.ledgers.money) g.ledgers.money.stock = g.balance; } catch (e) {}   // arch-ok 同上·账本 stock 同步
     try { if (typeof global.addEB === 'function') global.addEB('朝代', label + '·帑出 ' + amount + ' 两'); } catch (e) {}
     return true;
@@ -188,9 +191,65 @@
    * @param {object} reform { reformDetail, dept, position?, newDept?, newRank?, reason? }
    * @returns {{applied:boolean, summary:string}}
    */
-  function applyReformToTree(GM, reform) {
-    if (!GM || !GM.officeTree) return { applied: false, summary: '无官制' };
+  function applyReformToTree(GM, reform, options) {
+    if (!GM) return {applied:false,summary:'无当前世界'};
+    if (global.TM && global.TM.NativeWorld && global.TM.NativeWorld.enabled(GM) && !global.TM.NativeWorld.allowed(GM, 'reform', reform.authorityFactionId || GM.startContext.playerFactionId, reform.regionId, options && options.actorCharacterId)) return {applied:false,code:'native-reform-authority-denied',summary:'当前政治授权不允许此处改制'};
+    if (GM.officeTree == null && global.TM && global.TM.OfficeCreation && global.TM.OfficeCreation.isCreation(reform)) {
+      if (options && options.preview) return applyReformToTree(Object.assign({},GM,{officeTree:[]}),reform,options);
+      var emptyPlan = global.TM.OfficeCreation.prepare([], reform);
+      if (!emptyPlan.ok) return {applied:false,summary:emptyPlan.summary};
+      GM.officeTree = []; // arch-ok: canonical office-reform writer initializes a missing tree only after creation authorization
+    }
+    if (!Array.isArray(GM.officeTree)) return {applied:false,summary:'官制树结构无效，未覆盖旧数据'};
+    if (global.TM && global.TM.OfficeCreation && global.TM.OfficeCreation.isCreation(reform)) {
+      var creation = global.TM.OfficeCreation, canonical = creation.normalize(reform), charter = reform._charter;
+      if (charter && charter.name && !(canonical.position && !canonical.newDept) && !_treeHasName(GM.officeTree, charter.name)) {
+        if (canonical.newDept) canonical.newDept = charter.name; else canonical.dept = charter.name;
+      }
+      var plan = creation.prepare(GM.officeTree, canonical, charter ? _charterPositions(charter, !!reform._charterDiscount) : null);
+      if (!plan.ok) return { applied: false, summary: plan.summary, code: plan.code };
+      if (global.TM && global.TM.NativeWorld && global.TM.NativeWorld.enabled(GM)) {
+        plan.node.authorityFactionId = plan.parent && plan.parent.authorityFactionId || GM.startContext.playerFactionId;
+        plan.additions.forEach(function(p){p.holderId=null;});
+      }
+      if (plan.unchanged) return { applied: false, unchanged: true, summary: '官制已在册，无须重复设立：' + plan.path.join('／'), nodeId: plan.node.id };
+      if (options && options.preview) return { applied: false, canApply: true, summary: plan.summary };
+      if (!plan.existing) {
+        if (plan.parent) { if (!Array.isArray(plan.parent.subs)) plan.parent.subs = []; plan.parent.subs.push(plan.node); }
+        else GM.officeTree.push(plan.node); // arch-ok: existing office-reform owner is the canonical department-structure writer
+        if (charter && charter.desc) plan.node.desc = charter.desc;
+      }
+      if (!Array.isArray(plan.node.positions)) plan.node.positions = [];
+      plan.additions.forEach(function (p) { plan.node.positions.push(p); });
+      if (charter) reform._charterLanded = plan.additions.map(function (p) { return p.name; });
+      _recordDz(GM, plan.postOnly ? canonical.dept + '/' + canonical.position : plan.node.name, plan.node.name);
+      return { applied: true, summary: plan.summary, nodeId: plan.node.id };
+    }
     var kind = _reformKind(reform), tree = GM.officeTree, dept = reform.dept, pos = reform.position, newDept = reform.newDept;
+    if (kind === 'authorityTransfer') {
+      var fromRow = reform.fromPositionId ? (HS && HS.position(GM, { positionId: reform.fromPositionId })) : null;
+      var toRow = reform.toPositionId ? (HS && HS.position(GM, { positionId: reform.toPositionId })) : null;
+      if (!fromRow || !toRow || fromRow.pos === toRow.pos) return { applied: false, summary: '权责转移需要唯一的源职位与目标职位' };
+      var source = fromRow.pos, target = toRow.pos, sourceTenure = source.officeTenure || source.tenure || source.dutyRules || {}, targetTenure = target.officeTenure || target.tenure || target.dutyRules || {};
+      sourceTenure = JSON.parse(JSON.stringify(sourceTenure)); targetTenure = JSON.parse(JSON.stringify(targetTenure));
+      var authorityKey = reform.authorityKey || 'leave_decision';
+      if (!sourceTenure.leave) sourceTenure.leave = {};
+      if (!targetTenure.delegation) targetTenure.delegation = {};
+      if (authorityKey === 'leave_decision') {
+        sourceTenure.leave.decisionPositionId = target.id; sourceTenure.leave.authorityRef = '';
+      } else if (authorityKey === 'delegate') {
+        sourceTenure.delegation.grantorPositionId = target.id; sourceTenure.delegation.allowed = true;
+      } else if (authorityKey === 'jurisdiction') {
+        sourceTenure.jurisdictionIds = Array.isArray(reform.jurisdictionIds) ? reform.jurisdictionIds.slice() : sourceTenure.jurisdictionIds || [];
+      } else if (authorityKey === 'duty_location') {
+        sourceTenure.usualDutyLocationId = reform.usualDutyLocationId || sourceTenure.usualDutyLocationId || '';
+      } else return { applied: false, summary: '未支持的职任权责调整类型' };
+      if (reform.maxDays != null) { if (!sourceTenure.leave) sourceTenure.leave = {}; sourceTenure.leave.maxDays = Number(reform.maxDays); }
+      source.officeTenure = sourceTenure; source._officeTenureRevision = Number(source._officeTenureRevision || 0) + 1;
+      if (!Array.isArray(source._officeReformHistory)) source._officeReformHistory = [];
+      source._officeReformHistory.push({ id: reform.actionId || reform._key || 'reform', turn: GM.turn, authorityKey: authorityKey, fromPositionId: source.id, toPositionId: target.id, source: 'office_reform' });
+      return { applied: true, summary: '职任权责已由' + (fromRow.pos.name || fromRow.pos.id) + '转交' + (target.name || target.id), sourcePositionId: source.id, targetPositionId: target.id, authorityKey: authorityKey };
+    }
     if (kind === 'add') {
       if (pos) {
         var added = false;
@@ -224,6 +283,15 @@
       return { applied: removed, summary: removed ? ('裁撤' + dept + pos) : ('未找到' + dept + pos) };
     }
     if (kind === 'abolishDept') {
+      if (reform.deptId) {
+        var matches = []; _walkTree(tree, function (n) { if (n.id === reform.deptId) matches.push(n); });
+        if (matches.length === 0) return { applied: false, unchanged: true, summary: '目标官署已不在树中' };
+        if (matches.length !== 1) return { applied: false, summary: '官署 ID 不唯一，未裁撤' };
+        var target = matches[0];
+        (function vacate(nd) { (nd.positions || []).forEach(function (p) { if (p.holder) _vacateHolder(GM, nd.name, p.name, p.holder); }); (nd.subs || []).forEach(vacate); })(target);
+        (function remove(ns) { var index = ns.indexOf(target); if (index >= 0) { ns.splice(index, 1); return; } ns.forEach(function (n) { if (n.subs) remove(n.subs); }); })(tree);
+        _abolishDz(GM, target.name); return { applied: true, summary: '裁撤' + target.name };
+      }
       _walkTree(tree, function (n) { if (n.name === dept) (function collect(nd) { (nd.positions || []).forEach(function (p) { if (p.holder) _vacateHolder(GM, nd.name, p.name, p.holder); }); (nd.subs || []).forEach(collect); })(n); });
       GM.officeTree = tree.filter(function (d) { return d.name !== dept; });
       (function delSub(ns) { ns.forEach(function (n) { if (n.subs) { n.subs = n.subs.filter(function (s) { return s.name !== dept; }); delSub(n.subs); } }); })(GM.officeTree);
@@ -258,7 +326,14 @@
     return (hw + hq) / 2;
   }
   function _difficultyOf() { var P = global.P || {}; return DIFF_MAP[(P.conf && P.conf.difficulty) || ''] || 'standard'; }
-  function _reformKey(oc) { return (oc.reformDetail || '') + '|' + (oc.dept || '') + '|' + (oc.position || '') + '|' + (oc.newDept || ''); }
+  function _reformKey(oc) {
+    var key = (oc.reformDetail || '') + '|' + (oc.kind || '') + '|' + (oc.dept || '') + '|' + (oc.position || '') + '|' + (oc.newDept || '') + '|' + (oc.fromPositionId || '') + '|' + (oc.toPositionId || '') + '|' + (oc.authorityKey || '');
+    if (global.TM && global.TM.OfficeCreation && global.TM.OfficeCreation.isCreation(oc)) {
+      key += '|' + JSON.stringify([oc.deptId || '', oc.deptPath || [], oc.newRank || '', oc.positions || [],
+        oc.establishedCount, oc.headCount, oc.count, oc.salary, oc.powers, oc.authority]);
+    }
+    return key;
+  }
   // AI verdict 护栏：机械 band 是地板·AI 只能更严(加阻)不能更宽(放水)。准0<部分1<拖2<驳3
   var _VRANK = { '准': 0, '部分': 1, '拖': 2, '驳': 3 };
   function _matchAiVerdict(list, item) {
@@ -277,10 +352,14 @@
   // 玩家改制诏入拟制态队列（去重·不即落）
   function enqueuePendingReform(GM, oc, turn) {
     if (!GM || !oc) return null;
+    if (global.TM && global.TM.OfficeCreation) oc = global.TM.OfficeCreation.normalize(oc) || oc;
     if (!Array.isArray(GM._pendingReforms)) GM._pendingReforms = [];
     var key = _reformKey(oc);
-    if (GM._pendingReforms.some(function (r) { return r.status === '拟制中' && r._key === key; })) return null;
-    var item = { _key: key, reformDetail: oc.reformDetail, dept: oc.dept, position: oc.position || '', newDept: oc.newDept || '', newRank: oc.newRank || '', reason: oc.reason || '', proposedTurn: (turn != null ? turn : (GM.turn || 0)), status: '拟制中', stalls: 0 };
+    if (GM._pendingReforms.some(function (r) { return r.status === '拟制中' && _reformKey(r) === key; })) return null;
+    var item = { _key: key, kind: oc.kind || '', reformDetail: oc.reformDetail, dept: oc.dept, position: oc.position || '', newDept: oc.newDept || '', newRank: oc.newRank || '', reason: oc.reason || '', proposedTurn: (turn != null ? turn : (GM.turn || 0)), status: '拟制中', stalls: 0 };
+    ['positions', 'deptId', 'deptPath', 'establishedCount', 'headCount', 'count', 'salary', 'powers', 'authority', 'fromPositionId', 'toPositionId', 'authorityKey', 'jurisdictionIds', 'maxDays', 'dutyMode', 'usualDutyLocationId'].forEach(function (key) {
+      if (oc[key] !== undefined) item[key] = JSON.parse(JSON.stringify(oc[key]));
+    });
     GM._pendingReforms.push(item);
     return item;
   }
@@ -306,6 +385,16 @@
         else aiNote = '·廷议无异议';                                                                                                                                          // AI 更宽则被机械护栏吞(不放水)
       }
       var who = r.affected.map(function (a) { return a.holder; }).join('、');
+      if ((band === '准' || band === '部分') && global.TM && global.TM.OfficeCreation && global.TM.OfficeCreation.isCreation(item)) {
+        if (band === '部分' && item._charter) item._charterDiscount = true;
+        var preflight = applyReformToTree(GM, item, { preview: true });
+        if (!preflight.canApply) {
+          item.status = preflight.unchanged ? '已在册' : '未施行';
+          if (addEB) addEB(preflight.unchanged ? '官制核对' : '官制未施行', preflight.summary);
+          results.push({ item: item, band: item.status, applied: false, unchanged: !!preflight.unchanged, reason: preflight.summary });
+          return; // 结构未获实际落地时不扣开办费，也不虚报“准行”。
+        }
+      }
       // 章程开办费国库闸(设衙门批一)：裁定虽准·帑廪不支→按拖处置(有司执奏·拖满则寝)·树不动银不扣
       if ((band === '准' || band === '部分') && item._charter && item._charter.setupCost && !_spendGuoku(GM, item._charter.setupCost, '开衙·' + (item._charter.name || item.dept))) {
         item.stalls = (item.stalls || 0) + 1;

@@ -11,6 +11,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const syncer = require('./sync-official-scenarios.js');
+const { serializeScenarioExpression } = require('./official-scenario-expression.js');
+const { spawnSync } = require('child_process');
 
 let assertions = 0;
 function ok(condition, label) {
@@ -29,45 +31,36 @@ function main() {
   const artifact = (relative) => built.files.get(path.join(syncer.REPO_ROOT, ...relative.split('/')))
     || built.files.get(path.join(syncer.WEB_ROOT, ...relative.replace(/^web\//, '').split('/')));
 
-  const seeder = artifact('web/tm-official-scenario-bundle.js');
   const preview = artifact('web/preview/official-scenarios-bundle.js');
   const reset = artifact('web/preview/scenario-editor-reset-data.js');
-  ok(typeof seeder === 'string' && typeof preview === 'string' && typeof reset === 'string', 'seeder/preview/reset artifacts registered');
+  ok(typeof preview === 'string' && typeof reset === 'string', 'preview/reset artifacts registered');
+  const seederBundle = path.join(syncer.WEB_ROOT, 'tm-official-scenario-bundle.js');
+  ok(!built.files.has(seederBundle) && !fs.existsSync(seederBundle), 'no second seeder bundle: the builtins are the only shipped copy');
 
   built.entries.forEach((entry) => {
-    const compact = JSON.stringify(entry.data);
     const builtin = artifact('web/' + entry.builtin);
-    ok(builtin.includes('var scenario = ' + compact + ';'), entry.key + ' builtin embeds the complete root JSON');
+    ok(builtin.includes('var scenario = ' + serializeScenarioExpression(entry.data) + ';'), entry.key + ' builtin embeds the complete lossless root expression');
     ok(builtin.split('\n').length <= 20, entry.key + ' builtin remains reviewable compact output');
-    ok(seeder.includes('"data":' + compact), entry.key + ' seeder embeds the complete root JSON');
-    ok(preview.includes('"' + entry.key + '":' + compact), entry.key + ' editor preview embeds the complete root JSON');
+    ok(builtin.includes('global.TMOfficialScenarioBuiltins[scenario.id] = scenario;'), entry.key + ' builtin feeds the standalone registry (desktop seeder/preview/tests)');
+    const expression = serializeScenarioExpression(entry.data);
+    ok(preview.includes(JSON.stringify(entry.id) + ':' + JSON.stringify(entry.key)), entry.key + ' editor preview adapter maps the builtin id to its key');
+    ok(!preview.includes(expression.slice(0, 200)), entry.key + ' editor preview no longer embeds a second data copy');
     if (entry.key === 'tianqi7') {
-      const marker = '"scenario":';
-      const start = reset.lastIndexOf(marker) + marker.length;
-      const end = reset.lastIndexOf('};\n})(typeof window');
-      const embedded = start >= marker.length && end > start ? reset.slice(start, end) : '';
-      let differences = [];
-      if (embedded !== compact && embedded) {
-        const resetScenario = JSON.parse(embedded);
-        const keys = new Set(Object.keys(resetScenario).concat(Object.keys(entry.data)));
-        differences = Array.from(keys).filter((key) => JSON.stringify(resetScenario[key]) !== JSON.stringify(entry.data[key]));
-      }
-      ok(
-        embedded === compact,
-        'editor reset embeds the complete Tianqi root JSON'
-          + ' (embedded=' + embedded.length + '/' + sha256(embedded)
-          + ', root=' + compact.length + '/' + sha256(compact)
-          + ', differingKeys=' + differences.join(',') + ')'
-      );
+      ok(reset.includes('data.scenario = ' + serializeScenarioExpression(entry.data) + ';'),
+        'editor reset embeds the complete lossless Tianqi runtime expression');
     }
 
     const bundledPath = path.join(syncer.WEB_ROOT, 'bundled-scenarios', entry.filename);
     if (fs.existsSync(bundledPath)) {
       const bundled = fs.readFileSync(bundledPath);
-      ok(bundled.equals(Buffer.from(entry.raw, 'utf8')), entry.key + ' bundled JSON is byte-identical to root JSON');
+      ok(bundled.equals(Buffer.from(entry.runtimeJson, 'utf8')), entry.key + ' bundled JSON is the complete runtime form of the root JSON');
     } else {
-      ok(artifact('web/bundled-scenarios/' + entry.filename) === entry.raw, entry.key + ' bundled JSON is ready for release staging');
+      ok(artifact('web/bundled-scenarios/' + entry.filename) === entry.runtimeJson, entry.key + ' bundled JSON is ready for release staging');
     }
+    ok(entry.data.map && entry.data.mapData && entry.data.map !== entry.data.mapData
+      && JSON.stringify(entry.data.map) === JSON.stringify(entry.data.mapData),
+      entry.key + ' runtime form carries map and an independent identical mapData');
+    ok(!('mapData' in JSON.parse(entry.raw)), entry.key + ' root JSON stores the map once (no mapData)');
   });
 
   const manifestPath = path.join(syncer.WEB_ROOT, 'bundled-scenarios', 'manifest.json');
@@ -91,6 +84,14 @@ function main() {
     ok(meta.counts.characters === (entry.data.characters || []).length, entry.key + ' metadata counts are correct');
   });
 
+  // Format checks above supplement, never replace, full executed-consumer parity.
+  for (const mode of ['builtin', 'game', 'preview', 'editor-reset']) {
+    const child = spawnSync(process.execPath, [path.join(__dirname, 'verify-official-aggregate-worker.js'), mode],
+      { encoding:'utf8', timeout:180000, maxBuffer:1024*1024 });
+    if (child.status !== 0) throw new Error(mode + ' complete consumer parity failed: ' + (child.stderr || child.error || child.stdout));
+    const result = JSON.parse(child.stdout.trim().split(/\r?\n/).pop());
+    ok(result.ok && result.checks >= (mode === 'editor-reset' ? 5 : built.entries.length), mode + ' all executed values and object isolation verified');
+  }
   console.log('PASS assertions=' + assertions);
 }
 

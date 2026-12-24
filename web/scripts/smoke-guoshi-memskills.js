@@ -63,7 +63,7 @@ AA.memories.recall('需求', null, mockSel).then(function (blk) {
     }
     return Promise.resolve({ text: '', toolCalls: [{ id: 't3', name: 'finish', input: { summary: '完成测试：看了技能并记了记忆。' } }] });
   };
-  return AA.runAuthoringLoop(draft, '把张三丰满一下', { caller: mockCaller, cfg: {}, maxIterations: 6 }).then(function (r) {
+  return AA.runAuthoringLoop(draft, '把张三丰满一下', { caller: mockCaller, cfg: {}, maxIterations: 6, toolPacks: ['knowledge'] }).then(function (r) {
     ok(/可用技能/.test(sawSystem) && /人物塑造章法/.test(sawSystem) && /疆域与地图调整法/.test(sawSystem), 'system 含技能清单(内置+能力包)');
     ok(/相关记忆/.test(sawFirstUser) && /bg-0/.test(sawFirstUser) && !/bg-1/.test(sawFirstUser), '召回选择性注入首条 user');
     ok(!AA.memories.list().some(function (m) { return m.name === 'owner-pref'; }) && r.sideEffects.length === 1, 'agent saveMemory 先暂存·运行期不越过玩家批准');
@@ -76,11 +76,8 @@ AA.memories.recall('需求', null, mockSel).then(function (blk) {
   var fs2 = require('fs'), path2 = require('path');
   var uiSrc = fs2.readFileSync(path2.resolve(__dirname, '..', 'editor-authoring-agent-ui-icons.js'), 'utf8') + fs2.readFileSync(path2.resolve(__dirname, '..', 'editor-authoring-agent-ui.js'), 'utf8') + fs2.readFileSync(path2.resolve(__dirname, '..', 'editor-authoring-agent-ui-render.js'), 'utf8');
   var adSrc = fs2.readFileSync(path2.resolve(__dirname, '..', 'preview', 'scenario-editor-reset-adapters.js'), 'utf8');
-  ok(/function showMemoriesUI/.test(uiSrc) && /function showSkillsUI/.test(uiSrc) && /function showPacksUI/.test(uiSrc) && /function showUsageUI/.test(uiSrc), 'UI 四卡函数在(记忆册/技能册/能力包/用量)');
-  ok(/showMemories: showMemoriesUI/.test(uiSrc), 'UI 四卡导出 TM_AuthoringAgentUI(供 je-cmdk 调)');
-  ok(/data-pack-tg/.test(uiSrc) && /data-pack-imp/.test(uiSrc) && /data-mem-del/.test(uiSrc), 'UI 卡内交互(启停/导入/删)接线');
-  ok(/tokensBreakdown/.test(uiSrc) && /真口径/.test(uiSrc) && /_lastRunMeta/.test(uiSrc), 'UI 用量卡吃 G1 真口径构成(codex-token-usage/claude-hud 思路)');
-  ok(/记忆册/.test(adSrc) && /用量·上下文/.test(adSrc), '工坊 je-cmdk 四命令接线(双入口可达)');
+  // 2026-10-15 国师重做：工坊那份 je-cmdk 模态退役，四卡改由面板自己的命令面板（/记忆册…）和「设置 · 资料」两处可达
+  ok(!/_jeCmdkOpen\s*=/.test(adSrc), '工坊不再另挂一份 Ctrl+K 命令模态(与面板抢同一组按键)');
   console.log('\nsmoke-guoshi-memskills ' + (F === 0 ? 'PASS' : 'FAIL') + ' ' + P + '/' + (P + F));
   process.exit(F === 0 ? 0 : 1);
 }).catch(function (e) { console.error('CHAIN FAIL', e && e.message); process.exit(1); });

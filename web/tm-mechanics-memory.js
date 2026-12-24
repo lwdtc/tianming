@@ -8,6 +8,7 @@
 // ============================================================
 function _tmMemoryCanonName(name) {
   if (!name) return name;
+  if (typeof TM !== 'undefined' && TM.StartContracts && GM.startContext) { var nativeChar=TM.StartContracts.resolveCharacter(GM,name); return nativeChar ? nativeChar.id : ''; }
   try {
     if (typeof canonicalizeCharName === 'function') return canonicalizeCharName(name) || name;
   } catch (_) {}
@@ -25,6 +26,7 @@ function _tmMemoryCanonNameArray(list) {
 }
 
 function _tmMemoryFindChar(name) {
+  if (typeof TM !== 'undefined' && TM.StartContracts && GM.startContext) return TM.StartContracts.resolveCharacter(GM,name);
   name = _tmMemoryCanonName(name);
   try {
     if (typeof findCharByName === 'function') {
@@ -148,7 +150,7 @@ function _tmVitalNegatedAfter(sent, deathEndAbs) {
 
 /** 确定性生死矛盾检测·返回首个冲突 {claimTarget, claimType} 或 null（无冲突/放行）
  *  claimType: 'death_of_living'（称在世者已死） | 'alive_of_dead'（称已故者仍在）。gm 缺省取全局 GM。 */
-function _tmDetectVitalConflict(text, gm) {
+function _tmDetectVitalConflict(text, gm, deathSubject) {
   try {
     if (!text || typeof text !== "string") return null;
     var full = text.length > _TM_VITAL_SCAN_CAP ? text.slice(0, _TM_VITAL_SCAN_CAP) : text;
@@ -165,6 +167,14 @@ function _tmDetectVitalConflict(text, gm) {
       if (!sent) continue;
       if (!_TM_VITAL_ANY_RE.test(sent) && !(prevDeathAssertion && _TM_ANAPHORA_ANY_RE.test(sent))) continue;
       var mentions = _tmVitalScanMentions(sent, gm);
+      if (si === 0 && deathSubject && (deathSubject.alive === false || deathSubject.dead === true) &&
+          Array.isArray(gm.chars) && gm.chars.indexOf(deathSubject) >= 0) {
+        var subjectStart = sent.indexOf('族人' + deathSubject.name + '去世') === 0 ? 2 :
+          sent.indexOf(deathSubject.name + '离世') === 0 ? 0 : -1;
+        if (subjectStart >= 0) mentions.forEach(function(mention) {
+          if (mention.pos === subjectStart && mention.name === deathSubject.name) mention.char = deathSubject;
+        });
+      }
       var sentHadDeath = false;
       // —— 并列主语预判：名A与/及/、名B（+…）+ 俱/皆/均 + 死/活词 → 组内每名同判（治「客氏与魏忠贤俱已伏诛」）——
       for (var gi = 0; gi < mentions.length;) {
@@ -270,7 +280,7 @@ function _tmRecordVitalConflictHint(npc, conflict, event) {
     GM._aiWeakWriteHints.push(hint);
     if (GM._aiWeakWriteHints.length > 20) GM._aiWeakWriteHints = GM._aiWeakWriteHints.slice(-20);
     try { console.warn("[记忆消毒·刀B] 拒写生死矛盾记忆·NPC=" + hint.npc + "·" + (conflict && conflict.claimType) + "「" + claimTarget + "」·以本局 GM 为准 · " + hint.textSlice); } catch (_) {}
-  } catch (_) {}
+  } catch (_) { try { window.TM && TM.errors && TM.errors.captureSilent(_, 'mechanics-memory:hist-conflict-hint'); } catch (__) {} }
 }
 if (typeof window !== "undefined") {
   window._tmDetectVitalConflict = _tmDetectVitalConflict;
@@ -384,23 +394,35 @@ var NpcMemorySystem = {
   remember: function(charName, event, emotion, importance, relatedPerson, meta) {
     if (!GM.chars) return;
     charName = _tmMemoryCanonName(charName);
-    relatedPerson = _tmMemoryCanonName(relatedPerson);
+    // 已解析的另一端直接取本模式的记忆键；不把姓名再当成另一个人的编号。
+    if (relatedPerson && typeof relatedPerson === 'object') {
+      var peer = GM.chars.indexOf(relatedPerson) >= 0 ? relatedPerson : null;
+      if (peer && GM.startContext && typeof TM !== 'undefined' && TM.StartContracts) relatedPerson = peer.id || '';
+      else relatedPerson = peer && GM.chars.filter(function(c) { return c && c.name === peer.name; }).length === 1 ? peer.name : '';
+    } else relatedPerson = _tmMemoryCanonName(relatedPerson);
     if (meta && typeof meta === 'object') {
       meta = Object.assign({}, meta);
       if (Array.isArray(meta.participants)) meta.participants = _tmMemoryCanonNameArray(meta.participants);
       if (Array.isArray(meta.witnesses)) meta.witnesses = _tmMemoryCanonNameArray(meta.witnesses);
     }
-    var ch = _tmMemoryFindChar(charName);
+    // Internal writeback may supply the actual roster object (also works for old ID-less characters).
+    // A stale object must not silently fall back to a different person with the same name.
+    var ch = meta && meta.characterRef
+      ? (GM.chars.indexOf(meta.characterRef) >= 0 ? meta.characterRef : null)
+      : meta && meta.characterId != null && typeof TM !== 'undefined' && TM.NPC && TM.NPC.ActionLedger
+        ? TM.NPC.ActionLedger.findChar({id:meta.characterId},GM) : _tmMemoryFindChar(charName);
     if (!ch || ch.alive === false) return;
+    if (meta && meta.characterRef) charName = GM.startContext && ch.id != null ? ch.id : ch.name;
     // 刀B·写闸：生死矛盾检测——AI 幻觉「X已伏诛」而本局 X 在世等，拒写（不落 _memory / _memoryArchiveFull /
     //   _impressions / _relationHistory / 不镜像），只落弱提示账 + console.warn 留痕。宁误放勿误杀。
-    var _vitalConflict = (typeof _tmDetectVitalConflict === "function") ? _tmDetectVitalConflict(event) : null;
+    var _vitalConflict = (typeof _tmDetectVitalConflict === "function") ? _tmDetectVitalConflict(event, GM, meta && meta.deathSubjectRef) : null;
     if (_vitalConflict) { _tmRecordVitalConflictHint(charName, _vitalConflict, event); return; }
     if (!ch._memory) ch._memory = [];
     if (!ch._memArchive) ch._memArchive = [];
 
     // 近窗口完全相同 event 去重(防同一事件每回合重复刷·人物图志记忆清爽·2026-06-13)
-    if (event && ch._memory.length) {
+    if (meta && meta.sourceId && ch._memory.concat(ch._memArchive || []).some(function(m){return m.sourceId === meta.sourceId;})) return;
+    if (!(meta && meta.sourceId) && event && ch._memory.length) {
       for (var _ddi = ch._memory.length - 1, _ddn = 0; _ddi >= 0 && _ddn < 8; _ddi--, _ddn++) {
         if (ch._memory[_ddi] && ch._memory[_ddi].event === event) return;
       }
@@ -419,7 +441,13 @@ var NpcMemorySystem = {
       else if (/问对|谈|说|议/.test(event)) memType = 'dialogue';
     }
 
+    GM._personalMemorySequence = (Number(GM._personalMemorySequence) || 0) + 1; // arch-ok: owning personal-memory writer allocates its persistent record IDs here
     var memEntry = {
+      id: 'npc-memory-' + GM._personalMemorySequence, actorId: ch.id || charName,
+      sourceId: (meta && meta.sourceId) || '',
+      taskId: (meta && meta.taskId) || '',
+      factStatus: (meta && meta.factStatus) || ((meta && (meta.source === 'reported' || meta.source === 'rumor')) ? 'unverified_claim' : 'personal_experience'),
+      sourceRefs: (meta && Array.isArray(meta.sourceRefs)) ? meta.sourceRefs.slice(0, 12) : [],
       event: event,
       emotion: emotion || '平',
       importance: Math.max(0.1, Math.min(10, importance || 5)),
@@ -445,10 +473,8 @@ var NpcMemorySystem = {
     GM._memoryArchiveFull.push(archiveEntry);
 
     // === 方向11：关系历史快照（favor 变化 ≥5 时记录） ===
-    if (relatedPerson && relatedPerson !== charName) {
-      if (!ch._impressions) ch._impressions = {};
-      if (!ch._impressions[relatedPerson]) ch._impressions[relatedPerson] = { favor: 0, events: [] };
-      var imp = ch._impressions[relatedPerson];
+    if (relatedPerson && relatedPerson !== charName && !(meta && meta.relationshipHandled)) {
+      var imp = NpcMemorySystem._impressionEntry(ch, relatedPerson);
       var impWeight = Math.max(1, Math.min(importance || 5, 10)) / 5;
       var baseDelta = emotion === '喜' || emotion === '敬' ? 3 : emotion === '怒' || emotion === '恨' ? -4 : emotion === '忧' || emotion === '惧' ? -1 : 0;
       var delta = Math.round(baseDelta * impWeight);
@@ -522,7 +548,7 @@ var NpcMemorySystem = {
     // importance 稍衰减（非亲历者记忆稍浅）
     var mirroredImp = Math.max(0.5, (importance || 5) - (asParticipant ? 0 : 1));
     // 镜像 meta·标记 _noMirror 防止死循环
-    var mirroredMeta = Object.assign({}, meta || {}, { _noMirror: true });
+    var mirroredMeta = Object.assign({}, meta || {}, { _noMirror: true, characterId: other.id, characterRef: other });
     // 递归调用 remember·但关闭 mirror
     NpcMemorySystem.remember(otherName, mirroredEvent, mirroredEmotion, mirroredImp, originName, mirroredMeta);
   },
@@ -710,9 +736,47 @@ var NpcMemorySystem = {
     if (ch._memArchive.length > cap.archive) NpcMemorySystem._foldArchive(ch, cap);
   },
 
-  /** 获取角色的记忆摘要（供AI使用——像一个人的内心自述）6.2: 带每回合缓存 */
+  /** 各引擎的国中实况精要：货币市场、央地财政、户口、环境承载、诏令奏疏、皇权皇威、历史预设，每段自带【】标题。
+   *  getMemoryContext 把它拼在「我是谁」身份块之后（问对、奏疏、朝议……都这样取，与原来逐字相同）；
+   *  主推演取 getWorldContext，在主角一节末尾单列，不再与玩家本人的心绪拼成一串标作「近期心绪」（2026-11-13） */
+  _worldParts: function() {
+    var liveParts = [];
+    // 角色所知天下大势——货币/央地财政/户口/环境/诏令（精要）
+    if (typeof CurrencyEngine !== 'undefined' && typeof CurrencyEngine.getAIContext === 'function') {
+      try { var cc = CurrencyEngine.getAIContext(); if (cc) liveParts.push(cc); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof CentralLocalEngine !== 'undefined' && typeof CentralLocalEngine.getAIContext === 'function') {
+      try { var cl = CentralLocalEngine.getAIContext(); if (cl) liveParts.push(cl); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof HujiEngine !== 'undefined' && typeof HujiEngine.getAIContext === 'function') {
+      try { var hj = HujiEngine.getAIContext(); if (hj) liveParts.push(hj); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof HujiDeepFill !== 'undefined' && typeof HujiDeepFill.getExtendedAIContext === 'function') {
+      try { var hjd = HujiDeepFill.getExtendedAIContext(); if (hjd) liveParts.push(hjd); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof EnvCapacityEngine !== 'undefined' && typeof EnvCapacityEngine.getAIContext === 'function') {
+      try { var env = EnvCapacityEngine.getAIContext(); if (env) liveParts.push(env); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof EdictParser !== 'undefined' && typeof EdictParser.getAIContext === 'function') {
+      try { var ep = EdictParser.getAIContext(); if (ep) liveParts.push(ep); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof AuthorityEngines !== 'undefined' && typeof AuthorityEngines.getAuthorityAIContext === 'function') {
+      try { var auth = AuthorityEngines.getAuthorityAIContext(); if (auth) liveParts.push(auth); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof AuthorityComplete !== 'undefined' && typeof AuthorityComplete.getExtendedAIContext === 'function') {
+      try { var authc = AuthorityComplete.getExtendedAIContext(); if (authc) liveParts.push(authc); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    if (typeof HistoricalPresets !== 'undefined' && typeof HistoricalPresets.getAIContext === 'function') {
+      try { var hp = HistoricalPresets.getAIContext(); if (hp) liveParts.push(hp); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    }
+    return liveParts;
+  },
+  getWorldContext: function() { return this._worldParts().join('\n'); },
+
+  /** 获取角色的记忆摘要（供AI使用——像一个人的内心自述）6.2: 带每回合缓存。opts.topic：按议题另回想几条原始记忆。opts.personalOnly：只要此人自己那段（人生阶段、心绪、往事、铭记、恩怨……），不带开头的「我是谁」身份块与天下大势；要截短用的都该取这段——身份块约 500 字，截 120、300 字截下来全是它（2026-11-09）。opts.noWorld：不带后面各引擎的国中实况精要，只要身份块与此人自己那段（主推演另取 getWorldContext 单列，2026-11-13） */
   _memCache: {}, _memCacheTurn: -1,
-  getMemoryContext: function(charName) {
+  getMemoryContext: function(charName, opts) {
+    opts = opts || {};
     charName = _tmMemoryCanonName(charName);
     // 6.2: 每回合缓存——同一回合内同一角色只构建一次（读档代际参与失效·读同turn档曾把旧局记忆注入新局prompt·2026-07-04 审查定罪）
     var _mcGen = (typeof window !== 'undefined' && window._tmLoadGen) || 0;
@@ -723,46 +787,28 @@ var NpcMemorySystem = {
     var _vitalSig = 0, _vgChars = GM.chars || [];
     for (var _vi = 0; _vi < _vgChars.length; _vi++) { var _vgc = _vgChars[_vi]; if (_vgc && (_vgc.deathTurn === GM.turn || _vgc._deathTurn === GM.turn)) _vitalSig++; }
     if (this._memCacheTurn !== GM.turn || this._memCacheGen !== _mcGen || this._memCacheVital !== _vitalSig) { this._memCache = {}; this._memCacheTurn = GM.turn; this._memCacheGen = _mcGen; this._memCacheVital = _vitalSig; }
-    if (this._memCache[charName]) return this._memCache[charName];
+    // World facts are rebuilt below; only the personal summary is cached.
     if (!GM.chars) return '';
     charName = _tmMemoryCanonName(charName);
     var ch = _tmMemoryFindChar(charName);
     if (!ch) return '';
-    var parts = [];
+    var parts = [], liveParts = [];
 
     // 角色自我认识（字/家族/仕途/心事等，AI 据此保持身份一致）
     if (typeof CharFullSchema !== 'undefined' && typeof CharFullSchema.toAIContext === 'function') {
       var selfCtx = CharFullSchema.toAIContext(ch);
-      if (selfCtx) parts.push(selfCtx);
+      if (selfCtx) liveParts.push(selfCtx);
     }
-    // 角色所知天下大势——货币/央地财政/户口/环境/诏令（精要）
-    if (typeof CurrencyEngine !== 'undefined' && typeof CurrencyEngine.getAIContext === 'function') {
-      try { var cc = CurrencyEngine.getAIContext(); if (cc) parts.push(cc); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
+    var worldParts = this._worldParts();
+
+    var personalStamp = JSON.stringify([ch.age,ch.stress,ch._mood,ch._mentorId,ch._tenure,ch._impressions,(ch._memory||[]).length,(ch._scars||[]).length,(ch._memArchive||[]).length]);
+    this._personalStamps = this._personalStamps || {};
+    function combine(text) {
+      var topic = opts.topic || opts.query || '';
+      var recalled = topic && typeof TM !== 'undefined' && TM.PersonalMemoryRecall ? TM.PersonalMemoryRecall.personal(GM,ch,topic,6) : '';
+      return [opts.personalOnly ? '' : liveParts.concat(opts.noWorld ? [] : worldParts).join('。'),text,recalled ? '议题相关原始记忆：'+recalled : ''].filter(Boolean).join('。');
     }
-    if (typeof CentralLocalEngine !== 'undefined' && typeof CentralLocalEngine.getAIContext === 'function') {
-      try { var cl = CentralLocalEngine.getAIContext(); if (cl) parts.push(cl); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof HujiEngine !== 'undefined' && typeof HujiEngine.getAIContext === 'function') {
-      try { var hj = HujiEngine.getAIContext(); if (hj) parts.push(hj); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof HujiDeepFill !== 'undefined' && typeof HujiDeepFill.getExtendedAIContext === 'function') {
-      try { var hjd = HujiDeepFill.getExtendedAIContext(); if (hjd) parts.push(hjd); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof EnvCapacityEngine !== 'undefined' && typeof EnvCapacityEngine.getAIContext === 'function') {
-      try { var env = EnvCapacityEngine.getAIContext(); if (env) parts.push(env); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof EdictParser !== 'undefined' && typeof EdictParser.getAIContext === 'function') {
-      try { var ep = EdictParser.getAIContext(); if (ep) parts.push(ep); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof AuthorityEngines !== 'undefined' && typeof AuthorityEngines.getAuthorityAIContext === 'function') {
-      try { var auth = AuthorityEngines.getAuthorityAIContext(); if (auth) parts.push(auth); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof AuthorityComplete !== 'undefined' && typeof AuthorityComplete.getExtendedAIContext === 'function') {
-      try { var authc = AuthorityComplete.getExtendedAIContext(); if (authc) parts.push(authc); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
-    if (typeof HistoricalPresets !== 'undefined' && typeof HistoricalPresets.getAIContext === 'function') {
-      try { var hp = HistoricalPresets.getAIContext(); if (hp) parts.push(hp); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-mechanics');}catch(_){}}
-    }
+    if(this._memCache[charName] && this._personalStamps[charName]===personalStamp) return combine(this._memCache[charName]);
 
     // 人生阶段感（基于年龄和经历量）
     if (ch.age) {
@@ -820,11 +866,17 @@ var NpcMemorySystem = {
       var top = sorted.slice(0, 4);
       var memIdx = 0;
       var circled = ['①','②','③','④','⑤','⑥','⑦','⑧'];
+      // 开局前的事回合数记成 0 或负数（天启真档魏忠贤有「T-1800」，0 回合的原来还会写成当前回合），写「开局前」；
+      // 类型写中文，general 和认不出的英文代号不写（原来每条都带「类型:general」，2026-11-09）
+      var typeCn = { political: '政事', dialogue: '对谈', career: '仕途', commitment: '承诺', trauma: '创伤', scandal: '丑闻',
+        social_formation: '结社', scheme: '谋划', military: '军务', family: '家事' };
       parts.push('铭记：' + top.map(function(m) {
         var label = circled[memIdx++] || (memIdx + '.');
         var mType = m.type || 'general';
         var imp = Math.round(m.importance) || 5;
-        return label + 'T' + (m.turn || GM.turn) + ' 类型:' + mType + ' ' + m.event + (m.who ? '(' + m.who + ')' : '') + '(' + (m.emotion || '平') + ',重' + imp + ')';
+        var when = typeof m.turn === 'number' ? (m.turn > 0 ? 'T' + m.turn : '开局前') : '';
+        var typeName = typeCn[mType] || (/[\u4e00-\u9fff]/.test(mType) ? mType : '');
+        return label + when + (typeName ? '〔' + typeName + '〕' : (when ? ' ' : '')) + m.event + (m.who ? '(' + m.who + ')' : '') + '(' + (m.emotion || '平') + ',重' + imp + ')';
       }).join(' '));
     }
 
@@ -863,17 +915,38 @@ var NpcMemorySystem = {
 
     var result = parts.join('。');
     this._memCache[charName] = result;
-    return result;
+    this._personalStamps[charName] = personalStamp;
+    return combine(result);
   },
 
-  /** 获取对特定人物的印象值 */
+  /**
+   * 某人对某人的印象条目，写入时的唯一取用口：没有就建，有就规整后原物返回。
+   * 印象的样子由这里定：{ favor: 有限数, events: 数组 }，其余字段原样保留。
+   * 剧本可以手写 { favor, note }（天启七年杨鹤即如此，没有 events），旧档里也见过只存一个数的；
+   * 2026-11-06 之前 remember() 直接 events.push，碰到这两种就抛错，连累同一批写回。
+   */
+  _impressionEntry: function(ch, targetName) {
+    if (!ch._impressions || typeof ch._impressions !== 'object') ch._impressions = {};
+    var imp = ch._impressions[targetName];
+    if (typeof imp === 'number') imp = { favor: imp };
+    else if (!imp || typeof imp !== 'object') imp = {};
+    var favor = Number(imp.favor);
+    imp.favor = isFinite(favor) ? Math.max(-100, Math.min(100, favor)) : 0;
+    if (!Array.isArray(imp.events)) imp.events = [];
+    ch._impressions[targetName] = imp;
+    return imp;
+  },
+
+  /** 获取对特定人物的印象值（只读，不改条目） */
   getImpression: function(charName, targetName) {
     if (!GM.chars) return 0;
     charName = _tmMemoryCanonName(charName);
     targetName = _tmMemoryCanonName(targetName);
     var ch = _tmMemoryFindChar(charName);
-    if (!ch || !ch._impressions || !ch._impressions[targetName]) return 0;
-    return ch._impressions[targetName].favor;
+    if (!ch || !ch._impressions || ch._impressions[targetName] == null) return 0;
+    var imp = ch._impressions[targetName];
+    var favor = Number(typeof imp === 'number' ? imp : imp.favor);
+    return isFinite(favor) ? favor : 0;
   },
 
   /** 获取角色当前情绪 */
@@ -911,7 +984,7 @@ var NpcMemorySystem = {
       // 印象衰减（不对称：恩情慢衰，怨恨更慢衰——人记仇比记恩更久）
       if (ch._impressions) {
         for (var pn in ch._impressions) {
-          var imp = ch._impressions[pn];
+          var imp = NpcMemorySystem._impressionEntry(ch, pn);
           if (imp.favor > 0) imp.favor = Math.max(0, imp.favor - 0.4);
           else if (imp.favor < 0) imp.favor = Math.min(0, imp.favor + 0.2); // 怨恨衰减更慢
           if (Math.abs(imp.favor) < 0.5 && (!imp.events || imp.events.length === 0)) delete ch._impressions[pn];
@@ -1094,15 +1167,27 @@ var CharacterGrowthSystem = {
    * @param {string} charName
    * @param {string} domain - 历练领域
    * @param {string} desc - 具体经历描述
+   * @param {{characterId?: string}} [options] - 显式身份优先，不按同名回退
    */
-  recordExperience: function(charName, domain, desc) {
-    if (!GM.chars) return;
-    charName = _tmMemoryCanonName(charName);
-    var ch = _tmMemoryFindChar(charName);
-    if (!ch || ch.alive === false) return;
+  recordExperience: function(charName, domain, desc, options) {
+    if (!GM.chars) return false;
+    options = options || {};
+    var matches;
+    if (Object.prototype.hasOwnProperty.call(options, 'characterId')) {
+      // Explicit identity is authoritative: a bad ID never falls back to a name.
+      if (options.characterId == null || String(options.characterId) === '') return false;
+      matches = GM.chars.filter(function (ch) { return ch && ch.id != null && String(ch.id) === String(options.characterId); });
+    } else {
+      charName = _tmMemoryCanonName(charName);
+      matches = GM.chars.filter(function (ch) { return ch && ch.id != null && String(ch.id) === String(charName); });
+      if (!matches.length) matches = GM.chars.filter(function (ch) { return ch && _tmMemoryCanonName(ch.name) === charName; });
+    }
+    if (matches.length !== 1 || matches[0].alive === false) return false;
+    var ch = matches[0];
     if (!ch._lifeExp) ch._lifeExp = [];
     ch._lifeExp.push({ domain: domain, desc: desc, turn: GM.turn });
     if (ch._lifeExp.length > 20) ch._lifeExp = ch._lifeExp.slice(-20);
+    return true;
   },
 
   /**

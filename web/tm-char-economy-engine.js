@@ -42,7 +42,23 @@
     return out;
   }
 
+  function _declaredLedgerFor(ch) {
+    var ledger = global.TM && global.TM.CharacterEconomyLedger;
+    return ledger && ledger.isDeclared(ch) ? ledger : null;
+  }
+  function isDeclaredCharacterEconomy(ch) { return !!_declaredLedgerFor(ch); }
+  function receiveSalaryPayment(ch, receipt) {
+    var ledger = _declaredLedgerFor(ch);
+    return ledger ? ledger.receiveSalaryPayment(ch, receipt) : {ok:false, reason:'legacy-accounting'};
+  }
+  function settleSalaryReceipts(ch) {
+    var ledger = _declaredLedgerFor(ch);
+    return ledger ? ledger.settleSalaryReceipts(ch) : {ok:false, reason:'legacy-accounting'};
+  }
+
   function normalizePrivateWealth(ch) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) return ledger.ensure(ch);
     if (!ch) return null;
     if (!ch.resources) ch.resources = {};
     var r = ch.resources;
@@ -73,6 +89,8 @@
   //   明细数组键(与扁平聚合并存·不冲突)：landHoldings[]/houses[]/shops[]/treasures[]/familyBusiness[]/debts[]/investments[]
   //   扁平 land(亩)/treasure/commerce/debt 仍是快路径聚合·领袖 isNeitang 镜像不受影响(走 money/grain/cloth)。
   function _calcPrivateSummary(ch) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) return ledger.summarize(ch);
     var zero = { money: 0, grain: 0, cloth: 0, totalValue: { money: 0, grain: 0, cloth: 0 } };
     if (!ch || !ch.resources) return zero;
     var pw = ch.resources.privateWealth || {};
@@ -177,7 +195,10 @@
     var bg = String(ch.background || '');
     if (tier.indexOf('imperial') >= 0 || statusTier.indexOf('imperial') >= 0 || ch.isRoyal) return 'imperial';
     if (/general|commander|military|marshal|将|帅|都督|总兵|提督/.test(title + bg)) return 'militaryOfficial';
-    if (ch.officialTitle || (num(ch.rankLevel) >= 1 && num(ch.rankLevel) <= 18) || (num(ch.rank) >= 1 && num(ch.rank) <= 9)) return 'civilOfficial';
+    var legacyRank = Number(ch.rankLevel !== undefined ? ch.rankLevel : ch.rank);
+    if (ch.officialTitle
+      || (typeof global.getRankMeta === 'function' && global.getRankMeta(ch))
+      || (Number.isFinite(legacyRank) && legacyRank >= 1 && legacyRank <= 18)) return 'civilOfficial';
     if (tier.indexOf('noble') >= 0 || statusTier.indexOf('noble') >= 0 || /公|侯|伯/.test(title)) return 'noble';
     if (tier.indexOf('merchant') >= 0 || statusTier.indexOf('merchant') >= 0 || /商/.test(bg)) return 'merchant';
     if (tier.indexOf('land') >= 0 || /地主|乡绅/.test(bg)) return 'landlord';
@@ -254,7 +275,7 @@
       bribery:           c1(0.1 + (money < 0 ? 0.4 : 0) + (money < BW_MIDCLASS ? 0.2 : 0) + ambition / 100 * 0.3),
       embezzle:          c1(0.05 + (money < 0 ? 0.3 : 0) + corruption * 0.5 + (ptMoney > 100000 ? 0.1 : 0)),
       politicalClout:    Math.round(clamp(0.2 + fame / 100 * 0.3 + merit / 15000 * 0.3 + money / (BW_RICH * 5) * 0.2, 0, 2) * 100) / 100,
-      luxury:            c1(0.2 + money / BW_RICH * 0.4 + (num(ch.rankLevel) >= 1 && num(ch.rankLevel) <= 2 ? 0.2 : 0)),
+      luxury:            c1(0.2 + money / BW_RICH * 0.4 + (rankIsHigh(ch, 2) ? 0.2 : 0)),
       partyFunding:      c1(money / BW_RICH * 0.5 + ptMoney / 1000000 * 0.3),
       antiCorruptSens:   c1(0.5 - (fame < 0 ? 0.3 : 0) - clanInf * 0.3),
       resignRisk:        c1(stress / 100 * 0.4 + (100 - health) / 100 * 0.3 + (fame < -50 ? 0.2 : 0)),
@@ -265,9 +286,10 @@
 
   function buildEconomySnapshot(ch) {
     if (!ch) return null;
-    if (!ch.resources) ch.resources = {};
-    var r = ch.resources;
-    var privateWealth = normalizePrivateWealth(ch);
+    var ledger = _declaredLedgerFor(ch);
+    if (!ch.resources && !ledger) ch.resources = {};
+    var r = ch.resources || {};
+    var privateWealth = ledger ? ledger.readPrivate(ch) : normalizePrivateWealth(ch);
     var money = num(privateWealth && privateWealth.money);
     var publicPurse = r.publicPurse || null;
     var publicTreasury = r.publicTreasury || null;
@@ -319,6 +341,22 @@
     return 1;
   }
 
+  function rankSeniority(ch) {
+    return typeof global.getRankSeniorityScore === 'function' ? global.getRankSeniorityScore(ch) : 0;
+  }
+  function rankInferiority(ch) {
+    return typeof global.getRankInferiorityScore === 'function' ? global.getRankInferiorityScore(ch) : 0;
+  }
+  function rankSalary(ch) {
+    return typeof global.getRankSalary === 'function' ? global.getRankSalary(ch) : 0;
+  }
+  function rankGrainSalary(ch) {
+    return typeof global.getRankGrainSalary === 'function' ? global.getRankGrainSalary(ch) : 0;
+  }
+  function rankIsHigh(ch, topCount) {
+    return typeof global.isHighOfficial === 'function' ? global.isHighOfficial(ch, topCount) : false;
+  }
+
   // ═════════════════════════════════════════════════════════════
   // 资源模型保障
   // ═════════════════════════════════════════════════════════════
@@ -329,8 +367,8 @@
     if (!ch) return 0;
     var f = 0;
     // 官品越高，默认公众认知越广（但不一定正面）
-    var rank = 9 - (ch.rankLevel || 9);  // 1-9，越小越高
-    if (rank > 0) f += rank * 2;  // 正一品约 +18
+    var rank = rankSeniority(ch);
+    if (rank > 0) f += rank * 2;
     // 廉洁度高 → 正向声望
     if (ch.integrity != null) f += (ch.integrity - 50) * 0.4;  // +/- 20
     // 五常之"信"影响名望
@@ -378,8 +416,8 @@
     if (ch.integrity > 70) v += 30;
     else if (ch.integrity < 30) v -= 20;  // 贪墨→贤能低
     // 官品
-    var rankN = 10 - (ch.rankLevel || 9);
-    if (rankN > 0 && rankN <= 9) v += rankN * 8;  // 正一品约 +72
+    var rankN = rankSeniority(ch);
+    if (rankN > 0) v += rankN * 8;
     // 学识/科举
     if (ch.background && /进士/.test(ch.background)) v += 30;
     else if (ch.background && /举人/.test(ch.background)) v += 12;
@@ -443,7 +481,7 @@
     if (!ch.resources) ch.resources = {};
     var r = ch.resources;
     var ctx = getFactionLeaderContext(ch);
-    var isLeader = (ctx.type === 'emperor' || ctx.type === 'factionLeader');
+    var isLeader = !_declaredLedgerFor(ch) && (ctx.type === 'emperor' || ctx.type === 'factionLeader');
     var leaderLabel = ctx.type === 'emperor' ? '帑廪'
                     : ctx.type === 'factionLeader' ? (ctx.faction && (ctx.faction.name + '·国库') || '国库')
                     : null;
@@ -618,9 +656,11 @@
   var Income = {
     // 1. 俸禄
     salary: function(ch) {
+      var ledger = _declaredLedgerFor(ch);
+      if (ledger) return num(ledger.payroll(ch, 30).due.money);
       if (!ch.officialTitle) return 0;
-      var rank = ch.rankLevel || 5;
-      var base = rank * 15;  // 每阶 15 两/月
+      var base = rankSalary(ch);
+      if (base <= 0) return 0;
       var classMult = (CLASS_PARAMS[ch.socialClass] || {}).salaryMult || 1;
       // 养廉银
       var reformMult = 1;
@@ -631,9 +671,10 @@
     },
     // 2. 俸米
     salaryGrain: function(ch) {
+      var ledger = _declaredLedgerFor(ch);
+      if (ledger) return num(ledger.payroll(ch, 30).due.grain);
       if (!ch.officialTitle) return 0;
-      var rank = ch.rankLevel || 5;
-      return rank * 2;  // 石/月
+      return rankGrainSalary(ch);
     },
     // 3. 赏赐
     imperialReward: function(ch) {
@@ -668,8 +709,7 @@
         deptCorr = GM.corruption.subDepts[ch.department].true;
       }
       var rate = (100 - (ch.integrity || 50)) / 100 * cls.corruptionAccept * (deptCorr / 100) * 0.2;
-      var rank = ch.rankLevel || 5;
-      return rank * 30 * rate;  // 每月
+      return rankSeniority(ch) * 30 * rate;  // 每月
     },
     // 7. 挪用（侵公）
     embezzle: function(ch) {
@@ -685,7 +725,7 @@
       if (ch.integrity > 40) return 0;
       var cls = CLASS_PARAMS[ch.socialClass] || {};
       if (cls.corruptionAccept < 0.4) return 0;
-      return (ch.rankLevel || 1) * 8 * (50 - (ch.integrity||50)) / 50;
+      return rankSeniority(ch) * 8 * (50 - (ch.integrity||50)) / 50;
     },
     // 9. 继承
     inheritance: function(ch) {
@@ -714,8 +754,8 @@
     },
     // 14. 投献（族人/门生孝敬）
     personalTribute: function(ch) {
-      if ((ch.rankLevel || 0) < 15) return 0;  // 高官才有
-      return (ch.rankLevel || 0) * (ch.influence || 50) / 50 * 5;
+      if (!rankIsHigh(ch)) return 0;  // 高官才有
+      return rankSeniority(ch) * (ch.influence || 50) / 50 * 5;
     },
     // 15. 商铺营收（细粒度·shops[] 各店年营收/12）
     shopRevenue: function(ch) {
@@ -795,13 +835,12 @@
     // 6. 驭下（塞银/孝敬上司）
     patronage: function(ch) {
       if (!ch.officialTitle) return 0;
-      var rank = ch.rankLevel || 1;
-      return rank * 10;  // 低阶官员孝敬多
+      return rankInferiority(ch) * 10;  // 低阶官员孝敬多
     },
     // 7. 扶亲
     clanSupport: function(ch) {
       if (!ch.family || !ch.family.clanId) return 0;
-      return (ch.rankLevel || 1) * 5;
+      return rankSeniority(ch) * 5;
     },
     // 8. 香火供奉（宗教）
     religiousOffering: function(ch) {
@@ -813,7 +852,8 @@
     },
     // 10. 医药
     medicine: function(ch) {
-      if ((ch.health || 100) < 60) return 100 + (60 - ch.health) * 10;
+      var health = num(firstDefined(ch.health, ch.resources && ch.resources.health, 100));
+      if (health < 60) return 100 + (60 - health) * 10;
       return 20;
     },
     // 11. 罚款/赎罪
@@ -894,6 +934,12 @@
   // ═════════════════════════════════════════════════════════════
 
   function tickCharacter(ch, mr, fiscalCtx) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) {
+      var result = ledger.tickCharacter(ch, mr, fiscalCtx);
+      if (result.ok && !result.noOp) { var settledMr = result.periodDays / 30; tickStressHealth(ch, settledMr); tickVirtueMerit(ch, settledMr); tickFame(ch, settledMr); tickCharVariableLinkages(ch, settledMr); }
+      return result;
+    }
     if (!ch) return;
     if (ch.retired || ch.dead) return;
     ensureCharResources(ch);
@@ -921,9 +967,11 @@
       }
     }
     if (incomeDetail.embezzle && r.publicTreasury) {
-      r.publicTreasury.balance = Math.max(0, r.publicTreasury.balance - incomeDetail.embezzle);
-      r.privateWealth.money += incomeDetail.embezzle;
-      r.hiddenWealth += incomeDetail.embezzle * 0.5;
+      var _publicBefore = Math.max(0, Number(r.publicTreasury.balance) || 0);
+      var _stolen = Math.min(_publicBefore, Math.max(0, Number(incomeDetail.embezzle) || 0));
+      r.publicTreasury.balance = _publicBefore - _stolen;
+      r.privateWealth.money += _stolen;
+      r.hiddenWealth += _stolen * 0.5;
       ch.integrity = Math.max(0, ch.integrity - 0.3 * mr);
     }
     // 正当收入入 money
@@ -983,6 +1031,8 @@
   }
 
   function updatePublicTreasuryMirror(ch) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) return ledger.refreshPublic(ch);
     var pt = ch.resources.publicTreasury;
     if (!pt) return;
     var ctx = getFactionLeaderContext(ch);
@@ -1093,6 +1143,8 @@
 
   // 统一只读镜像（UI/外部读公库的唯一入口）—— 闲职/无官返回全零
   function getCharPublicTreasuryDisplay(ch) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) return ledger.publicDisplay(ch);
     var empty = { money: 0, grain: 0, cloth: 0, deficit: 0, isReadOnly: true, isInherited: false, linkedPost: null, linkedRegion: null, isGuoku: false };
     if (!ch) return empty;
     ensureCharResources(ch);
@@ -1115,6 +1167,7 @@
   // 去职追亏：离任时机构(职位/区域)仍有亏空 → 向离任者私产追偿，返回追回额
   //   surplus(盈余)无需移交——公库绑机构，盈余天然留任给继任，故只处理 deficit。
   function pursueTreasuryDeficit(ch, entity) {
+    if (_declaredLedgerFor(ch)) return {pursued:0, deficitRemaining:num(entity && entity.publicTreasury && entity.publicTreasury.money && entity.publicTreasury.money.deficit), requiresAdjudication:true};
     if (!ch || !entity || !entity.publicTreasury || !entity.publicTreasury.money) return { pursued: 0, deficitRemaining: 0 };
     ensureCharResources(ch);
     var m = entity.publicTreasury.money;
@@ -1133,7 +1186,7 @@
   function tickStressHealth(ch, mr) {
     // 压力消长
     var stressDelta = 0;
-    if (ch.officialTitle && (ch.rankLevel || 0) > 15) stressDelta += 0.3;  // 高官压力
+    if (ch.officialTitle && rankIsHigh(ch)) stressDelta += 0.3;  // 高官压力
     if (ch._recentFailures) stressDelta += ch._recentFailures * 2;
     if (ch.health < 50) stressDelta += 0.5;
     // 自然衰减
@@ -1147,7 +1200,7 @@
       if (_hobN > 0) stressDelta -= Math.min(_hobN, 3) * 0.3;   // 每项 -0.3·至多三项(-0.9/月)·与自然衰减(-0.4)同量级·不喧宾夺主
     }
     // traits（压力特质 hooks）
-    ch.stress = clamp((ch.stress || 20) + stressDelta * mr, 0, 100);
+    ch.stress = clamp(num(firstDefined(ch.stress, 20)) + stressDelta * mr, 0, 100);
 
     // 健康
     var healthDelta = -0.1;  // 自然老化
@@ -1155,7 +1208,7 @@
     if (ch.age > 70) healthDelta -= 0.3;
     if (ch.stress > 70) healthDelta -= 0.3;
     if (ch.resources.privateWealth.money > 5000) healthDelta += 0.1;  // 富贵可养身
-    ch.health = clamp((ch.health || 70) + healthDelta * mr, 0, 100);
+    ch.health = clamp(num(firstDefined(ch.health, 70)) + healthDelta * mr, 0, 100);
 
     // 健康 = 0 → 死亡
     if (ch.health <= 0 && !ch.dead) {
@@ -1164,17 +1217,20 @@
   }
 
   function tickVirtueMerit(ch, mr) {
+    if (!(mr > 0)) return;
     var r = ch.resources;
     var TP = (typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : this)).TMPromotion;
+    var achievement = Math.max(0, num(ch._recentAchievements));
+    var decay = Math.pow(0.6, mr);
     // 状态闸：在押/流放/逃亡/守丧/革职待罪 → 功名冻结（不在位尽职则不攒资历）。近期功绩仍消退。
     if (ch._imprisoned || ch.imprisoned || ch._exiled || ch.exiled || ch._fled || ch._missing || ch._mourning) {
-      if (ch._recentAchievements) ch._recentAchievements = Math.max(0, ch._recentAchievements * 0.6);
+      if (achievement) ch._recentAchievements = achievement * decay;
       return;
     }
     // 每月微积累（在职底 + 近期功绩 + 八维能臣度）
     var base = 0;
     if (ch.officialTitle) base += 0.3;                                  // 在职底(庸臣也有基本积累)
-    if (ch._recentAchievements) base += ch._recentAchievements * 0.5;   // 近期功绩（由 addAchievement 喂·下方衰减·激活原死字段）
+    if (achievement) base += achievement * (1-decay) / (-Math.log(0.6)*mr) * 0.5; // 对经过时间积分，拆分回合不重复领取整月缓冲
     // 八维能臣度驱动(能者多得·拉大能力差距)·#3 功名与廉洁解耦
     var _cap = TP ? TP.capability(ch, (typeof getEffectiveAttr === 'function' ? getEffectiveAttr : null)) : 50;
     base += Math.max(0, (_cap - 45) / 100 * 1.0);                       // 能力加成只加不减·斜率大(能臣远多于庸臣)
@@ -1189,7 +1245,7 @@
     var _capT = TP ? TP.EARN.perTurnCapBase * mr : 1e9;                 // 单回合封顶(随回合长 mr 缩放)
     if (_gain > _capT) _gain = _capT;
     r.virtueMerit = (r.virtueMerit || 0) + _gain;
-    if (ch._recentAchievements) ch._recentAchievements = Math.max(0, ch._recentAchievements * 0.6); // 近期功绩衰减·避免永久驱动
+    if (achievement) ch._recentAchievements = achievement * decay; // 按游戏内月份衰减
     updateVirtueStage(ch);
   }
 
@@ -1253,6 +1309,7 @@
 
   // 估算隐匿总额 = 已追踪藏款 + 申报财产 × 隐匿率（未追踪那部分）
   function estimateHiddenWealth(ch) {
+    if (_declaredLedgerFor(ch)) return Math.max(0, num(ch && ch.resources && ch.resources.hiddenWealth));
     if (!ch) return 0;
     ensureCharResources(ch);
     var r = ch.resources, pw = r.privateWealth;
@@ -1291,6 +1348,8 @@
   }
 
   function confiscate(ch, opts) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) return ledger.confiscate(ch, opts);
     if (!ch) return { success: false, reason: '无此人' };
     opts = opts || {};
     ensureCharResources(ch);
@@ -1416,6 +1475,8 @@
   }
 
   function distributeInheritance(ch) {
+    var ledger = _declaredLedgerFor(ch);
+    if (ledger) return ledger.inherit(ch);
     if (!ch.family || !ch.family.children) return;
     var total = (ch.resources.privateWealth.money || 0) +
                 (ch.resources.privateWealth.treasure || 0);
@@ -1639,7 +1700,8 @@
   }
 
   function tick(context) {
-    var mr = (context && context._monthRatio) || getMonthRatio();
+    var mr = context && context._monthRatio != null ? num(context._monthRatio) : context && context.monthRatio != null ? num(context.monthRatio) : getMonthRatio();
+    if (!(mr > 0)) return;
     if (context) context._charEconMonthRatio = mr;
 
     var chars = GM.chars || [];
@@ -1699,7 +1761,7 @@
       var contribution = 0;
       clan.members.forEach(function(mId) {
         var m = (GM.chars || []).find(function(c) { return c.id === mId; });
-        if (m && m.resources && m.resources.privateWealth && m.resources.privateWealth.money > 100) {
+        if (m && !_declaredLedgerFor(m) && m.resources && m.resources.privateWealth && m.resources.privateWealth.money > 100) {
           var t = m.resources.privateWealth.money * 0.03 * mr;
           m.resources.privateWealth.money -= t;
           contribution += t;
@@ -1711,7 +1773,7 @@
       var sorted = clan.members.map(function(mId) {
         var m = (GM.chars || []).find(function(c) { return c.id === mId; });
         return m;
-      }).filter(function(m) { return m && m.resources; })
+      }).filter(function(m) { return m && m.resources && !_declaredLedgerFor(m); })
         .sort(function(a, b) {
           return (a.resources.privateWealth.money || 0) - (b.resources.privateWealth.money || 0);
         });
@@ -1730,12 +1792,14 @@
 
   // 供财政系统：发俸
   function paySalary(ch, amount) {
+    if (_declaredLedgerFor(ch)) return {ok:false, reason:'requires-payment-receipt'};
     ensureCharResources(ch);
     ch.resources.privateWealth.money += amount;
   }
 
   // 供腐败系统：贪腐入账
   function addBribeIncome(ch, amount, hiddenRatio) {
+    if (_declaredLedgerFor(ch)) return {ok:false, reason:'requires-funded-transfer'};
     ensureCharResources(ch);
     hiddenRatio = hiddenRatio || 0.4;
     ch.resources.privateWealth.money += amount * (1 - hiddenRatio);
@@ -1788,7 +1852,7 @@
   // 功名近账：记一笔功名升降/功绩事由（玩家可见谁因何升降·tick 被动积累不记·避免淹没）
   function recordMeritChange(ch, delta, reason, kind) {
     if (!ch || !ch.name) return;
-    var d = Math.round(delta || 0);
+    var d = num(delta); // 功名可以有小数；近账记实数，不把扣清的尾数舍掉
     if (!d && !reason) return;
     var G = (typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : this)).GM;
     var turn = (G && G.turn) || 0;
@@ -1804,19 +1868,66 @@
   }
 
   // 近期功绩缓冲：政绩事件累加（驱动 tickVirtueMerit 持续小涨数回合·tick 衰减）·激活原死字段 _recentAchievements·不直接改 merit（由 tick 体现·防双计）
-  function addAchievement(ch, amount, reason) {
-    if (!ch || !(amount > 0)) return;
+  // 缓冲上限防滚雪球；导出给裁判的写口（记功照它说「到上限为止」「已满、没有改动」）
+  var ACHIEVEMENT_CAP = 40;
+  // 老存档允许十进制数字字符串；空串、null、坏数不能当成 0 继续记账。未设过的字段照初始化规则另算。
+  function meritNumber(raw) {
+    if (typeof raw === 'string' && /^[+]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(raw.trim())) raw = Number(raw);
+    return typeof raw === 'number' && isFinite(raw) && raw >= 0 && raw <= Number.MAX_SAFE_INTEGER ? raw : null;
+  }
+  function meritBalance(ch) {
+    var r = ch.resources;
+    if (r != null && (typeof r !== 'object' || Array.isArray(r))) return null;
+    if (r && Object.prototype.hasOwnProperty.call(r, 'virtueMerit')) return meritNumber(r.virtueMerit);
+    if (ch.virtueMeritInit != null) return meritNumber(ch.virtueMeritInit);
+    return meritNumber(_inferInitialVirtue(ch));
+  }
+  function achievementBalance(ch) {
+    return Object.prototype.hasOwnProperty.call(ch, '_recentAchievements') ? meritNumber(ch._recentAchievements) : 0;
+  }
+  function addAchievement(ch, amount, reason, evidence) {
+    amount = meritNumber(amount);
+    if (!ch || !(amount > 0)) return false;
+    var before = achievementBalance(ch), merit = meritBalance(ch);
+    if (before == null || merit == null) return false;
+    var after = Math.min(ACHIEVEMENT_CAP, before + amount);
+    // 正式回合的功绩也是任期凭证：满额时仍查重、留出处，缓冲实增为 0；裁判不落满额，见 landMeritChange。
+    if (after < before) return false;
+    evidence=evidence || {};
+    var world=global.GM || {}, hs=global.TM && global.TM.OfficeHolderState;
+    var eventId=String(evidence.eventId || evidence.actionId || evidence.operationId || evidence.id || ('legacy:'+JSON.stringify([world.turn,ch.id || ch.name,reason,amount])));
+    if(!Array.isArray(ch._achievementEvidence)) ch._achievementEvidence=[];
+    if(ch._achievementEvidence.some(function(e){return e.eventId===eventId;})) return false;
+    if(evidence.outcome && evidence.outcome!=='success' && evidence.outcome!=='completed') return false;
+    var assignment=hs && hs.select(world,ch,evidence);
+    var receipt={kind:'achievement',eventId:eventId,characterId:ch.id,turn:world.turn,reason:reason || '近期功绩',outcome:'success',amount:after - before};
+    if (before + amount > ACHIEVEMENT_CAP) receipt.requestedAmount = amount;
+    if(assignment) {receipt.positionId=assignment.positionId;receipt.appointmentId=assignment.appointmentId;}
     ensureCharResources(ch);
-    ch._recentAchievements = Math.min(40, (ch._recentAchievements || 0) + amount); // 缓冲上限防滚雪球
+    ch.resources.virtueMerit = merit;
+    ch._recentAchievements = after;
     recordMeritChange(ch, 0, reason || '近期功绩', 'achievement');
+    ch._achievementEvidence.push(receipt);
+    if(ch._meritLog && ch._meritLog.length) Object.assign(ch._meritLog[ch._meritLog.length-1],receipt);
+    return true;
   }
 
   // 贤能变更（功名直接升降·记近账）
-  function adjustVirtueMerit(ch, delta, reason) {
+  function adjustVirtueMerit(ch, delta, reason, opts) {
+    if (!ch || !Number.isFinite(delta)) return null;
+    var before = meritBalance(ch);
+    if (before == null || before + delta > Number.MAX_SAFE_INTEGER) return null;
+    var after = Math.max(0, before + delta);
+    // 只有旧回合的首次记过（原先没有功名字段）沿用失职表记账。其他入口及已记功名的一律按实变。
+    var legacy = opts && opts.legacyFirstFailure && delta < 0 && before === 0 &&
+      ch.virtueMeritInit == null && !Object.prototype.hasOwnProperty.call(ch.resources || {}, 'virtueMerit');
+    var posted = legacy ? delta : after - before;
+    if (!posted) return 0;
     ensureCharResources(ch);
-    ch.resources.virtueMerit = Math.max(0, (ch.resources.virtueMerit || 0) + delta);
+    ch.resources.virtueMerit = after;
     updateVirtueStage(ch);
-    recordMeritChange(ch, delta, reason);
+    recordMeritChange(ch, posted, reason);
+    return posted;
   }
 
   // ═════════════════════════════════════════════════════════════
@@ -1825,6 +1936,9 @@
 
   global.CharEconEngine = {
     tick: tick,
+    isDeclaredCharacterEconomy: isDeclaredCharacterEconomy,
+    receiveSalaryPayment: receiveSalaryPayment,
+    settleSalaryReceipts: settleSalaryReceipts,
     isEmperor: isEmperor,
     ensureCharResources: ensureCharResources,
     ensureCharComplete: ensureCharComplete,
@@ -1849,8 +1963,11 @@
     applyFameEvent: applyFameEvent,
     FAME_EVENTS: FAME_EVENTS,
     tickCharVariableLinkages: tickCharVariableLinkages,
+    meritBalance: meritBalance,
+    achievementBalance: achievementBalance,
     adjustVirtueMerit: adjustVirtueMerit,
     addAchievement: addAchievement,
+    ACHIEVEMENT_CAP: ACHIEVEMENT_CAP,
     recordMeritChange: recordMeritChange,
     CLASS_PARAMS: CLASS_PARAMS,
     VIRTUE_STAGES: VIRTUE_STAGES,

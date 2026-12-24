@@ -221,6 +221,7 @@ function _wtSetCharacterLocationHardChange(ch, value) {
   ];
   clearTravel.forEach(function(k) { try { delete ch[k]; } catch(_) {} });
   _wtMirrorCharacterHardChange(ch.name, { location: loc, place: loc, currentLocation: loc, loc: loc }, clearTravel);
+  if (window.TMMapLocations) window.TMMapLocations.syncWorld(window.GM);
 }
 
 function _wtApplyScalarHardChange(oldVal, op, value) {
@@ -331,6 +332,7 @@ function _wtScheduleHardChangeRefresh(normalizedPath, oldVal, newVal) {
 }
 
 function _wtAfterHardChange(normalizedPath, oldVal, newVal) {
+  if (typeof TM!=='undefined' && TM.AgentWorldEditor) TM.AgentWorldEditor.note(GM,normalizedPath,'问天已确认的直接修改');
   // \u64A4\u9500\u5FEB\u7167\u7A97\u53E3\uFF08\u5200B\u00B7\u4EC5\u786E\u8BA4\u73B0\u573A\u6B66\u88C5\uFF09\u00B7typeof \u5B88\u536B\uFF1A\u90E8\u5206 smoke \u6309\u7A97\u53E3\u5207\u7247\u88C5\u8F7D\u672C\u6587\u4EF6\u00B7\u58F0\u660E\u53EF\u80FD\u4E0D\u5728\u5207\u7247\u5185
   try { if (typeof _wtUndoCaptureBuf !== 'undefined' && _wtUndoCaptureBuf) _wtUndoCaptureBuf.push({ path: normalizedPath, old: oldVal, nv: newVal }); } catch (_wtCapE) {}
   _wtScheduleHardChangeRefresh(normalizedPath, oldVal, newVal);
@@ -494,7 +496,9 @@ function _wtCanonicalArmyHardChangeField(field) {
     '训练':'training','訓練':'training','操练':'training','操練':'training','训练度':'training','training':'training',
     '补给':'supply','補給':'supply','粮饷':'supply','糧餉':'supply','供给':'supply','供給':'supply','supply':'supply',
     '忠诚':'loyalty','忠誠':'loyalty','军忠':'loyalty','忠诚度':'loyalty','忠誠度':'loyalty','loyalty':'loyalty',
-    '控制':'control','控制度':'control','军纪':'control','軍紀':'control','掌控':'control','control':'control','controlLevel':'control',
+    '控制':'control','控制度':'control','军纪':'control','軍紀':'control','掌控':'control','control':'control',
+    // 2026-10-14：私兵度是掌控的 100 补数，不再把 controlLevel 当成掌控的别名（原来「加强京营掌控」把私兵度一起抬高）
+    '私兵':'controlLevel','私兵度':'controlLevel','私兵化':'controlLevel','私兵程度':'controlLevel','controlLevel':'controlLevel',
     '兵变险':'mutinyRisk','兵變險':'mutinyRisk','兵变风险':'mutinyRisk','兵變風險':'mutinyRisk','mutinyRisk':'mutinyRisk',
     '欠饷':'payArrearsMonths','欠餉':'payArrearsMonths','欠饷月数':'payArrearsMonths','欠餉月數':'payArrearsMonths','payArrearsMonths':'payArrearsMonths'
   };
@@ -882,16 +886,18 @@ function _wtApplyHardChange(path, op, value, opts) {
       var _oldA = _a[_f];
       var _ascalar = _wtApplyScalarHardChange(_oldA, op || 'set', value);
       if (!_ascalar.ok) return false;
-      var _numFields = { soldiers:1, morale:1, training:1, supply:1, loyalty:1, control:1, mutinyRisk:1, payArrearsMonths:1 };
+      var _numFields = { soldiers:1, morale:1, training:1, supply:1, loyalty:1, control:1, controlLevel:1, mutinyRisk:1, payArrearsMonths:1 };
       var _nv = _ascalar.value;
       if (_numFields[_f]) {
         _nv = Math.round(Number(_nv) || 0);
-        if (_f === 'morale' || _f === 'training' || _f === 'supply' || _f === 'loyalty' || _f === 'control' || _f === 'mutinyRisk') _nv = Math.max(0, Math.min(100, _nv));
+        if (_f === 'morale' || _f === 'training' || _f === 'supply' || _f === 'loyalty' || _f === 'control' || _f === 'controlLevel' || _f === 'mutinyRisk') _nv = Math.max(0, Math.min(100, _nv));
         else _nv = Math.max(0, _nv);
       }
       _a[_f] = _nv;
       if (_f === 'soldiers') { _a.size = _nv; _a.strength = _nv; }   // 与 applier 同口径同步别名
-      if (_f === 'control') { _a.controlLevel = _nv; }
+      // 掌控与私兵度互为 100 补数（2026-10-14·原来掌控直接抄给 controlLevel，掌控越高私兵度越高）
+      if (_f === 'control') { _a.controlLevel = 100 - _nv; }
+      else if (_f === 'controlLevel') { _a.control = 100 - _nv; }
       try { if (typeof TM !== 'undefined' && TM.AIChange && TM.AIChange.Army && TM.AIChange.Army.refreshMilitaryViews) TM.AIChange.Army.refreshMilitaryViews(GM); } catch (_wtRmvE) {}
       _wtAfterHardChange(_armyPath, _oldA, _nv);
       return true;
@@ -914,18 +920,22 @@ function _wtApplyHardChange(path, op, value, opts) {
       return true;
     }
     // 势力按名解析（镜像阶层/军队·治"问天改 facs[后金].实力 写到数组幽灵属性、真势力不动"的静默失败）。
-    // 问天=god-mode 直改·实力/经济/对玩家关系直写真势力对象（strength/economy 0-100·playerRelation -100..100 夹取）。
+    // 问天=god-mode 直改·实力/经济归势力，亲疏归两方账（strength/economy 0-100·playerRelation -100..100 夹取）。
     var facChange = _wtResolveFacHardChange(parts);
     if (facChange && facChange.fac) {
       var _fac = facChange.fac, _ff = facChange.field;
       var _facPath = 'facs.' + facChange.index + '.' + _ff;
-      var _oldF = _fac[_ff];
+      var _oldF = _ff === 'playerRelation' ? TM.Factions.relationTo(_fac,GM) : _fac[_ff];
       var _fscalar = _wtApplyScalarHardChange(_oldF, op || 'set', value);
       if (!_fscalar.ok) return false;
       var _fnv = Math.round(Number(_fscalar.value) || 0);
-      if (_ff === 'playerRelation') _fnv = Math.max(-100, Math.min(100, _fnv));
-      else _fnv = Math.max(0, Math.min(100, _fnv)); // strength/economy 0-100
-      _fac[_ff] = _fnv;
+      if (_ff === 'playerRelation') {
+        _fnv = Math.max(-100, Math.min(100, _fnv));
+        if (!TM.Factions.changeObserverRelation(_fac,{value:_fnv,event:'问天调定'})) return false;
+      } else {
+        _fnv = Math.max(0, Math.min(100, _fnv));
+        _fac[_ff] = _fnv;
+      }
       _wtAfterHardChange(_facPath, _oldF, _fnv);
       return true;
     }
@@ -984,6 +994,15 @@ function _wtApplyHardChange(path, op, value, opts) {
     if (!_navGate.ok) return false;
   }
   // 导航到父对象
+  if (typeof TM !== 'undefined' && TM.AgentWorldEditor) {
+    var edited = TM.AgentWorldEditor.write(root, parts.join('.'), op || 'set', value, opts || {});
+    if (!edited.ok) return false;
+    if (root === GM) _wtSyncHardChangeSideEffects(parts, edited.new);
+    _wtAfterHardChange(edited.path || normalizedPath, edited.old, edited.new);
+    return true;
+  }
+  // 缺少世界编辑器时，不许通用导航兜底绕开势力登记和账本闸口。
+  if (/^(?:facs?|factions?|势力|factionRelations(?:Map)?|activeWars|treaties|_warTruces)$/i.test(parts[0])) return false;
   var cur = root;
   for (var i = 0; i < parts.length - 1; i++) {
     var k = parts[i];
@@ -1097,7 +1116,7 @@ function _wtClearChatLog() {
 
 /** 清除所有玩家指令 */
 function _wtClearDirectives() {
-  if (!confirm('\u786E\u5B9A\u6E05\u9664\u6240\u6709\u7384\u5929\u6307\u4EE4\uFF1F')) return;
+  if (!confirm('确定清除所有问天指令？')) return;
   GM._playerDirectives = [];
   if (!GM._wentianHistory) GM._wentianHistory = [];
   GM._wentianHistory.push({ role: 'system', content: '\u6240\u6709\u6307\u4EE4\u5DF2\u6E05\u9664\u3002' });
@@ -1231,7 +1250,7 @@ function _wtRunFulfillAudit() {
       var _faLine = '⚖︎ 兑现对账·T' + turn + '：' + stamps.join('；');
       GM._wentianHistory.push({ role: 'system', content: _faLine });  // arch-ok 问天历史行·与本文件既有 _wentianHistory push 同容器同性质(刀A对账戳)
     }
-  } catch (_wtFaErr) {}
+  } catch (_wtFaErr) { try { window.TM && TM.errors && TM.errors.captureSilent(_wtFaErr, 'wentian:fulfill-audit'); } catch (_) {} }
 }
 
 // ── 刀B·撤销快照窗口 + 一键回滚 ──
@@ -1263,5 +1282,5 @@ function _wtUndoHardChange(did) {
     GM._wentianHistory.push({ role: 'system', content: _udLine });  // arch-ok 问天历史行·与本文件既有 _wentianHistory push 同容器同性质(刀B撤销记录)
     if (typeof _wtRenderHistory === 'function') _wtRenderHistory();
     if (typeof toast === 'function') toast('已撤销 ' + okN + ' 笔直改');
-  } catch (_wtUndoErr) {}
+  } catch (_wtUndoErr) { try { window.TM && TM.errors && TM.errors.captureSilent(_wtUndoErr, 'wentian:undo'); } catch (_) {} }
 }

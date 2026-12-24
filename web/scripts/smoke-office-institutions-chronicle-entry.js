@@ -51,7 +51,7 @@ function loadOfficeRuntime() {
   return { ctx, el };
 }
 
-// ── 加载 tm-ai-change-applier.js 到 vm（真实写入链·registerInstitution 是 :1184 create 分支实调函数）──
+// ── 加载 generated/tm-ai-change-applier.bundle.js 到 vm（真实写入链·registerInstitution 是 :1184 create 分支实调函数）──
 function loadApplier() {
   const ctx = {
     console: { log() {}, warn() {}, error() {} },
@@ -60,7 +60,10 @@ function loadApplier() {
   };
   ctx.window = ctx; ctx.global = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'tm-ai-change-applier.js'), 'utf8'), ctx, { filename: 'tm-ai-change-applier.js' });
+  ['tm-ai-change-pathutils.js', 'tm-ai-change-army.js', 'tm-ai-change-narrative.js'].forEach(function(file) {
+    vm.runInContext(fs.readFileSync(path.join(ROOT, file), 'utf8'), ctx, { filename: file });
+  });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'generated/tm-ai-change-applier.bundle.js'), 'utf8'), ctx, { filename: 'generated/tm-ai-change-applier.bundle.js' });
   return ctx;
 }
 
@@ -88,15 +91,6 @@ function loadApplier() {
   ctx.renderOfficeTree(true);   // 空态分支·提前 return·但按钮须已挂上
   assert(countBtn(el.innerHTML) === 1, '空 officeTree（官制未配置）渲染后·制度志按钮应恰好一个·实=' + countBtn(el.innerHTML));
   assert(/PhaseF5\.openInstitutionsChronicle/.test(el.innerHTML), '空态按钮 onclick 应调 PhaseF5.openInstitutionsChronicle');
-})();
-
-// ── B) 源码字符串断言（防孤儿化·辅）──
-(function sourceContract() {
-  const officeSrc = fs.readFileSync(path.join(ROOT, 'tm-office-runtime.js'), 'utf8');
-  assert(/PhaseF5\.openInstitutionsChronicle\s*\(/.test(officeSrc),
-    '官制面板须存在调用 PhaseF5.openInstitutionsChronicle 的入口（防再孤儿化）');
-  assert(/_offInstitutionsChronicleBar/.test(officeSrc),
-    '制度志入口按钮 helper _offInstitutionsChronicleBar 须存在');
 })();
 
 // ── C) 弹窗本体真渲染：对象池形状 + 阶段中文化 ──

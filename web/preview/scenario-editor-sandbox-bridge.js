@@ -162,7 +162,8 @@
     sc[SANDBOX_FLAG] = true;
     ROW_KEYS.forEach(function(key) {
       if (!Array.isArray(sc[key])) return;
-      sc[key] = sc[key].map(function(row) {
+      // 与 normalizeRuntimeScenario/installRows 同款：先归一（字符串条目 parse·垃圾丢弃）再赋 sid·防污染草稿炸沙盒启动
+      sc[key] = _sanitizeRowEntries(sc[key]).map(function(row) {
         var next = clone(row);
         next.sid = sc.id;
         next[SANDBOX_FLAG] = true;
@@ -170,6 +171,41 @@
       });
     });
     return sc;
+  }
+
+  // 与编辑器侧 jsonCandidateFromText 同款容错：剥 ```json 围栏/截取首尾括号（对象优先于数组）
+  function jsonCandidateFromText(text) {
+    var trimmed = String(text == null ? '' : text).trim();
+    var fenced = trimmed.match(/^```(?:json|javascript|js)?\s*([\s\S]*?)\s*```$/i);
+    if (fenced) return fenced[1].trim();
+    var firstObject = trimmed.indexOf('{');
+    var lastObject = trimmed.lastIndexOf('}');
+    var firstArray = trimmed.indexOf('[');
+    var lastArray = trimmed.lastIndexOf(']');
+    if (firstObject >= 0 && lastObject > firstObject && (firstArray < 0 || firstObject < firstArray)) return trimmed.slice(firstObject, lastObject + 1);
+    if (firstArray >= 0 && lastArray > firstArray) return trimmed.slice(firstArray, lastArray + 1);
+    return trimmed;
+  }
+
+  // 写回/沙盒载荷条目归一：污染草稿数组字段可能混入 JSON 字符串条目（编辑器侧同源 bug），
+  // 旧代码 clone(字符串) 后赋 next.sid 同步抛 TypeError 导致整个写回/安装中断。
+  // 对象→原样；字符串→走 jsonCandidateFromText 容错后 JSON.parse，parse 出对象→用之；否则丢弃。绝不抛错。
+  function _sanitizeRowEntries(arr) {
+    var rows = [], repaired = 0, dropped = 0;
+    (Array.isArray(arr) ? arr : []).forEach(function(row) {
+      if (isObject(row) || Array.isArray(row)) { rows.push(row); return; }
+      if (typeof row === 'string') {
+        try {
+          var parsed = JSON.parse(jsonCandidateFromText(row));
+          if (isObject(parsed)) { rows.push(parsed); repaired++; return; }
+        } catch (_) {}
+      }
+      dropped++;
+    });
+    if (repaired || dropped) {
+      console.warn('[ScenarioSandboxBridge] 条目归一：自动修复 ' + repaired + ' 条/跳过 ' + dropped + ' 条');
+    }
+    return rows;
   }
 
   function normalizeRuntimeScenario(input, id) {
@@ -183,7 +219,7 @@
     delete sc[SANDBOX_FLAG];
     ROW_KEYS.forEach(function(key) {
       if (!Array.isArray(sc[key])) return;
-      sc[key] = sc[key].map(function(row) {
+      sc[key] = _sanitizeRowEntries(sc[key]).map(function(row) {
         var next = clone(row);
         next.sid = sc.id;
         delete next[SANDBOX_FLAG];
@@ -199,7 +235,7 @@
     global.P[key] = (global.P[key] || []).filter(function(row) {
       return row && row.sid !== sid && !row[SANDBOX_FLAG];
     });
-    global.P[key] = global.P[key].concat(rows.map(function(row) {
+    global.P[key] = global.P[key].concat(_sanitizeRowEntries(rows).map(function(row) {
       var next = clone(row);
       next.sid = sid;
       if (opts.sandbox !== false) next[SANDBOX_FLAG] = true;
@@ -423,6 +459,9 @@
 
   function runQuickTestFirstTurn(sc, opts) {
     opts = opts || {};
+    // 必须在开局规范化/回合推进前冻结原始测试输入；旧报告没有此字段则只能作历史参考。
+    var sourceFingerprint = global.TM && global.TM.AgentKernel && global.TM.AgentKernel.fingerprintScenario
+      ? global.TM.AgentKernel.fingerprintScenario(sc).catch(function(){return null;}) : Promise.resolve(null);
     var turnsWanted = Math.max(1, Math.min(10, parseInt(opts.turns, 10) || 3));
     var perTurnTimeoutMs = opts.perTurnTimeoutMs != null ? opts.perTurnTimeoutMs : 90000;
     var bootWaitMs = opts.bootWaitMs != null ? opts.bootWaitMs : 2000;
@@ -461,10 +500,14 @@
         if (typeof global._useSecondaryTier !== 'function' || !global._useSecondaryTier()) return false;
         var sec = global.P && global.P.ai && global.P.ai.secondary;
         if (!sec || !sec.key || !sec.url) return false;
-        _origAi = { key: global.P.ai.key, url: global.P.ai.url, model: global.P.ai.model };
+        _origAi = { key: global.P.ai.key, url: global.P.ai.url, model: global.P.ai.model,
+          thinking: global.P.ai.thinking, thinkingProtocol: global.P.ai.thinkingProtocol,
+          hasThinking: Object.prototype.hasOwnProperty.call(global.P.ai, 'thinking'),
+          hasThinkingProtocol: Object.prototype.hasOwnProperty.call(global.P.ai, 'thinkingProtocol') };
         global.P.ai.key = sec.key;
         global.P.ai.url = sec.url;
         if (sec.model) global.P.ai.model = sec.model;
+        global.P.ai.thinking = sec.thinking; global.P.ai.thinkingProtocol = sec.thinkingProtocol; // arch-ok temporary quick-test tier config, restored below without persistence
         report.aiTier = 'secondary';
         return true;
       } catch (_) { return false; }
@@ -476,6 +519,8 @@
           global.P.ai.key = _origAi.key;
           global.P.ai.url = _origAi.url;
           global.P.ai.model = _origAi.model;
+          if (_origAi.hasThinking) global.P.ai.thinking = _origAi.thinking; else delete global.P.ai.thinking; // arch-ok restore the exact pre-test optional config
+          if (_origAi.hasThinkingProtocol) global.P.ai.thinkingProtocol = _origAi.thinkingProtocol; else delete global.P.ai.thinkingProtocol; // arch-ok restore the exact pre-test optional config
         }
       } catch (_) {}
       _origAi = null;
@@ -535,7 +580,7 @@
       if (phaseNote) report.note = report.note ? (report.note + '；' + phaseNote) : phaseNote;
       if (global.removeEventListener) { global.removeEventListener('error', onWinErr); global.removeEventListener('unhandledrejection', onWinErr); }
       report.verdict = quickTestVerdict(report);
-      return writeQuickTestReport(report).then(function (ok) {
+      return sourceFingerprint.then(function(fp){report.sourceFingerprint=fp;return writeQuickTestReport(report);}).then(function (ok) {
         try {
           if (typeof global.toast === 'function') {
             var v = report.verdict || {};

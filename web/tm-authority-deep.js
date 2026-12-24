@@ -113,8 +113,15 @@
 
   function dispatchSecretEdict(targetOfficial, edictType, content) {
     var G = global.GM;
-    if (!G._secretEdicts) G._secretEdicts = [];
+    if(!G)return {ok:false,reason:'尚无可承办的朝政'};
     var pm = G.huangquan && G.huangquan.powerMinister;
+    if(pm&&pm.mode==='institutional'){
+      var recipient=(G.chars||[]).find(function(c){return c&&(c.id===targetOfficial||c.name===targetOfficial);});
+      if(!recipient||recipient.alive===false)return {ok:false,reason:'承办人不在册或已故'};
+      if(!global.AuthorityEngines||!global.AuthorityEngines.draftPowerMinisterInstruction)return {ok:false,applied:false,requiresResolution:true,reason:'请拟密谕，俟承办回报再定'};
+      return global.AuthorityEngines.draftPowerMinisterInstruction({game:G,action:'secret_edict',content:'拟密谕'+recipient.name+'：'+(content||'请具明所议职掌、行事凭据与回报期限，俟御前审定。')});
+    }
+    if (!G._secretEdicts) G._secretEdicts = [];
     if (!pm) return { ok: false, reason: '无需密诏' };
     var target = (G.chars || []).find(function(c){return c.name===targetOfficial;});
     if (!target || target.alive === false) return { ok: false, reason: '目标不存在' };
@@ -241,70 +248,9 @@
     return count > 0 ? sum / count : (G.minxin.trueIndex || 60);
   }
 
-  // ═══════════════════════════════════════════════════════════════════
-  //  民变干预权重数值化
-  // ═══════════════════════════════════════════════════════════════════
+  // 民变干预权重（四策按等级的成功率、花费）11-15 随民变干预面板删掉：剿、抚、赈走诏令，由推演判（tm-revolt-band.js）。
 
-  var REVOLT_INTERVENTION_WEIGHTS = {
-    investigate: {
-      // 派员查访
-      successRate: { 1: 0.7, 2: 0.5, 3: 0.3, 4: 0.15, 5: 0.05 },
-      cost: 50000,
-      duration: 1
-    },
-    relief: {
-      // 赈济（效果最好于 L1-L2 灾荒引起的）
-      successRate: { 1: 0.9, 2: 0.75, 3: 0.5, 4: 0.25, 5: 0.1 },
-      cost: 200000,
-      duration: 1
-    },
-    pacify: {
-      // 招安（效果最好于 L2-L4 有领袖的）
-      successRate: { 1: 0.5, 2: 0.7, 3: 0.65, 4: 0.4, 5: 0.15 },
-      cost: 100000,
-      duration: 2
-    },
-    suppress: {
-      // 弹压（L3+ 有效，L1 反而激化）
-      successRate: { 1: 0.3, 2: 0.5, 3: 0.75, 4: 0.6, 5: 0.3 },
-      cost: 0,  // 仅费兵
-      duration: 3,
-      minxinPenalty: -6
-    }
-  };
-
-  function computeRevoltInterventionOutcome(revoltLevel, action) {
-    var w = REVOLT_INTERVENTION_WEIGHTS[action];
-    if (!w) return { ok: false };
-    var rate = w.successRate[revoltLevel] || 0.3;
-    return {
-      successProbability: rate,
-      cost: w.cost,
-      duration: w.duration,
-      expectedMinxinDelta: w.minxinPenalty || 0
-    };
-  }
-
-  // ═══════════════════════════════════════════════════════════════════
-  //  同期多地起义激励系数
-  // ═══════════════════════════════════════════════════════════════════
-
-  function _applyMultiRebellionInspiration(ctx, mr) {
-    var G = global.GM;
-    if (!G.minxin || !G.minxin.revolts) return;
-    var ongoing = G.minxin.revolts.filter(function(r){return r.status==='ongoing';});
-    if (ongoing.length < 2) return;
-    // 每多 1 地 +5% 升级概率
-    var inspirationMult = 1 + (ongoing.length - 1) * 0.05;
-    ongoing.forEach(function(r) {
-      r._multiInspiration = inspirationMult;
-      // 加速升级（高概率升级）
-      if (r.level < 5 && Math.random() < 0.01 * inspirationMult * mr) {
-        r.level++;
-        if (global.addEB) global.addEB('民变', '响 ' + ongoing.length + ' 地同起，' + (r.region || '某地') + ' 升一级');
-      }
-    });
-  }
+  // 同期多地起义「同起升一级」11-21 随五级梯删了（删旧）：邻州已起事在民变案起事判定里算（tm-revolt-cases.js 邻州一项）。
 
   // ═══════════════════════════════════════════════════════════════════
   //  改革容忍度接入 decreeParser
@@ -438,7 +384,6 @@
     try { _detectAdditionalHuangweiEvents(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'phaseF4] hwDetect:') : console.error('[phaseF4] hwDetect:', e); }
     try { _detectAdditionalHuangquanEvents(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'phaseF4] hqDetect:') : console.error('[phaseF4] hqDetect:', e); }
     try { _tickPermanentReforms(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'phaseF4] permReforms:') : console.error('[phaseF4] permReforms:', e); }
-    try { _applyMultiRebellionInspiration(ctx, mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'phaseF4] multiRev:') : console.error('[phaseF4] multiRev:', e); }
     try { detectFraudulentReports(ctx); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'phaseF4] fraud:') : console.error('[phaseF4] fraud:', e); }
   }
 
@@ -456,12 +401,10 @@
     dispatchSecretEdict: dispatchSecretEdict,
     applyPermanentReformLegacy: applyPermanentReformLegacy,
     getMinxinByOldClass: getMinxinByOldClass,
-    computeRevoltInterventionOutcome: computeRevoltInterventionOutcome,
     getCurrentCorruptionMode: getCurrentCorruptionMode,
     detectFraudulentReports: detectFraudulentReports,
     checkLumpSumWarning: checkLumpSumWarning,
     OLD_TO_NEW_CLASS_MAP: OLD_TO_NEW_CLASS_MAP,
-    REVOLT_INTERVENTION_WEIGHTS: REVOLT_INTERVENTION_WEIGHTS,
     CORRUPTION_GAMEMODES: CORRUPTION_GAMEMODES,
     VERSION: 1
   };

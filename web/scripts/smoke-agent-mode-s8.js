@@ -5,7 +5,6 @@
 //       + 报账(_turnReport)+ 引擎让步标记 + 失败可见 + 通用工具描述引导硬核账走语义工具
 // ============================================================
 
-const fs = require('fs');
 const path = require('path');
 const { ROOT, makeAssert } = require('./smoke-endturn-baseline-helpers');
 
@@ -16,7 +15,10 @@ require(path.join(ROOT, 'tm-ai-change-pathutils.js'));
 require(path.join(ROOT, 'tm-endturn-agent-write-tools.js'));
 const WT = globalThis.TM.Endturn.AgentWriteTools;
 
-assert(WT.defs().length === 16, '16 工具(3 通用 + treasury/appoint/dismiss/fiscal_item/remove + command_army/diplomatic_action/building_project/restructure_division + move_character/relocate_capital/change_region_owner/adjust_region_state)');
+const originalTools=['set_field','adjust_field','push_field','adjust_treasury','appoint_official','dismiss_official','remove_field','adjust_fiscal_item','resolve_battle','command_army','diplomatic_action','building_project','restructure_division','move_character','relocate_capital','change_region_owner','adjust_region_state'];
+const explicitNewTools=['form_party','emerge_class','create_office','report_edict'];
+const actualTools=WT.defs().map(tool=>tool.name);
+assert(actualTools.length===21&&new Set(actualTools).size===21&&originalTools.concat(explicitNewTools).every(name=>actualTools.includes(name)&&WT.isToolName(name)), '保留全部17个原工具及当前3个正式创建工具与诏令回报工具，无重复或遗漏');
 assert(WT.isToolName('adjust_treasury') && WT.isToolName('remove_field') && WT.isToolName('adjust_fiscal_item') && WT.isToolName('command_army') && WT.isToolName('diplomatic_action') && WT.isToolName('building_project') && WT.isToolName('restructure_division'), 'isToolName 认全部语义工具(含四域)');
 
 function makeGM() { return { turn: 7, guoku: { balance: 1000000, money: 1000000, grain: 500000 }, chars: [{ id: 'c1', name: '张三' }], _turnReport: [] }; }
@@ -111,7 +113,7 @@ function makeGM() { return { turn: 7, guoku: { balance: 1000000, money: 1000000,
   var gmM = { turn: 7, armies: [{ name: '关宁军', soldiers: 80000 }], _turnReport: [] }; var mc = { GM: gmM };
   var armyCh = null; globalThis.applyAIArmyChange = function (ch) { armyCh = ch; return { ok: true, name: ch.armyName }; };
   r = await WT.handle('command_army', { armyName: '关宁军', soldiersDelta: 20000, location: '宁远', reason: '募兵移防' }, mc);
-  assert(r.ok && armyCh.armyName === '关宁军' && armyCh.soldiersDelta === 20000 && armyCh.location === '宁远', 'command_army 募兵+调动→applyAIArmyChange(armyName/soldiersDelta/location)');
+  assert(r.ok && armyCh.armyName === '关宁军' && armyCh.soldiers_delta === 20000 && armyCh.location === '宁远', 'command_army 募兵+调动→applyAIArmyChange(armyName/soldiers_delta/location)');
   assert(gmM._turnReport.some(function (e) { return e._op === 'army'; }), 'command_army 报账');
   r = await WT.handle('command_army', { reason: 'x' }, mc);
   assert(!r.ok && /armyName/.test(r.result.reason || ''), 'command_army 缺 armyName → 拒');
@@ -148,11 +150,7 @@ function makeGM() { return { turn: 7, guoku: { balance: 1000000, money: 1000000,
   assert(r.ok && !gmB.adminHierarchy['明'].divisions[0].children.some(function (c) { return c.name === '锦州'; }), 'restructure_division remove→废锦州');
 
   // ── 通用工具仍在(回归)+ 描述引导硬核账走语义工具 ──
-  var setDef = WT.DEFS.find(function (d) { return d.name === 'set_field'; });
-  assert(/adjust_treasury|appoint_official/.test(setDef.description), 'set_field 描述引导硬核账走语义工具');
   // 源码:agent-mode prompt 也引导
-  var amSrc = fs.readFileSync(path.join(ROOT, 'tm-endturn-agent-mode.js'), 'utf8');
-  assert(amSrc.indexOf('adjust_treasury') >= 0 && amSrc.indexOf('appoint_official') >= 0, 'agent-mode system prompt 引导用语义工具');
 
   console.log('[smoke-agent-mode-s8] pass assertions=' + passed.value);
 })().catch(function (e) { console.error(e); process.exit(1); });

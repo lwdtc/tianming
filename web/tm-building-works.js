@@ -199,6 +199,10 @@
     return Math.max(10, Math.round(cost * _upkeepRateFor(bld, typeDef))); // S6·按类分档(原一刀切 2%)
   }
 
+  function repairCostFor(bld, typeDef) {
+    return Math.max(20, Math.round(num(bld && bld.costActual, num(typeDef && typeDef.baseCost, 0)) * 0.3));
+  }
+
   // S7·营造可观测账：一座建筑的「真贡献」（实入账 appliedDelta·非 per-level 规则）+ 维护 + 工成之利 + 半损态。
   //   实入账=完工真写进叶子的增量(经费效封顶/造价放大后的实值)·让玩家看见每座建筑究竟为本地添了什么。
   var _LEDGER_NAMES = {
@@ -218,14 +222,15 @@
       var v = num(applied[k]); if (!v) return;
       lines.push((_LEDGER_NAMES[k] || k) + ' ' + (v > 0 ? '+' : '') + _fmtLedgerAmt(v));
     });
-    var cost = num(bld && bld.costActual, num(typeDef && typeDef.baseCost, 0));
-    var flow = Math.round(buildingFlowPct(cost) * Math.max(1, num(bld && bld.level, 1)) * 1000) / 10;  // 工成之利 岁入 %/回合(1 位小数)
+    var status = (bld && bld.status) || 'completed';
+    var flow = status === 'completed' ? Math.round(effectiveBuildingFlowPct(bld, typeDef) * 1000) / 10 : 0;
     return {
       applied: lines,                                   // 实入账(真为本地所添·已入账)
       upkeep: upkeepFor(bld, typeDef),                  // 养护 两/回合(S6 分档)
+      repairCost: repairCostFor(bld, typeDef),          // 修缮与 tick 共用，地方库支付
       flowPct: flow > 0 ? flow : 0,                     // 工成之利·岁入 +X%/回合
       damaged: !!(bld && (bld.status === 'damaged' || bld._damageReverted)),
-      status: (bld && bld.status) || 'completed'
+      status: status
     };
   }
 
@@ -467,17 +472,20 @@
     if (cost < 1000) return 0; // 小役不成势
     return Math.min(0.03, Math.max(0.005, cost / 2000000));
   }
+  function effectiveBuildingFlowPct(bld, typeDef) {
+    var cost = num(bld && bld.costActual, num(typeDef && typeDef.baseCost, 0));
+    return Math.min(0.06, buildingFlowPct(cost) * Math.max(1, num(bld && bld.level, 1)));
+  }
   function grantBuildingStatus(div, bld, P, GM) {
     var RS = statusApi();
     if (!RS) return;
-    var cost = num(bld.costActual, num((typeDefFor(bld.name, P) || {}).baseCost, 0));
-    var pct = buildingFlowPct(cost) * Math.max(1, num(bld.level, 1));
+    var pct = effectiveBuildingFlowPct(bld, typeDefFor(bld.name, P));
     if (pct <= 0) return;
     try {
       RS.add(div, {
         kind: 'building', name: '「' + bld.name + '」之利',
         desc: '工成而百业随兴——地方岁入随之而长',
-        econPct: Math.min(0.06, pct), source: 'building:' + bld.name
+        econPct: pct, source: 'building:' + bld.name
       }, GM);
     } catch (_) {}
   }
@@ -513,9 +521,9 @@
       eb('建设', div.name + '的「' + bld.name + '」遭' + (_freshSev >= 3 ? '大灾' : '灾') + '·半损（效用减半，待修缮）');
       return;                                            // 本回合不再走常维护
     }
-    // S6·修缮：半损建筑·地方库银可支半费(造价 30%)则葺治复完
+    // S6·修缮：半损建筑·地方库银足付造价 30%（至少 20 两）则葺治复完
     if (bld.status === 'damaged') {
-      var _rcost = Math.max(20, Math.round(num(bld.costActual, num((typeDefFor(bld.name, P) || {}).baseCost, 0)) * 0.3));
+      var _rcost = repairCostFor(bld, typeDefFor(bld.name, P));
       if (money && num(money.stock) >= _rcost) {
         money.stock = num(money.stock) - _rcost;
         if (money.available != null) money.available = Math.max(0, num(money.available) - _rcost);
@@ -557,13 +565,9 @@
   function tick(GM, P) {
     if (!GM || !P) return { completed: 0, building: 0, neglected: 0, upkeepPaid: 0, damaged: 0, repaired: 0 };
     var stat = { completed: 0, building: 0, neglected: 0, upkeepPaid: 0, damaged: 0, repaired: 0 };
-    // 2026-07-03·工期不推进根治：历史 P/GM 双 admin 树并存(开局 GM.adminHierarchy=deepClone(P)·独立对象·
-    //   运行时活树多为 GM·P 树可能为空{})。自拟营建/写工具经 _adminSources 双源搜索落库·P 树空时工程落 GM 树·
-    //   而本 tick 旧只扫 P.adminHierarchy 单树→落 GM 树的在建工程 remainingTurns 永不递减「永远工役中」。
-    //   修：遍历 P+GM 双源(镜像 _adminSources 范式)·按 div 对象引用去重(防同一 div 被递减两次)。
+    // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）：营造只落、只扫游戏那份（07-03 起两份都扫的补丁撤去）。P 仍传进来，只为读建筑类型表 P.buildingSystem。
     var _roots = [];
-    if (P.adminHierarchy && typeof P.adminHierarchy === 'object') _roots.push(P.adminHierarchy);
-    if (GM.adminHierarchy && typeof GM.adminHierarchy === 'object' && GM.adminHierarchy !== P.adminHierarchy) _roots.push(GM.adminHierarchy);
+    if (GM.adminHierarchy && typeof GM.adminHierarchy === 'object') _roots.push(GM.adminHierarchy);
     var _seenDiv = (typeof Set !== 'undefined') ? new Set() : null;
     function _divSeen(d) { if (!_seenDiv) return false; if (_seenDiv.has(d)) return true; _seenDiv.add(d); return false; }
     _roots.forEach(function (ah) {
@@ -590,6 +594,22 @@
     return stat;
   }
 
+  // 旧档并区划（2026-11-15·区划只留游戏里那份）：完工建筑的效果当年加在了剧本库那份区划上，游戏那份没有。
+  //   读档把建筑并进游戏那份时，按 appliedDelta 把长期效果（白名单里的税基、城防、兵源等）补加一次；
+  //   完工那一下的民心、腐败小幅波动是一次性的，时过境迁不补。返回是否补了。
+  function reapplyCompletedDelta(div, bld) {
+    if (!div || !bld || !bld.appliedDelta || bld.appliedTurn == null) return false;
+    var any = false;
+    Object.keys(bld.appliedDelta).forEach(function (k) {
+      if (k.charAt(0) === '_' || !WHITELIST[k]) return;
+      var v = num(bld.appliedDelta[k], 0);
+      if (!v) return;
+      addPath(div, k, v);
+      any = true;
+    });
+    return any;
+  }
+
   var api = {
     WHITELIST: WHITELIST,
     typeDefFor: typeDefFor,
@@ -599,6 +619,7 @@
     upkeepFor: upkeepFor,
     applyCompletion: applyCompletion,
     revertBuilding: revertBuilding,
+    reapplyCompletedDelta: reapplyCompletedDelta,   // 旧档并区划时补完工效果（2026-11-15）
     damageBuilding: damageBuilding,            // S6·灾损(半损·效用减半)
     repairBuilding: repairBuilding,            // S6·修缮(复完)
     buildingLedger: buildingLedger,            // S7·营造可观测账(实入账+维护+工成之利)

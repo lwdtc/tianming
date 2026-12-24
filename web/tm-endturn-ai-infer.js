@@ -44,6 +44,7 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
     var ctx = {
       input: {
         edicts: edicts, xinglu: xinglu, memRes: memRes, oldVars: oldVars,
+        buildingOrders: externalCtx && externalCtx.input && externalCtx.input.buildingOrders || (TM.BuildingOrders ? TM.BuildingOrders.collect(GM, P, edicts || {}) : null),
         timeRatio: timeRatio
       },
       prompt: {
@@ -75,7 +76,8 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
         shiluText: '', szjTitle: '', szjSummary: '', personnelChanges: [], hourenXishuo: '',
         suggestions: []       // R209a?added per Codex addendum
       },
-      meta: { errors: [], warnings: [], timing: {}, retries: {} }
+      signal: externalCtx && (externalCtx.signal || externalCtx.meta && externalCtx.meta.signal),
+      meta: { errors: [], warnings: [], timing: {}, retries: {}, requireMainWriteback:true, transaction: externalCtx && externalCtx.meta && externalCtx.meta.transaction }
     };
     await TM.Endturn.AI.prompt.build(ctx);
     // re-bind locals·§2-§5 仍以原 var name 引用 (最小 diff)
@@ -90,6 +92,9 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
 
     // ═══════════════════════════════════════════════════════════
     // P7-delta bridge: section 2+3 moved to tm-endturn-ai.js.
+    var ownsWorld = !!ctx.meta.transaction, applyStarted = false, applied = false, followupStarted = false;
+    var assertOwner = TM.Endturn.Validity && TM.Endturn.Validity.assertMainOwner;
+    if (assertOwner) assertOwner(ctx);
     try{
       TM.Endturn.AI.subcalls.setupInfra(ctx);
       var url = ctx.subcalls.url;
@@ -113,6 +118,9 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
       var p2 = null;
       var p1Summary = "";
       await TM.Endturn.AI.subcalls.runMain(ctx, async function() {
+        if (assertOwner) assertOwner(ctx);
+        if (ownsWorld && applyStarted) throw Object.assign(new Error('主推演写回不可重复执行'), {code:'AI_DUPLICATE_WRITEBACK'});
+        applyStarted = true;
         url = ctx.subcalls.url;
         _tok = ctx.subcalls._tok;
         _buildFetchBody = ctx.subcalls._buildFetchBody;
@@ -133,7 +141,18 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
         p1 = ctx.results.sc1 || null;
         p2 = ctx.results.sc2 || null;
         p1Summary = (ctx.followup && ctx.followup.p1Summary) || "";
-        await TM.Endturn.AI.apply.writeBack(ctx);
+        if (TM.AIResultContract) { TM.AIResultContract.normalizeOutput(p1); TM.AIResultContract.normalizeRecord(ctx.record); }
+        if (ownsWorld && TM.Endturn.Validity && TM.Endturn.Validity.stageNarrative) TM.Endturn.Validity.stageNarrative(ctx);
+        try { await TM.Endturn.AI.apply.writeBack(ctx); applied = true; }
+        catch(writeError){
+          // 写回可能已改变世界，不能让 runMain 将返回的正文误记为写回成功。
+          if (ownsWorld) throw writeError;
+          var partialEdictEffects=TM.EdictEffects?TM.EdictEffects.fail(GM,ctx):[];
+          if (TM.EdictOutcomes) TM.EdictOutcomes.receive(GM,ctx.results.sc1||{edict_feedback:[]},ctx.input.edicts||{},GM.turn,partialEdictEffects);
+          var mainCompletion=TM.Endturn.Validity;
+          if(!mainCompletion||!mainCompletion.recoverMain(ctx,writeError,'主推演变更待补正'))throw writeError;
+        }
+        if (TM.AIResultContract) TM.AIResultContract.normalizeRecord(ctx.record);
         p1 = ctx.results.sc1 || p1;
         p2 = ctx.results.sc2 || p2;
         p1Summary = (ctx.followup && ctx.followup.p1Summary) || p1Summary;
@@ -148,10 +167,18 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
         personnelChanges = Array.isArray(ctx.record.personnelChanges) ? ctx.record.personnelChanges : [];
         hourenXishuo = ctx.record.hourenXishuo || "";
       }); // end Sub-call 1 _runSubcall
+      if (assertOwner) assertOwner(ctx);
+      if (ownsWorld && (!applied || ctx.meta.mainWriteback && !ctx.meta.mainWriteback.ok)) throw new Error('主推演写回未完成');
+      if (ctx.signal && ctx.signal.aborted) throw Object.assign(new Error('推演已取消'), {code:'AI_ABORTED'});
 
       // ═══════════════════════════════════════════════════════════
       // P7-zeta bridge: section 5 follow-up moved to tm-endturn-followup.js.
+      if (TM.AIResultContract) TM.AIResultContract.normalizeRecord(ctx.record);
+      followupStarted = true;
       await TM.Endturn.AI.followup.run(ctx);
+      if (assertOwner) assertOwner(ctx);
+      if (ctx.followup && ctx.followup.startBackground) ctx.followup.startBackground();
+      if (TM.AIResultContract) TM.AIResultContract.normalizeRecord(ctx.record);
       p1 = ctx.results.sc1 || p1;
       p2 = ctx.results.sc2 || p2;
       p1Summary = (ctx.followup && ctx.followup.p1Summary) || p1Summary;
@@ -166,7 +193,21 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
       personnelChanges = Array.isArray(ctx.record.personnelChanges) ? ctx.record.personnelChanges : [];
       hourenXishuo = ctx.record.hourenXishuo || "";
     }
-    catch(err){shizhengji="\u5931\u8D25:"+err.message;zhengwen="\u9519\u8BEF";}
+    catch(err){
+      if (assertOwner) assertOwner(ctx);
+      if (ownsWorld && (!followupStarted || ctx.signal && ctx.signal.aborted)) throw err;
+      var completion=TM.Endturn&&TM.Endturn.Validity;
+      if(!completion||!completion.recoverMain(ctx,err,'ai-followup-or-writeback'))throw err;
+      p1=ctx.results.sc1||p1;shizhengji=ctx.record.shizhengji;zhengwen=ctx.record.zhengwen;
+      playerStatus=typeof ctx.record.playerStatus==='string'?ctx.record.playerStatus:'';
+      playerInner=typeof ctx.record.playerInner==='string'?ctx.record.playerInner:'';
+      turnSummary=typeof ctx.record.turnSummary==='string'?ctx.record.turnSummary:'';
+      shiluText=typeof ctx.record.shiluText==='string'?ctx.record.shiluText:'';
+      szjTitle=typeof ctx.record.szjTitle==='string'?ctx.record.szjTitle:'';
+      szjSummary=typeof ctx.record.szjSummary==='string'?ctx.record.szjSummary:'';
+      personnelChanges=Array.isArray(ctx.record.personnelChanges)?ctx.record.personnelChanges:[];
+      hourenXishuo=typeof ctx.record.hourenXishuo==='string'?ctx.record.hourenXishuo:'';
+    }
   }else{
     Object.keys(GM.vars).forEach(function(n){GM.vars[n].value=clamp(GM.vars[n].value+Math.floor(random()*7)-3,GM.vars[n].min,GM.vars[n].max);});
     shizhengji="\u56FD\u5BB6\u53D8\u5316\u4E2D";zhengwen="\u65F6\u5149\u6D41\u901D";playerStatus="\u5982\u5E38";
@@ -185,8 +226,11 @@ async function _endTurn_aiInfer(edicts, xinglu, memRes, oldVars, externalCtx) {
 
   GM._turnContext = {
     edicts: edicts,
-    shizhengji: (shizhengji || '').substring(0, 300),
-    zhengwen: (zhengwen || '').substring(0, 200),
+    // ★2026-09-18 类型守门：record.shizhengji 曾因上游 object 字段冒泡而变成对象，
+    //   此处 (shizhengji||'').substring 对对象调用即 TypeError → 整回合死在此行。
+    //   String() 兜一层，语义不变（字符串原样）。
+    shizhengji: String(shizhengji || '').substring(0, 300),
+    zhengwen: String(zhengwen || '').substring(0, 200),
     npcActionsThisTurn: _npcHandledNames
   };
 

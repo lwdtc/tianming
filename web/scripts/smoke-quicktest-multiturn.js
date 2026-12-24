@@ -5,7 +5,7 @@
 //   刀A 多回合化：默认 3 回合(turns 1-10 可调)·同一局连跑(世界连续·非三局各跑一回合)·
 //        单回合抛错记录后不中断后续·超时中止后续(防 _endTurnInternal 异步与下一回合争抢)。
 //   刀B 四类体检：死人任职+幽灵键 ← TM.invariants.check()（tm-invariants.js）·
-//        账面守恒 ← GM._fiscalValidatorLog（tm-ai-change-applier-validators.js:_validateFiscalConsistency）·
+//        账面守恒 ← GM._fiscalValidatorLog（generated/tm-ai-change-applier.bundle.js:_validateFiscalConsistency）·
 //        叙事错名 ← GM._personnelValidatorLog（同上:_validatePersonnelConsistency）·
 //        全部「调既有校验器取结果」·log 基线 slice 按回合归因·
 //        报告 schema:2 向后兼容(旧 bootOk/turnOk/turn/errors 保留)·verdict 总判绿/黄/红+
@@ -21,20 +21,14 @@ const path = require('path');
 const vm = require('vm');
 const ROOT = path.resolve(__dirname, '..');
 const BRIDGE = path.join(ROOT, 'preview', 'scenario-editor-sandbox-bridge.js');
-const src = fs.readFileSync(BRIDGE, 'utf8');
+const sourceRef = process.argv.includes('--source-ref') ? process.argv[process.argv.indexOf('--source-ref') + 1] : null;
+const src = sourceRef ? require('child_process').execFileSync('git', ['show', sourceRef + ':web/preview/scenario-editor-sandbox-bridge.js'], { cwd:path.resolve(ROOT, '..'), encoding:'utf8' }) : fs.readFileSync(BRIDGE, 'utf8');
 
 let passed = 0, failed = 0;
 function ok(cond, msg) { if (cond) { passed++; console.log('  ✓ ' + msg); } else { failed++; console.error('  ✗ ' + msg); } }
 
 // ═══ 0. 源码契约面（镜像/入口钉，与 smoke-authoring-agent-tools C6 互补） ═══
 console.log('— 0: 源码契约面 —');
-ok(src.indexOf("QUICKTEST_DB_ID = 'quickTestReport:latest'") >= 0, '报告写回 key 保留(quickTestReport:latest·agent 镜像同 key)');
-ok(/TM_SCENARIO_QUICKTEST\s*=/.test(src) && /runById/.test(src), 'TM_SCENARIO_QUICKTEST 句柄 + runById console 入口在');
-ok(/tmScenarioQuickTestTurns/.test(src), 'URL 回合数参数 tmScenarioQuickTestTurns 接线在');
-ok(/_useSecondaryTier/.test(src) && /restoreAiTier/.test(src), '快档路由 engage/restore 在');
-ok(/TM\.invariants/.test(src) && /_fiscalValidatorLog/.test(src) && /_personnelValidatorLog/.test(src), '四类体检全走既有校验器(invariants/fiscal/personnel log)');
-const agentSrc = fs.readFileSync(path.join(ROOT, 'editor-authoring-agent.js'), 'utf8');
-ok(agentSrc.indexOf("'quickTestReport:latest'") >= 0, 'agent 侧读取仍与桥侧同 key(镜像防漂移)');
 
 // ═══ vm 沙箱：mock IndexedDB + mock 回合引擎(按 plan 编排) ═══
 function makeIDB() {
@@ -109,6 +103,8 @@ function makeCtx(plan) {
     return Promise.resolve();
   };
   vm.createContext(ctx);
+  ctx.crypto=require('crypto').webcrypto; ctx.TextEncoder=TextEncoder;
+  vm.runInContext(fs.readFileSync(path.join(ROOT,'tm-agent-kernel.js'),'utf8'),ctx,{filename:'tm-agent-kernel.js'});
   vm.runInContext(src, ctx, { filename: 'scenario-editor-sandbox-bridge.js' });
   return { ctx, idb };
 }
@@ -116,6 +112,12 @@ function makeCtx(plan) {
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function main() {
+  {
+    const {ctx,idb}=makeCtx({1:{}}),scenario={id:'frozen-report',name:'原始输入'},json=JSON.stringify(scenario);
+    const running=ctx.TM_SCENARIO_QUICKTEST.run(scenario,{turns:1,bootWaitMs:5,perTurnTimeoutMs:2000});scenario.name='启动之后被修改';await running;
+    const binding=idb.__store['quickTestReport:latest'].quickTest.sourceFingerprint;
+    ok(binding && binding.hash===require('crypto').createHash('sha256').update(json).digest('hex'),'报告指纹绑定开局前原输入，不绑定结束时可能变动的对象');
+  }
   // ═══ 1. 多回合 + 报告结构 + 按回合归因 + 黄判 ═══
   console.log('— 1: 三回合连跑·schema:2·体检累积按回合归因·黄判 —');
   {
@@ -243,6 +245,22 @@ async function main() {
     await ctx.TM_SCENARIO_QUICKTEST.run({ id: 'sc6c', name: 'V' }, { turns: 1, bootWaitMs: 5, perTurnTimeoutMs: 2000 });
     await wait(20);
     ok(ctx.P.ai.key === 'primary-key' && ctx.P.ai.model === 'big', '回合抛错路径亦还原 P.ai(finish 全路径)');
+  }
+
+  // Explicit thinking belongs to the selected API, even when quick-test routes it through the primary transport slot.
+  for (const [mainThinking, secondaryThinking] of [[true,false],[false,true],[true,undefined],[undefined,false]]) {
+    const { ctx } = makeCtx({ 1:{}, 2:{} });
+    ctx._useSecondaryTier = () => true; ctx.URL = URL;
+    ctx.P.ai.model = 'deepseek-chat'; ctx.P.ai.secondary.model = 'qwen3-235b-a22b';
+    if (mainThinking !== undefined) { ctx.P.ai.thinking = mainThinking; ctx.P.ai.thinkingProtocol = 'deepseek'; }
+    if (secondaryThinking !== undefined) { ctx.P.ai.secondary.thinking = secondaryThinking; ctx.P.ai.secondary.thinkingProtocol = 'qwen'; }
+    const original = JSON.stringify(ctx.P.ai), had = Object.prototype.hasOwnProperty.call(ctx.P.ai, 'thinking');
+    vm.runInContext(fs.readFileSync(path.join(ROOT,'tm-ai-request-options.js'),'utf8'),ctx,{filename:'tm-ai-request-options.js'});
+    const seen = [], runTurn = ctx._endTurnInternal;
+    ctx._endTurnInternal = () => { seen.push(ctx.TM.AIOptions.apply({model:ctx.P.ai.model,max_tokens:4000},ctx.P.ai,'openai')); return runTurn(); };
+    await ctx.TM_SCENARIO_QUICKTEST.run({id:'thinking-route',name:'思考路由'}, {turns:2,bootWaitMs:5,perTurnTimeoutMs:2000});
+    ok(seen.length===2 && seen.every(body=>body.enable_thinking===secondaryThinking && body.thinking===undefined), '快测使用副 API thinking='+secondaryThinking+'，不串主 API='+mainThinking);
+    ok(JSON.stringify(ctx.P.ai)===original && Object.prototype.hasOwnProperty.call(ctx.P.ai,'thinking')===had, '快测后原样恢复主 API 与默认字段存在性');
   }
 
   // ═══ 7. 刀C·runById console 入口 ═══

@@ -8,7 +8,7 @@
 (function (root) {
   'use strict';
   var TM = root.TM || (root.TM = {});
-  var EFFECTS = ['read', 'draft-write', 'runtime-write', 'memory-write', 'external', 'control'];
+  var EFFECTS = ['read', 'draft-write', 'runtime-write', 'memory-write', 'project-stage', 'external', 'control'];
   var RISKS = ['low', 'medium', 'high', 'critical'];
 
   function _own(o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); }
@@ -172,16 +172,39 @@
       trace: trace,
       budget: createBudget(opts.budget || {}, trace),
       abort: function (reason) {
-        if (ctrl && !ctrl.signal.aborted) ctrl.abort(reason || 'aborted');
+        if (ctrl) { if (!ctrl.signal.aborted) ctrl.abort(reason || 'aborted'); }
         else signal.aborted = true;
         trace.add('abort', { reason: reason || 'aborted' });
       },
       snapshot: function () { return { aborted: !!signal.aborted, budget: run.budget.snapshot(), trace: trace.snapshot() }; }
     };
+    var deadlineTimer = null, parentAbort = null;
+    run.dispose = function() { if (deadlineTimer != null) clearTimeout(deadlineTimer); deadlineTimer = null; if (opts.signal && parentAbort) opts.signal.removeEventListener('abort', parentAbort); };
+    if (opts.signal) {
+      parentAbort = function() { run.abort(opts.signal.reason || 'parent-aborted'); run.dispose(); };
+      opts.signal.addEventListener('abort', parentAbort, { once: true });
+      if (opts.signal.aborted) parentAbort();
+    }
+    if (opts.enforceDeadline === true && !signal.aborted) {
+      var remaining = run.budget.snapshot().remaining.ms;
+      if (Number.isFinite(remaining)) {
+        deadlineTimer = setTimeout(function() { var e = new Error('Agent 回合总时限已到'); e.code = 'AI_REQUEST_DEADLINE'; e.name = 'TimeoutError'; run.abort(e); run.dispose(); }, Math.max(0, remaining));
+        if (deadlineTimer && typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+      }
+    }
     return run;
   }
 
+  // 同步冻结序列化输入，再异步SHA；只返回来源指纹，不持久化案卷正文或凭据。
+  function fingerprintScenario(value) {
+    var json;
+    try { json=JSON.stringify(value); } catch (e) { return Promise.reject(e); }
+    if (typeof json!=='string' || !root.crypto || !root.crypto.subtle || !root.TextEncoder) return Promise.resolve(null);
+    var bytes=new root.TextEncoder().encode(json), size=bytes.byteLength;
+    return root.crypto.subtle.digest('SHA-256',bytes).then(function(buffer){return{algorithm:'sha256-json-v1',bytes:size,hash:Array.from(new Uint8Array(buffer)).map(function(b){return b.toString(16).padStart(2,'0');}).join('')};});
+  }
   TM.AgentKernel = {
+    fingerprintScenario: fingerprintScenario,
     EFFECTS: EFFECTS.slice(),
     RISKS: RISKS.slice(),
     normalizeSpec: normalizeSpec,
@@ -194,4 +217,3 @@
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = TM.AgentKernel;
 })(typeof window !== 'undefined' ? window : globalThis);
-

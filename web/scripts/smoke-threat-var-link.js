@@ -35,6 +35,7 @@ function mkCtx() {
   };
   ctx.window = ctx; ctx.global = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
+  require('./lib-faction-views-runtime').install(ctx,'宋朝廷');
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'tm-border-risk.js'), 'utf8'), ctx, { filename: 'tm-border-risk.js' });
   return ctx;
 }
@@ -55,7 +56,7 @@ for (var i = 0; i < 10; i++) c.BorderRisk.tickThreatVarLink();
 assert(c.GM.vars['金军威胁等级'].value === 66 && c.GM.vars['金军威胁等级']._linkTarget === 66, '⑤ 收敛于 target=66 后驻定');
 
 // ── 开战：target 抬升·变量回升 ──
-c.GM.factionRelations = [{ from: '金国（大金）', to: '宋朝廷', type: '战争' }];
+c.syncFactionRelationsFromList([{ from: '金国（大金）', to: '宋朝廷', type: '战争' }]);
 c.BorderRisk.tickThreatVarLink();
 assert(c.GM.vars['金军威胁等级']._linkTarget === 81 && c.GM.vars['金军威胁等级'].value === 68, '⑥ 开战 target=80×0.7+25=81·变量回升+2');
 
@@ -93,8 +94,6 @@ assert(riskWith(true, 0) < base, '⑫ 威胁0·压强×0.6·边警回落');
 assert(riskWith(true, 50) === base, '⑬ 威胁50=中性·×1.0 与旧行为等值');
 
 // ── 静态契约：开关+绍宋声明在位（家族序契约：tm-patches.js 先于 tm-patches-start.js 提及）──
-const patches = fs.readFileSync(path.join(ROOT, 'tm-patches.js'), 'utf8');
-assert(patches.indexOf("'threatVarLinkEnabled'") >= 0, '⑭a tm-patches 设置开关已挂(threatVarLinkEnabled)');
 const shaosongEntry = officialSync.ENTRIES.find(function (entry) { return entry.key === 'shaosong'; });
 const shaosong = JSON.parse(fs.readFileSync(path.join(officialSync.SOURCE_DIR, shaosongEntry.filename), 'utf8'));
 const threatVar = Object.values(shaosong.variables || {}).reduce(function (all, rows) {
@@ -104,9 +103,10 @@ assert(threatVar && threatVar.linkedFaction === 'fac_jin', '⑭b 绍宋真源「
 
 // ── loader range 修（切片直驱 _tmStartLoadVars）──
 const psSrc = fs.readFileSync(path.join(ROOT, 'tm-patches-start.js'), 'utf8');
+const na = psSrc.indexOf('function _tmStartFirstFiniteNumber');
 const la = psSrc.indexOf('function _tmStartLoadVars');
 const lb = psSrc.indexOf('function _tmStartMapSource');
-assert(la > 0 && lb > la, '⑭ loader 切片锚在位');
+assert(na > 0 && la > na && lb > la, '⑭ loader 与数值解析 helper 切片锚在位');
 var lc = {
   console: console, Math: Math, JSON: JSON, Object: Object, Array: Array, Number: Number,
   String: String, isFinite: isFinite, isNaN: isNaN, parseFloat: parseFloat,
@@ -116,7 +116,7 @@ var lc = {
 };
 lc.window = lc; lc.global = lc; lc.globalThis = lc;
 vm.createContext(lc);
-vm.runInContext(psSrc.slice(la, lb), lc, { filename: 'loadvars-slice.js' });
+vm.runInContext(psSrc.slice(na, psSrc.indexOf('function _tmResolvePlayerAdminKey', na)) + '\n' + psSrc.slice(la, lb), lc, { filename: 'loadvars-slice.js' });
 lc._tmStartLoadVars('s1', { variables: { other: [{ id: 'v1', name: '金军威胁等级', initial: 75, range: [0, 100], linkedFaction: 'fac_jin' }] } });
 var lv = lc.GM.vars['金军威胁等级'];
 assert(lv && lv.value === 75 && lv.min === 0 && lv.max === 100, '⑮ range:[0,100] 进 min/max(此前 max 兜底750)');

@@ -48,11 +48,8 @@
     wp.setAttribute('data-panel-key','weather');
     var _dateForWeather = (typeof calcDateFromTurn === 'function') ? calcDateFromTurn(GM.turn || 1) : null;
     var _mon = (_dateForWeather && (_dateForWeather.lunarMonth || _dateForWeather.solarMonth)) || (((GM.turn||1)-1)%12)+1;
-    var _seas='秋',_seasTxt='秋分',_seasDesc='鸿雁南飞';
-    if(_mon>=3&&_mon<=5){_seas='春';_seasTxt=['孟春','仲春','季春'][_mon-3];_seasDesc=['东风解冻','雷乃发声','萍始生'][_mon-3];}
-    else if(_mon>=6&&_mon<=8){_seas='夏';_seasTxt=['孟夏','仲夏','季夏'][_mon-6];_seasDesc=['蝼蝈鸣','蜩始鸣','腐草为萤'][_mon-6];}
-    else if(_mon>=9&&_mon<=11){_seas='秋';_seasTxt=['孟秋','仲秋','季秋'][_mon-9];_seasDesc=['凉风至','鸿雁来','草木黄落'][_mon-9];}
-    else{_seas='冬';var _wi=(_mon===12?0:_mon+1);_seasTxt=['孟冬','仲冬','季冬'][_wi];_seasDesc=['水始冰','蚯蚓结','鸡始乳'][_wi];}
+    var _weather=typeof _tmSeasonFromDate==='function'?_tmSeasonFromDate(_dateForWeather):{season:'',name:'',description:''};
+    var _seas=_weather.season,_seasTxt=_weather.name,_seasDesc=_weather.description;
     var _disasterTxt = '风调雨顺';
     if (GM.activeDisasters && GM.activeDisasters.length) _disasterTxt = (GM.activeDisasters[0].name || GM.activeDisasters[0].type || '异常');
     wp.innerHTML = '<div class="gs-panel-hdr"><div class="gs-panel-title">四 时 物 候</div><span class="gs-panel-cnt">'+_seasTxt+'</span></div>'
@@ -198,7 +195,7 @@
     }
 
     // 2.9 行政区划（优先 GM 运行时·回退剧本 P）
-    var _adminSrc = (GM && GM.adminHierarchy && Object.keys(GM.adminHierarchy).length > 0) ? GM.adminHierarchy : (P && P.adminHierarchy);
+    var _adminSrc = (GM && GM.adminHierarchy && Object.keys(GM.adminHierarchy).length > 0) ? GM.adminHierarchy : null;   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
     if (_adminSrc){
       var ap2 = document.createElement('div');
       ap2.className='gs-panel p-admin';
@@ -380,9 +377,9 @@
     mpp.className='gs-panel p-map';
     mpp.setAttribute('data-panel-key','map');
     var _pins='';
-    if (P && P.adminHierarchy){
+    if (GM && GM.adminHierarchy){
       var _all=[];
-      Object.keys(P.adminHierarchy).forEach(function(fk){ var fh=P.adminHierarchy[fk]; if(fh&&fh.divisions) fh.divisions.forEach(function(d){ _all.push(d); }); });
+      Object.keys(GM.adminHierarchy).forEach(function(fk){ var fh=GM.adminHierarchy[fk]; if(fh&&fh.divisions) fh.divisions.forEach(function(d){ _all.push(d); }); });
       _all.slice(0,6).forEach(function(d,idx){
         var top = (20 + (idx%3)*30) + '%', left = (20 + Math.floor(idx/3)*40 + (idx%2)*10) + '%';
         var cls = (d.unrest||0)>60?'crisis':(d.unrest||0)>40?'war':(d.unrest||0)<20?'stable':'';
@@ -631,7 +628,7 @@
     // 3. 紧要之臣·采用 preview-char-full.html 三·右侧栏人物卡片样式 (.gs-cd-*)·点击唤出快速详情面板 (openCharDetail)
     var chars = (GM.chars||[]).filter(function(c){ return c && c.alive !== false && !c.isPlayer; });
     chars.sort(function(a,b){ var ia=(a.importance||0)+(a.loyalty||0)*0.3; var ib=(b.importance||0)+(b.loyalty||0)*0.3; return ib-ia; });
-    // 全部展示·列表容器滚动
+    // 先画 40 张，底下「展开其余 N 位臣工」每点再画 80 张（12-02 起，省一次画几百张卡的内存）·列表容器滚动
     var cp = document.createElement('div');
     cp.className = 'gs-panel p-quick';
     cp.setAttribute('data-panel-key','char');
@@ -639,7 +636,9 @@
       + '<div class="gs-cd-scroll" style="max-height:520px;overflow-y:auto;overflow-x:hidden;padding-right:4px;scrollbar-width:thin;scrollbar-color:rgba(201,168,76,0.4) transparent;">';
     // 辅助 escape for JS onclick
     function _jsEsc(s) { return String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/</g,'\\u003c'); }
-    chars.forEach(function(c){
+    var _INITIAL_CHAR_LIMIT = 40;
+    function _renderCharCard(c){
+      var _cardHtml = '';
       var name = c.name || '';
       var nameJs = _jsEsc(name);
       var zi = c.zi || c.courtesy || '';
@@ -652,7 +651,7 @@
       var sCls = stress>=80?'crit':stress>=60?'warn':'';
       var sBadge = (sCls) ? '<span class="gs-cd-stress '+sCls+'" title="压力'+stress+'">'+(stress>=80?'崩':stress>=60?'紧':'压')+'</span>' : '';
       var officeT = c.officialTitle || c.title || '布衣';
-      var rankT = (typeof c.rankLevel === 'number') ? (c.rankLevel<=3?'正一品':c.rankLevel<=5?'正三品':c.rankLevel<=8?'正五品':'九品') : '';
+      var rankT = typeof getCharacterRankLabel==='function' ? getCharacterRankLabel(c,GM) : '';
       var fac = c.faction || '';
       // 情绪
       var mood = c.mood || c.currentMood || '';
@@ -772,7 +771,7 @@
       // 女性头像边框色
       var portraitStyle = isFem ? 'color:#e84393;border-color:#e84393;' : '';
 
-      _cHtml += '<div class="gs-cd" onclick="if(typeof openCharDetail===\'function\')openCharDetail(\''+nameJs+'\')" title="点击查看详情">'
+      _cardHtml = '<div class="gs-cd" onclick="if(typeof openCharDetail===\'function\')openCharDetail(\''+nameJs+'\')" title="点击查看详情">'
         + '<div class="gs-cd-main">'
           + '<div class="gs-cd-portrait"'+(portraitStyle?' style="'+portraitStyle+'"':'')+'>'+portraitInner+'</div>'
           + '<div class="gs-cd-body">'
@@ -802,9 +801,32 @@
           + '</div>'
         + '</div>'
       + '</div>';
-    });
+      return _cardHtml;
+    }
+    var _initialCount = Math.min(chars.length, _INITIAL_CHAR_LIMIT);
+    for (var _ci = 0; _ci < _initialCount; _ci++) {
+      _cHtml += _renderCharCard(chars[_ci]);
+    }
+    if (chars.length > _initialCount) {
+      _cHtml += '<button type="button" class="gs-cd-more-btn" style="width:100%;margin-top:6px;padding:6px 8px;background:transparent;border:1px solid var(--border);color:var(--gold);cursor:pointer;border-radius:2px;">展开其余 ' + (chars.length - _initialCount) + ' 位臣工</button>';
+    }
     _cHtml += '</div>';  // close .gs-cd-scroll
     cp.innerHTML = _cHtml;
+    if (chars.length > _initialCount) {
+      var _moreBtn = cp.querySelector('.gs-cd-more-btn');
+      if (_moreBtn) {
+        var _rendered = _initialCount;
+        _moreBtn.addEventListener('click', function() {
+          var _batchEnd = Math.min(chars.length, _rendered + 80);
+          var _frag = '';
+          for (var _j = _rendered; _j < _batchEnd; _j++) _frag += _renderCharCard(chars[_j]);
+          _moreBtn.insertAdjacentHTML('beforebegin', _frag);
+          _rendered = _batchEnd;
+          if (_rendered >= chars.length) _moreBtn.remove();
+          else _moreBtn.textContent = '展开其余 ' + (chars.length - _rendered) + ' 位臣工';
+        });
+      }
+    }
     wrap.appendChild(cp);
 
     // 4. 当前议题 — 复用 GM.currentIssues / pendingConsequences
@@ -1086,6 +1108,11 @@
   };
   window._tmApplyTheme = function(name, el) {
     var pal = THEME_PALETTES[name] || THEME_PALETTES.plain;
+    // 色板令牌连同 RGB 三元组一起改（与 tm-theme-font.js 同）
+    var rgb = function(hex) {
+      var h = String(hex).replace('#', '');
+      return [0, 2, 4].map(function(i){ return parseInt(h.slice(i, i + 2), 16); }).join(',');
+    };
     var css = ':root{'
       + '--color-background:' + pal.bg + ';'
       + '--color-surface:' + pal.surface + ';'
@@ -1094,13 +1121,13 @@
       + '--color-accent:' + pal.accent + ';'
       + '--color-info:' + pal.info + ';'
       + '--color-warning:' + pal.warn + ';'
-      + '--gold-400:' + pal.gold2 + ';'
-      + '--gold-500:' + pal.gold1 + ';'
-      + '--gold-300:' + pal.gold3 + ';'
-      + '--vermillion-400:' + pal.verm2 + ';'
-      + '--vermillion-500:' + pal.verm1 + ';'
-      + '--vermillion-300:' + pal.verm3 + ';'
-      + '--celadon-400:' + pal.cela + ';'
+      + '--gold-400:' + pal.gold2 + ';--gold-400-rgb:' + rgb(pal.gold2) + ';'
+      + '--gold-500:' + pal.gold1 + ';--gold-500-rgb:' + rgb(pal.gold1) + ';'
+      + '--gold-300:' + pal.gold3 + ';--gold-300-rgb:' + rgb(pal.gold3) + ';'
+      + '--vermillion-400:' + pal.verm2 + ';--vermillion-400-rgb:' + rgb(pal.verm2) + ';'
+      + '--vermillion-500:' + pal.verm1 + ';--vermillion-500-rgb:' + rgb(pal.verm1) + ';'
+      + '--vermillion-300:' + pal.verm3 + ';--vermillion-300-rgb:' + rgb(pal.verm3) + ';'
+      + '--celadon-400:' + pal.cela + ';--celadon-400-rgb:' + rgb(pal.cela) + ';'
       + '--bg-2:' + pal.bg + ';'
       + '--bg-3:' + pal.surface + ';'
       + '}';

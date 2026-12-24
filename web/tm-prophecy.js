@@ -41,7 +41,7 @@
     if (!G.minxin.prophecy) G.minxin.prophecy = { intensity: 0, pendingTriggers: [] };
     var mxLow = (typeof G.minxin.trueIndex === 'number' ? G.minxin.trueIndex : (typeof G.minxin.value === 'number' ? G.minxin.value : 60)) < 40;
     var crisisOn = (G.huangwei && G.huangwei.lostAuthorityCrisis && G.huangwei.lostAuthorityCrisis.active) ||
-                   (G.huangquan && G.huangquan.powerMinister);
+                   (G.huangquan && G.huangquan.powerMinister && !_institutionalPowerMinister(G));
     var pool = PROPHECY_LIBRARY.filter(function(p) {
       if (crisisOn) return true;
       return mxLow ? p.credibility > 0.55 : p.credibility < 0.6;
@@ -69,7 +69,11 @@
     return entry;
   }
 
-  /** 天人感应强化：若民心暴跌/大灾 → 必触发天象 */
+  /**
+   * 乱世谣言：民心暴跌、大灾、暴政时，谶纬童谣多起（人传的）。
+   * 原先这里一半机会还「强出一个凶兆」，天象跟着人事变，是玄幻因果；同志 11-09 定天象照天时出，
+   * 这里只起谶纬，概率与原先谶纬那一半相同。
+   */
   function _tianrenGanying(ctx, mr) {
     var G = global.GM;
     if (!G.minxin) return;
@@ -86,36 +90,8 @@
     if (criticalDisaster) ganyingIntensity += 0.3;
     if (G.huangwei && G.huangwei.tyrantSyndrome && G.huangwei.tyrantSyndrome.active) ganyingIntensity += 0.2;
     if (ganyingIntensity < 0.3) return;
-    // 按概率触发
-    if (Math.random() < ganyingIntensity * mr) {
-      if (Math.random() < 0.5) {
-        // 天象
-        var AC = global.AuthorityComplete;
-        if (AC && AC._tickHeavenSigns) {} // will trigger via natural tick
-        // 自己触发一次天象
-        _forceHeavenSign('bad');
-      } else {
-        // 谶纬
-        spawnProphecy(ctx);
-      }
-    }
-  }
-
-  function _forceHeavenSign(type) {
-    if (typeof global.AuthorityComplete === 'undefined') return;
-    var AC = global.AuthorityComplete;
-    var pool = type === 'good' ? AC.AUSPICIOUS_SIGNS : AC.HEAVEN_SIGNS;
-    if (!pool || !pool.length) return;
-    var sign = pool[Math.floor(Math.random() * pool.length)];
-    var G = global.GM;
-    if (!G.heavenSigns) G.heavenSigns = [];
-    G.heavenSigns.push({ id: sign.id, name: sign.name, type: sign.type, turn: G.turn });
-    if (typeof global.AuthorityEngines !== 'undefined') {
-      if (sign.minxinDelta) global.AuthorityEngines.adjustMinxin(sign.type === 'good' ? 'auspicious' : 'heavenSign', sign.minxinDelta, sign.name);
-      if (sign.hwDelta) global.AuthorityEngines.adjustHuangwei(sign.type === 'good' ? 'auspicious' : 'heavenlySign', sign.hwDelta, sign.name);
-    }
-    if (global.addEB) global.addEB(sign.type === 'good' ? '祥瑞' : '天象', sign.name + '（天人感应）');
-    _addFengwen({ type: sign.type === 'good' ? '瑞' : '象', text: sign.name, credibility: 0.7, turn: G.turn });
+    // 按概率起谶纬（原先触发后对半分给天象与谶纬，这里只留谶纬那一半）
+    if (Math.random() < ganyingIntensity * mr * 0.5) spawnProphecy(ctx);
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -228,6 +204,17 @@
     if (!/(帑|银|钱|粮|布|万|石|支|拨|出|由.*出|从.*支)/.test(text)) missing.push('经费');
     if (!/(限|考|核|验|察|赏|罚|功|过|黜陟|迁)/.test(text)) missing.push('考核');
     return { ok: missing.length === 0, missing: missing };
+  }
+
+  function _institutionalPowerMinister(G) {
+    var pm=G&&G.huangquan&&G.huangquan.powerMinister;
+    return !!(pm&&pm.mode==='institutional')||!!(global.AuthorityEngines&&global.AuthorityEngines.powerMinisterMode&&global.AuthorityEngines.powerMinisterMode(G)==='institutional');
+  }
+  function _draftInstitutionalCounter(G,action,opts) {
+    if(!_institutionalPowerMinister(G))return null;
+    if(!global.AuthorityEngines||!global.AuthorityEngines.draftPowerMinisterInstruction)return {ok:false,applied:false,requiresResolution:true,reason:'请拟诏交有司查议，俟承办回报再定'};
+    opts=opts&&typeof opts==='object'?opts:{};
+    return global.AuthorityEngines.draftPowerMinisterInstruction({game:G,action:action,targetName:opts.targetName,content:opts.instruction||opts.content});
   }
 
   /** 玩家 7 种反击策略（当权臣段时） */
@@ -376,10 +363,17 @@
     }
   };
 
+  // Keep direct effects and the UI entry on the same unsubmitted-edict path.
+  Object.keys(COUNTER_STRATEGIES).forEach(function(action){
+    var original=COUNTER_STRATEGIES[action].effect;
+    COUNTER_STRATEGIES[action].effect=function(G,opts){var draft=_draftInstitutionalCounter(G,action,opts);return draft||original(G,opts);};
+  });
+
   function invokeCounterStrategy(strategyId, opts) {
     var G = global.GM;
     var strat = COUNTER_STRATEGIES[strategyId];
     if (!strat) return { ok: false, reason: '未知策略' };
+    var draft=_draftInstitutionalCounter(G,strategyId,opts);if(draft)return Object.assign({strategyId:strategyId},draft);
     // 扣成本
     if (strat.cost) {
       Object.keys(strat.cost).forEach(function(k) {
@@ -394,103 +388,11 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════
-  //  D5 · 民变干预 UI + 粉饰 AI + 风闻录事
+  //  D5 · 粉饰 AI + 风闻录事
   // ═══════════════════════════════════════════════════════════════════
 
-  function openRevoltInterventionPanel(revoltId) {
-    var G = global.GM;
-    if (!G.minxin || !G.minxin.revolts) {
-      if (global.toast) global.toast('无民变信息');
-      return;
-    }
-    var ongoing = G.minxin.revolts.filter(function(r){return r.status==='ongoing';});
-    if (ongoing.length === 0) {
-      if (global.toast) global.toast('天下太平');
-      return;
-    }
-    var revolt = revoltId ? ongoing.find(function(r){return r.id===revoltId;}) : ongoing[0];
-    if (!revolt) return;
-    var levelDef = (typeof global.AuthorityComplete !== 'undefined' && global.AuthorityComplete.REVOLT_LEVELS) ?
-                   global.AuthorityComplete.REVOLT_LEVELS[revolt.level - 1] : { name: '民变', scale: revolt.scale };
-    var body = '<div style="max-width:560px;font-family:inherit;">';
-    body += '<div style="font-size:1.0rem;color:var(--vermillion-300);margin-bottom:0.4rem;letter-spacing:0.1em;">⚔ 民变干预</div>';
-    body += '<div style="padding:10px;background:rgba(192,64,48,0.1);border-left:3px solid var(--vermillion-400);border-radius:4px;margin-bottom:0.8rem;">';
-    body += '<div style="font-size:0.84rem;color:var(--vermillion-300);">' + (revolt.region || '某地') + ' · ' + levelDef.name + '</div>';
-    body += '<div style="font-size:0.76rem;color:var(--ink-300);margin-top:4px;">规模 ' + (revolt.scale || 0).toLocaleString() + ' · 起于 ' + (revolt.turn || 0) + ' 回合前</div>';
-    body += '<div style="font-size:0.72rem;color:#d4be7a;margin-top:4px;">' + (levelDef.description || '') + '</div>';
-    body += '</div>';
-    // 四干预
-    body += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">';
-    body += _interventionButton('investigate', '派员查访', '遣御史/按察使查实情 · 5 万钱', revolt.id);
-    body += _interventionButton('relief', '赈济绥民', '发帑赈粥抚怀 · 20 万钱 · 民心 +3', revolt.id);
-    body += _interventionButton('pacify', '招安赦免', '许以官职或免罪 · 皇威 -2 但民心 +5', revolt.id);
-    body += _interventionButton('suppress', '强力镇压', '发兵剿灭 · 需兵力 · 民心 -6 但皇威 +4', revolt.id);
-    body += '</div>';
-    body += '</div>';
-    var ov = document.createElement('div');
-    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:19015;display:flex;align-items:center;justify-content:center;';
-    ov.innerHTML = '<div style="background:var(--bg-1);border:1px solid var(--vermillion);border-radius:6px;padding:1.0rem;width:92%;max-width:580px;">' + body + '<button class="btn" style="margin-top:0.6rem;" onclick="this.parentNode.parentNode.remove()">关闭</button></div>';
-    ov.addEventListener('click', function(e) { if (e.target === ov) ov.remove(); });
-    document.body.appendChild(ov);
-  }
-
-  function _interventionButton(action, label, hint, revoltId) {
-    return '<button class="btn" style="font-size:0.74rem;padding:10px;text-align:left;" onclick="PhaseD._interveneRevolt(\''+revoltId+'\',\''+action+'\');this.parentNode.parentNode.parentNode.remove();">' +
-      '<div style="color:var(--gold-300);font-size:0.8rem;">' + label + '</div>' +
-      '<div style="color:#d4be7a;font-size:0.7rem;margin-top:2px;">' + hint + '</div>' +
-    '</button>';
-  }
-
-  function interveneRevolt(revoltId, action) {
-    var G = global.GM;
-    if (!G.minxin || !G.minxin.revolts) return { ok: false };
-    var r = G.minxin.revolts.find(function(x){return x.id===revoltId;});
-    if (!r) return { ok: false };
-    if (action === 'investigate') {
-      if (G.guoku && G.guoku.money < 50000) return { ok: false, reason: '帑廪不足' };
-      if (G.guoku) G.guoku.money -= 50000;
-      r._investigated = true;
-      // 查访可能发现真实原因
-      r._realCause = (G.vars && G.vars.disasterLevel > 0.3) ? '灾荒' :
-                     (G.corruption && (typeof G.corruption.trueIndex === 'number' ? G.corruption.trueIndex : G.corruption.overall) > 55) ? '贪官' :
-                     (G.population && G.population.corvee && G.population.corvee.recentDeaths > 5000) ? '苛役' : '税重';
-      if (global.addEB) global.addEB('民变', '御史查访 ' + (r.region || '某地') + '，果为 ' + r._realCause);
-      return { ok: true, cause: r._realCause };
-    }
-    if (action === 'relief') {
-      if (G.guoku && G.guoku.money < 200000) return { ok: false, reason: '帑廪不足' };
-      if (G.guoku) G.guoku.money -= 200000;
-      if (global._adjAuthority) global._adjAuthority('minxin', 3);
-      r._suppressed = true;
-      r.status = 'suppressed';
-      if (global.addEB) global.addEB('赈济', '赈 ' + (r.region || '某地') + ' 民变自散');
-      _addFengwen({ type:'赈', text:(r.region||'某地') + '赈济既罢', credibility: 0.9, turn: G.turn });
-      return { ok: true };
-    }
-    if (action === 'pacify') {
-      if (global._adjAuthority) { global._adjAuthority('huangwei', -2); global._adjAuthority('minxin', 5); }
-      r._pacified = true;
-      r.status = 'pacified';
-      if (global.addEB) global.addEB('招安', '招抚 ' + (r.region || '某地') + ' 民变头目，授以小官');
-      // 风闻录事：招安换苟安
-      _addFengwen({ type:'招', text: '招抚 ' + (r.region || '某地') + '，首领授官', credibility: 0.8, turn: G.turn });
-      return { ok: true };
-    }
-    if (action === 'suppress') {
-      // 需兵力估算
-      var requiredTroops = (r.scale || 1000) * 2;
-      // 调兵（简化）
-      r._suppressionOrder = { strength: requiredTroops, turn: G.turn || 0 };
-      if (typeof global.AuthorityComplete !== 'undefined' && global.AuthorityComplete.suppressRevolt) {
-        global.AuthorityComplete.suppressRevolt(r.id, requiredTroops);
-      }
-      if (global._adjAuthority) { global._adjAuthority('minxin', -6); global._adjAuthority('huangwei', 4); }
-      if (global.addEB) global.addEB('镇压', '发兵 ' + requiredTroops + ' 讨 ' + (r.region || '某地'));
-      _addFengwen({ type:'兵', text:'征伐 ' + (r.region||'某地') + ' 民变', credibility: 0.85, turn: G.turn });
-      return { ok: true, troops: requiredTroops };
-    }
-    return { ok: false };
-  }
+  // 民变干预面板（派员查访、赈济绥民、招安赦免、强力镇压四策，结果由代码按等级算）11-15 删掉：同志定「民变是治理的一部分」，
+  //   不设专用面板——剿、抚、赈都从诏令进，由推演判（tm-revolt-band.js）。
 
   // ═══════════════════════════════════════════════════════════════════
   //  粉饰文本生成（暴君段地方官上奏时的"粉饰话术"）
@@ -597,11 +499,10 @@
     init: init,
     tick: tick,
     spawnProphecy: spawnProphecy,
+    tianrenGanying: _tianrenGanying,   // 单跑（smoke 核「乱世只起谶纬，不强出天象」）
     checkTyrantAwakening: _checkTyrantAwakening,
     checkDecreeFiveElements: checkDecreeFiveElements,
     invokeCounterStrategy: invokeCounterStrategy,
-    openRevoltInterventionPanel: openRevoltInterventionPanel,
-    _interveneRevolt: interveneRevolt,
     generateFlatteryMemorial: generateFlatteryMemorial,
     addFengwen: _addFengwen,
     getFengwenRecent: getFengwenRecent,

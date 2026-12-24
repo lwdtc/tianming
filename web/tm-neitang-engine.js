@@ -16,7 +16,6 @@
 (function(global) {
   'use strict';
 
-  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function safe(v, d) { return (v === undefined || v === null) ? (d || 0) : v; }
 
   // 民心走 MinxinLedger 总闸(2026-07-04 收口)：delta 落叶子+按源封顶。直写 trueIndex 会被 aggregateTrue 冲掉。
@@ -37,21 +36,33 @@
   // 数据模型保障
   // ═════════════════════════════════════════════════════════════
 
+  // FixedExpense.collect 在 GM.turn++ 之前跑，两库结算在之后，所以要连上一回合一起认。
+  // 只认本回合时永远走「未跑」分支：内帑宫廷扣两遍，账面还只记小头（同国库 2026-06-11 修的 cascade 判断）
+  function _fixedExpenseRan() {
+    return GM._lastFixedExpenseTurn === GM.turn || GM._lastFixedExpenseTurn === GM.turn - 1;
+  }
+
+  function explicitFiscalActive() {
+    return !!((GM.neitang && GM.neitang._tmExplicitFlow === 'explicit-ledger-v1') ||
+      (global.CascadeTax && global.CascadeTax.isUnified && global.CascadeTax.isUnified(GM, 'player')));
+  }
+
   function ensureNeitangModel() {
     if (!GM.neitang) GM.neitang = {};
     var n = GM.neitang;
-    if (n.balance === undefined) n.balance = 200000;
-    if (n.monthlyIncome === undefined) n.monthlyIncome = 15000;
-    if (n.monthlyExpense === undefined) n.monthlyExpense = 12000;
+    if (n.balance === undefined) n.balance = explicitFiscalActive() ? (Number.isFinite(Number(n.money)) ? Number(n.money) : 0) : 200000; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+    if (n.monthlyIncome === undefined) n.monthlyIncome = explicitFiscalActive() ? 0 : 15000; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+    if (n.monthlyExpense === undefined) n.monthlyExpense = explicitFiscalActive() ? 0 : 12000; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
     if (n.lastDelta === undefined) n.lastDelta = 0;
     if (n.trend === undefined) n.trend = 'stable';
 
     if (!n.ledgers) n.ledgers = {};
     ['money','grain','cloth'].forEach(function(k) {
-      if (!n.ledgers[k]) n.ledgers[k] = { stock:0, lastTurnIn:0, lastTurnOut:0, sources:{}, sinks:{}, history:[] };
+      if (!n.ledgers[k]) n.ledgers[k] = { stock:Number(k === 'money' ? n.balance : n[k]) || 0, lastTurnIn:0, lastTurnOut:0, sources:{}, sinks:{}, history:[] }; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
       if (n.ledgers[k].history === undefined) n.ledgers[k].history = [];
     });
-    if (n.ledgers.money.stock === 0 && n.balance !== 0) n.ledgers.money.stock = n.balance;
+    if (!explicitFiscalActive() && n.ledgers.money.stock === 0 && n.balance !== 0) n.ledgers.money.stock = n.balance; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+    if (explicitFiscalActive()) { n.balance = Number(n.ledgers.money.stock) || 0; n.money = n.balance; } // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
 
     if (!n.unit) n.unit = { money:'两', grain:'石', cloth:'匹' };
     if (!n.sources) n.sources = {
@@ -64,6 +75,30 @@
     if (!n.expensesDetail) n.expensesDetail = {}; // ★
     if (!n.crisis) n.crisis = { active:false, consecutiveMonths:0, severity:0 };
     if (!n.history) n.history = { monthly:[], yearly:[], events:[] };
+  }
+
+  function syncStatement(actual, budget) {
+    GM.neitang.flowBasis = actual ? 'actual' : 'forecast'; // arch-ok: 本库归档写口明确已交割与预计，保持原收支量。
+    if (global.FiscalEngine && typeof global.FiscalEngine.syncAccountStatement === 'function') {
+      return global.FiscalEngine.syncAccountStatement({game:GM, account:GM.neitang, scope:'internal', actual:actual, budget:budget});
+    }
+    return null;
+  }
+
+  // 年额只是分目权重；本期明细必须合于已经入出的钱物，不另结算一次。
+  function periodBreakdown(weights, total) {
+    var keys = Object.keys(weights || {}).filter(function(k) {return Number(weights[k]) > 0;}), sum = 0, ret = {}, left = total;
+    keys.forEach(function(k) {sum += Number(weights[k]);});
+    if (!keys.length) {if (total) ret.other = total; return ret;}
+    keys.forEach(function(k, i) {var v = i === keys.length-1 ? left : total * Number(weights[k]) / sum; ret[k] = v; left -= v;});
+    return ret;
+  }
+  function mergePeriodBreakdown(prior, added, income) {
+    var names = income ? {'皇庄':'huangzhuang','皇产':'huangchan','特别税':'specialTax','抄家':'confiscation','朝贡':'tribute','帑廪转运':'guokuTransfer'} : {'宫廷':'gongting','大典':'dadian','赏赐':'shangci','后宫陵寝':'houGongLingQin','接济帑廪':'guokuRescue'};
+    var captions = {gongting:'宫廷',dadian:'大典',shangci:'赏赐',houGongLingQin:'后宫陵寝',guokuRescue:'接济帑廪',other:'其他'};
+    var ret = {}, valid = income ? ['huangzhuang','huangchan','specialTax','confiscation','tribute','guokuTransfer','other'] : ['gongting','dadian','shangci','houGongLingQin','guokuRescue','other'];
+    [prior, added].forEach(function(map) {Object.keys(map || {}).forEach(function(key) {if (/_欠$/.test(key)) return; var k = names[key] || (valid.indexOf(key) >= 0 ? key : 'other'); var tag = income ? k : captions[k]; ret[tag] = (ret[tag] || 0) + (Number(map[key]) || 0);});});
+    return ret;
   }
 
   // 取全国 economyBase 字段汇总（CascadeTax 提供）·退化 0
@@ -87,11 +122,68 @@
 
   // 全国皇庄汇总（imperialFarmland）·退化兜底用 GM.neitang.huangzhuangAcres
   function _imperialFarmlandTotal() {
+    // 剧本写明皇庄亩数就认它，写明 0 也认（宋无皇庄）。地块上的 imperialFarmland 只是各块分摊的比重
+    if (GM.neitang && GM.neitang.huangzhuangDeclared && safe(GM.neitang.huangzhuangAcres, -1) >= 0) return GM.neitang.huangzhuangAcres;
     var v = _sumEB('imperialFarmland', 0);
     if (v > 0) return v;
     return safe((GM.neitang || {}).huangzhuangAcres, 100000);
   }
-  // 全国皇产汇总（zhizao/kuangchang/yuyao）·遍历 adminHierarchy 累加
+  // 旧存档没有 huangzhuangDeclared：那时皇庄租按地块公式数合计（天启 1395 万亩），存档里的亩数并不入账，
+  // 也没存每亩租率、皇产岁入。补读剧本写明的数，只补一次（剧本没写就记 false，往后照旧按地块合计）
+  function _adoptScenarioDeclared() {
+    var n = GM.neitang;
+    if (!n || n.huangzhuangDeclared !== undefined || explicitFiscalActive() || typeof global.findScenarioById !== 'function') return;
+    var sc = GM.sid ? global.findScenarioById(GM.sid) : null, no = (sc && sc.neitang) || {};
+    if (no.huangzhuangAcres === undefined) { n.huangzhuangDeclared = false; return; } // arch-ok: 内帑写口给旧存档补剧本预设。
+    n.huangzhuangAcres = no.huangzhuangAcres; n.huangzhuangDeclared = true; // arch-ok: 内帑写口给旧存档补剧本预设。
+    _adoptDivisionHuangzhuang(sc);
+    if (no.huangzhuangRatePerAcre !== undefined && n.huangzhuangRatePerAcre === undefined) n.huangzhuangRatePerAcre = no.huangzhuangRatePerAcre; // arch-ok: 内帑写口给旧存档补剧本预设。
+    if (no.imperialBusinessRevenueAnnual !== undefined && n.imperialBusinessRevenueAnnual === undefined) n.imperialBusinessRevenueAnnual = no.imperialBusinessRevenueAnnual; // arch-ok: 内帑写口给旧存档补剧本预设。
+  }
+  // 旧存档各块的皇庄亩数是旧剧本的（天启原把南直隶、浙江和河南王府庄田都记作皇庄，绍宋开封府、京畿路记着公式数），
+  // 全国数补读之后各块也按剧本现记的改，方志页的分摊才落在剧本写明的地方；剧本里找不到的块不动
+  function _adoptDivisionHuangzhuang(sc) {
+    // 剧本里的地块多半没有 id（开局才生成），按 id 对不上就按势力加地名对，再不行按地名对
+    var byId = {}, byName = {}, count = 0;
+    var walk = function(list, fn) { (list || []).forEach(function(d) { if (!d) return; fn(d); walk(d.children, fn); walk(d.divisions, fn); }); };
+    Object.keys((sc && sc.adminHierarchy) || {}).forEach(function(fk) {
+      walk((sc.adminHierarchy[fk] || {}).divisions, function(d) {
+        var eb = d.economyBase;
+        if (!eb || eb.imperialFarmland === undefined) return;
+        var v = Math.max(0, Number(eb.imperialFarmland) || 0);
+        if (d.id) byId[d.id] = v;
+        byName[fk + '|' + d.name] = v;
+        if (byName['|' + d.name] === undefined) byName['|' + d.name] = v;
+        count++;
+      });
+    });
+    if (!count) return;
+    Object.keys(GM.adminHierarchy || {}).forEach(function(fk) {
+      walk((GM.adminHierarchy[fk] || {}).divisions, function(d) {
+        if (!d.economyBase) return;
+        var v = d.id && byId[d.id] !== undefined ? byId[d.id] : byName[fk + '|' + d.name] !== undefined ? byName[fk + '|' + d.name] : byName['|' + d.name];
+        if (v === undefined) return;
+        var eb = d.economyBase;
+        eb.imperialFarmland = v; // arch-ok: 内帑写口给旧存档补剧本预设。
+        // 皇庄所在的块，亩数随耕地浮动（tm-fiscal-engine settleProductionBase），块上记着上期的自然量和每亩比率；
+        // 不清掉，下期结算又按旧剧本的比率把亩数拉回去（天启顺天、保定、河间三府）。清掉后下期按新亩数重新起算
+        delete eb._imperialFarmlandNaturalLast; delete eb._imperialFarmlandNaturalRate; delete eb._imperialFarmlandNaturalDriverLast; // arch-ok: 同上，随补读一并重起浮动基数。
+      });
+    });
+  }
+  // 地块页的皇庄亩数：全国皇庄（内帑据以收租的数）按各块所记亩数的比重分摊，各块相加就是全国数。
+  // 统一预算的内库不收皇庄租，一律 0。父级按下属叶子合计
+  function huangzhuangOf(div) {
+    if (!div || !GM.neitang || explicitFiscalActive()) return 0;
+    var leafSum = function(d) {
+      var kids = (d.children && d.children.length ? d.children : null) || (d.divisions && d.divisions.length ? d.divisions : null);
+      if (!kids) return Math.max(0, safe(d.economyBase && d.economyBase.imperialFarmland, 0));
+      return kids.reduce(function(s, k) { return s + (k ? leafSum(k) : 0); }, 0);
+    };
+    var all = _sumEB('imperialFarmland', 0), own = leafSum(div);
+    return all > 0 && own > 0 ? Math.round(_imperialFarmlandTotal() * own / all) : 0;
+  }
+  // 全国皇产汇总（zhizao/kuangchang/yuyao）·只计叶子，父级可存下属合计
   function _imperialAssetsTotal() {
     var ret = { zhizao: 0, kuangchang: 0, yuyao: 0 };
     if (!GM.adminHierarchy) return ret;
@@ -101,10 +193,12 @@
         if (!Array.isArray(divs)) return;
         divs.forEach(function(d) {
           if (!d) return;
-          var ia = (d.economyBase && d.economyBase.imperialAssets) || {};
-          ret.zhizao += (ia.zhizao || 0);
-          ret.kuangchang += (ia.kuangchang || 0);
-          ret.yuyao += (ia.yuyao || 0);
+          if (!(d.children && d.children.length) && !(d.divisions && d.divisions.length)) {
+            var ia = (d.economyBase && d.economyBase.imperialAssets) || {};
+            ret.zhizao += (ia.zhizao || 0);
+            ret.kuangchang += (ia.kuangchang || 0);
+            ret.yuyao += (ia.yuyao || 0);
+          }
           if (d.children) walk(d.children);
           if (d.divisions) walk(d.divisions);
         });
@@ -119,21 +213,24 @@
   // ═════════════════════════════════════════════════════════════
 
   var Sources = {
-    // 皇庄租·按 division.imperialFarmland 求和（粮租 60% / 银租 40%）
+    // 皇庄租·按 division.imperialFarmland 求和。租入征银（《明史·食货一》：嘉靖初皇庄改称官地，「诏所司征银解部」），
+    // 全数记在钱账。原先拆成粮租六成、银租四成，粮租折银记在钱账，粮账又按剧本进粮挂皇庄，同一笔租记了两次
     huangzhuang: function() {
       var acres = _imperialFarmlandTotal();
-      var ratePerAcre = 0.5;  // 两/亩·年
-      var grainRent = acres * ratePerAcre * 0.6;
-      var silverRent = acres * ratePerAcre * 0.4;
-      var total = grainRent + silverRent;
-      _setSubsN('huangzhuang', [
-        { id: 'huangzhuang_grain', name: '皇庄粮租', amount: Math.round(grainRent), note: acres + ' 亩' },
-        { id: 'huangzhuang_silver', name: '皇庄银租', amount: Math.round(silverRent) }
-      ]);
+      var ratePerAcre = safe((GM.neitang || {}).huangzhuangRatePerAcre, 0) || 0.5;  // 两/亩·年，剧本写了就认剧本
+      var total = acres * ratePerAcre;
+      _setSubsN('huangzhuang', [{ id: 'huangzhuang_rent', name: '皇庄租入', amount: Math.round(total), note: acres + ' 亩' }]);
       return total;
     },
     // 皇产经营·按 division.imperialAssets 求和（织造/矿场/御窑各一类）
     huangchan: function() {
+      // 剧本写明皇产岁入就认它。按局场个数乘单价，天启算出近三百万两，矿监又早已撤了
+      var _bizRule = ((GM.neitang || {}).neicangRules || {}).imperialBusinesses;
+      var _bizDeclared = _bizRule && _bizRule.enabled !== false && safe(_bizRule.annualRevenue, 0) > 0 ? _bizRule.annualRevenue : safe((GM.neitang || {}).imperialBusinessRevenueAnnual, 0);
+      if (_bizDeclared > 0) {
+        _setSubsN('huangchan', [{ id: 'huangchan_declared', name: '皇产经营', amount: Math.round(_bizDeclared) }]);
+        return _bizDeclared;
+      }
       var assets = _imperialAssetsTotal();
       var zhizaoYield = assets.zhizao * 80000;       // 单局年息 8 万
       var kuangYield = assets.kuangchang * 50000;    // 单矿场年息 5 万
@@ -180,6 +277,9 @@
     // 帑廪转运·拆三本色（读 guoku.expenses.neiting 总额按 70/15/15 拆）
     guokuTransfer: function() {
       var total = safe((GM.guoku && GM.guoku.expenses && GM.guoku.expenses.neiting), 0);
+      // 帑廪本期库里不够、转运只付了几成，内帑就只收那几成（帑廪结账先于内帑，记在 neitingTransferPaid）；没付的不记欠
+      var paid = GM.guoku && GM.guoku.neitingTransferPaid;
+      if (total > 0 && paid && paid.turn === GM.turn && safe(paid.due, 0) > 0) total = total * Math.max(0, Math.min(1, safe(paid.paid, 0) / paid.due));
       if (total === 0) { _setSubsN('guokuTransfer', []); return 0; }
       var s = Math.round(total * 0.7);
       var g = Math.round(total * 0.15);
@@ -293,13 +393,24 @@
     }
   };
 
+  // Same opt-in policy for native fiscal detail readers.
+  [Sources, Expenses].forEach(function(table) {
+    Object.keys(table).forEach(function(key) {
+      var original = table[key];
+      table[key] = function() {
+        if (typeof GM !== 'undefined' && explicitFiscalActive()) return 0;
+        return original.apply(this, arguments);
+      };
+    });
+  });
+
   // ═════════════════════════════════════════════════════════════
   // 月度结算
   // ═════════════════════════════════════════════════════════════
 
-  function _isRecurringFiscalEntryActive(entry) {
+  function _isRecurringFiscalEntryActive(entry, fiscalTurn) {
     if (!entry || !entry.recurring) return false;
-    var turn = GM.turn || 0;
+    var turn = fiscalTurn != null ? fiscalTurn : (GM.turn || 0);
     if (entry.stopAfterTurn !== undefined && entry.stopAfterTurn !== null &&
         turn > Number(entry.stopAfterTurn)) return false;
     if (entry.lastSettledTurn === turn) return false;
@@ -321,25 +432,35 @@
 
   function _applyRecurringFiscalEntries(container, mr) {
     var result = { moneyIn: 0, moneyOut: 0 };
-    var turn = GM.turn || 0;
+    var turn = explicitFiscalActive() && container.accounting && container.accounting.turn != null ? container.accounting.turn : (GM.turn || 0);
     function applyList(list, kind) {
-      (list || []).forEach(function(entry) {
-        if (!_isRecurringFiscalEntryActive(entry)) return;
+      (list || []).forEach(function(entry, entryIndex) {
+        if (!_isRecurringFiscalEntryActive(entry, turn)) return;
         var resource = (entry.resource === 'grain' || entry.resource === 'cloth') ? entry.resource : 'money';
-        var amount = Math.max(0, Number(entry.amount) || 0) / 12 * mr;
+        var annual = Number(entry.amount); if (!Number.isFinite(annual) || annual <= 0) return;
+        var amount = annual / 12 * mr;
         if (amount <= 0) return;
         var ledger = _ensureLedger(container, resource);
-        var label = entry.name || entry.category || (kind === 'income' ? 'recurring income' : 'recurring expense');
+        var statement = global.FiscalStatement, direction = kind === 'income' ? 'in' : 'out', scope = 'internal';
+        var tag = statement ? statement.flowTag(entry,scope,direction) : null;
+        var label = tag ? (kind === 'income' ? tag.key : tag.label) : entry.name || entry.category || (kind === 'income' ? 'recurring income' : 'recurring expense');
+        if (statement && !entry.id) entry.id = 'recurring-'+scope+'-'+kind+'-'+turn+'-'+entryIndex;
         if (kind === 'income') {
           ledger.stock = (Number(ledger.stock) || 0) + amount;
           ledger.thisTurnIn = (Number(ledger.thisTurnIn) || 0) + amount;
           ledger.sources[label] = (Number(ledger.sources[label]) || 0) + amount;
+          if (statement) statement.recordFlow(ledger,scope,'in',label,entry.id,entry.name || tag.label,amount);
+          if (ledger.available != null) ledger.available = Math.min(ledger.stock,(Number(ledger.available)||0)+amount);
           if (resource === 'money') result.moneyIn += amount;
         } else {
-          ledger.stock = (Number(ledger.stock) || 0) - amount;
-          ledger.thisTurnOut = (Number(ledger.thisTurnOut) || 0) + amount;
-          ledger.sinks[label] = (Number(ledger.sinks[label]) || 0) + amount;
-          if (resource === 'money') result.moneyOut += amount;
+          var paid = Math.min(Math.max(0, Number(ledger.stock) || 0), amount);
+          ledger.stock = Math.max(0, Number(ledger.stock) || 0) - paid;
+          ledger.thisTurnOut = (Number(ledger.thisTurnOut) || 0) + paid;
+          ledger.sinks[label] = (Number(ledger.sinks[label]) || 0) + paid;
+          if (paid < amount) { ledger.deficit = (Number(ledger.deficit) || 0) + amount - paid; ledger.sinks[label + '_欠'] = (Number(ledger.sinks[label + '_欠']) || 0) + amount - paid; }
+          if (statement) statement.recordExpense(ledger,{expenseId:entry.id,name:entry.name || tag.label,sourceTag:tag.key,funding:'internal'},paid,amount-paid);
+          if (ledger.available != null) ledger.available = Math.max(0,Math.min(ledger.stock,(Number(ledger.available)||0)-paid));
+          if (resource === 'money') result.moneyOut += paid;
         }
         if (resource === 'money') {
           container.balance = ledger.stock;
@@ -355,11 +476,39 @@
   }
 
   function monthlySettle(mr) {
+    if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.tick(GM, {turnDays:(mr == null ? getMonthRatio() : mr)*30}, 'private');
     mr = mr || getMonthRatio();
     ensureNeitangModel();
     var n = GM.neitang;
 
+    if (explicitFiscalActive()) {
+      _applyRecurringFiscalEntries(n, mr);
+      var days = Math.max(0.001, mr * 30), resources = {};
+      ['money','grain','cloth'].forEach(function(k) {
+        var led = _ensureLedger(n, k), income = Number(led.thisTurnIn) || 0, expense = Number(led.thisTurnOut) || 0;
+        var suffix = k === 'money' ? '' : k.charAt(0).toUpperCase() + k.slice(1);
+        n[k] = Number(led.stock) || 0; if (k === 'money') n.balance = n[k]; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+        n['turn' + suffix + 'Income'] = income; n['turn' + suffix + 'Expense'] = expense; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+        n['monthly' + suffix + 'Income'] = income / mr; n['monthly' + suffix + 'Expense'] = expense / mr; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+        led.lastTurnIn = income; led.lastTurnOut = expense;
+        resources[k] = { income:income, expense:expense, stock:n[k], deficit:Number(led.deficit) || 0 };
+      });
+      n.turnDays = days; n.lastDelta = n.turnIncome - n.turnExpense; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      n.trend = n.lastDelta > 0 ? 'up' : n.lastDelta < 0 ? 'down' : 'stable'; n._annualRescueAmount = 0; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      var period = n.accounting || n.period, fiscalTurn = period && period.turnKey != null ? period.turnKey : GM.turn;
+      var row = {turn:GM.turn, fiscalTurn:fiscalTurn, periodDays:days, balance:n.balance, income:n.monthlyIncome, expense:n.monthlyExpense,
+        periodIncome:n.turnIncome, periodExpense:n.turnExpense, delta:n.lastDelta, resources:resources, model:'explicit-ledger-v1'};
+      var last = n.history.monthly[n.history.monthly.length-1];
+      if (last && last.fiscalTurn === fiscalTurn) n.history.monthly[n.history.monthly.length-1] = row; else n.history.monthly.push(row); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      if (n.history.monthly.length > 720) n.history.monthly.shift(); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      n._tmExplicitLastTurn = fiscalTurn; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      syncStatement(true);
+      return {model:'explicit-ledger-v1', income:n.turnIncome, expense:n.turnExpense, resources:resources};
+    }
+
     // 计算 6 源年度总
+    _adoptScenarioDeclared();
+    delete n.sourcesDetail.other; delete n.expensesDetail.other;
     var totalIncome = 0;
     var srcBreakdown = {};
     for (var k in Sources) {
@@ -384,7 +533,8 @@
     n.expenses = expBreakdown;
 
     // ★ 央地正确衔接（同 GuokuEngine 修复）
-    var fixedRanThisTurn = (GM._lastFixedExpenseTurn === GM.turn);
+    var fixedRanThisTurn = _fixedExpenseRan();
+    delete n.forecastFlow; // arch-ok: 入账后预估分目作废。
     var oldBalance = n.balance;
     var periodIn, periodOut;
     if (fixedRanThisTurn && n.ledgers && n.ledgers.money) {
@@ -439,16 +589,10 @@
     if (!fixedRanThisTurn) n.ledgers.money.stock = n.balance;
     n.ledgers.money.lastTurnIn = periodIn;
     n.ledgers.money.lastTurnOut = periodOut;
-    n.ledgers.money.sources = {
-      皇庄:srcBreakdown.huangzhuang, 皇产:srcBreakdown.huangchan,
-      特别税:srcBreakdown.specialTax, 抄家:srcBreakdown.confiscation,
-      朝贡:srcBreakdown.tribute, 帑廪转运:srcBreakdown.guokuTransfer
-    };
-    n.ledgers.money.sinks = {
-      宫廷:expBreakdown.gongting, 大典:expBreakdown.dadian,
-      赏赐:expBreakdown.shangci, 后宫陵寝:expBreakdown.houGongLingQin,
-      接济帑廪:expBreakdown.guokuRescue
-    };
+    n.ledgers.money.sources = mergePeriodBreakdown(fixedRanThisTurn ? n.ledgers.money.sources : null, periodBreakdown(srcBreakdown, periodIn), true);
+    var paidExpenseWeights = Object.assign({}, expBreakdown);
+    if (fixedRanThisTurn) delete paidExpenseWeights.gongting;
+    n.ledgers.money.sinks = mergePeriodBreakdown(fixedRanThisTurn ? n.ledgers.money.sinks : null, periodBreakdown(paidExpenseWeights, periodOut), false);
 
     if (fixedRanThisTurn && n.ledgers && n.ledgers.money) {
       n.ledgers.money.thisTurnIn = (Number(n.ledgers.money.thisTurnIn) || 0) + periodIn;
@@ -474,15 +618,17 @@
     n.money = n.balance;
     if (n.ledgers && n.ledgers.money) n.ledgers.money.stock = n.balance;
 
-    // 历史快照
-    n.history.monthly.push({
-      turn: GM.turn, balance: n.balance,
-      income: n.monthlyIncome, expense: n.monthlyExpense, delta: n.lastDelta
-    });
-    if (n.history.monthly.length > 120) n.history.monthly = n.history.monthly.slice(-120);
-
-    // 粮布流水（简化）
+    // 粮布流水（兼容原有推算）；三资源实际交割和期间均在归档前记齐。
     updateGrainClothFlow(mr);
+    var historyResources = {};
+    ['money','grain','cloth'].forEach(function(k) {var l = n.ledgers[k]; historyResources[k] = {income:Number(l.thisTurnIn) || 0,expense:Number(l.thisTurnOut) || 0,stock:l.stock};});
+    n.history.monthly.push({
+      turn:GM.turn, fiscalTurn:(n.accounting && n.accounting.turnKey) || GM.turn, periodDays:mr*30, balance:n.balance,
+      income:n.monthlyIncome, expense:n.monthlyExpense, periodIncome:historyResources.money.income,
+      periodExpense:historyResources.money.expense, delta:n.lastDelta, resources:historyResources
+    });
+    if (n.history.monthly.length > 720) n.history.monthly = n.history.monthly.slice(-720);
+    syncStatement(true);
 
     // 危机检查
     checkCrisis(mr);
@@ -491,29 +637,54 @@
     n._recentConfiscation = 0;
   }
 
+  // 粮布本期各目。剧本写了每月粮布入项就按它，没写才按皇庄皇产折算（皇庄皇产认了剧本的数之后，折算只剩一个零头）。
+  // 剧本写的进粮记作「上供本色」，不挂皇庄：皇庄租入征银，已全数记在钱账。进布是织造本色，仍记皇产。
+  // 没写进粮的剧本（非官方、旧存档）仍按旧算法从皇庄折一点粮
+  // 宫廷用度 FixedExpense 已从内帑扣过，这里只算其余；预估和结算共用
+  function _grainClothFlow(mr, fixedPaid) {
+    var n = GM.neitang, est = n.monthlyIncomeEstimate || {};
+    var src = n.sources || {}, exp = n.expenses || {}, palace = fixedPaid ? 0 : safe(exp.gongting, 0);
+    var grainIn = { tribute: safe(src.tribute, 0) * 0.1 / 10 * mr / 12 };
+    // 皇庄租全数征银记在钱账，粮账不再按皇庄折一份（没写进粮的剧本原先在这里把同一笔租又记成粮）
+    if (est.grain != null && isFinite(Number(est.grain))) grainIn['上供本色'] = Number(est.grain) * mr;
+    var clothEstate = est.cloth != null && isFinite(Number(est.cloth)) ? Number(est.cloth) * mr : safe(src.huangchan, 0) * 0.15 / 5 * mr / 12;
+    return {
+      grain: { in: grainIn, out: { gongting: palace * 0.3 / 10 * mr / 12, shangci: safe(exp.shangci, 0) * 0.2 / 10 * mr / 12 } },
+      cloth: { in: { huangchan: clothEstate, tribute: safe(src.tribute, 0) * 0.2 / 5 * mr / 12 }, out: { shangci: safe(exp.shangci, 0) * 0.4 / 5 * mr / 12, gongting: palace * 0.1 / 5 * mr / 12 } }
+    };
+  }
+  function _flowSum(map) { return Object.keys(map).reduce(function(s, k) { return s + (Number(map[k]) || 0); }, 0); }
+
   function updateGrainClothFlow(mr) {
-    var n = GM.neitang;
+    var n = GM.neitang, fixedPaid = _fixedExpenseRan(), gc = _grainClothFlow(mr, fixedPaid);
     // 内帑粮：朝贡/皇庄的粮食部分
     var grain = n.ledgers.grain;
-    var grainIn = (n.sources.huangzhuang * 0.2 + n.sources.tribute * 0.1) / 10 * mr / 12;
-    var grainOut = (n.expenses.gongting * 0.3 + n.expenses.shangci * 0.2) / 10 * mr / 12;
-    grain.lastTurnIn = Math.round(grainIn);
-    grain.lastTurnOut = Math.round(grainOut);
-    grain.thisTurnIn = Math.round(grainIn);
-    grain.thisTurnOut = Math.round(grainOut);
-    grain.turnDelta = Math.round(grainIn - grainOut);
+    var grainIn = _flowSum(gc.grain.in);
+    var grainOut = _flowSum(gc.grain.out);
+    grain.lastTurnIn = grainIn;
+    grain.lastTurnOut = grainOut;
+    grain.thisTurnIn = grainIn;
+    grain.thisTurnOut = (fixedPaid ? (Number(grain.thisTurnOut) || 0) : 0) + grainOut;
+    grain.sources = periodBreakdown(gc.grain.in,grainIn);
+    grain.sinks = mergePeriodBreakdown(fixedPaid ? grain.sinks : null,periodBreakdown(gc.grain.out,grainOut),false);
+    grain.turnDelta = Math.round(grain.thisTurnIn - grain.thisTurnOut); // 连固定支出那份一起算，顶栏没有上期快照时读这里
     grain.stock = Math.max(0, (grain.stock || 0) + grainIn - grainOut);
 
     // 内帑布：织造局、朝贡布帛
     var cloth = n.ledgers.cloth;
-    var clothIn = (n.sources.huangchan * 0.15 + n.sources.tribute * 0.2) / 5 * mr / 12;
-    var clothOut = (n.expenses.shangci * 0.4 + n.expenses.gongting * 0.1) / 5 * mr / 12;
-    cloth.lastTurnIn = Math.round(clothIn);
-    cloth.lastTurnOut = Math.round(clothOut);
-    cloth.thisTurnIn = Math.round(clothIn);
-    cloth.thisTurnOut = Math.round(clothOut);
-    cloth.turnDelta = Math.round(clothIn - clothOut);
+    var clothIn = _flowSum(gc.cloth.in);
+    var clothOut = _flowSum(gc.cloth.out);
+    cloth.lastTurnIn = clothIn;
+    cloth.lastTurnOut = clothOut;
+    cloth.thisTurnIn = clothIn;
+    cloth.thisTurnOut = (fixedPaid ? (Number(cloth.thisTurnOut) || 0) : 0) + clothOut;
+    cloth.sources = periodBreakdown(gc.cloth.in,clothIn);
+    cloth.sinks = mergePeriodBreakdown(fixedPaid ? cloth.sinks : null,periodBreakdown(gc.cloth.out,clothOut),false);
+    cloth.turnDelta = Math.round(cloth.thisTurnIn - cloth.thisTurnOut);
     cloth.stock = Math.max(0, (cloth.stock || 0) + clothIn - clothOut);
+    // 镜像一起改：下回合对账见 grain、cloth 还是旧数，会把这一期的粮布收支当「外部调整」冲掉
+    n.grain = grain.stock; // arch-ok: 本库写口同步本库镜像。
+    n.cloth = cloth.stock; // arch-ok: 本库写口同步本库镜像。
 
     // 同步给 widget 用的标量（subItems 显示 d 值）
     n.turnGrainIncome = Math.round(grainIn);
@@ -576,9 +747,60 @@
   // 动作（Actions）
   // ═════════════════════════════════════════════════════════════
 
+  function treasuryActionResult(result) {
+    var r=Object.assign({},result||{}), code=r.reason||r.code||'';r.success=r.ok===true;
+    if(!r.success){r.code=code;
+      r.reason=/insufficient/.test(code)?'所拨钱粮超过库中可支之数，请先核定支给':
+        /amount|resource-unknown/.test(code)?'调拨数目不合，请逐项核明钱粮帛':
+        /overlap/.test(code)?'两份簿籍所指实为同一库，毋须重复移交':
+        /transaction-id-conflict/.test(code)?'同一交割凭据所列数目不一，请核原券':
+        /missing|unknown/.test(code)?'交割所需簿籍尚未齐备，库官无从核数':'交割未成，钱物仍照原簿收存';
+    }
+    return r;
+  }
+  function transferResources(spec) {
+    spec = spec || {};
+    var amounts=spec.amounts, values=amounts&&Object.keys(amounts).map(function(k){return amounts[k];});
+    if (!values || !values.length || values.some(function(v){return !Number.isFinite(v)||v<0;}) || !values.some(function(v){return v>0;})) return {success:false,reason:'请填写大于零的调拨数目'};
+    if (!global.FiscalEngine || typeof global.FiscalEngine.transferAccountResources !== 'function') return {success:false, reason:'库官未能核齐两库簿籍'};
+    var r = global.FiscalEngine.transferAccountResources({game:GM, from:spec.from, to:spec.to, amounts:spec.amounts, reason:spec.reason || '奉敕调拨', transactionId:spec.transactionId});
+    return treasuryActionResult(r);
+  }
+  function getAccountContext(factionId) {
+    var F=global.FiscalEngine||{}, id=factionId||(GM.playerInfo&&(GM.playerInfo.factionId||GM.playerInfo.factionName));
+    var central=F.getFactionAccountRef?F.getFactionAccountRef({game:GM,factionId:id,kind:'central'}):'guoku';
+    var internal=F.getFactionAccountRef?F.getFactionAccountRef({game:GM,factionId:id,kind:'internal'}):'neitang';
+    return {centralRef:central,internalRef:internal,factionId:id,view:internal&&F.getAccountView?F.getAccountView({game:GM,ref:internal}):null};
+  }
+  function transferCurrentAccounts(direction,amount,options) {
+    var ctx=getAccountContext();if(!ctx.centralRef||!ctx.internalRef)return {success:false,reason:'此廷内库尚未具呈完整簿籍，无从调拨'};
+    return transferResources({from:direction==='in'?ctx.centralRef:ctx.internalRef,to:direction==='in'?ctx.internalRef:ctx.centralRef,amounts:{money:amount},reason:direction==='in'?'拨给宫中':'内库拨充国用',transactionId:options&&options.transactionId});
+  }
+  function getBudgetView() {
+    var b = global.CascadeTax && global.CascadeTax.previewBudget ? global.CascadeTax.previewBudget({game:GM, faction:'player', turnDays:30}) : null;
+    if (!b) return null;
+    var incoming = [], outgoing = [], income = {money:0,grain:0,cloth:0}, expense = {money:0,grain:0,cloth:0};
+    (b.expenses.items || []).forEach(function(row) {
+      if (row.destination === 'neitang') { incoming.push(row); ['money','grain','cloth'].forEach(function(k) {income[k] += Number(row.amounts[k]) || 0;}); }
+      if (row.funding === 'internal') { outgoing.push(row); ['money','grain','cloth'].forEach(function(k) {expense[k] += Number(row.amounts[k]) || 0;}); }
+    });
+    return {period:b.period, factionId:b.factionId, accountContext:getAccountContext(b.factionId), income:income, expense:expense, incoming:incoming, outgoing:outgoing};
+  }
+  function settleCeremony(type, options) {
+    var n = GM.neitang, row = (n.ceremonies || []).find(function(x) {return x && x.id === type;});
+    if (!row) return {success:false, reason:'礼官尚未具呈此礼用度，请先议定礼仪与支给'};
+    if (!global.FiscalEngine || typeof global.FiscalEngine.trySpendFromAccount !== 'function') return {success:false, reason:'库官未能核齐支给簿籍'};
+    var ctx=getAccountContext();if(!ctx.internalRef)return {success:false,reason:'此廷内库尚未具呈完整簿籍，无从支给'};
+    var r = global.FiscalEngine.trySpendFromAccount({game:GM, ref:ctx.internalRef, amounts:row.cost || row.amounts, reason:row.name || '宫中礼仪支用', transactionId:options && options.transactionId});
+    return treasuryActionResult(r);
+  }
   var Actions = {
+    transferResources: transferResources,
     // 帑廪→内帑 转运
-    transferFromGuoku: function(amount) {
+    transferFromGuoku: function(amount, options) {
+      if (!Number.isFinite(amount) || amount <= 0) return {success:false, reason:'请填写大于零的调拨数目'};
+      if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.transfer(GM, 'public', 'private', amount);
+      if (explicitFiscalActive()) return transferCurrentAccounts('in',amount,options);
       ensureNeitangModel();
       amount = amount || 100000;
       if (!GM.guoku) return { success: false, reason: '帑廪未就绪' };
@@ -586,17 +808,22 @@
       // 国库侧走 FiscalEngine 真账(2026-07-04 收口)
       if (typeof FiscalEngine !== 'undefined' && FiscalEngine.spendFromGuoku) FiscalEngine.spendFromGuoku({ money: amount }, '拨入内帑');
       GM.neitang.balance += amount;
+      if (GM.neitang._tmExplicitFlow) { GM.neitang.money=GM.neitang.balance; GM.neitang.ledgers.money.stock=GM.neitang.balance; } // arch-ok: 内帑初始化及自身转账接口维护本钱包显式模式和账本镜像。
       if (typeof addEB === 'function') addEB('朝代', '帑廪调拨 ' + Math.round(amount/10000) + ' 万两入内帑', { credibility: 'high' });
       return { success: true };
     },
 
     // 内帑→帑廪 接济
-    rescueGuoku: function(amount) {
+    rescueGuoku: function(amount, options) {
+      if (!Number.isFinite(amount) || amount <= 0) return {success:false, reason:'请填写大于零的调拨数目'};
+      if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.transfer(GM, 'private', 'public', amount);
+      if (explicitFiscalActive()) return transferCurrentAccounts('out',amount,options);
       ensureNeitangModel();
       amount = amount || 100000;
       if (GM.neitang.balance < amount) return { success: false, reason: '内帑不足' };
       if (!GM.guoku) return { success: false, reason: '帑廪未就绪' };
       GM.neitang.balance -= amount;
+      if (GM.neitang._tmExplicitFlow) { GM.neitang.money=GM.neitang.balance; GM.neitang.ledgers.money.stock=GM.neitang.balance; } // arch-ok: 内帑初始化及自身转账接口维护本钱包显式模式和账本镜像。
       if (typeof FiscalEngine !== 'undefined' && FiscalEngine.addToGuoku) FiscalEngine.addToGuoku({ money: amount }, '内帑济国用'); // 收口·走真账
       GM.neitang._annualRescueAmount = (GM.neitang._annualRescueAmount || 0) + amount;
       // 皇家德政 → 皇威+ 民心+
@@ -610,6 +837,8 @@
 
     // 启用特别税
     enableSpecialTax: function(type, monthly) {
+      if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.actionSupport(GM);
+      if (explicitFiscalActive()) return {success:false, reason:'另征钱物须先具定税源、征额与承办官，请由诏令议行'};
       ensureNeitangModel();
       type = type || '矿税';
       monthly = monthly || 5000;
@@ -627,6 +856,7 @@
 
     // 废特别税
     disableSpecialTax: function() {
+      if (explicitFiscalActive()) return {success:false, reason:'请按现行税目下诏蠲免，并令有司更定征册'};
       ensureNeitangModel();
       if (!GM.neitang.specialTaxActive) return { success: false, reason: '未开启' };
       GM.neitang.specialTaxActive = false;
@@ -639,8 +869,9 @@
     },
 
     // 举行大典（用内帑）
-    holdCeremony: function(type) {
+    holdCeremony: function(type, options) {
       ensureNeitangModel();
+      if (explicitFiscalActive()) return settleCeremony(type, options);
       type = type || 'zhongshou';  // 中等规模
       var costs = {
         major: 500000,   // 封禅/万寿
@@ -660,7 +891,12 @@
     },
 
     // 抄家入内帑（由别处触发，此处记账）
-    recordConfiscation: function(amount) {
+    recordConfiscation: function(amount, options) {
+      if (!Number.isFinite(amount) || amount <= 0) return {success:false, reason:'未有可入库的钱物'};
+      if (explicitFiscalActive()) {
+        if (!options || !options.from) return {success:false, reason:'须有封存钱物与交库凭据，方可收录'};
+        return transferResources({from:options.from,to:'neitang',amounts:{money:amount},reason:options.reason || '收录封存钱物',transactionId:options.transactionId});
+      }
       ensureNeitangModel();
       amount = amount || 100000;
       GM.neitang._recentConfiscation = (GM.neitang._recentConfiscation || 0) + amount;
@@ -678,9 +914,16 @@
     ensureNeitangModel();
     var n = GM.neitang;
     var year = (typeof getCurrentYear === 'function') ? getCurrentYear() : GM.turn;
-    var recent = n.history.monthly.slice(-12);
-    var totalIn = 0, totalOut = 0;
-    recent.forEach(function(m) { totalIn += m.income || 0; totalOut += m.expense || 0; });
+    var recent = n.history.monthly.slice(-12), totalIn = 0, totalOut = 0, coveredDays = 0, resourceTotals = {};
+    var periodHistory = explicitFiscalActive() || n.history.monthly.some(function(m) {return Number(m.periodDays) > 0;});
+    if (periodHistory) {
+      recent = []; var elapsed = 0;
+      for (var i = n.history.monthly.length - 1; i >= 0 && elapsed < 360; i--) {var row = n.history.monthly[i]; recent.unshift(row); elapsed += Number(row.periodDays) || 30;}
+      recent.slice().reverse().forEach(function(m) {var days = Number(m.periodDays) || 30, weight = Math.min(days, 360-coveredDays) / days; coveredDays += days * weight;
+        totalIn += (m.periodIncome != null ? Number(m.periodIncome) || 0 : (Number(m.income) || 0)*days/30) * weight; totalOut += (m.periodExpense != null ? Number(m.periodExpense) || 0 : (Number(m.expense) || 0)*days/30) * weight;
+        ['money','grain','cloth'].forEach(function(k) {if (!resourceTotals[k]) resourceTotals[k] = {income:0,expense:0}; var r = (m.resources || {})[k] || {}; resourceTotals[k].income += (Number(r.income) || 0)*weight; resourceTotals[k].expense += (Number(r.expense) || 0)*weight;});
+      });
+    } else recent.forEach(function(m) {totalIn += m.income || 0; totalOut += m.expense || 0;});
 
     var archive = {
       year: year,
@@ -688,11 +931,14 @@
       totalExpense: totalOut,
       netChange: totalIn - totalOut,
       finalBalance: n.balance,
+      periodDays: periodHistory ? coveredDays : 360,
+      resources: resourceTotals,
       sources: Object.assign({}, n.sources),
       expenses: Object.assign({}, n.expenses),
       crisisMonths: n.crisis.consecutiveMonths || 0
     };
-    n.history.yearly.push(archive);
+    var priorYear = n.history.yearly[n.history.yearly.length-1];
+    if (periodHistory && priorYear && priorYear.year === year) n.history.yearly[n.history.yearly.length-1] = archive; else n.history.yearly.push(archive); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
     if (n.history.yearly.length > 40) n.history.yearly = n.history.yearly.slice(-40);
 
     // 清空年度临时累计
@@ -722,8 +968,38 @@
     '民国': { ratio: 0.08 }
   };
 
-  function initFromDynasty(dynasty, phase, scenarioOverride) {
+  function initFromDynasty(dynasty, phase, scenarioOverride, options) {
+    // This value belongs only to the caller's current initialization pass; never retain it as a cache.
+    var openingBudget = options && options.budget, period = openingBudget && openingBudget.period;
+    var player = GM.playerInfo || (global.P && global.P.playerInfo) || (scenarioOverride && scenarioOverride.playerInfo) || {};
+    var owner = GM.playerFactionId || player.factionId || player.factionName;
+    var faction = (GM.facs || []).find(function(f) {return f && (f.id === owner || f.name === owner);});
+    if (!period || openingBudget.schema !== 'tm-fiscal-ledger/2' || period.turn !== (GM.turn || 0)
+        || period.turnKey !== String(GM.sid || '') + ':' + String(GM.turn || 0) || period.days !== getMonthRatio()*30
+        || (owner && openingBudget.factionId !== (faction && faction.id || owner))) openingBudget = null;
     ensureNeitangModel();
+    GM.neitang._tmExplicitFlow = scenarioOverride && scenarioOverride.neitang && scenarioOverride.neitang.flowModel === 'explicit-ledger-v1' ? 'explicit-ledger-v1' : null; // arch-ok: 内帑初始化及自身转账接口维护本钱包显式模式和账本镜像。
+    delete GM.neitang._tmExplicitLastTurn; // arch-ok: 内帑初始化及自身转账接口维护本钱包显式模式和账本镜像。
+    if (explicitFiscalActive()) {
+      var n = GM.neitang, no = scenarioOverride && scenarioOverride.neitang || {}, units = scenarioOverride && scenarioOverride.fiscalConfig && scenarioOverride.fiscalConfig.unit;
+      n._tmExplicitFlow = 'explicit-ledger-v1'; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      ['money','grain','cloth'].forEach(function(k) {var field = 'initial' + k.charAt(0).toUpperCase() + k.slice(1), value = no[field]; if (k === 'money' && value == null) value = no.balance;
+        var led = _ensureLedger(n,k); led.stock = Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : 0; n[k] = led.stock; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+        led.thisTurnIn = 0; led.thisTurnOut = 0; led.lastTurnIn = 0; led.lastTurnOut = 0; led.sources = {}; led.sinks = {};
+      });
+      n.balance = n.money; n.turnIncome = 0; n.turnExpense = 0; n.lastDelta = 0; n.turnDays = getMonthRatio()*30; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      n.unit = Object.assign({money:'贯',grain:'石',cloth:'匹'}, units || {}, no.unit || {}); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      n.monthlyIncomeEstimate = Object.assign({}, no.monthlyIncomeEstimate); n.monthlyExpenseEstimate = Object.assign({}, no.monthlyExpenseEstimate); // arch-ok: 内帑初始化保留来源月额字段，不把预算记为交割。
+      delete n.allowanceEstimate; delete n.expenseEstimate;
+      ['money','grain','cloth'].forEach(function(k) {var suffix=k==='money'?'':k.charAt(0).toUpperCase()+k.slice(1); n['monthly'+suffix+'Income']=n.monthlyIncomeEstimate[k] != null ? Number(n.monthlyIncomeEstimate[k]) : null; n['monthly'+suffix+'Expense']=n.monthlyExpenseEstimate[k] != null ? Number(n.monthlyExpenseEstimate[k]) : null;}); // arch-ok: 内帑初始化维护预计月额镜像，实际账仍为零。
+      n.flowBasis = 'forecast'; // arch-ok: 内帑初始化区分预算与真实交割。
+      ['displayName','accountScope','custodyNote','ceremonies'].forEach(function(k) { if (no[k] != null) n[k] = JSON.parse(JSON.stringify(no[k])); }); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      n.neicangRules = JSON.parse(JSON.stringify((scenarioOverride && scenarioOverride.fiscalConfig && scenarioOverride.fiscalConfig.neicangRules) || {})); // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      n.sources = {}; n.expenses = {}; n.sourcesDetail = {}; n.expensesDetail = {}; n.specialTaxActive = false; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      delete n._royalClan; delete n._presetName; delete n._presetHistorical; // arch-ok: 本库写口维护自己的初始化存量或真实交割归档；外部收支仍经 FiscalEngine。
+      syncStatement(false, openingBudget);
+      return {dynasty:dynasty, model:'explicit-ledger-v1', balance:n.balance};
+    }
     var preset = DYNASTY_PRESETS[dynasty];
     if (!preset) {
       for (var k in DYNASTY_PRESETS) {
@@ -759,11 +1035,13 @@
       }
       // 月均估计
       if (no.monthlyIncomeEstimate) {
+        GM.neitang.monthlyIncomeEstimate = Object.assign({}, no.monthlyIncomeEstimate);
         if (no.monthlyIncomeEstimate.money != null) GM.neitang.monthlyIncome = no.monthlyIncomeEstimate.money;
         if (no.monthlyIncomeEstimate.grain != null) GM.neitang.monthlyGrainIncome = no.monthlyIncomeEstimate.grain;
         if (no.monthlyIncomeEstimate.cloth != null) GM.neitang.monthlyClothIncome = no.monthlyIncomeEstimate.cloth;
       }
       if (no.monthlyExpenseEstimate) {
+        GM.neitang.monthlyExpenseEstimate = Object.assign({}, no.monthlyExpenseEstimate);
         if (no.monthlyExpenseEstimate.money != null) GM.neitang.monthlyExpense = no.monthlyExpenseEstimate.money;
         if (no.monthlyExpenseEstimate.grain != null) GM.neitang.monthlyGrainExpense = no.monthlyExpenseEstimate.grain;
         if (no.monthlyExpenseEstimate.cloth != null) GM.neitang.monthlyClothExpense = no.monthlyExpenseEstimate.cloth;
@@ -771,10 +1049,36 @@
       // 兼容旧字段
       if (no.balance !== undefined) { GM.neitang.balance = no.balance; GM.neitang.ledgers.money.stock = no.balance; }
       if (no.monthlyIncome !== undefined) GM.neitang.monthlyIncome = no.monthlyIncome;
-      if (no.huangzhuangAcres !== undefined) GM.neitang.huangzhuangAcres = no.huangzhuangAcres;
+      if (no.huangzhuangAcres !== undefined) { GM.neitang.huangzhuangAcres = no.huangzhuangAcres; GM.neitang.huangzhuangDeclared = true; }
+      if (no.huangzhuangRatePerAcre !== undefined) GM.neitang.huangzhuangRatePerAcre = no.huangzhuangRatePerAcre; // arch-ok: 内帑写口按剧本预设写本库皇庄亩租。
+      if (no.imperialBusinessRevenueAnnual !== undefined) GM.neitang.imperialBusinessRevenueAnnual = no.imperialBusinessRevenueAnnual; // arch-ok: 内帑写口按剧本预设写本库皇产岁入。
       if (no.specialTaxActive !== undefined) GM.neitang.specialTaxActive = no.specialTaxActive;
     }
 
+    // 兼容·2026-08 玩家剧本事故：国师常把内帑写进 guoku_advanced.innerTreasury.{money,存银}——此前零读者 →
+    // 内帑恒为 国库×朝代ratio。显式 neitang.initialMoney/balance 优先，本兼容仅作兜底。
+    if (scenarioOverride && !(scenarioOverride.neitang && (scenarioOverride.neitang.initialMoney !== undefined || scenarioOverride.neitang.balance !== undefined))) {
+      var _itC = scenarioOverride.guoku_advanced && scenarioOverride.guoku_advanced.innerTreasury;
+      var _itPick = function () { for (var _i = 0; _i < arguments.length; _i++) { var _raw = arguments[_i]; if (_raw === null || _raw === undefined || (typeof _raw === 'string' && _raw.trim() === '')) continue; var _v = Number(_raw); if (isFinite(_v) && _v >= 0) return _v; } return null; };
+      var _itMoney = _itC ? _itPick(_itC.money, _itC['存银']) : null;
+      if (_itMoney !== null) { GM.neitang.balance = _itMoney; GM.neitang.ledgers.money.stock = _itMoney; } // arch-ok：本函数即 neitang 模型初始化写口（与上方剧本覆盖块同类）
+    }
+
+    // 与国库相同，初值返回时三处金额必须一致，不等待下一次 tick 补镜像。
+    GM.neitang.money = GM.neitang.ledgers.money.stock; // arch-ok canonical neitang initialization owns scalar mirrors
+    GM.neitang.unit = Object.assign({money:'两',grain:'石',cloth:'匹'}, scenarioOverride && scenarioOverride.fiscalConfig && scenarioOverride.fiscalConfig.unit || {}, scenarioOverride && scenarioOverride.neitang && scenarioOverride.neitang.unit || {}); // arch-ok: 内帑初始化沿剧本财政单位。
+    GM.neitang.flowBasis = 'forecast'; // arch-ok: 内帑初始化标明预计，未交割不填真实流水。
+    GM.neitang.turnDays = getMonthRatio()*30;
+    ['money','grain','cloth'].forEach(function(k) {
+      var suffix=k==='money'?'':k.charAt(0).toUpperCase()+k.slice(1), led=GM.neitang.ledgers[k];
+      ['Income','Expense'].forEach(function(direction) {var value=GM.neitang['monthly'+suffix+direction];GM.neitang['turn'+suffix+direction]=value!=null?value*GM.neitang.turnDays/30:null;GM.neitang['annual'+suffix+direction]=value!=null?value*12:null;});
+      led.thisTurnIn=0;led.thisTurnOut=0;led.lastTurnIn=0;led.lastTurnOut=0;
+    }); // arch-ok: 本库初始化只维护预计显示和明确的空交割期，不把预算入仓。
+    [['sources','Income','入库'],['expenses','Expense','支用']].forEach(function(pair) {
+      var bag=GM.neitang[pair[0]], total=Object.keys(bag).reduce(function(sum,k){return sum+(Number(bag[k])||0);},0), annual=GM.neitang['annual'+pair[1]];
+      if(!total && annual!=null){bag.other=annual;GM.neitang[pair[0]+'Detail'].other=annual?[{id:'declared-'+pair[0],name:pair[2]+'常额（分目待具）',amount:annual}]:[];}
+    }); // arch-ok: 本库源月额沿公共年额字段列示，未具分目不虚拆来源。
+    syncStatement(false, openingBudget);
     return { dynasty: dynasty, ratio: preset.ratio, balance: GM.neitang.balance };
   }
 
@@ -782,7 +1086,59 @@
   // 主 tick
   // ═════════════════════════════════════════════════════════════
 
+  // 每期从帑廪定拨入内帑多少（预估用，结算见 tick 外层 autoTransfers）
+  function autoTransferIn(mr) {
+    var autos = ((GM.neitang || {}).neicangRules || {}).autoTransfers || [], total = 0;
+    autos.forEach(function(tr) {
+      if ((tr.cadence || 'monthly') !== 'monthly' || tr.from !== 'guoku.money' || (tr.to !== 'neitang.money' && tr.to !== 'neicang.money')) return;
+      if (tr.mode === 'fixed') total += (tr.amount || 0) * mr;
+      else if (tr.mode === 'percent') total += (tr.percent || 0) * ((GM.guoku && GM.guoku.monthlyIncome) || 0) * mr;
+    });
+    return total;
+  }
+
+  // 新开局只写显示预估，不写账本和库存。和第一次结账同一套算法：
+  // 收入是六源，支出是 FixedExpense 扣的宫廷加其余四项。剧本的月额估计只是开局前的占位，这里之后不再上册
+  function previewOpeningFiscal(opts) {
+    opts = opts || {};
+    var G = opts.game || GM, days = Number(opts.turnDays) || 30, mr = days / 30;
+    if (G !== GM || explicitFiscalActive() || !global.GuokuEngine || !global.GuokuEngine.openingFiscalPending(G) || !global.FixedExpense) return null;
+    ensureNeitangModel();
+    var n = GM.neitang, src = {}, exp = {};
+    _adoptScenarioDeclared();
+    delete n.sourcesDetail.other; delete n.expensesDetail.other; // arch-ok: 内帑预估写口清本库旧分目，下面按各目重算。
+    Object.keys(Sources).forEach(function(k) { var v = 0; try { v = Sources[k]() || 0; } catch(_e) { v = 0; } src[k] = v; });
+    Object.keys(Expenses).forEach(function(k) { var v = 0; try { v = Expenses[k]() || 0; } catch(_e) { v = 0; } exp[k] = v; });
+    n.sources = src; n.expenses = exp; // arch-ok: 内帑预估写口写本库年额分目，不写ledger。
+    var imperial = global.FixedExpense.preview({game:G, turnDays:days}).imperial || {};
+    var monthly = function(k) { return safe(exp[k], 0) / 12 * mr; };
+    var moneyIn = {};
+    Object.keys(src).forEach(function(k) { moneyIn[k] = src[k] / 12 * mr; });
+    // 定拨内帑看帑廪预估：库不够就不拨
+    var guokuFlow = GM.guoku && GM.guoku.forecastFlow;
+    var toPrivy = guokuFlow ? safe(guokuFlow.toPrivy, 0) : autoTransferIn(mr);
+    if (toPrivy > 0) moneyIn['定拨内帑'] = toPrivy;
+    var gc = _grainClothFlow(mr, true);
+    var flow = {
+      money: { in: moneyIn, out: { gongting: safe(imperial.money, 0), dadian: monthly('dadian'), shangci: monthly('shangci'), houGongLingQin: monthly('houGongLingQin'), guokuRescue: monthly('guokuRescue') } },
+      grain: { in: gc.grain.in, out: { gongting: safe(imperial.grain, 0), shangci: gc.grain.out.shangci } },
+      cloth: { in: gc.cloth.in, out: { gongting: safe(imperial.cloth, 0), shangci: gc.cloth.out.shangci } }
+    };
+    n.forecastFlow = flow; // arch-ok: 内帑预估写口留本期各目供册子显示，不写ledger。
+    ['money','grain','cloth'].forEach(function(k) {
+      var suffix = k === 'money' ? '' : k.charAt(0).toUpperCase() + k.slice(1);
+      [['Income', _flowSum(flow[k].in)], ['Expense', _flowSum(flow[k].out)]].forEach(function(p) {
+        n['turn' + suffix + p[0]] = p[1]; // arch-ok: 内帑预估写口按资源写本期显示量，不写ledger。
+        n['monthly' + suffix + p[0]] = Math.round(p[1] / mr); // arch-ok: 同一预估折算月显示量。
+        n['annual' + suffix + p[0]] = Math.round(p[1] * 12 / mr); // arch-ok: 同一预估折算年显示量。
+      });
+    });
+    n.flowBasis = 'forecast'; n.turnDays = days; n.lastDelta = n.turnIncome - n.turnExpense; // arch-ok: 内帑写口标明显示为未结算预估。
+    return flow;
+  }
+
   function tick(context) {
+    if (global.TM && global.TM.NativeFiscal && global.TM.NativeFiscal.enabled(GM)) return global.TM.NativeFiscal.tick(GM, context, 'private');
     ensureNeitangModel();
     var mr = (context && context._monthRatio) || getMonthRatio();
 
@@ -802,9 +1158,17 @@
   // ═════════════════════════════════════════════════════════════
 
   global.NeitangEngine = {
+    supportsExplicitFlow: true,
+    isExplicit: explicitFiscalActive,
+    fixedExpenseRan: _fixedExpenseRan,
+    getBudgetView: getBudgetView,
+    getAccountContext: getAccountContext,
     tick: tick,
     ensureModel: ensureNeitangModel,
     getMonthRatio: getMonthRatio,
+    previewOpeningFiscal: previewOpeningFiscal,
+    huangzhuangOf: huangzhuangOf,
+    autoTransferIn: autoTransferIn,
     Sources: Sources,
     Expenses: Expenses,
     Actions: Actions,
@@ -834,6 +1198,9 @@
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function safe(v, d) { return (v === undefined || v === null) ? (d || 0) : v; }
+  // 固定支出结没结账（连上一回合一起认）在上一段；宗禄判权要用。11-07 修宗禄双扣时这里直接调了上一段闭包里的函数，
+  // 够不着，配了年额宗禄的剧本（天启、绍宋）宗室结算每回合抛错、整段跳过。
+  var _fixedExpenseRan = NeitangEngine.fixedExpenseRan;
 
   // 民心走 MinxinLedger 总闸(2026-07-04 收口)·同 p1 的 _mxApply(两 IIFE 各一份·作用域隔离)
   function _mxApply(delta, reason, kind) {
@@ -890,6 +1257,7 @@
   };
 
   function processIncidentalSources(mr) {
+    if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return;
     if (!GM.neitang) return;
     var rules = GM.neitang.neicangRules || {};
     var active = rules.incidentalSources || [];
@@ -1128,6 +1496,7 @@
   // ═════════════════════════════════════════════════════════════
 
   function applyRoyalClanPressure(mr) {
+    if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return;
     var rules = GM.neitang.neicangRules || {};
     var rcp = rules.royalClanPressure;
     if (!rcp || !rcp.enabled) return;
@@ -1175,7 +1544,8 @@
     var dest = rcp.destination || 'guoku.grain';
     // 宗禄出账判权(2026-07-04 审查定罪)：rcp.annualStipendPaid 已配则 FixedExpense.calcRoyalStipend
     // 按年额扣同一 sink「宗禄」——本引擎同回合再按人口扣一遍=双扣。FixedExpense 本回合已跑即让位(人口演化照跑)。
-    var _fixedOwnsStipend = (Number(rcp.annualStipendPaid) > 0) && (GM._lastFixedExpenseTurn === GM.turn);
+    // 内帑结算在 GM.turn++ 之后，只认本回合永远判「未跑」，帑廪粮账宗禄扣两遍（天启、绍宋每月多扣 4172 石）
+    var _fixedOwnsStipend = (Number(rcp.annualStipendPaid) > 0) && _fixedExpenseRan();
     if (!_fixedOwnsStipend) {
       // 宗禄支出走 FiscalEngine 真账(2026-07-04 收口)·粮价 5 两/石等价折算
       if (dest === 'guoku.grain' && typeof FiscalEngine !== 'undefined' && FiscalEngine.spendFromGuoku) {
@@ -1217,9 +1587,10 @@
   // ═════════════════════════════════════════════════════════════
 
   var _origInit = NeitangEngine.initFromDynasty;
-  NeitangEngine.initFromDynasty = function(dynasty, phase, scenarioOverride) {
-    var r = _origInit.call(this, dynasty, phase, scenarioOverride);
+  NeitangEngine.initFromDynasty = function(dynasty, phase, scenarioOverride, options) {
+    var r = _origInit.call(this, dynasty, phase, scenarioOverride, options);
 
+    if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return r;
     // 应用详细历史预设
     if (!GM.neitang.neicangRules) GM.neitang.neicangRules = {};
     var preset = selectHistoricalPreset(dynasty, phase);
@@ -1252,6 +1623,7 @@
     Object.keys(GuokuEngine.Sources).forEach(function(key) {
       _origGuokuSources[key] = GuokuEngine.Sources[key];
       GuokuEngine.Sources[key] = function() {
+        if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return _origGuokuSources[key]();
         var rules = (GM.neitang && GM.neitang.neicangRules) || {};
         var overrides = rules.taxDestinationOverrides || {};
         // 若该税被标为 neicang，返回 0（帑廪不收），同时累加到 _redirectedToNeicang
@@ -1271,7 +1643,8 @@
   // ═════════════════════════════════════════════════════════════
 
   var _origTransferFromGuoku = NeitangEngine.Actions.transferFromGuoku;
-  NeitangEngine.Actions.transferFromGuoku = function(amount) {
+  NeitangEngine.Actions.transferFromGuoku = function(amount, options) {
+    if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return _origTransferFromGuoku.call(this, amount, options);
     var rules = (GM.neitang && GM.neitang.neicangRules) || {};
     var resistance = (rules.transferResistance || {}).guokuToNeicang || 0;
     if (resistance > 0) {
@@ -1287,7 +1660,8 @@
   };
 
   var _origRescueGuoku = NeitangEngine.Actions.rescueGuoku;
-  NeitangEngine.Actions.rescueGuoku = function(amount) {
+  NeitangEngine.Actions.rescueGuoku = function(amount, options) {
+    if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return _origRescueGuoku.call(this, amount, options);
     var rules = (GM.neitang && GM.neitang.neicangRules) || {};
     var resistance = (rules.transferResistance || {}).neicangToGuoku || 0;
     // 内帑→帑廪阻力低得多（皇家德政），只在极端阻力下失败
@@ -1312,7 +1686,7 @@
 
   function applyInnerCourtParasitism(mr) {
     var pm = GM.huangquan && GM.huangquan.powerMinister;
-    if (!pm || !pm.innerCourt || !pm.name) return;
+    if (!pm || pm.mode === 'institutional' || !pm.innerCourt || !pm.name) return;
     if (!GM.neitang || typeof GM.neitang.balance !== 'number') return;
     var bal = GM.neitang.balance;
     if (bal < 1000) return;
@@ -1343,8 +1717,11 @@
   var _origTick = NeitangEngine.tick;
   NeitangEngine.tick = function(context) {
     _origTick.call(this, context);
+    if (NeitangEngine.isExplicit && NeitangEngine.isExplicit()) return;
     var mr = (context && context._monthRatio) ||
              (typeof NeitangEngine.getMonthRatio === 'function' ? NeitangEngine.getMonthRatio() : 1);
+    // 这一段只动 balance，账上没有记录，收支就和库存对不上。结算完把动过的数记进本期账
+    var _balanceBeforeAddons = GM.neitang ? (Number(GM.neitang.balance) || 0) : 0, _autoIn = 0, _autoOut = 0;
 
     try { processIncidentalSources(mr); } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'neitang-p2] incidental:') : console.error('[neitang-p2] incidental:', e); }
     try { applyRoyalClanPressure(mr); }   catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'neitang-p2] royalClan:') : console.error('[neitang-p2] royalClan:', e); }
@@ -1381,15 +1758,30 @@
           if (tr.from === 'guoku.money' && isNeitangMoneyPath(tr.to)) {
             if (typeof FiscalEngine !== 'undefined' && FiscalEngine.spendFromGuoku) FiscalEngine.spendFromGuoku({ money: amt }, '定拨内帑');
             GM.neitang.balance += amt;
+            _autoIn += amt;
           } else if (isNeitangMoneyPath(tr.from) && tr.to === 'guoku.money') {
             if (GM.neitang.balance > amt) {
               GM.neitang.balance -= amt;
+              _autoOut += amt;
               if (typeof FiscalEngine !== 'undefined' && FiscalEngine.addToGuoku) FiscalEngine.addToGuoku({ money: amt }, '内帑定拨入库');
             }
           }
         }
       }
     });
+    (function recordAddons() {
+      var led = GM.neitang && GM.neitang.ledgers && GM.neitang.ledgers.money;
+      if (!led) return;
+      if (!led.sources) led.sources = {};
+      if (!led.sinks) led.sinks = {};
+      var other = (Number(GM.neitang.balance) || 0) - _balanceBeforeAddons - _autoIn + _autoOut;
+      function income(label, v) { led.sources[label] = (Number(led.sources[label]) || 0) + v; led.thisTurnIn = (Number(led.thisTurnIn) || 0) + v; }
+      function expense(label, v) { led.sinks[label] = (Number(led.sinks[label]) || 0) + v; led.thisTurnOut = (Number(led.thisTurnOut) || 0) + v; }
+      if (_autoIn > 0) income('定拨内帑', _autoIn);
+      if (_autoOut > 0) expense('内帑定拨入库', _autoOut);
+      if (other >= 0.5) income('内廷杂入', other);
+      else if (other <= -0.5) expense('内廷杂支', -other);
+    })();
     syncCashMirrors();
   };
 

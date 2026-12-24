@@ -115,24 +115,31 @@ function _memMarkIllegalPresenter(m, where){
 // tm-save-lifecycle.js captures this function as _origGenMem and calls it from
 // the runtime wrapper, so this original body is live even though the global name
 // is overwritten later.
+// Retain source-bound task reports when ordinary or AI-generated memorials refresh.
+function _memMergeTaskReports(next){
+ var O=typeof TM!=='undefined'&&TM.ImperialOrders;
+ if(O&&O.mergeMemorials)return O.mergeMemorials(GM,next);
+ var keep=(GM.memorials||[]).filter(function(m){return m&&m._taskLedgerGenerated&&!m._playerRead&&!m.read;});
+ var seen=new Set();return keep.concat(next||[]).filter(function(m){var key=m&&(m._taskReportId||m.id);if(key&&seen.has(key))return false;if(key)seen.add(key);return !!m;});
+}
 function generateMemorials(){
   // tokens 预算 16000·原 2-4 份奏疏利用不足·按 tokens 量力而为生成更多
   // 默认提高到 6-10 份·玩家在编辑器可通过 memorialMin/memorialMax 覆盖
   var minCount = P.conf.memorialMin || 6;
   var maxCount = P.conf.memorialMax || 10;
   var count = minCount + Math.floor(random() * (maxCount - minCount + 1));
-  if(!GM.chars || GM.chars.length === 0){ GM.memorials = []; renderMemorials(); return; }
+  if(!GM.chars || GM.chars.length === 0){ GM.memorials = _memMergeTaskReports([]); renderMemorials(); return; }
   // 开局首回合：保留剧本预置奏疏(_sid 标记)·不被生成/AI 覆盖（修「开局空占位奏疏」bug：
   //   绍宋等剧本由 tm-patches 在 doActualStart 把 sc.memorials 真内容载入 GM.memorials，
   //   随后本函数被调用会把它们冲掉，故首回合若已有剧本预置奏疏则原样保留）
   if((GM.turn||1) <= 1){
     var _scMems = (GM.memorials||[]).filter(function(m){ return m && m._sid; });
-    if(_scMems.length){ GM.memorials = _scMems; renderMemorials(); return; }
+    if(_scMems.length){ GM.memorials = _memMergeTaskReports(_scMems); renderMemorials(); return; }
   }
   if(P.ai.key){ genMemorialsAI(count); return; }
   // 无AI：不再凭空生成空占位奏疏（原「<官>奏报：臣以为当务之急…」无实义·只会塞满空奏疏）。
   //   保留剧本预置(若有)·否则留空——等玩家配置 AI 或由剧本作者预置开局奏疏。
-  GM.memorials = (GM.memorials||[]).filter(function(m){ return m && m._sid; });
+  GM.memorials = _memMergeTaskReports((GM.memorials||[]).filter(function(m){ return m && m._sid; }));
   renderMemorials();
 }
 
@@ -253,6 +260,9 @@ async function genMemorialsAI(count){
       var sb = Math.abs((b.loyalty || 50) - 50) + (b.ambition || 50) + (b.stress || 0) * 0.5;
       return sb - sa;
     });
+    // 人2：开关开着时，每人的「特质（或性格）、目标」两栏换成人物统一底子的名单一行（性情、特质、所求、口吻，tm-person.js）。
+    //   奏疏是一次替好几个人执笔，所以名单一行带口吻；官职、数值、党派、记忆等其余各栏两路相同。关着时逐字不变。
+    var _personOn = !!(typeof TM !== 'undefined' && TM.Person && TM.Person.on());
     candidates.slice(0, Math.min(count + 2, 8)).forEach(function(ch, idx) {
       var traits = '';
       if (ch.traitIds && ch.traitIds.length > 0 && P.traitDefinitions) {
@@ -281,10 +291,12 @@ async function genMemorialsAI(count){
         spouseInfo += ']';
       }
       // NPC记忆（影响奏疏态度）
+      //   只取此人自己那段（personalOnly）：记忆开头是约 500 字的「我是谁」身份块，原来截 120 字全落在身份块里，
+      //   真心绪一个字进不去，还把换行带进名单（2026-11-09 天启真档：魏忠贤「心绪:【我是魏忠贤】，号九千岁……」）。
       var memCtx = '';
       if (typeof NpcMemorySystem !== 'undefined') {
-        var _mc = NpcMemorySystem.getMemoryContext(ch.name);
-        if (_mc) memCtx = ' 心绪:' + _mc.slice(0, 120);
+        var _mc = NpcMemorySystem.getMemoryContext(ch.name, { personalOnly: true });
+        if (_mc) memCtx = ' 心绪:' + String(_mc).replace(/\s+/g, ' ').slice(0, 120);
       }
       // 位置与信息边界
       var _locInfo = '';
@@ -358,7 +370,7 @@ async function genMemorialsAI(count){
         + ' 军事' + (ch.military||50)
         + ' 政' + (ch.administration||50)
         + _moreAbi + _wcStr + _statStr + _partyStr + _bgStr
-        + ' ' + traits + ' ' + goal + ' ' + arc + ' ' + aff + memCtx + _memList + '\n';
+        + ' ' + (_personOn ? TM.Person.line(ch, { noName: true, goalMax: 25, speech: true, knows: true }) : traits + ' ' + goal) + ' ' + arc + ' ' + aff + memCtx + _memList + '\n';
     });
 
     // 帝王荒淫背景（影响奏疏内容——忠臣可能谏阻，佞臣可能献媚）
@@ -429,7 +441,9 @@ async function genMemorialsAI(count){
     prompt += '  ※ 忠臣/谏官奏疏：' + _charRangeText('memLoyal') + '·必须达到下限·越忠诚越长(让玩家体验"又臭又长"的忠言)\n';
     prompt += '  ※ 佞臣/普通奏疏：' + _charRangeText('memNormal') + '·必须达到下限·简洁得体\n';
     prompt += '  ※ 密折：' + _charRangeText('memSecret') + '·必须达到下限·言简意赅但暗含深意\n';
-    prompt += '  ※ 全部使用文言(半文言亦可)·善用四六骈句、对偶排比\n';
+    // 文风设置（tm-wenfeng.js）：玩家选了别的档就换成那一档的说法；「照旧」时这一行原样不变
+    var _wfMem = (typeof TM !== 'undefined' && TM.Wenfeng) ? TM.Wenfeng.directive('documents') : '';
+    prompt += _wfMem ? '  ※ ' + _wfMem + '\n' : '  ※ 全部使用文言(半文言亦可)·善用四六骈句、对偶排比\n';
     prompt += '  ※ 奏疏正文中适当分段(每段一个论点)·便于阅读\n';
     prompt += '  ※※ 字数硬性要求·不可仅以套话凑字·须有实质内容(论点+论据+对策)\n';
     prompt += '  ※※ 字数严重不足者视为废稿·将被驳回重写\n';
@@ -481,7 +495,7 @@ async function genMemorialsAI(count){
         prompt += '  \u00B7 \u51C6\u594F\u7684\u2192\u5E94\u6709\u6267\u884C\u8FDB\u5C55\u6216\u65B0\u95EE\u9898\u7684\u594F\u62A5\n';
         prompt += '  \u00B7 \u9A73\u56DE\u7684\u2192\u5FE0\u81E3\u53EF\u80FD\u7EED\u594F\u6B7B\u8C0F\uFF08\u5FC5\u987B\u5F15\u7528\u4E0A\u6B21\u88AB\u9A73\u7684\u7406\u7531\u5E76\u52A0\u4EE5\u8FA9\u9A73\uFF09\uFF0C\u4F5E\u81E3\u53EF\u80FD\u8F6C\u800C\u6697\u4E2D\u6D3B\u52A8\n';
         prompt += '  \u00B7 \u6279\u793A\u7684\u2192\u5B98\u5458\u5E94\u6309\u6279\u793A\u6267\u884C\u540E\u56DE\u594F\u7ED3\u679C\n';
-        prompt += '  \u00B7 \u8F6C\u6709\u53F8\u7684\u2192\u8BE5\u8861\u95E8\u4E3B\u5B98\u5E94\u4E0A\u594F\u8BAE\u5904\u7ED3\u8BBA\n';
+        prompt += '  · 转有司的\u2192该衙门主官应上奏议处结论\n';
       }
     }
     prompt += '\u3010\u8054\u540D\u4E0E\u5BF9\u594F\u3011\n';
@@ -583,7 +597,7 @@ async function genMemorialsAI(count){
         if (Array.isArray(GM.evtLog)) _memTopicText += ' ' + GM.evtLog.slice(-6).map(function(e){ return (e && e.text) || ''; }).join(' ');
         if (Array.isArray(GM._candidateEvents)) _memTopicText += ' ' + GM._candidateEvents.slice(0, 12).map(function(e){ return (e && (e.title || '')) + ' ' + (e && (e.payload || '')); }).join(' ');
         var _memMentioned = (typeof _tcScanMentionedNames === 'function') ? _tcScanMentionedNames(_memTopicText, [], 10) : [];
-        prompt += _buildTemporalConstraint(null, { mentionedNames: _memMentioned });
+        prompt += _buildTemporalConstraint(null, { mentionedNames: _memMentioned, topic: _memTopicText });
       } catch (_tcMemE) {}
     }
     var c = await callAISmart(prompt, _dynamicMaxTok, {
@@ -621,7 +635,7 @@ async function genMemorialsAI(count){
     if (_good.length < Math.min(count, 2)) { _memRaw.forEach(function(m) { if (m && !_memIsIllegalPresenterName(m.from) && _good.indexOf(m) < 0) _good.push(m); }); }
     var parsed = _good;
     if (Array.isArray(parsed)) {
-      var capital = GM._capital || '京城';
+      var capital = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
       var localMems = [];
       parsed.slice(0, count).forEach(function(m) {
         if (!m || _memIsIllegalPresenterName(m.from)) {
@@ -648,7 +662,8 @@ async function genMemorialsAI(count){
           // 远方NPC奏疏——进入驿递队列
           mem._remoteFrom = ch.location;
           mem._generatedTurn = GM.turn;
-          var days = (typeof calcLetterDays === 'function') ? calcLetterDays(ch.location, capital, 'normal') : 5;
+          // 奏疏经通政司走官驿急递（日行三百里），不按私人捎信的脚程
+          var days = (typeof calcLetterDays === 'function') ? calcLetterDays(ch.location, capital, 'urgent') : 5;
           var dpv = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 15;
           mem._deliveryTurn = GM.turn + Math.max(1, Math.ceil(days / dpv));
           mem.status = 'in_transit';
@@ -656,16 +671,26 @@ async function genMemorialsAI(count){
           var _gMode = (P.conf && P.conf.gameMode) || '';
           var _canIntercept = _gMode === 'strict_hist' || _gMode === 'light_hist';
           if (_canIntercept) {
-            var _hostileFacs = (GM.facs||[]).filter(function(f){ return !f.isPlayer && (f.playerRelation||0) < -50; });
+            var _hostileFacs = (GM.facs||[]).filter(function(f){ return TM.Factions.relationTo(f,GM) < -50; });
             var _interceptRate = 0.03; // 奏疏经通政司官方渠道，截获率远低于私信
             if (_hostileFacs.length > 0) _interceptRate += 0.08;
             if (typeof _ltIsRouteBlocked === 'function' && _ltIsRouteBlocked(ch.location, capital)) _interceptRate += 0.25;
             // 敌占区检查
             var _inHostile = (GM.facs||[]).some(function(f) {
-              if (f.isPlayer || (f.playerRelation||0) >= -20) return false;
+              if (!(TM.Factions.relationTo(f,GM) < -20)) return false;
               var _t = f.territories || f.territory || [];
               if (typeof _t === 'string') _t = [_t];
-              return _t.indexOf(ch.location) >= 0;
+              if (_t.indexOf(ch.location) >= 0) return true;
+              var _fm = typeof TM !== 'undefined' && TM && TM.FactionMembership;
+              if (_fm && typeof _fm.getActivityAreaPlaces === 'function') {
+                if (_fm.getActivityAreaPlaces(f.name).indexOf(ch.location) >= 0) return true;
+              } else if (Array.isArray(f.activityAreas)) {
+                for (var _ai = 0; _ai < f.activityAreas.length; _ai++) {
+                  var _ar = f.activityAreas[_ai];
+                  if (_ar && (_ar.name === ch.location || (Array.isArray(_ar.accounts) && _ar.accounts.indexOf(ch.location) >= 0))) return true;
+                }
+              }
+              return false;
             });
             if (_inHostile) _interceptRate += 0.20;
             if (Math.random() < _interceptRate) {
@@ -691,7 +716,7 @@ async function genMemorialsAI(count){
           localMems.push(mem);
         }
       });
-      GM.memorials = localMems;
+      GM.memorials = _memMergeTaskReports(localMems);
 
       // Phase L·L5/F2/F3·post-spawn·detect 改革反对 / 门生上书 / 同年集会 subtype·写 NPC reformLean / memory
       try {
@@ -862,7 +887,7 @@ function renderMemorials(force){
   }
   if (gHeld.length > 0) {
     html += '<div class="mem-group mem-g-held">';
-    html += '<div class="mem-group-title"><span class="tag">\u7559 \u4E2D \u4E4B \u6298</span><span class="desc">\u6682\u641C\u7F6E\u00B7\u5019\u65F6\u673A\u00B7\u6216\u89C2\u671B\u4E8B\u52BF</span><span class="count">' + gHeld.length + ' \u6298</span></div>';
+    html += '<div class="mem-group-title"><span class="tag">留 中 之 折</span><span class="desc">暂搁置·候时机·或观望事势</span><span class="count">' + gHeld.length + ' 折</span></div>';
     gHeld.forEach(function(m){ html += _renderCard(m); });
     html += '</div>';
   }
@@ -887,6 +912,283 @@ function _memResolve(ref) {
   return null;
 }
 
+// Opening memorial provenance and the recipient's own acknowledgement.
+// The optional mark resides on the original memorial only; it is not a
+// decision and cannot be consumed by the old task-report read path.
+(function(global) {
+  'use strict';
+  const TM = global.TM = global.TM || {};
+  const tickets = new WeakMap();
+  const schema = 'opening-memorial-read/2';
+  const editions = new WeakMap();
+  const SHA256_K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  function edition(source) {
+    // Canonical paper edition, not a secret signature. Compute synchronously:
+    // neither paint nor confirm may await a digest across a change of player.
+    const parts=[source.title??'',source.subjectLine??'',source.content];
+    if (!parts.every(v=>typeof v==='string') || parts.reduce((n,v)=>n+v.length,0)>65536 ||
+        typeof global.TextEncoder!=='function') return null;
+    const cached=editions.get(source);
+    if (cached && parts.every((v,i)=>v===cached.parts[i])) return cached.value;
+    const bytes=new global.TextEncoder().encode(JSON.stringify(parts));
+    const padded=new Uint8Array(Math.ceil((bytes.length+9)/64)*64);
+    const view=new DataView(padded.buffer), words=new Uint32Array(64);
+    padded.set(bytes);padded[bytes.length]=128;
+    // Length is bounded above; the high 32 bits of the SHA-256 length are zero.
+    view.setUint32(padded.length-4,bytes.length*8);
+    const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+    const r=(v,k)=>(v>>>k)|(v<<(32-k));
+    for(let off=0;off<padded.length;off+=64) {
+      for(let i=0;i<16;i++) words[i]=view.getUint32(off+i*4);
+      for(let i=16;i<64;i++) {
+        const a=words[i-15],b=words[i-2];
+        words[i]=words[i-16]+(r(a,7)^r(a,18)^(a>>>3))+words[i-7]+(r(b,17)^r(b,19)^(b>>>10));
+      }
+      let [a,b,c,d,e,f,g,j]=h;
+      for(let i=0;i<64;i++) {
+        const t=(j+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+SHA256_K[i]+words[i])|0;
+        const u=((r(a,2)^r(a,13)^r(a,22))+((a&b)^(a&c)^(b&c)))|0;
+        j=g;g=f;f=e;e=(d+t)|0;d=c;c=b;b=a;a=(t+u)|0;
+      }
+      [a,b,c,d,e,f,g,j].forEach((v,i)=>{h[i]+=v;});
+    }
+    const value='sha256:'+Array.from(h,v=>v.toString(16).padStart(8,'0')).join('');
+    editions.set(source,{parts,value});
+    return value;
+  }
+  // Both docket renderers resolve the English intelligence tag to 密折; the
+  // native producers also use 密奏 and the official Song paper uses 密报 / 情报.
+  // Check structured classifications independently: an ordinary subtype
+  // cannot cancel a sealed type (or vice versa). Never parse a title or body.
+  const sealedOpeningClasses = ['intelligence','情报','密折','密揭','密报','密奏'];
+  function sealedOpeningPaper(paper) {
+    return [paper.type,paper.subtype,paper.category].some(v =>
+      typeof v === 'string' && sealedOpeningClasses.includes(v.trim().toLowerCase()));
+  }
+  function namedOpeningMemorial(id,acceptingHold=false) {
+    const g = global.GM;
+    if (g?.running !== true || g.busy || !g.sid || typeof id !== 'string' ||
+        !/^[A-Za-z0-9_.:/-]{1,200}$/.test(id)) return null;
+    const a = TM.Seat?.namedPlayerAuthority?.(g);
+    if (!a) return null;
+    const pi = a.seat.channels?.pi;
+    // A real local appointment may receive an explicitly addressed opening
+    // paper. A title, borrowed role, household/limited channel or delegated
+    // seat does not inherit this optional receipt.
+    const official = a.seat.ruler === false && a.seat.official === true &&
+      pi?.open === true && pi.level === 'full' && pi.scope === 'official_docket' &&
+      a.seat.offices.some(o=>o.organizationId===a.f.id && o.positionId && !o.delegated);
+    if (!a.ruler && !official) return null;
+    const mine = a.a, org = a.f, info = g.playerInfo;
+    // A legacy seat may still resolve a role when other rows claim player
+    // control or a stored mirror describes a different person. Do not mint
+    // or spend original-paper evidence on either contradictory view.
+    if (mine.isPlayer !== true || g.chars.some(ch => ch !== mine && TM.PoliticalActions.controlled(ch,g)) ||
+        info != null && info !== '' && (typeof info !== 'object' || Array.isArray(info) || [
+          [info.characterId,mine.id],[info.currentPlayerCharacterId,mine.id],[info.playerCharacterId,mine.id],
+          [info.characterName,mine.name],[info.factionId,org.id],[info.factionName,org.name]
+        ].some(([stamp,fact]) => stamp != null && stamp !== '' && stamp !== fact))) return null;
+    const one = (xs, filter) => {
+      const rows = Array.isArray(xs) ? xs.filter(x => x && filter(x)) : [];
+      return rows.length === 1 ? rows[0] : null;
+    };
+    const current = one(g.memorials, x => x.id === id);
+    const scenario = one(global.P?.scenarios, sc => sc.id === g.sid);
+    const source = one(scenario?.memorials, x => x.id === id);
+    if (!current || !source || current._sid !== g.sid || current.turn !== 1 ||
+        (current.status !== 'pending' && !(acceptingHold && current.status==='pending_review')) ||
+        source.turn != null && source.turn !== 1 ||
+        source.status != null && source.status !== 'pending' ||
+        current.to !== mine.name || source.to !== mine.name ||
+        !mine.name || /^(陛下|皇帝|天子|君上|玩家|有司)$/.test(mine.name) ||
+        one(g.chars, ch => ch.name === mine.name) !== mine) return null;
+    if (typeof source.from !== 'string' || !source.from.trim() || source.from.trim() === '有司') return null;
+    const sender = one(g.chars, ch => ch.name === source.from);
+    // The old presenter predicate also rejects legacy player names/flags.
+    // Apply it directly to the exact author, without a name lookup that
+    // could build an index or the old writer that marks rejected papers.
+    if (!sender || sender === mine || _memIsPlayerChar(sender) || typeof sender.id !== 'string' || !sender.id ||
+        one(g.chars, ch => ch.id === sender.id) !== sender || !TM.PoliticalActions.live(sender) ||
+        sender.factionId !== org.id || sender.faction && ![org.id,org.name].includes(sender.faction) ||
+        sender.factionName && sender.factionName !== org.name) return null;
+    function sameRoute(x) {
+      return x.from === sender.name && !x._invalidPresenter && !x._taskReportId && !x._taskLedgerGenerated && !x._remoteFrom &&
+        !sealedOpeningPaper(x) &&
+        !['hidden','_hidden','isHidden','private','_private','isPrivate','secret','_secret','isSecret','screened','_screened'].some(k => x[k]) &&
+        x.public !== false && [x.visibility,x.access,x.accessPolicy,x.audience].every(v => v == null || v === 'public') &&
+        [x.toId,x.recipientId].every(v => v == null || v === mine.id) &&
+        [x.fromId,x.senderId].every(v => v == null || v === sender.id) &&
+        [x.factionId,x.organizationId].every(v => v == null || v === org.id) &&
+        ![x.knownTo,x.recipientIds,x.audienceIds,x.visibleTo].some(v => v != null &&
+          (!Array.isArray(v) || !v.includes(mine.id)));
+    }
+    return sameRoute(source) && sameRoute(current) && typeof source.content === 'string' &&
+      !!source.content && source.content === current.content &&
+      (source.title || '') === (current.title || '') && (source.subjectLine || '') === (current.subjectLine || '')
+      ? { g, mine, org, current, source, sender } : null;
+  }
+
+  const stableId = s => typeof s === 'string' && /^[A-Za-z0-9_.:/-]{1,200}$/.test(s);
+  function scope(p) {
+    const {g,mine,org,current,sender} = p;
+    return {schema,id:current.id,actor:mine.id,organization:org.id,author:sender.id,
+      sid:g.sid,campaign:g._campaignId,edition:edition(p.source)};
+  }
+  function canMark(p) {
+    const g=p.g;
+    return stableId(g._campaignId) && stableId(g._timelineId) && edition(p.source)!==null &&
+      !g._endTurnBusy && !g._endTurnCommitPending && !g._loadHydrationPending &&
+      (typeof global.isWorldTransactionActive !== 'function' || !global.isWorldTransactionActive()) &&
+      !TM.Referee?.Rehearsal?.partition?.();
+  }
+  function hasLaterOpeningEvidence(m) {
+    return ['_namedOpeningHold','_namedOpeningReopened','_namedOpeningHoldSuperseded']
+      .some(k => Object.hasOwn(m,k));
+  }
+  function status(p) {
+    if (!p) return null;
+    // Never let a new click manufacture a missing earlier step in an old
+    // partial chain, or let an orphaned reopen record create a stuck hold.
+    if (!Object.hasOwn(p.current,'_namedOpeningRead')) return !hasLaterOpeningEvidence(p.current) && canMark(p) ? 'unread' : 'original';
+    if (!stableId(p.g._campaignId) || !stableId(p.g._timelineId)) return 'original';
+    const stamp=p.current._namedOpeningRead,expected=scope(p);
+    if (expected.edition && sameDatedStamp(stamp,expected,1,p.g.turn)) return 'read';
+    return 'original'; // Do not replace or rely on an ambiguous older mark.
+  }
+  function state(id,displayed) {
+    if (TM.Referee?.Rehearsal?.partition?.()) return null;
+    const p=namedOpeningMemorial(id,true);
+    if (displayed!==undefined && !matchesDisplay(p,displayed)) return null;
+    if (p?.current.status==='pending_review') return canReopen(p) ? 'held' : null;
+    return status(p);
+  }
+  function canHold(p) {
+    if (status(p)!=='read' || !canMark(p)) return false;
+    const m=p.current;
+    return !hasLaterOpeningEvidence(m) && (m.reply==null||m.reply==='') &&
+      (m._commitApplied==null||m._commitApplied===false) && !m._referredTo && !m._tinyiQueuedId;
+  }
+  function sameDatedStamp(stamp,known,min,max) {
+    return !!stamp && typeof stamp==='object' && !Array.isArray(stamp) &&
+      Object.keys(stamp).length===Object.keys(known).length+1 &&
+      Object.entries(known).every(([k,v])=>Object.hasOwn(stamp,k)&&stamp[k]===v) &&
+      Object.hasOwn(stamp,'turn') && Number.isSafeInteger(stamp.turn) && stamp.turn>=min && stamp.turn<=max;
+  }
+  function witnessedHold(p) {
+    const m=p.current,old=m._namedOpeningHold;
+    return !m._referredTo && !m._tinyiQueuedId && !Object.hasOwn(m,'_namedOpeningHoldSuperseded') &&
+      sameDatedStamp(old,{...scope(p),schema:'opening-memorial-hold/2',action:'held'},
+        m._namedOpeningRead.turn,p.g.turn);
+  }
+  function canReopen(p) {
+    if (status(p)!=='read' || !canMark(p)) return false;
+    const m=p.current;
+    return m.status==='pending_review' && m.reply==='再议' && m._commitApplied===false &&
+      !Object.hasOwn(m,'_namedOpeningReopened') && witnessedHold(p);
+  }
+  function matchesDisplay(p,displayed) {
+    return !!p && !!displayed && displayed.id===p.current.id && displayed.from===p.current.from &&
+      displayed.body===p.current.content && displayed.title===(p.current.title||p.current.subjectLine||'');
+  }
+  function history(id,displayed) {
+    if (TM.Referee?.Rehearsal?.partition?.()) return null;
+    const p=namedOpeningMemorial(id,true);
+    if (!matchesDisplay(p,displayed) || status(p)!=='read') return null;
+    const m=p.current,readTurn=m._namedOpeningRead.turn;
+    // An ordinary or edited hold has no personal provenance. Do not attach
+    // someone else's receipts to it; show only the recoverable verified chain.
+    if (m.status==='pending_review') return canReopen(p) ?
+      {readTurn,holdTurn:m._namedOpeningHold.turn} : null;
+    if (witnessedHold(p) && m.reply==='' && m._commitApplied===false) {
+      const holdTurn=m._namedOpeningHold.turn, resumed=m._namedOpeningReopened;
+      if (sameDatedStamp(resumed,{...scope(p),schema:'opening-memorial-reopen/2',action:'reopen',heldTurn:holdTurn},holdTurn,p.g.turn)) {
+        return {readTurn,holdTurn,reopenTurn:resumed.turn};
+      }
+    }
+    return {readTurn};
+  }
+  function available(p,kind) {
+    if (kind==='read') return status(p)==='unread';
+    if (kind==='held') return canHold(p);
+    if (kind==='reopen') return canReopen(p);
+    return false;
+  }
+  function offer(id,displayed,kind='read') {
+    const p=namedOpeningMemorial(id,kind==='reopen');
+    if (!available(p,kind) || !matchesDisplay(p,displayed)) return null;
+    const token=Object.freeze({});
+    const {g,source}=p;
+    tickets.set(token,{p,kind,scope:scope(p),profile:global.P,turn:g.turn,line:g._timelineId,
+      loadGen:global._tmLoadGen,body:source.content,title:source.title,subject:source.subjectLine,
+      held:kind==='reopen'?p.current._namedOpeningHold:null,
+      heldTurn:kind==='reopen'?p.current._namedOpeningHold.turn:null});
+    return token;
+  }
+  function retire(token) { tickets.delete(token); }
+  function take(token,kind) {
+    const t=tickets.get(token);retire(token);
+    if (!t || t.kind!==kind || t.profile!==global.P || t.loadGen!==global._tmLoadGen) return null;
+    const p=namedOpeningMemorial(t.scope.id,kind==='reopen');
+    if (!available(p,kind) ||
+        kind==='reopen'&&(t.held!==p.current._namedOpeningHold || t.heldTurn!==p.current._namedOpeningHold.turn) ||
+        t.p.g!==p.g || t.p.source!==p.source ||
+        t.p.current!==p.current || t.p.mine!==p.mine || t.p.sender!==p.sender || t.p.org!==p.org ||
+        t.turn!==p.g.turn || t.line!==p.g._timelineId ||
+        !Object.entries(scope(p)).every(([k,v])=>t.scope[k]===v) ||
+        t.body!==p.source.content || t.title!==p.source.title || t.subject!==p.source.subjectLine) return null;
+    return p;
+  }
+  function acknowledge(token) {
+    const p=take(token,'read');
+    if (!p) return false;
+    // Define a single data field so a frozen/legacy record cannot partly commit.
+    try {
+      Object.defineProperty(p.current,'_namedOpeningRead',{value: {...scope(p),turn:p.g.turn},
+        configurable:true,enumerable:true,writable:true});
+    } catch (_) { return false; }
+    return true;
+  }
+  function hold(token) {
+    const p=take(token,'held');
+    if (!p) return false;
+    const m=p.current, values={..._memorialHoldFields('再议'),_namedOpeningHold:{
+      ...scope(p),schema:'opening-memorial-hold/2',turn:p.g.turn,action:'held'
+    }};
+    return applyFields(m,values);
+  }
+  function reopen(token) {
+    const p=take(token,'reopen');
+    if (!p) return false;
+    // Restore a pending paper, not a reply, a new issue, or an execution.
+    return applyFields(p.current,{status:'pending',reply:'',_commitApplied:false,_namedOpeningReopened:{
+      ...scope(p),schema:'opening-memorial-reopen/2',action:'reopen',turn:p.g.turn,heldTurn:p.current._namedOpeningHold.turn
+    }});
+  }
+  function applyFields(m,values) {
+    // Require ordinary own data descriptors before committing the narrow
+    // delta, so a frozen or accessor-backed original never partly changes.
+    if (!Object.isExtensible(m)) return false;
+    const descriptors={};
+    for (const [key,value] of Object.entries(values)) {
+      const existing=Object.getOwnPropertyDescriptor(m,key);
+      if (existing && (!Object.hasOwn(existing,'value') || !existing.writable)) return false;
+      descriptors[key]=existing ? {...existing,value} : {value,writable:true,configurable:true,enumerable:true};
+    }
+    try { Object.defineProperties(m,descriptors); } catch (_) { return false; }
+    return Object.entries(values).every(([k,v])=>m[k]===v);
+  }
+  TM.OpeningMemorialReceipt={state,offer,retire,acknowledge,hold,reopen,history};
+})(typeof window!=='undefined'?window:globalThis);
+
 /** 奏疏划选摘入建议库（同问对流程） */
 function _memExcerptToEdict(idx) {
   var sel = window.getSelection();
@@ -907,8 +1209,8 @@ function _memorialSendReply(m, actionLabel) {
   if (_memMarkIllegalPresenter(m, 'reply')) return;
   var ch = findCharByName(m.from);
   if (!ch || !ch.location) return;
-  var capital = GM._capital || '京城';
-  if (_isSameLocation(ch.location, capital)) return; // 在京无需传书
+  var capital = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
+  if (_isSameLocation(ch.location, capital)) return; // 同地无需传书
   var days = (typeof calcLetterDays === 'function') ? calcLetterDays(capital, ch.location, 'urgent') : 3;
   var dpv = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 15;
   var deliveryTurns = Math.max(1, Math.ceil(days / dpv));
@@ -932,7 +1234,7 @@ function _memorialSendReply(m, actionLabel) {
     _memorialReply: true, _memorialId: m.id
   };
   if (!GM.letters) GM.letters = [];
-  GM.letters.push(letter);
+  GM.letters.push(typeof _ltAddressOutgoing === 'function' ? _ltAddressOutgoing(letter, ch) : letter);
   m._replyLetterSent = true;
   m._replyDeliveryTurn = GM.turn + deliveryTurns;
   if (typeof toast === 'function') toast('朱批已遣加急驿递回传' + m.from + '，约' + Math.ceil(deliveryTurns * ((typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 15)) + '日后送达');
@@ -940,9 +1242,10 @@ function _memorialSendReply(m, actionLabel) {
 
 /** 暂存奏疏决定（允许反复修改，末回合提交才落实 NPC 记忆/回传） */
 function _stageMemorialDecision(m, action, reply, extra) {
-  if (!m) return;
-  if (_memMarkIllegalPresenter(m, 'decision')) return;
+  if (!m || _memMarkIllegalPresenter(m, 'decision')) return false;
+  _memorialSupersedeOpeningHold(m);
   m.status = action;
+  if(m._taskReportId){m._playerRead=true;var report=(GM._imperialReports||[]).find(function(r){return r.id===m._taskReportId;});if(report)report.state='read';}
   m.reply = reply || '';
   if (extra && extra._referredTo) m._referredTo = extra._referredTo;
   // 清除已提交标记——玩家回合内改变决定后，commit 时重新处理
@@ -962,7 +1265,8 @@ function _stageMemorialDecision(m, action, reply, extra) {
       // 持久 lock·user 已批/驳/廷议·下次 L5 inject check 见 lock·skip
       GM._kjpL5UserActedCooldown[m.relatedTo + '_' + m.from] = (GM.turn || 0);
     }
-  } catch(_l5dE) {}
+  } catch(_l5dE) { try { window.TM && TM.errors && TM.errors.captureSilent(_l5dE, 'memorials:keju-l5-cooldown'); } catch (_) {} }
+  return true;
 }
 
 function _approveMemorial(idx) {
@@ -1029,19 +1333,22 @@ function _referMemorial(idx) {
 
 function _doReferMemorial(idx, referTo) {
   var m = _memResolve(idx);
-  if (!m) return;
-  var reply = (_$('mem-reply-' + idx) || {}).value || '着' + referTo + '议处';
-  _stageMemorialDecision(m, 'referred', reply, { _referredTo: referTo });
+  if (!m) return false;
+  // 新前端直接给批语：_doReferMemorial(id, 人, 批语)（web/ui）；老界面不传，照旧读朱批框
+  var reply = (typeof arguments[2] === 'string' ? arguments[2] : (_$('mem-reply-' + idx) || {}).value) || '着' + referTo + '议处';
+  if (_stageMemorialDecision(m, 'referred', reply, { _referredTo: referTo }) === false) return false;
   renderMemorials();
   toast('已批转给' + referTo + '（未提交，过回合生效）');
+  return true;
 }
 
 // 发廷议——交群臣公议，触发朝议
 function _courtDebateMemorial(idx) {
   var m = _memResolve(idx);
-  if (!m) return;
-  var reply = (_$('mem-reply-' + idx) || {}).value || '着廷议';
-  _stageMemorialDecision(m, 'court_debate', reply);
+  if (!m) return false;
+  // 新前端直接给批语：_courtDebateMemorial(id, 批语)（web/ui）；老界面不传，照旧读朱批框
+  var reply = (typeof arguments[1] === 'string' ? arguments[1] : (_$('mem-reply-' + idx) || {}).value) || '着廷议';
+  if (_stageMemorialDecision(m, 'court_debate', reply) === false) return false;
   // 修：旧版写错 DOM id cy-topic-input + 裸调 startChaoyiSession 不带议题，致议题丢失、弹空白朝议。
   // 改为复用 _pendingTinyiTopics 待议队列，与 phase8-formal-drafts 发廷议同源，下次开廷议自动列入议程。
   try {
@@ -1060,20 +1367,31 @@ function _courtDebateMemorial(idx) {
       if (GM._pendingTinyiTopics.length > 80) GM._pendingTinyiTopics = GM._pendingTinyiTopics.slice(0, 80);
       m._tinyiQueuedId = _qid;
     }
-  } catch (_mctE) {}
+  } catch (_mctE) { try { window.TM && TM.errors && TM.errors.captureSilent(_mctE, 'memorials:queue-tinyi-topic'); } catch (_) {} }
   renderMemorials();
   toast('已发交廷议（过回合时提交）');
+  return true;
 }
 
+// An ordinary verdict/hold remains ordinary: it can supersede a special
+// hold, but must never resurrect a private ticket to reverse the older one.
+function _memorialSupersedeOpeningHold(m) {
+  if (!Object.hasOwn(m,'_namedOpeningHold')) return;
+  try { m._namedOpeningHoldSuperseded = true; } catch (_) { /* Legacy writer keeps its existing behavior. */ }
+}
+function _memorialHoldFields(reply) {
+  return {status:'pending_review',reply:reply,_commitApplied:false};
+}
 function _holdMemorial(idx) {
   var m = _memResolve(idx);
-  if (!m) return;
-  var reply = (_$('mem-reply-' + idx) || {}).value || '\u518D\u8BAE';
-  m.status = 'pending_review';
-  m.reply = reply;
-  m._commitApplied = false;
+  if (!m) return false;
+  // 新前端直接给批语：_holdMemorial(id, 批语)（web/ui）；老界面不传，照旧读朱批框
+  var reply = (typeof arguments[1] === 'string' ? arguments[1] : (_$('mem-reply-' + idx) || {}).value) || '\u518D\u8BAE';
+  _memorialSupersedeOpeningHold(m);
+  Object.assign(m,_memorialHoldFields(reply));
   renderMemorials();
   toast('\u7559\u4E2D\u4E0D\u53D1\uFF08\u672A\u63D0\u4EA4\uFF09');
+  return true;
 }
 
 /**
@@ -1104,6 +1422,15 @@ function _commitMemorialDecisions() {
           try { if (typeof adjustCharacterLoyalty === 'function') adjustCharacterLoyalty(_retCh, 3, '乞休获留·君恩挽留', { source: 'memorial-retire-retain' }); } catch(e){}
         }
       }
+      if (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.recordActionMemory === 'function') {
+        TM.Player.recordActionMemory(GM, {
+          type: 'memorial',
+          emotion: status === 'approved' ? '平' : '敬',
+          importance: 6,
+          related: m.from,
+          event: (status === 'approved' ? '准许' : '慰留') + m.from + '乞休之请' + (m.reply ? '（批语：' + String(m.reply).slice(0, 60) + '）' : '')
+        });
+      }
       try { if (typeof _memorialSendReply === 'function') _memorialSendReply(m, status === 'approved' ? '准其致仕' : '温谕慰留'); } catch(e){}
       m._commitApplied = true;
       return;
@@ -1132,6 +1459,17 @@ function _commitMemorialDecisions() {
         try { NpcMemorySystem.remember(m._referredTo, '\u7687\u5E1D\u5C06' + (m.from||'某人') + '\u7684\u594F\u758F\u6279\u8F6C\u7ED9\u81EA\u5DF1\u8BAE\u5904', '\u5E73', 6); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-index-world');}catch(_){}}
       }
     }
+    if (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.recordActionMemory === 'function') {
+      var _selfMemTitle = m.title ? ('〔' + String(m.title).slice(0, 24) + '〕') : '';
+      var _selfMemEmo = status === 'approved' ? '喜' : status === 'rejected' ? '怒' : '平';
+      TM.Player.recordActionMemory(GM, {
+        type: 'memorial',
+        emotion: _selfMemEmo,
+        importance: 6,
+        related: m.from || '',
+        event: '批复' + (m.from || '臣属') + '所呈' + _selfMemTitle + '：' + actionLbl + (m.reply ? '（批语：' + String(m.reply).slice(0, 60) + '）' : '')
+      });
+    }
     try { if (typeof _memorialSendReply === 'function') _memorialSendReply(m, actionLbl); } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-index-world');}catch(_){}}
     // 批复差异化后果·施于上奏者（活臣·非君上·经忠诚/面子闸门）——让准/驳/批/转/廷议各有不同后果，而非「批了等于没批」
     try {
@@ -1153,7 +1491,7 @@ function _summonForMemorial(memIdx){
   if (_memMarkIllegalPresenter(m, 'summon')) { renderMemorials(); return; }
   var ch=findCharByName(m.from);
   if(!ch){toast('找不到此人');return;}
-  var capital = GM._capital || '京城';
+  var capital = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
   if (ch.location && !_isSameLocation(ch.location, capital)) {
     // 远方NPC——无法面询，提供三个选项
     var bg = document.createElement('div');
@@ -1175,7 +1513,7 @@ function _summonForMemorial(memIdx){
 function _summonRecall(name) {
   var ch = findCharByName(name);
   if (!ch) return;
-  var capital = GM._capital || '京城';
+  var capital = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
   var days = (typeof calcLetterDays === 'function') ? calcLetterDays(capital, ch.location, 'urgent') : 5;
   var dpv = (typeof _getDaysPerTurn === 'function') ? _getDaysPerTurn() : 15;
   var travelTurns = Math.max(1, Math.ceil(days * 2 / dpv)); // 来回=信使到+人赶路
@@ -1200,21 +1538,21 @@ function _summonRecall(name) {
     _recallOrder: true
   };
   if (!GM.letters) GM.letters = [];
-  GM.letters.push(letter);
+  GM.letters.push(typeof _ltAddressOutgoing === 'function' ? _ltAddressOutgoing(letter, ch) : letter);
   // 编年·召回启程
   // 编年史走 TM.Chronicle 写口(2026-07-04 收口)·时序 push 归一(原 unshift 混写破序)
   if (typeof TM !== 'undefined' && TM.Chronicle) TM.Chronicle.record({
     turn: GM.turn,
     date: GM._gameDate || (typeof getTSText === 'function' ? getTSText(GM.turn) : ''),
-    type: '\u5FB4\u53EC\u56DE\u4EAC',
-    title: name + ' \u5956\u65E8\u56DE\u4EAC',
-    content: name + ' \u81EA' + ch.location + ' \u5956\u65E8\u8D77\u7A0B\u56DE\u4EAC\u9762\u5723\u00B7\u9884\u8BA1 ' + Math.ceil(travelTurns * dpv) + ' \u65E5\uFF08' + travelTurns + ' \u56DE\u5408\uFF09\u62B5\u4EAC\u3002',
+    type: '征召回京',
+    title: name + ' 奉旨回京',
+    content: name + ' 自' + ch.location + ' 奉旨起程回京面圣·预计 ' + Math.ceil(travelTurns * dpv) + ' 日（' + travelTurns + ' 回合）抵京。',
     category: '\u4EBA\u4E8B', tags: ['人事', '召回', '启程', name]
   });
   if (!Array.isArray(GM.qijuHistory)) GM.qijuHistory = [];
   if (typeof TM !== 'undefined' && TM.Qiju) TM.Qiju.recordEntry({
     turn: GM.turn, date: GM._gameDate || '',
-    content: '\u3010\u5FB4\u53EC\u3011' + name + ' \u5956\u65E8\u81EA' + ch.location + ' \u56DE\u4EAC\u00B7\u9884\u8BA1 ' + Math.ceil(travelTurns * dpv) + ' \u65E5\u62B5\u8FBE\u3002'
+    content: '【征召】' + name + ' 奉旨自' + ch.location + ' 回京·预计 ' + Math.ceil(travelTurns * dpv) + ' 日抵达。'
   });
   // 也设新字段以便 v10 pos card 显示
   ch._travelTo = capital;

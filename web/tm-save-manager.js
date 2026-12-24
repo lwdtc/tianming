@@ -15,17 +15,17 @@
 // 轻量索引（localStorage，<2KB，用于UI快速渲染卡片）
 function _updateSaveIndex(slotId, meta) {
   try {
-    var idx = JSON.parse(localStorage.getItem('tm_save_index') || '{}');
+    var idx = JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_save_index') || '{}');
     if (meta) {
       idx['slot_' + slotId] = { name: meta.name, turn: meta.turn, timestamp: Date.now(), scenarioName: meta.scenarioName || '', eraName: meta.eraName || '', dynastyPhase: meta.dynastyPhase || '', date: meta.date || '' };
     } else {
       delete idx['slot_' + slotId];
     }
-    try { localStorage.setItem('tm_save_index', JSON.stringify(idx)); } catch(_){}
+    try { (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem('tm_save_index', JSON.stringify(idx)); } catch(_){}
   } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-dynamic-systems');}catch(_){}}
 }
 function _getSaveIndex() {
-  try { return JSON.parse(localStorage.getItem('tm_save_index') || '{}'); } catch(e) { return {}; }
+  try { return JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_save_index') || '{}'); } catch(e) { return {}; }
 }
 
 // pre_endturn 恢复契约：IDB record、内嵌快照信封与（崩溃自动恢复时）localStorage marker
@@ -47,6 +47,26 @@ function _validatePreEndturnSnapshot(record, marker, requireMarker) {
   return { ok: true, snapshotId: envelope.snapshotId, turn: Number(envelope.turn) };
 }
 if (typeof window !== 'undefined') window._validatePreEndturnSnapshot = _validatePreEndturnSnapshot;
+
+// Opt-in only at a verified local storage reader, never inferred from a file's
+// embedded markers or from a generic fullLoadGame source string.
+function _tmOriginalSaveOptions(data, options) {
+  var state = data && data.gameState;
+  var savedGM = state && state.GM && state.P ? state.GM : state;
+  var parentTimeline = savedGM && savedGM._timelineId;
+  if (!parentTimeline) return options;
+  return Object.assign({}, options, {
+    beforeCommit: function(world) { window.TM?.EdictConfirmedIntent?.resumeOriginal(world.GM, parentTimeline); }
+  });
+}
+
+// Call after validating the record/envelope (and crash marker on startup).
+// Only the actual private IDB pre-turn slot can continue an original.
+function _preEndturnLoadOptions(record, source) {
+  var options = { source: source };
+  return record?.id==='pre_endturn' && record.type==='pre_endturn' && typeof _tmOriginalSaveOptions==='function'
+    ? _tmOriginalSaveOptions({ gameState: record.gameState }, options) : options;
+}
 
 // 读档形状守卫（纵深防御）：交给 SaveMigrations/fullLoadGame 前先验 record.gameState 形状，
 // 让历史上写了半截的坏档（解压后解析失败置空、残留压缩 Blob / 字符串 / 空对象 / 畸形嵌套）明确报损，
@@ -100,13 +120,24 @@ var SaveManager = {
       return false;
     }
 
-    // 序列化全局系统到 GM
+    try {
+    // 不等待活动回合完成再悄悄另存：点击时世界必须与实际写入相同。
+    var lease = typeof _tmCaptureWorldLease === 'function' ? _tmCaptureWorldLease() : null;
+    function current() {
+      return !GM._endTurnCommitPending && !GM._endTurnBusy && !globalThis._tmWorldRollbackActive &&
+        (!lease || _tmWorldLeaseCurrent(lease));
+    }
+    if (!current()) { toast('回合尚未提交，请待结算完成后再保存。'); return false; }
+    // 读档 hydration 未完成时不得构造一个时序不确定的存档快照。
+    if (typeof _tmAwaitLoadBarrier === 'function') await _tmAwaitLoadBarrier();
+    // 等待保存所需后台任务；序列化只发生在隔离快照上。
+    if (!current()) return false;
     if (typeof _awaitPostTurnJobsForSave === 'function') await _awaitPostTurnJobsForSave();
-    if (typeof _prepareGMForSave === 'function') _prepareGMForSave();
+    if (!current()) return false;
 
     var _sc = typeof findScenarioById === 'function' ? findScenarioById(GM.sid) : null;
     if (typeof _buildSaveState !== 'function') throw new Error('存档快照构造器未就绪');
-    var gameState = _buildSaveState({ format: 'idb', prepare: false });
+    var gameState = _buildSaveState({ format: 'idb', detach: true });
     // 打上存档版本号，避免旧存档被误判为 v1 触发全链迁移
     if (typeof SaveMigrations !== 'undefined' && typeof SaveMigrations.stamp === 'function') {
       SaveMigrations.stamp(gameState);
@@ -124,40 +155,81 @@ var SaveManager = {
     // 写入 IndexedDB（异步）·返回 Promise 让调用方等待 commit 再刷新 UI(修两次保存才生效 bug)
     var slotKey = 'slot_' + slotId;
     console.log('[saveToSlot] 保存到:', slotKey, 'IDB available:', TM_SaveDB.isAvailable());
-    return TM_SaveDB.save(slotKey, gameState, meta).then(function(ok) {
+    return await TM_SaveDB.save(slotKey, gameState, meta, { writeGuard: current }).then(function(ok) {
+      if (!current()) return ok === true;
       console.log('[saveToSlot] 保存结果:', ok);
-      if (ok) {
+      if (ok === true) {
         toast('\u2705 \u5DF2\u4FDD\u5B58\u5230\u69FD\u4F4D ' + (slotId + 1));
         _updateSaveIndex(slotId, meta);
       } else {
         toast('\u274C \u4FDD\u5B58\u5931\u8D25');
       }
-    }).catch(function(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveToSlot') : console.error('[saveToSlot] 存档异常:', e); toast('\u274C \u5B58\u6863\u5F02\u5E38'); });
+      return ok === true;
+    });
+    } catch (e) {
+      try { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveToSlot') : console.error('[saveToSlot] 存档异常:', e); } catch (_) { /* diagnostic only */ }
+      toast('\u274C \u5B58\u6863\u5F02\u5E38');
+      return false;
+    }
+  },
+
+  // 只允许替换还在读字节的请求。一旦开始换世界，必须等这一笔 fullLoadGame 完成。
+  beginRead: function(key, spinner) {
+    var manager = this, previous = this.pendingRead;
+    function blocked() {
+      return !!(globalThis._tmActiveLoadTransaction || globalThis._tmWorldRollbackActive ||
+        typeof GM !== 'undefined' && GM && (GM._endTurnBusy || GM._endTurnCommitPending));
+    }
+    if (blocked() || previous && (previous.applying || previous.key === key && previous.current())) return null;
+    if (previous) previous.finish();
+    var lease = typeof _tmCaptureWorldLease === 'function' ? _tmCaptureWorldLease() : null;
+    var read = {
+      key: key, applying: false,
+      current: function() {
+        return manager.pendingRead === read && !blocked() && (!lease || _tmWorldLeaseCurrent(lease));
+      },
+      claim: function() {
+        if (read.applying || !read.current()) return false;
+        read.applying = true;
+        return true;
+      },
+      finish: function() {
+        if (manager.pendingRead !== read) return;
+        var hide = spinner && (read.applying || read.current());
+        manager.pendingRead = null;
+        if (hide) hideLoading();
+      }
+    };
+    manager.pendingRead = read;
+    return read;
   },
 
   // 从指定槽位加载游戏（异步）
-  loadFromSlot: function(slotId) {
-    if (slotId < 0 || slotId >= this.maxSlots) { toast('无效的存档槽位'); return; }
+  loadFromSlot: async function(slotId) {
+    if (slotId < 0 || slotId >= this.maxSlots) { toast('无效的存档槽位'); return false; }
 
     var slotKey = 'slot_' + slotId;
-    console.log('[loadFromSlot] 尝试加载:', slotKey, 'IDB available:', TM_SaveDB.isAvailable());
-    showLoading('展卷中……', 30);
-    TM_SaveDB.load(slotKey).then(function(record) {
-      hideLoading();
+    var read = this.beginRead(slotKey, true);
+    if (!read) return false;
+    try {
+      console.log('[loadFromSlot] 尝试加载:', slotKey, 'IDB available:', TM_SaveDB.isAvailable());
+      showLoading('展卷中……', 30);
+      var record = await TM_SaveDB.load(slotKey);
+      if (!read.current()) return false;
       console.log('[loadFromSlot] 加载结果:', record ? ('有数据, keys:' + Object.keys(record).join(',')) : 'null');
       // 真空槽（IndexedDB 无此记录）唯一判据 = TM_SaveDB.load 返回 null。
       // record 存在即「有记录」：gameState 缺失/为 null（含解出合法 JSON null）/形状损坏一律报损，
       // 绝不静默当空槽（否则坏档看起来像从未存过·玩家以为没存丢进度）。半损档不下传·防二次崩溃。
-      if (!record) { toast('该槽位没有存档'); return; }
+      if (!record) { toast('该槽位没有存档'); return false; }
       if (record._loadError) {
         toast('❌ 存档已损坏，无法读取（' + (record._loadError === 'parse_failed' ? '存档数据解析失败' : record._loadError) + '）');
         console.error('[loadFromSlot] 存档报损·slot=' + slotKey + '·_loadError=' + record._loadError);
-        return;
+        return false;
       }
       if (!_isLoadableGameState(record.gameState)) {
         toast('❌ 存档已损坏，无法读取');
         console.error('[loadFromSlot] 存档形状校验失败·slot=' + slotKey + '·gameState=' + (record.gameState instanceof Blob ? 'Blob' : (record.gameState == null ? String(record.gameState) : typeof record.gameState)));
-        return;
+        return false;
       }
 
       // record.gameState = {GM, P}
@@ -166,16 +238,19 @@ var SaveManager = {
       var saveWrapper = { gameState: record.gameState };
       if (typeof SaveMigrations !== 'undefined') saveWrapper = SaveMigrations.run(saveWrapper);
 
-      // 关闭案卷目录
-      if (typeof closeSaveManager === 'function') closeSaveManager();
-
+      if (!read.claim()) return false;
       if (typeof fullLoadGame === 'function') {
-        fullLoadGame(saveWrapper);
+        var options = { source: 'slot-' + slotId };
+        if ((record.type === 'auto' || record.type === 'manual') && typeof _tmOriginalSaveOptions === 'function') {
+          options = _tmOriginalSaveOptions(saveWrapper, options);
+        }
+        if (await fullLoadGame(saveWrapper, options) === false) return false;
       } else {
         var gs = record.gameState;
         GM = deepClone(gs.GM || gs);
         P = deepClone(gs.P || P);
         if (typeof _tmInstallScenarioGetter === 'function') _tmInstallScenarioGetter(); // P 重赋值后重装 P.scenario getter
+        try { if (typeof _tmSyncGMCalendar === 'function') _tmSyncGMCalendar(GM, GM.turn || 1); } catch (_calendarFallbackE) {}
         try { if (typeof window !== 'undefined') window._tmLoadGen = (window._tmLoadGen || 0) + 1; } catch (_lg2) {} // 读档代际++(同 fullLoadGame)
         GM.running = true;
         if (typeof buildIndices === 'function') buildIndices();
@@ -183,20 +258,24 @@ var SaveManager = {
         if (typeof renderGameState === 'function') renderGameState();
       }
       toast('已加载：' + (record.name || '存档'));
-    }).catch(function(e) {
-      hideLoading();
-      toast('加载失败：' + e.message);
-    });
+      if (typeof closeSaveManager === 'function') closeSaveManager();
+      return true;
+    } catch (e) {
+      if (read.applying || read.current()) toast('加载失败：' + e.message);
+      return false;
+    } finally { read.finish(); }
   },
 
   // 删除指定槽位
-  deleteSlot: function(slotId) {
+  deleteSlot: async function(slotId) {
     if (slotId < 0 || slotId >= this.maxSlots) return false;
-    TM_SaveDB.delete('slot_' + slotId).then(function() {
+    try {
+      var deleted = await TM_SaveDB.delete('slot_' + slotId);
+      if (deleted !== true) { toast('删除存档失败'); return false; }
       _updateSaveIndex(slotId, null); // 清除索引
       toast('已删除存档');
-    });
-    return true;
+      return true;
+    } catch (e) { toast('删除存档失败：' + (e.message || e)); return false; }
   },
 
   // 兼容入口：核心端回合不再调用它（由 tm-endturn-render 统一写 autosave + slot_0）；
@@ -236,7 +315,7 @@ var SaveManager = {
       return Promise.resolve(record);
     }
 
-    TM_SaveDB.load(slotKey).then(function(record) {
+    return TM_SaveDB.load(slotKey).then(function(record) {
       if (!record) { toast('该槽位没有存档'); return; }
       return _ensureDecompressed(record);
     }).then(function(record) {
@@ -265,23 +344,26 @@ var SaveManager = {
         gameState: record.gameState,
         _format: 'tianming-save-v1'
       };
-      var json;
-      try { json = JSON.stringify(exportRec); }
-      catch(_e) { console.error('[exportSave] JSON.stringify failed:', _e); toast('❌ 序列化失败'); return; }
-      if (!json || json.length < 100) {
+      // 2026-10-14：手机「抄送副本」闪退——原来把整档 JSON.stringify 成一个巨串，再整串过 Capacitor 桥（JS 串→桥报文→Java String→JSONObject
+      // 四五份拷贝），大档直接把手机内存撑爆。改为按顶层键分块序列化（同一字节流·再导入不变），交给分块导出口逐块落盘。
+      var parts;
+      try { parts = _tmSerializeExportParts(exportRec); }
+      catch(_e) { console.error('[exportSave] 序列化失败:', _e); toast('❌ 序列化失败'); return; }
+      var totalLen = 0;
+      for (var _pi = 0; _pi < parts.length; _pi++) totalLen += parts[_pi].length;
+      if (totalLen < 100) {
         toast('❌ 导出内容异常·请重试');
-        console.error('[exportSave] serialized too short:', json && json.length);
+        console.error('[exportSave] serialized too short:', totalLen);
         return;
       }
-      var blob = new Blob([json], {type: 'application/json'});
-      var url = URL.createObjectURL(blob);
-      var a = document.createElement('a');
-      a.href = url;
-      a.download = (record.name || 'save') + '_T' + (record.turn||0) + '.json';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(function(){ document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
-      toast('✅ 存档已导出 · ' + (json.length/1024).toFixed(1) + 'KB');
+      var filename = (record.name || 'save') + '_T' + (record.turn||0) + '.json';
+      var saver = (TM.fileExport && typeof TM.fileExport.saveJsonParts === 'function')
+        ? TM.fileExport.saveJsonParts(parts, filename)
+        : TM.fileExport.saveJson(parts.join(''), filename);
+      return saver.then(function(result) {
+        if (result.mode === 'canceled') { toast('已取消导出'); return; }
+        toast(result.mode === 'native' ? ('✅ 存档已保存到所选位置 · ' + result.fileName) : ('✅ 存档已导出 · ' + (totalLen/1024).toFixed(1) + 'KB'));
+      });
     }).catch(function(e) {
       (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'exportSave') : console.error('[exportSave] 异常:', e);
       toast('❌ 导出失败: ' + (e.message || e));
@@ -358,7 +440,7 @@ var SaveManager = {
                   if (found.length === 0) toast('\u26A0 \u5199\u5165\u540E\u672A\u5728 IDB \u627E\u5230\u00B7\u53EF\u80FD\u7F13\u5B58\u95EE\u9898');
                 });
               }, 100);
-              toast('\u2705 \u5B58\u6863\u5DF2\u5F52\u6863\u5230\u5361\u4F4D ' + (slotId + 1));
+              toast('\u2705 存档已归档到槽位 ' + (slotId + 1));
               resolve(true);
             } else {
               toast('\u274C \u5199\u5165 IndexedDB \u5931\u8D25');
@@ -384,6 +466,13 @@ var SaveManager = {
 // ═══ 卷宗存档系统 — 竹简·玉轴·朱印 ═══
 
 var _SCROLL_NUMS = ['自动','甲字壹号','甲字贰号','甲字叁号','甲字肆号','甲字伍号','甲字陆号','甲字柒号','甲字捌号','甲字玖号'];
+
+function _saveEsc(value) {
+  if (typeof escHtml === 'function') return escHtml(value);
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
 function _scrollInkAge(timestamp) {
   var h = (Date.now() - (timestamp||0)) / 3600000;
@@ -441,6 +530,7 @@ function openSaveManager() {
   // 先显示加载占位
   ov.innerHTML = '<div class="generic-modal scroll-panel" style="max-width:780px;text-align:center;padding:3rem;"><div class="scroll-manager-header">〔 案 卷 目 录 〕</div><div style="color:var(--color-foreground-muted);margin-top:2rem;">展卷中……</div></div>';
   document.body.appendChild(ov);
+  if (typeof _tmPresentModal === 'function') _tmPresentModal(ov, closeSaveManager);
 
   // 异步从 IndexedDB 加载全部存档元信息
   TM_SaveDB.list().then(function(dbSaves) {
@@ -478,6 +568,11 @@ function openSaveManager() {
     _renderSaveManagerUI(ov, saves, preEndturnRec);
   }).catch(function(e) {
     (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'openSaveManager') : console.error('[openSaveManager] 加载失败:', e);
+    if(window.tianming&&window.tianming.isDesktop){
+      ov.textContent='';var box=document.createElement('div');box.className='generic-modal scroll-panel';box.style.padding='2rem';
+      var text=document.createElement('p');text.textContent='暂时无法读取存档目录，这不代表旧存档已经删除。请完全退出天命后重开，并检查磁盘空间。';box.appendChild(text);
+      var close=document.createElement('button');close.textContent='关闭';close.onclick=closeSaveManager;box.appendChild(close);ov.appendChild(box);return;
+    }
     // 降级：从 localStorage 索引读
     var saves = SaveManager.getAllSaves();
     _renderSaveManagerUI(ov, saves, null);
@@ -502,7 +597,7 @@ function _renderSaveManagerUI(ov, saves, preEndturnRec) {
   // 当前游戏信息
   if (GM.running) {
     html += '<div style="margin-bottom:var(--space-3);padding:var(--space-2) var(--space-3);background:var(--color-elevated);border-left:3px solid var(--celadon-400);border-radius:var(--radius-md);font-size:var(--text-sm);color:var(--color-foreground-secondary);line-height:var(--leading-normal);">';
-    html += _ic('scroll',14) + ' 当前推演：' + (sc ? sc.name : '未知') + ' · 第' + GM.turn + '回合 · ' + (typeof getTSText==='function'?getTSText(GM.turn):'');
+    html += _ic('scroll',14) + ' 当前推演：' + _saveEsc(sc ? sc.name : '未知') + ' · 第' + _saveEsc(GM.turn) + '回合 · ' + _saveEsc(typeof getTSText==='function'?getTSText(GM.turn):'');
     html += '</div>';
   }
 
@@ -513,11 +608,15 @@ function _renderSaveManagerUI(ov, saves, preEndturnRec) {
     html += '<div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);">';
     html += '<div>';
     html += '<span style="color:var(--vermillion-400, #c04030);font-weight:700;">⚑ 过回合前快照</span>';
-    html += ' · 第' + preEndturnRec.turn + '回合 · ' + (preEndturnRec.scenarioName || '');
-    if (preEndturnRec.eraName) html += ' · ' + preEndturnRec.eraName;
-    html += '<br><span style="font-size:var(--text-xs);color:var(--color-foreground-muted);">' + _preTime + ' · 崩溃恢复用·正常推演完成后自动覆盖</span>';
+    html += ' · 第' + _saveEsc(preEndturnRec.turn) + '回合 · ' + _saveEsc(preEndturnRec.scenarioName || '');
+    if (preEndturnRec.eraName) html += ' · ' + _saveEsc(preEndturnRec.eraName);
+    html += '<br><span style="font-size:var(--text-xs);color:var(--color-foreground-muted);">' + _saveEsc(_preTime) + ' · 崩溃恢复用·正常推演完成后自动覆盖</span>';
     html += '</div>';
+    html += '<div style="display:flex;gap:var(--space-2);">';
+    // 导出录制：录到了这一回合才露出（见渲染后那段）
+    html += '<button id="pre-endturn-export-recording" class="bt bs bsm" onclick="exportTurnRecording()" style="white-space:nowrap;display:none;" title="把这一回合点「过回合」那一刻的存档、这一回合 AI 的回答与随机数打成一个文件，报问题时发给开发者（不含 API 密钥）">导出录制</button>';
     html += '<button class="bt bs bsm" onclick="loadPreEndturnSnapshot()" style="white-space:nowrap;">启封此卷</button>';
+    html += '</div>';
     html += '</div>';
     html += '</div>';
   }
@@ -539,15 +638,15 @@ function _renderSaveManagerUI(ov, saves, preEndturnRec) {
 
       html += '<div class="scroll-save-card ' + ink.cls + freshCls + '" style="--ribbon-h:' + ribbon.h + ';--ribbon-c:' + ribbon.c + ';" onclick="event.stopPropagation();">';
       // 归档编号
-      html += '<div class="scroll-archive-id">' + archiveId + '</div>';
+      html += '<div class="scroll-archive-id">' + _saveEsc(archiveId) + '</div>';
       // 标题：玩家自取名优先(escHtml 防 XSS)·无名字时回退自动生成的卷宗标题
-      html += '<div class="scroll-title">' + (save.name ? (typeof escHtml==='function'?escHtml(save.name):save.name) : title) + '</div>';
+      html += '<div class="scroll-title">' + _saveEsc(save.name || title) + '</div>';
       // 元数据 + P11: 存档预览增强
       html += '<div class="scroll-meta">';
-      html += save.scenarioName + ' · 第' + save.turn + '回合';
-      if (save.eraName) html += ' · ' + save.eraName;
+      html += _saveEsc(save.scenarioName) + ' · 第' + _saveEsc(save.turn) + '回合';
+      if (save.eraName) html += ' · ' + _saveEsc(save.eraName);
       html += '<br>';
-      html += '<span style="font-size:0.66rem;">' + ink.label + ' · ' + new Date(save.timestamp).toLocaleString('zh-CN') + '</span>';
+      html += '<span style="font-size:0.66rem;">' + _saveEsc(ink.label) + ' · ' + _saveEsc(new Date(save.timestamp).toLocaleString('zh-CN')) + '</span>';
       html += '</div>';
       // 朱印
       html += '<div class="save-seal' + sealType + sealAnim + '">' + (isAuto ? '自' : '封') + '</div>';
@@ -563,7 +662,7 @@ function _renderSaveManagerUI(ov, saves, preEndturnRec) {
       // 空卷·增本卡位直接「调入外卷」按钮
       html += '<div class="scroll-save-card" style="--ribbon-h:0%;--ribbon-c:transparent;" onclick="event.stopPropagation();">';
       html += '<div class="scroll-empty">';
-      html += '<div class="scroll-archive-id">' + archiveId + '</div>';
+      html += '<div class="scroll-archive-id">' + _saveEsc(archiveId) + '</div>';
       html += '<div style="font-size:var(--text-sm);color:var(--color-foreground-muted);">此卷暂缺</div>';
       html += '<div class="scroll-empty-hint">轻触归档</div>';
       html += '<div style="display:flex;flex-direction:column;gap:var(--space-1);margin-top:var(--space-2);">';
@@ -590,6 +689,9 @@ function _renderSaveManagerUI(ov, saves, preEndturnRec) {
     html += '<button class="bt bs bsm" onclick="publishCurrentAsResume(this)" style="padding:var(--space-2) var(--space-3);" title="把此局发到在线工坊，他人可从此接演续写">'+_ic('chronicle',14)+' 发为残局</button>';
   }
   html += '<button class="bt bs bsm" onclick="openSaveCompare()" style="padding:var(--space-2) var(--space-3);">\u2696 \u5BF9\u6BD4\u5377\u5B97</button>';
+  if (typeof _tmHasNativeFs === 'function' && _tmHasNativeFs() && typeof window.desktopLoadAutoSave === 'function') {
+    html += '<button class="bt bs bsm" onclick="loadDesktopAutoSave()" style="padding:var(--space-2) var(--space-3);" title="手动恢复桌面定时备份；不会自动进入上一局">桌面自动存档</button>';
+  }
   html += '<label class="bt bs" style="cursor:pointer;padding:var(--space-2) var(--space-4);">';
   html += _ic('load',14) + ' 调入外卷';
   html += '<input type="file" id="import-save-file" accept=".json" style="display:none;">';
@@ -606,11 +708,19 @@ function _renderSaveManagerUI(ov, saves, preEndturnRec) {
   ov.innerHTML = html;
   // 动画标记一次性，渲染后清除
   window._scrollJustSavedSlot = undefined;
+  // 「导出录制」只在本机存着这一回合的录制时露出：读出最近一盘，快照号对得上才算
+  if (preEndturnRec && preEndturnRec.snapshotId && window.TM && TM.TurnRecorder && typeof TM.TurnRecorder.loadLast === 'function') {
+    TM.TurnRecorder.loadLast().then(function(rec) {
+      var btn = document.getElementById('pre-endturn-export-recording');
+      if (btn && rec && rec.snapshotId === preEndturnRec.snapshotId) btn.style.display = '';
+    });
+  }
 }
 
 function closeSaveManager() {
   var ov = document.getElementById('save-manager-overlay');
-  if (ov) ov.remove();
+  if (typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(ov);
+  else if (ov) ov.remove();
 }
 
 // P12: 存档对比——选择两个存档比较关键指标
@@ -622,10 +732,10 @@ function openSaveCompare() {
     html += '<h3 style="color:var(--gold-400);margin-bottom:1rem;">\u2696 \u5377\u5B97\u5BF9\u6BD4</h3>';
     html += '<div style="display:flex;gap:1rem;margin-bottom:1rem;">';
     html += '<div style="flex:1;"><label style="font-size:0.8rem;color:var(--color-foreground-muted);">卷宗A</label><select id="cmp-a" style="width:100%;padding:0.4rem;background:var(--color-elevated);border:1px solid var(--color-border);color:var(--color-foreground);border-radius:4px;">';
-    validSaves.forEach(function(s) { html += '<option value="' + s.id + '">' + (s.name||s.id) + ' (T' + s.turn + ')</option>'; });
+    validSaves.forEach(function(s) { html += '<option value="' + _saveEsc(s.id) + '">' + _saveEsc(s.name||s.id) + ' (T' + _saveEsc(s.turn) + ')</option>'; });
     html += '</select></div>';
     html += '<div style="flex:1;"><label style="font-size:0.8rem;color:var(--color-foreground-muted);">卷宗B</label><select id="cmp-b" style="width:100%;padding:0.4rem;background:var(--color-elevated);border:1px solid var(--color-border);color:var(--color-foreground);border-radius:4px;">';
-    validSaves.forEach(function(s, i) { html += '<option value="' + s.id + '"' + (i === 1 ? ' selected' : '') + '>' + (s.name||s.id) + ' (T' + s.turn + ')</option>'; });
+    validSaves.forEach(function(s, i) { html += '<option value="' + _saveEsc(s.id) + '"' + (i === 1 ? ' selected' : '') + '>' + _saveEsc(s.name||s.id) + ' (T' + _saveEsc(s.turn) + ')</option>'; });
     html += '</select></div></div>';
     html += '<button class="bt bp" style="width:100%;" onclick="_doSaveCompare()">开始对比</button>';
     html += '<div id="cmp-result" style="margin-top:1rem;"></div>';
@@ -633,9 +743,11 @@ function openSaveCompare() {
     var ov = document.createElement('div');
     ov.className = 'generic-modal-overlay';
     ov.id = 'save-compare-overlay';
-    ov.onclick = function(e) { if (e.target === ov) ov.remove(); };
+    var closeCompare = function(){ if (typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(ov); else ov.remove(); };
+    ov.onclick = function(e) { if (e.target === ov) closeCompare(); };
     ov.innerHTML = '<div class="generic-modal" style="max-width:580px;">' + html + '</div>';
     document.body.appendChild(ov);
+    if (typeof _tmPresentModal === 'function') _tmPresentModal(ov, closeCompare);
   }).catch(function() { toast('加载存档列表失败'); });
 }
 
@@ -672,11 +784,11 @@ function _doSaveCompare() {
     // 朝代阶段对比
     var phaseA = (gA.eraState || {}).dynastyPhase || '?', phaseB = (gB.eraState || {}).dynastyPhase || '?';
     if (phaseA !== phaseB) {
-      html += '<div style="margin-top:0.5rem;font-size:0.8rem;color:var(--gold-400);">朝代阶段：' + phaseA + ' → ' + phaseB + '</div>';
+      html += '<div style="margin-top:0.5rem;font-size:0.8rem;color:var(--gold-400);">朝代阶段：' + _saveEsc(phaseA) + ' → ' + _saveEsc(phaseB) + '</div>';
     }
     result.innerHTML = html;
   }).catch(function(err) {
-    result.innerHTML = '<div style="color:var(--vermillion-400);">加载失败: ' + err.message + '</div>';
+    result.innerHTML = '<div style="color:var(--vermillion-400);">加载失败: ' + _saveEsc(err && err.message || err) + '</div>';
   });
 }
 
@@ -687,20 +799,24 @@ function showScrollConfirm(opts) {
   var boxCls = 'rice-paper-box' + (opts.danger ? ' danger' : '');
   var okCls = opts.danger ? 'bt bd' : 'bt bp';
   ov.innerHTML = '<div class="' + boxCls + '">' +
-    '<div class="rice-paper-title">' + (opts.title || '请再斟酌') + '</div>' +
-    '<div class="rice-paper-body">' + (opts.body || '') + '</div>' +
+    '<div class="rice-paper-title">' + _saveEsc(opts.title || '请再斟酌') + '</div>' +
+    '<div class="rice-paper-body">' + (opts.bodyHtml || _saveEsc(opts.body || '')) + '</div>' +
     '<div class="rice-paper-actions">' +
-    '<button class="bt bs bsm" id="_rpc_cancel">' + (opts.cancelText || '搁置') + '</button>' +
-    '<button class="' + okCls + ' bsm" id="_rpc_ok">' + (opts.okText || '确认') + '</button>' +
+    '<button class="bt bs bsm" id="_rpc_cancel">' + _saveEsc(opts.cancelText || '搁置') + '</button>' +
+    '<button class="' + okCls + ' bsm" id="_rpc_ok">' + _saveEsc(opts.okText || '确认') + '</button>' +
     '</div></div>';
   document.body.appendChild(ov);
-  var cleanup = function() { ov.remove(); };
+  var cleanup = function() { if (typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(ov); else ov.remove(); };
   ov.addEventListener('click', function(e) { if (e.target === ov) cleanup(); });
   ov.querySelector('#_rpc_cancel').onclick = function() { cleanup(); if (opts.onCancel) opts.onCancel(); };
   ov.querySelector('#_rpc_ok').onclick = function() { cleanup(); if (opts.onOk) opts.onOk(); };
-  var escHandler = function(e) { if (e.key === 'Escape') { document.removeEventListener('keydown', escHandler); cleanup(); if (opts.onCancel) opts.onCancel(); } };
-  document.addEventListener('keydown', escHandler);
-  setTimeout(function() { var ok = ov.querySelector('#_rpc_ok'); if (ok) ok.focus(); }, 80);
+  if (typeof _tmPresentModal === 'function') {
+    _tmPresentModal(ov, function(){ cleanup(); if (opts.onCancel) opts.onCancel(); }, '#_rpc_cancel');
+  } else {
+    var escHandler = function(e) { if (e.key === 'Escape') { document.removeEventListener('keydown', escHandler); cleanup(); if (opts.onCancel) opts.onCancel(); } };
+    document.addEventListener('keydown', escHandler);
+    setTimeout(function() { var ok = ov.querySelector('#_rpc_ok'); if (ok && ov.isConnected !== false) ok.focus(); }, 80);
+  }
 }
 
 // 玉玺按压动画——屏幕中央
@@ -708,12 +824,13 @@ function _playJadeSealAnimation(glyph) {
   var g = glyph || '封';
   var ov = document.createElement('div');
   ov.className = 'jade-seal-overlay';
-  ov.innerHTML = '<div class="jade-seal-glyph">' + g + '</div>';
+  ov.innerHTML = '<div class="jade-seal-glyph">' + _saveEsc(g) + '</div>';
   document.body.appendChild(ov);
   setTimeout(function() { if (ov.parentNode) ov.remove(); }, 900);
 }
 
 function saveToSlot(slotId) {
+  return new Promise(function(resolve) {
   // 自动生成卷宗标题
   var defaultName = '案卷';
   if (GM.running && typeof getTSText === 'function') {
@@ -721,7 +838,7 @@ function saveToSlot(slotId) {
   }
   showPrompt('为此卷命名：', defaultName, function(saveName) {
     // 取消(saveName=null) 或空字符串都跳过；玩家保留默认名也走这里
-    if (saveName == null) return;
+    if (saveName == null) { resolve(false); return; }
     var trimmedName = String(saveName).trim() || defaultName;
     // 玉玺按压动画
     _playJadeSealAnimation(slotId === 0 ? '自' : '封');
@@ -738,29 +855,44 @@ function saveToSlot(slotId) {
       })() : slotId;
       // 等待 IDB commit 完成再 close+open·避免上一次的存档没刷出来导致需要存两次的 bug
       var p = SaveManager.saveToSlot(actualSlotId, trimmedName);
-      var afterSave = function() {
+      var afterSave = function(ok) {
+        if (ok !== true) { resolve(false); return; }
         toast('已载入编年');
         window._scrollJustSavedSlot = slotId === -1 ? -2 : actualSlotId;
         closeSaveManager();
         openSaveManager();
+        resolve(true);
       };
-      if (p && typeof p.then === 'function') p.then(afterSave).catch(afterSave);
-      else afterSave();
+      Promise.resolve(p).then(afterSave, function() { resolve(false); });
     }, 450);
+  });
+  });
+}
+
+// UI 入口复用桌面读档事务；启动不调用它，也不消费/删除备份。
+window.desktopLoadAutoSave=async function(){
+  return typeof window.desktopLoadSave === 'function' ? window.desktopLoadSave({ desktopAutoSave: true }) : false;
+};
+
+function loadDesktopAutoSave() {
+  if (typeof window.desktopLoadAutoSave !== 'function') { toast('桌面自动存档入口未就绪'); return; }
+  showScrollConfirm({
+    title: '读取桌面自动存档？',
+    body: '恢复最近一次桌面定时备份。当前尚未保存的进度将被替换；原自动存档不会删除。',
+    okText: '读取备份',
+    onOk: function() { window.desktopLoadAutoSave(); }
   });
 }
 
 function loadSaveSlot(slotId) {
   showScrollConfirm({
     title: '启封此卷？',
-    body: '一经启封，当前推演进度将被覆盖<span class="rice-paper-emphasis">（若未封存）</span>。史官将抄录副本，恭迎御览。',
+    bodyHtml: '一经启封，当前推演进度将被覆盖<span class="rice-paper-emphasis">（若未封存）</span>。史官将抄录副本，恭迎御览。',
     okText: '启封御览',
     onOk: function() {
       toast('史官正在抄录副本……');
-      setTimeout(function() {
-        SaveManager.loadFromSlot(slotId);
-        closeSaveManager();
-      }, 300);
+      // 确认即取得读取权；延迟另起请求会反过来覆盖玩家随后选择的卷。
+      return SaveManager.loadFromSlot(slotId);
     }
   });
 }
@@ -769,22 +901,26 @@ function loadSaveSlot(slotId) {
 function loadPreEndturnSnapshot() {
   showScrollConfirm({
     title: '启封过回合前快照？',
-    body: '回到本回合<span class="rice-paper-emphasis">推演开始前</span>·诏令/批复/对话/调动保留·AI 推演需重新执行。',
+    bodyHtml: '回到本回合<span class="rice-paper-emphasis">推演开始前</span>·诏令/批复/对话/调动保留·AI 推演需重新执行。',
     okText: '启封御览',
-    onOk: function() {
+    onOk: async function() {
       toast('史官正在抄录副本……');
       if (typeof TM_SaveDB === 'undefined' || typeof fullLoadGame !== 'function') {
         toast('存档系统未就绪');
         return;
       }
-      TM_SaveDB.load('pre_endturn').then(function(record) {
+      var read = SaveManager.beginRead('pre_endturn');
+      if (!read) return;
+      try {
+        var record = await TM_SaveDB.load('pre_endturn');
+        if (!read.current()) return;
         var _preCheck = (typeof _validatePreEndturnSnapshot === 'function')
           ? _validatePreEndturnSnapshot(record, null, false)
           : { ok: false, reason: 'validator-missing' };
         if (_preCheck.ok) {
           try {
-            fullLoadGame({ gameState: record.gameState });
-            try { localStorage.removeItem('tm_pre_endturn_mark'); } catch(_){}
+            if (!read.claim() || await fullLoadGame({ gameState: record.gameState }, _preEndturnLoadOptions(record, 'pre-endturn')) === false) return;
+            try { (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_pre_endturn_mark'); } catch(_){}
             toast('已恢复至过回合前·第' + _preCheck.turn + '回合');
             closeSaveManager();
           } catch (_e) {
@@ -794,7 +930,9 @@ function loadPreEndturnSnapshot() {
         } else {
           toast('过回合前快照校验失败（' + _preCheck.reason + '）·未恢复');
         }
-      }).catch(function(e) { toast('恢复失败：' + (e && e.message || e)); });
+      } catch (e) {
+        if (read.current()) toast('恢复失败：' + (e && e.message || e));
+      } finally { read.finish(); }
     }
   });
 }
@@ -802,7 +940,7 @@ function loadPreEndturnSnapshot() {
 function deleteSaveSlot(slotId) {
   showScrollConfirm({
     title: '将此案卷付之丙火？',
-    body: '此举<span class="rice-paper-emphasis">不可逆</span>。卷成灰烬，再难追寻。',
+    bodyHtml: '此举<span class="rice-paper-emphasis">不可逆</span>。卷成灰烬，再难追寻。',
     okText: '付之丙火',
     danger: true,
     onOk: function() {
@@ -814,10 +952,10 @@ function deleteSaveSlot(slotId) {
         if (btn) target = c;
       });
       if (target) target.classList.add('burning');
-      setTimeout(function() {
-        SaveManager.deleteSlot(slotId);
-        closeSaveManager();
-        openSaveManager();
+      setTimeout(async function() {
+        var deleted = await SaveManager.deleteSlot(slotId);
+        if (deleted === true) { closeSaveManager(); openSaveManager(); }
+        else if (target) target.classList.remove('burning');
       }, 420);
     }
   });
@@ -826,6 +964,111 @@ function deleteSaveSlot(slotId) {
 function exportSaveSlot(slotId) {
   SaveManager.exportSave(slotId);
 }
+
+// ── 回合录制包（2026-12-01）──
+// 「过回合前快照」卡上的「导出录制」：点「过回合」那一刻的存档 + 这一回合的录制（AI 每次回了什么、随机数掷出了什么，见 tm-turn-recorder.js）
+// + 这一回合提交时那份自动存档的 GM，打成一个文件（tm-turn-package v1）。报问题时发给开发者，开发侧用 scripts/replay-turn.js 照着重放。
+// 存档本就不带 API 密钥；这里再剥一遍，并把本机配置过的密钥串在全文里遮成 ***。
+
+// 本机配置过的密钥串：P.ai（含次模型）、P.conf 的 apiKey/aiKey、本机存的 tm_api 与 tm_api_image
+function _tmTurnPackageSecrets() {
+  var found = [], NAME = /^(key|apiKey|aiKey|token|accessToken|secret)$/i;
+  function take(obj, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 3) return;
+    Object.keys(obj).forEach(function(k) {
+      var v = obj[k];
+      if (typeof v === 'string') { v = v.trim(); if (NAME.test(k) && v.length >= 8 && found.indexOf(v) < 0) found.push(v); }
+      else take(v, depth + 1);
+    });
+  }
+  try { if (typeof P !== 'undefined' && P) { take(P.ai, 0); take({ apiKey: P.conf && P.conf.apiKey, aiKey: P.conf && P.conf.aiKey }, 0); } }
+  catch (_) { /* 读不到 P 就少这一处来源，下面本机存的照遮 */ }
+  ['tm_api', 'tm_api_image'].forEach(function(name) {
+    try { take(JSON.parse((globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem(name) || 'null'), 0); }
+    catch (_) { /* 这一项没存或不是 JSON，没有可遮的 */ }
+  });
+  return found;
+}
+
+// 拼包：{ ok:true, pkg, scenarioName } 或 { ok:false, reason }。录制与过回合前快照须是同一回合（快照号对得上）；
+// 自动存档须是这一回合提交时写下的（回合数、本局、写入时刻落在这一回合里），对不上就不带 after
+function _tmBuildTurnPackage() {
+  var recorder = typeof TM !== 'undefined' && TM && TM.TurnRecorder;
+  if (!recorder || typeof recorder.loadLast !== 'function') return Promise.resolve({ ok: false, reason: '这一版没有回合录制' });
+  var autosave = TM_SaveDB.load('autosave').catch(function(e) { console.warn('[回合录制] 读自动存档失败，包里不带回合后存档', e); return null; });
+  return Promise.all([recorder.loadLast(), TM_SaveDB.load('pre_endturn'), autosave]).then(function(got) {
+    var rec = got[0], pre = got[1], auto = got[2];
+    var before = pre && pre.gameState;
+    if (!before || !before.GM || !before.P) return { ok: false, reason: '没有过回合前快照' };
+    var snap = before._preEndturn && before._preEndturn.snapshotId || pre.snapshotId || '';
+    if (!rec) return { ok: false, reason: '这一回合没有录到（录制是新版才有的，或推演中途游戏被关掉了）' };
+    if (!rec.snapshotId || rec.snapshotId !== snap) return { ok: false, reason: '最近一次录制与过回合前快照不是同一回合' };
+    var after = null, ag = auto && auto.gameState;
+    if (ag && ag.GM && rec.outcome === 'committed' && Number(auto.turn) === Number(rec.endTurn)
+        && (!rec.campaignId || !auto.campaignId || auto.campaignId === rec.campaignId)
+        && Number(auto.timestamp) >= Number(rec.startedAt) && Number(auto.timestamp) <= Number(rec.endedAt) + 60000) {
+      after = { GM: ag.GM };
+    }
+    if (typeof _tmStripAiKeyInPlace === 'function') _tmStripAiKeyInPlace(before.P);
+    if (before.P.conf) { if (before.P.conf.apiKey) before.P.conf.apiKey = ''; if (before.P.conf.aiKey) before.P.conf.aiKey = ''; }
+    var app = '';
+    try { if (typeof TMWorldIdentity !== 'undefined' && TMWorldIdentity && typeof TMWorldIdentity.runningAppVersion === 'function') app = TMWorldIdentity.runningAppVersion() || ''; }
+    catch (_) { /* 取不到版本号就空着，重放那边照样认包 */ }
+    return { ok: true, scenarioName: pre.scenarioName || '', pkg: { format: 'tm-turn-package', version: 1, app: app, exportedAt: Date.now(), recording: rec, before: before, after: after } };
+  });
+}
+
+// 导出录制：同「抄送副本」分块序列化（手机上不一次过桥），本机密钥串遮掉后交给导出口
+function exportTurnRecording() {
+  return _tmBuildTurnPackage().then(function(built) {
+    if (!built.ok) { toast('导不出录制：' + built.reason); return built; }
+    var secrets = _tmTurnPackageSecrets(), masked = 0, size = 0;
+    var parts = _tmSerializeExportParts(built.pkg).map(function(part) {
+      secrets.forEach(function(secret) { if (part.indexOf(secret) >= 0) { part = part.split(secret).join('***'); masked++; } });
+      size += part.length;
+      return part;
+    });
+    var filename = '回合录制_第' + built.pkg.recording.turn + '回合' + (built.scenarioName ? '_' + built.scenarioName : '') + '.json';
+    var saver = (TM.fileExport && typeof TM.fileExport.saveJsonParts === 'function')
+      ? TM.fileExport.saveJsonParts(parts, filename)
+      : TM.fileExport.saveJson(parts.join(''), filename);
+    return saver.then(function(result) {
+      if (result.mode === 'canceled') { toast('已取消导出'); return { ok: false, reason: 'canceled' }; }
+      toast((result.mode === 'native' ? '录制已存到所选位置 · ' + result.fileName : '录制已导出 · ' + (size / 1048576).toFixed(1) + 'MB')
+        + (built.pkg.after ? '' : '（未带回合后存档）'));
+      return { ok: true, mode: result.mode, fileName: result.fileName || filename, masked: masked, after: !!built.pkg.after };
+    });
+  }).catch(function(e) {
+    (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'exportTurnRecording') : console.error('[exportTurnRecording]', e);
+    toast('导出录制失败：' + (e && e.message || e));
+    return { ok: false, reason: String(e && e.message || e) };
+  });
+}
+
+// 把导出记录按顶层键分块序列化成字符串数组：拼起来与 JSON.stringify(rec) 逐字节相同（键序、undefined/函数跳过、数组内 undefined→null 都照 JSON 规矩），
+// 但任何时刻只有一块在手里，大档不再出现整串拷贝。gameState 再往下拆两层（GM/P 及其直属键）。
+function _tmSerializeExportParts(rec) {
+  var parts = [];
+  function emitObject(obj, depth) {
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj) || depth <= 0 || typeof obj.toJSON === 'function') {
+      parts.push(JSON.stringify(obj === undefined ? null : obj));
+      return;
+    }
+    var first = true;
+    parts.push('{');
+    Object.keys(obj).forEach(function(k) {
+      var v = obj[k];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') return;
+      parts.push((first ? '' : ',') + JSON.stringify(k) + ':');
+      first = false;
+      emitObject(v, depth - 1);
+    });
+    parts.push('}');
+  }
+  emitObject(rec, 3);
+  return parts;
+}
+if (typeof window !== 'undefined') window._tmSerializeExportParts = _tmSerializeExportParts;
 
 // 发为残局：把当前局发到在线工坊（走 TM.ResumePoint.publish → 已 E2E 验过的 uploadPack 路径）。
 // 落 pending 待审；管理员审批后他人可「从此局接演」。剥 AI key 在 buildPayload 内完成，绝不外泄玩家密钥。

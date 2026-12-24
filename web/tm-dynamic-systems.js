@@ -78,12 +78,6 @@
 //   status: string             // 状态：'active', 'vacant', 'suspended'
 // }
 
-// 计算俸禄（根据品级）
-function calculateSalary(rank) {
-  var salaries = [5000, 3000, 2000, 1500, 1000, 800, 600, 400, 200];
-  return salaries[rank - 1] || 500;
-}
-
 /** @param {string} postId @param {string} characterName @returns {{success:boolean, message:string}} */
 function appointToPost(postId, characterName) {
   var post = findPostById(postId);
@@ -160,7 +154,7 @@ function dismissFromPost(postId) {
  * @property {function(string, string, string=):boolean} seat - 就任
  * @property {function(string):string|false} vacate - 空缺
  * @property {function(string, string, string, string=):boolean} transfer - 调任
- * @property {function(string):string[]} cascadeVacate - 级联空缺
+ * @property {function(string, {skipAdministration?:boolean}=):string[]} cascadeVacate - 级联空缺
  */
 var PostTransfer = {
   /** 就任：设置岗位持有人 + 更新索引（验证角色存活） */
@@ -206,7 +200,7 @@ var PostTransfer = {
   },
 
   /** 级联空缺：持有人死亡/罢免时，清理相关岗位和索引 */
-  cascadeVacate: function(charName) {
+  cascadeVacate: function(charName, options) {
     var affected = [];
     // 清理 postSystem
     if (GM.postSystem && GM.postSystem.posts) {
@@ -228,10 +222,10 @@ var PostTransfer = {
         });
       })(GM.officeTree);
     }
-    // 清理 adminHierarchy（行政区划的governor，递归子层级）
-    if (P.adminHierarchy) {
-      Object.keys(P.adminHierarchy).forEach(function(k) {
-        var ah = P.adminHierarchy[k];
+    // 死亡管线自行按稳定身份清理区划；旧调用者保持原有的姓名兼容。
+    if (!(options && options.skipAdministration) && GM.adminHierarchy) {   // 区划只留游戏里那份（GM），剧本库那份只给开局与编辑器（2026-11-15）
+      Object.keys(GM.adminHierarchy).forEach(function(k) {
+        var ah = GM.adminHierarchy[k];
         if (ah && ah.divisions) {
           (function _clearGov(divs) {
             divs.forEach(function(d) {

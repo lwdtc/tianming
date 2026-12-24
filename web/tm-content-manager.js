@@ -10,6 +10,7 @@
 // ============================================================
 (function(){
   'use strict';
+  if(window.TM?.RefereeRehearsalStorage?.name)return;
 
   var state = {
     tab: 'online',
@@ -70,6 +71,7 @@
     onlineStatus: null,
     onlineMessage: '',
     accountSession: null,
+    accountSessionEpoch: 0,
     accountMessage: '',
     changelogEntries: [],
     applyUpdate: {
@@ -151,6 +153,11 @@
   function toggleCircleJoin(){ return __cmP.toggleCircleJoin.apply(this, arguments); }
   function toggleFavorite(){ return __cmP.toggleFavorite.apply(this, arguments); }
   function updateApplyState(){ return __cmP.updateApplyState.apply(this, arguments); }
+  function accountRefresh(){ return __cmP.accountRefresh.apply(this, arguments); }
+  function accountSetEmail(){ return __cmP.accountSetEmail.apply(this, arguments); }
+  function accountLogout(){ return __cmP.accountLogout.apply(this, arguments); }
+  function refreshAccountSession(){ return __cmP.refreshAccountSession.apply(this, arguments); }
+  function replaceAccountSession(){ return __cmP.replaceAccountSession.apply(this, arguments); }
   //>>CM-SPLIT20-PLUMBING-A-END
 
   function desktop() {
@@ -180,19 +187,13 @@
   }
 
   function loadFeedUrl() {
-    try { return localStorage.getItem('tm_update_feed_url') || state.defaultFeedUrl || ''; } catch(e) { return state.defaultFeedUrl || ''; }
-  }
-
-  function saveFeedUrl(url) {
-    try { localStorage.setItem('tm_update_feed_url', url || ''); } catch(e) {}
+    try { localStorage.removeItem('tm_update_feed_url'); } catch(e) {}
+    return state.defaultFeedUrl || '';
   }
 
   function loadHotFeedUrl() {
-    try { return localStorage.getItem('tm_hot_update_feed_url') || state.defaultHotFeedUrl || ''; } catch(e) { return state.defaultHotFeedUrl || ''; }
-  }
-
-  function saveHotFeedUrl(url) {
-    try { localStorage.setItem('tm_hot_update_feed_url', url || ''); } catch(e) {}
+    try { localStorage.removeItem('tm_hot_update_feed_url'); } catch(e) {}
+    return state.defaultHotFeedUrl || '';
   }
 
   function loadCatalogUrl() {
@@ -234,21 +235,6 @@
     if (Number(info.size) > 0) return Number(info.size);
     var files = Array.isArray(info.files) ? info.files : [];
     return files.reduce(function(sum, f){ return sum + (Number(f && f.size) || 0); }, 0);
-  }
-
-  function changelogSummary(limit) {
-    var entries = state.changelogEntries || [];
-    if (!entries.length) return '<div class="tm-empty">尚未读取游戏公告。</div>';
-    return entries.slice(0, limit || 4).map(function(entry){
-      var items = Array.isArray(entry.items) ? entry.items.slice(0, 3).map(function(item){
-        return typeof item === 'string' ? item : (item && item.what) || '';
-      }).filter(Boolean) : [];
-      return '<div class="tm-card">' +
-        '<div style="color:#f2d487;font-weight:800;">' + esc(entry.title || entry.module || '更新') + '</div>' +
-        '<div class="tm-pack-meta">' + esc((entry.date || '') + (entry.module ? ' / ' + entry.module : '')) + '</div>' +
-        (items.length ? '<div class="tm-copy" style="margin-top:.45rem;">' + items.map(function(x){ return '· ' + esc(x); }).join('<br>') + '</div>' : '') +
-      '</div>';
-    }).join('');
   }
 
   async function loadChangelog() {
@@ -537,39 +523,6 @@
     return evt.message || evt.error || '';
   }
 
-  function packRow(p) {
-    var enabled = p.enabled !== false;
-    var bad = !p.installed ? ' · 文件缺失' : '';
-    return '<div style="border:1px solid var(--bdr);background:rgba(0,0,0,.18);padding:.65rem;margin-bottom:.5rem;">' +
-      '<div style="display:flex;justify-content:space-between;gap:.6rem;align-items:flex-start;">' +
-        '<div style="min-width:0;">' +
-          '<div style="font-weight:700;color:var(--gold);">' + esc(p.title || p.id) + '</div>' +
-          '<div style="font-size:.72rem;color:var(--txt-d);margin-top:.15rem;">' + esc(p.id) + ' · ' + (p.version ? 'v' + esc(p.version) : '版本未提供') + ' · ' + esc(p.type || 'content') + bad + '</div>' +
-          (p.description ? '<div style="font-size:.76rem;color:var(--txt);line-height:1.5;margin-top:.35rem;">' + esc(p.description) + '</div>' : '') +
-        '</div>' +
-        '<div style="display:flex;gap:.35rem;flex-wrap:wrap;justify-content:flex-end;">' +
-          btn(enabled ? '停用' : '启用', 'TMContentManager.togglePack(\'' + esc(p.id) + '\',' + (!enabled) + ')') +
-          btn('卸载', 'TMContentManager.uninstallPack(\'' + esc(p.id) + '\')', 'bt bd bsm') +
-        '</div>' +
-      '</div>' +
-    '</div>';
-  }
-
-  function catalogPackRow(p) {
-    return '<div style="border:1px solid var(--bdr);background:rgba(0,0,0,.12);padding:.65rem;margin-bottom:.5rem;">' +
-      '<div style="display:flex;justify-content:space-between;gap:.65rem;align-items:flex-start;">' +
-        '<div style="min-width:0;">' +
-          '<div style="font-weight:700;color:var(--gold);">' + esc(p.title || p.id) + '</div>' +
-          '<div style="font-size:.72rem;color:var(--txt-d);margin-top:.15rem;">' + esc(p.id) + ' · ' + (p.version ? 'v' + esc(p.version) : '版本未提供') + ' · ' + esc(p.author || '未署名') + '</div>' +
-          (p.description ? '<div style="font-size:.76rem;color:var(--txt);line-height:1.5;margin-top:.35rem;">' + esc(p.description) + '</div>' : '') +
-        '</div>' +
-        '<div style="display:flex;gap:.35rem;flex-wrap:wrap;justify-content:flex-end;">' +
-          btn('在线安装', 'TMContentManager.installCatalogPack(\'' + esc(p.packageUrl) + '\',\'' + esc(p.sha256 || '') + '\')', 'bt bp bsm') +
-        '</div>' +
-      '</div>' +
-    '</div>';
-  }
-
   function jsArg(value) {
     return JSON.stringify(String(value == null ? '' : value)).replace(/"/g, '&quot;');
   }
@@ -585,44 +538,6 @@
         '<input class="tm-input" id="' + id + '" type="password" autocomplete="' + (ac || 'current-password') + '" placeholder="' + esc(placeholder || '至少 8 位') + '">' +
         '<button type="button" class="tm-pw-toggle" aria-label="显示或隐藏密码" onclick="TMContentManager.togglePw(\'' + id + '\',this)">显示</button>' +
       '</div></div>';
-  }
-
-  function featureCard(title, enabled, desc) {
-    return '<div class="tm-feat">' +
-      '<div class="tm-feat-h">' +
-        '<span class="tm-dot ' + (enabled ? 'on' : 'off') + '"></span>' +
-        '<b>' + esc(title) + '</b>' +
-        pill(enabled ? '可用' : '未启用', enabled ? 'good' : 'off') +
-      '</div>' +
-      '<div class="tm-copy">' + esc(desc) + '</div>' +
-    '</div>';
-  }
-
-  function renderWebUpdateNotice() {
-    var ver = (state.onlineStatus && state.onlineStatus.version) || '';
-    return '' +
-      '<div class="tm-grid-2">' +
-        '<section class="tm-panel">' +
-          '<h4>游戏更新</h4>' +
-          '<div class="tm-copy">网页版始终运行服务器上的最新在线版本，<b style="color:#f2d487;">无需手动更新</b>。前端热更新与安装包更新是桌面客户端专属功能。</div>' +
-          '<div class="tm-status">想要离线游玩、自动热更、本地落盘装包，可下载桌面客户端；网页版与桌面版共用同一套在线工坊与账号体系。</div>' +
-          '<div class="tm-actions">' +
-            action('进入创意工坊', 'TMContentManager.switchTab(\'workshop\')', 'primary') +
-            action('账号登录', 'TMContentManager.switchTab(\'account\')') +
-          '</div>' +
-        '</section>' +
-        '<aside class="tm-panel">' +
-          '<h4>版本信息</h4>' +
-          '<div class="tm-kv">' +
-            kv('运行模式', '网页在线版') +
-            kv('更新方式', '随服务器自动最新') +
-            kv('在线服务版本', ver || '未连接') +
-            kv('离线策略', '本地游戏可离线运行') +
-          '</div>' +
-          '<div class="tm-status">公告与版本说明见「联网总览」与游戏内邸报。</div>' +
-        '</aside>' +
-      '</div>' +
-      '<section class="tm-panel" style="margin-top:.8rem;"><h4>游戏公告摘要</h4><div class="tm-pack-list">' + changelogSummary(3) + '</div></section>';
   }
 
   function packRowV2(p) {
@@ -1229,6 +1144,25 @@
     return Promise.all(tasks);
   }
 
+  async function ensureDesktopUpdateFeature() {
+    if (!desktop()) return { ok: false, code: 'not-applicable' };
+    if (!window.TM || !TM.Features || typeof TM.Features.ensure !== 'function') {
+      return { ok: false, code: 'feature-loader-unavailable' };
+    }
+    try {
+      if (typeof TM.Features.ensureRecoverable === 'function') {
+        return await TM.Features.ensureRecoverable('desktopUpdate', {
+          retryLoadError: true,
+          retryInitError: true
+        });
+      }
+      return await TM.Features.ensure('desktopUpdate');
+    } catch (error) {
+      if (window.console && typeof window.console.warn === 'function') window.console.warn('[TMContentManager] 桌面更新 feature 加载失败', error);
+      return { ok: false, code: error && error.code || 'feature-load-failed' };
+    }
+  }
+
   async function openContentManager() {
     state.feedUrl = loadFeedUrl();
     state.hotFeedUrl = loadHotFeedUrl();
@@ -1243,7 +1177,7 @@
       if (!state.defaultCatalogUrl && webApi) state.defaultCatalogUrl = webApi + 'workshop/catalog';
       if (!state.onlineApiUrl) state.onlineApiUrl = loadOnlineApiUrl();
       if (!state.catalogUrl) state.catalogUrl = loadCatalogUrl();
-      if (window.TM && TM.OnlineClient) state.accountSession = TM.OnlineClient.getSession();
+      if (window.TM && TM.OnlineClient) replaceAccountSession(TM.OnlineClient.getSession(), false);
       state.status = { error: '网页版：本体更新与本地落盘装包为桌面专属功能。' };
       state.hotMessage = '网页版：前端热更为桌面专属；网页本身始终是最新在线版本。';
       state.onlineMessage = '';
@@ -1253,6 +1187,7 @@
       try { if (Array.isArray(state.webInstalled) && state.webInstalled.length) checkWorkshopUpdates(true); } catch (eU) {} // 批C·静默检查更新(有已装包才跑·不弹窗·结果缀真源条/更新中心)
       return;
     }
+    await ensureDesktopUpdateFeature();
     try {
       var status = await window.tianming.contentStatus();
       if (status && status.success) {
@@ -1266,9 +1201,9 @@
         if (!state.hotFeedUrl) state.hotFeedUrl = loadHotFeedUrl();
         if (!state.catalogUrl) state.catalogUrl = loadCatalogUrl();
         if (!state.onlineApiUrl) state.onlineApiUrl = loadOnlineApiUrl();
-        // 账号统一走 TM.OnlineClient（渲染层 localStorage）。优先它；旧 IPC session 仅作兜底。
+        // 账号统一走 TM.OnlineClient；Electron 会话与 Bearer Token 只保存在主进程。
         var ocSess = (window.TM && TM.OnlineClient) ? TM.OnlineClient.getSession() : null;
-        state.accountSession = (ocSess && ocSess.token) ? ocSess : (status.account || state.accountSession || null);
+        replaceAccountSession((ocSess && (ocSess.loggedIn || ocSess.user)) ? ocSess : (status.account || state.accountSession || null), false);
         state.status = { currentVersion: status.currentVersion };
       }
     } catch(e) {
@@ -1278,35 +1213,15 @@
     refreshWorkshopSources(false);
   }
 
-  async function refreshAccountSession() {
-    // 统一走 TM.OnlineClient（渲染层，桌面/网页同源）。CORS 修好后桌面 renderer 直连 API 即可。
-    state.accountSession = (window.TM && TM.OnlineClient) ? TM.OnlineClient.getSession() : state.accountSession;
-    return state.accountSession;
-  }
-
   async function checkGameUpdate() {
-    var hotInput = document.getElementById('tm-hot-feed');
-    if (hotInput) {
-      var hotVal = hotInput.value.trim();
-      if (hotVal) { state.hotFeedUrl = hotVal; saveHotFeedUrl(hotVal); }
-    }
-    var feedInput = document.getElementById('tm-update-feed');
-    if (feedInput) {
-      var feedVal = feedInput.value.trim();
-      if (feedVal) { state.feedUrl = feedVal; saveFeedUrl(feedVal); }
-    }
     await checkHotUpdate();
     await checkUpdate();
   }
 
   async function checkUpdate() {
-    var input = document.getElementById('tm-update-feed');
-    state.feedUrl = input ? input.value.trim() : state.feedUrl;
-    if (!state.feedUrl) state.feedUrl = state.defaultFeedUrl || '';
-    saveFeedUrl(state.feedUrl);
     state.status = { message: '正在检查更新...' };
     render();
-    var res = await window.tianming.checkForUpdate(state.feedUrl);
+    var res = await window.tianming.checkForUpdate();
     state.status = res || { error: '检查失败' };
     render();
   }
@@ -1360,13 +1275,9 @@
   }
 
   async function checkHotUpdate() {
-    var input = document.getElementById('tm-hot-feed');
-    state.hotFeedUrl = input ? input.value.trim() : state.hotFeedUrl;
-    if (!state.hotFeedUrl) state.hotFeedUrl = state.defaultHotFeedUrl || '';
-    saveHotFeedUrl(state.hotFeedUrl);
     state.hotMessage = '正在检查热更新...';
     render();
-    var res = await window.tianming.checkHotUpdate(state.hotFeedUrl);
+    var res = await window.tianming.checkHotUpdate();
     state.hotCheck = res || null;
     if (res && res.success) {
       state.hotStatus = res.status || state.hotStatus;
@@ -1380,13 +1291,9 @@
   }
 
   async function installHotUpdate() {
-    var input = document.getElementById('tm-hot-feed');
-    state.hotFeedUrl = input ? input.value.trim() : state.hotFeedUrl;
-    if (!state.hotFeedUrl) state.hotFeedUrl = state.defaultHotFeedUrl || '';
-    saveHotFeedUrl(state.hotFeedUrl);
     state.hotMessage = '正在下载并安装热更新...';
     render();
-    var res = await window.tianming.installHotUpdate(state.hotFeedUrl);
+    var res = await window.tianming.installHotUpdate();
     if (res && res.success) {
       state.hotStatus = res.status || state.hotStatus;
       state.hotCheck = Object.assign({}, state.hotCheck || {}, { hasUpdate: false });
@@ -2033,19 +1940,6 @@
     }
   }
 
-  async function accountRefresh() {
-    state.accountMessage = '正在刷新账号身份...';
-    render();
-    try {
-      var me = await TM.OnlineClient.me(state.onlineApiUrl || undefined);
-      state.accountSession = TM.OnlineClient.getSession();
-      state.accountMessage = (me && me.loggedIn) ? '账号身份已刷新。' : '尚未登录。';
-    } catch (e) {
-      state.accountMessage = '刷新账号身份失败：' + (e && e.message || '未知错误');
-    }
-    render();
-  }
-
   async function accountEmailCodeRequest() {
     var el = document.getElementById('tm-elogin-email');
     var email = el ? el.value.trim() : '';
@@ -2187,41 +2081,6 @@
     } catch (e) {
       state.accountResetMessage = '重置失败：' + (e && e.message || '未知错误');
     }
-    render();
-  }
-
-  async function accountSetEmail() {
-    var el = document.getElementById('tm-setemail');
-    var email = el ? el.value.trim() : '';
-    if (!email) { state.accountMessage = '请填写邮箱。'; render(); return; }
-    state.accountMessage = '正在保存邮箱...';
-    render();
-    try {
-      var res = await TM.OnlineClient.setEmail(email, state.onlineApiUrl || undefined);
-      if (res && res.success) {
-        state.accountSession = TM.OnlineClient.getSession();
-        state.accountMessage = '邮箱已保存，可用于找回密码。';
-      } else {
-        state.accountMessage = '保存邮箱失败：' + ((res && res.error) || '未知错误');
-      }
-    } catch (e) {
-      state.accountMessage = '保存邮箱失败：' + (e && e.message || '未知错误');
-    }
-    render();
-  }
-
-  async function accountLogout() {
-    state.accountMessage = '正在退出登录...';
-    state.friendsLoaded = false; state.friendsData = null; state.friendMessage = '';
-    state.notifLoaded = false; state.notifData = null; state.dmOpen = false; state.dmInbox = []; state.dmMessages = [];
-    render();
-    try {
-      await TM.OnlineClient.logout(state.onlineApiUrl || undefined);
-      state.accountMessage = '已退出登录。';
-    } catch (e) {
-      state.accountMessage = '退出登录失败：' + (e && e.message || '未知错误');
-    }
-    state.accountSession = null;
     render();
   }
 
@@ -2809,6 +2668,7 @@
     addFriend: addFriend,
     respondFriend: respondFriendUI,
     removeFriend: removeFriendUI,
+    refreshFriends: function(){ state.friendsLoaded = false; state.friendsLoading = false; loadFriends(); },
     openDmInbox: openDmInbox,
     openDm: openDm,
     openDmFromNotif: openDmFromNotif,

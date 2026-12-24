@@ -54,9 +54,12 @@ function _renderEdictArchiveBody() {
   _bodyEl.innerHTML = _h;
 }
 
-function renderGameState(){
+function renderGameState(options){
+  options = options || {};
   // ★ 财政三字段同步守卫·防 money/balance/ledgers.stock 跑偏导致顶栏与面板数值不一致
-  try { if (typeof _syncFiscalScalars === 'function' && typeof GM !== 'undefined') _syncFiscalScalars(GM); } catch(_syE) { try { window.TM && TM.errors && TM.errors.captureSilent && TM.errors.captureSilent(_syE, 'renderGameState/sync'); } catch(__){} }
+  if (!options.skipStateSync) {
+    try { if (typeof _syncFiscalScalars === 'function' && typeof GM !== 'undefined') _syncFiscalScalars(GM); } catch(_syE) { try { window.TM && TM.errors && TM.errors.captureSilent && TM.errors.captureSilent(_syE, 'renderGameState/sync'); } catch(__){} }
+  }
   // 旧 UI
   renderLeftPanel();
   renderBarResources();
@@ -279,6 +282,7 @@ function renderGameState(){
   ltP.innerHTML='<div class="hy-panel-wrap"><div class="hy-inner">'
     +'<div class="hy-title"><div class="seal">\u9C7C<br>\u96C1</div><div class="main">\u9E3F \u96C1 \u4F20 \u4E66</div><div class="sub">\u7B3A\u672D\u5F80\u6765\u3000\u3000\u9A7F\u4F7F\u4F20\u9012</div></div>'
     +'<div id="letter-route-bar" class="hy-route-warn" style="display:none;"></div>'
+    +'<section id="npc-daily-panel" aria-label="日常往来" style="padding:var(--space-2,8px);border-bottom:1px solid var(--color-border-subtle);"></section>'
     +'<div class="hy-main">'
     +  '<div class="hy-left">'
     +    '<div class="hy-left-header"><span class="hy-left-title">\u8FDC \u65B9 \u81E3 \u5B50</span>'
@@ -293,7 +297,7 @@ function renderGameState(){
     +      '<div class="hy-compose-title">\u4E66 \u672D \u62DF \u7A3F<span class="target" id="lt-compose-target">\uFF08\u9009\u62E9\u53D7\u4FE1\u4EBA\uFF09</span></div>'
     +      '<div class="hy-compose-row">'
     +        '<select id="letter-type"><option value="secret_decree">\u5BC6\u65E8</option><option value="military_order">\u5F81\u8C03\u4EE4</option><option value="greeting">\u95EE\u5B89\u51FD</option><option value="personal" selected>\u79C1\u51FD</option><option value="proclamation">\u6A84\u6587</option></select>'
-    +        '<select id="letter-urgency"><option value="normal">\u666E\u901A\u9A7F\u9012\uFF08\u65E5\u884C\u4E94\u5341\u91CC\uFF09</option><option value="urgent">\u52A0\u6025\u9A7F\u9012\uFF08\u65E5\u884C\u4E09\u767E\u91CC\uFF09</option><option value="extreme">\u516B\u767E\u91CC\u52A0\u6025</option></select>'
+    +        '<select id="letter-urgency"><option value="normal">\u666E\u901A\u9A7F\u9012\uFF08\u65E5\u884C\u767E\u91CC\uFF09</option><option value="urgent">\u52A0\u6025\u9A7F\u9012\uFF08\u65E5\u884C\u4E09\u767E\u91CC\uFF09</option><option value="extreme">\u516B\u767E\u91CC\u52A0\u6025</option></select>'
     +      '</div>'
     +      '<div class="hy-compose-row">'
     +        '<select id="letter-cipher"><option value="none">\u4E0D\u52A0\u5BC6</option><option value="yinfu">\u9634\u7B26\uFF08\u6697\u53F7\u4F53\u7CFB\uFF09</option><option value="yinshu">\u9634\u4E66\uFF08\u62C6\u5206\u4E09\u8DEF\uFF09</option><option value="wax_ball">\u8721\u4E38\u5BC6\u51FD</option><option value="silk_sewn">\u5E1B\u4E66\u7F1D\u8863</option></select>'
@@ -318,7 +322,7 @@ function renderGameState(){
       if (agRow) agRow.style.display = 'flex';
       var agSel = _$('letter-agent');
       if (agSel) {
-        var _cap2 = GM._capital || '京城';
+        var _cap2 = (typeof _ltHerePlace === 'function' ? _ltHerePlace() : (GM._capital || '京城'));
         var _inKy = (GM.chars||[]).filter(function(c){ return c.alive !== false && (!c.location || _isSameLocation(c.location, _cap2)) && !c.isPlayer; });
         agSel.innerHTML = _inKy.map(function(c){ return '<option value="' + escHtml(c.name) + '">' + escHtml(c.name) + '（' + escHtml(c.title||'') + '）</option>'; }).join('');
       }
@@ -347,11 +351,11 @@ function renderGameState(){
   // 官制面板
   var offP=document.createElement("div");offP.className="g-tab-panel";offP.id="gt-office";offP.style.cssText="flex:1;overflow-y:auto;padding:0;";
   offP.innerHTML='<div class="og-panel-wrap"><div class="og-inner">'
-    +'<div class="og-title"><div class="seal">\u5B98<br>\u5236</div><div class="main">\u516D \u90E8 \u537F \u5BFA</div><div class="sub">\u8862\u3000\u95E8\u3000\u804C\u3000\u5B98\u3000\u3000\u3000\u3000\u73ED\u3000\u4F4D\u3000\u5404\u3000\u53F8\u3000\u5176\u3000\u804C</div></div>'
+    +'<div class="og-title"><div class="seal">官<br>制</div><div class="main">六 部 卿 寺</div><div class="sub">衙　门　职　官　　　　班　位　各　司　其　职</div></div>'
 
     // 总览区
     +'<div class="og-section-hdr">'
-    +'<span class="tag">\u8862 \u95E8 \u603B \u89C8</span>'
+    +'<span class="tag">衙 门 总 览</span>'
     +'<span class="desc">\u2014\u2014 \u7F16\u5236\u00B7\u6743\u529B\u683C\u5C40\u00B7\u4FF8\u7984\u5F00\u652F</span>'
     +'<span class="act">'
     +'<button class="og-hdr-btn" onclick="_offReformToEdict(\'add_dept\',\'\')">\u589E \u8BBE \u90E8 \u95E8</button>'
@@ -365,7 +369,7 @@ function renderGameState(){
 
     // 树
     +'<div class="og-section-hdr">'
-    +'<span class="tag">\u8862 \u95E8 \u5C42 \u7EA7</span>'
+    +'<span class="tag">衙 门 层 级</span>'
     +'<span class="desc">\u2014\u2014 \u9F20\u8F6E\u7F29\u653E\u00B7\u62D6\u62FD\u5E73\u79FB\u00B7\u70B9\u51FB\u5361\u7247\u5C55\u5F00\u8BE6\u60C5</span>'
     +'</div>'
     +'<div class="og-tree-topbar">'
@@ -391,7 +395,7 @@ function renderGameState(){
     +'<div class="wy-tools">'
     +'<span class="wy-tools-lbl">\u62AB \u89C8</span>'
     +'<div class="wy-search-wrap"><input id="wy-search" class="wy-search" placeholder="\u641C\u7D22\u4F5C\u8005\u00B7\u6807\u9898\u00B7\u8BD7\u6587\u2026" oninput="_scheduleWenyuanRender()"></div>'
-    +'<select id="wy-cat-filter" class="wy-filter" onchange="renderWenyuan()"><option value="all">\u5168\u90E8\u89E6\u53D1</option><option value="career">\u79D1\u4E3E\u5B98\u9014</option><option value="adversity">\u9006\u5883\u8D2C\u8C2A</option><option value="social">\u793E\u4EA4\u916C\u9154</option><option value="duty">\u4EFB\u4E0A\u65BD\u653F</option><option value="travel">\u6E38\u5386\u5C71\u6C34</option><option value="private">\u5BB6\u4E8B\u79C1\u60C5</option><option value="times">\u65F6\u5C40\u5929\u4E0B</option><option value="mood">\u60C5\u611F\u5FC3\u5883</option></select>'
+    +'<select id="wy-cat-filter" class="wy-filter" onchange="renderWenyuan()"><option value="all">全部触发</option><option value="career">科举官途</option><option value="adversity">逆境贬谪</option><option value="social">社交酬酢</option><option value="duty">任上施政</option><option value="travel">游历山水</option><option value="private">家事私情</option><option value="times">时局天下</option><option value="mood">情感心境</option></select>'
     +'<select id="wy-genre-filter" class="wy-filter" onchange="renderWenyuan()"><option value="all">\u5168\u90E8\u6587\u4F53</option><option value="shi">\u8BD7</option><option value="ci">\u8BCD</option><option value="fu">\u8D4B</option><option value="qu">\u66F2</option><option value="ge">\u6B4C\u884C</option><option value="wen">\u6563\u6587</option><option value="apply">\u5E94\u7528\u6587</option><option value="ji">\u8BB0\u53D9\u6587</option><option value="ritual">\u796D\u6587\u7891\u94ED</option><option value="paratext">\u5E8F\u8DCB</option></select>'
     +'<select id="wy-sort" class="wy-filter" onchange="renderWenyuan()"><option value="recent">\u6392\uFF1A\u8FD1\u4F5C</option><option value="quality">\u6392\uFF1A\u54C1\u8BC4</option><option value="author">\u6392\uFF1A\u4F5C\u8005</option><option value="date">\u6392\uFF1A\u5E74\u4EE3</option></select>'
     +'<label class="wy-chk"><input type="checkbox" id="wy-preserved-only" onchange="renderWenyuan()">\u4EC5\u4F20\u4E16</label>'
@@ -437,7 +441,7 @@ function renderGameState(){
     +'<div class="ji-search-wrap"><input id="jishi-kw" class="ji-search" placeholder="\u641C\u7D22\u8BAE\u9898\u00B7\u4EBA\u7269\u00B7\u5BF9\u8BDD\u2026\u2026" oninput="_jishiKw=this.value;_jishiPage=0;_scheduleJishiRender();"></div>'
     +'<select id="jishi-char-filter" class="ji-filter" onchange="_jishiCharFilter=this.value;_jishiPage=0;renderJishi();"><option value="all">\u5168\u90E8\u4EBA\u7269</option></select>'
     +'<button class="ji-star-btn" onclick="_jishiToggleStarred()" id="js-star-toggle" title="\u4EC5\u770B\u661F\u6807">\u2606</button>'
-    +'<button class="ji-export-btn" onclick="_jishiExport()" title="\u5BFC\u51FA\u7EB5\u7EAA\u5B8C\u6574\u8BB0\u5F55">\u5BFC \u51FA</button>'
+    +'<button class="ji-export-btn" onclick="_jishiExport()" title="导出纪事完整记录">导 出</button>'
     +'</div>'
     +'<div id="jishi-legend" class="ji-legend"></div>'
     +'<div id="jishi-list"></div>'
@@ -490,7 +494,7 @@ function renderGameState(){
   gc.appendChild(_rwP);
 
   // P3: 省份民情面板（地方舆情）
-  if (P.adminHierarchy) {
+  if (GM.adminHierarchy) {
     var _dfBtn=document.createElement("button");_dfBtn.className="g-tab-btn";_dfBtn.innerHTML=_ti('faction',13)+' \u5730\u65B9';
     _dfBtn.onclick=function(){switchGTab(_dfBtn,"gt-difang");};tabBar.appendChild(_dfBtn);
     var _dfP=document.createElement("div");_dfP.className="g-tab-panel";_dfP.id="gt-difang";_dfP.style.cssText="flex:1;overflow-y:auto;padding:0;";
@@ -618,7 +622,7 @@ function renderGameState(){
   // 渲染子组件
   renderWenduiChars();renderMemorials();renderBiannian();renderOfficeTree();renderShijiList();renderJishi();
   // 地方舆情每回合同步刷新（接新 adminHierarchy 深化字段）
-  if (typeof _renderDifangPanel === 'function' && P.adminHierarchy) {
+  if (typeof _renderDifangPanel === 'function' && GM.adminHierarchy) {
     try { _renderDifangPanel(); } catch(_dfRefE) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(_dfRefE, 'difang refresh') : console.warn('[difang refresh]', _dfRefE); }
   }
   if(typeof renderGameTech==='function')renderGameTech();

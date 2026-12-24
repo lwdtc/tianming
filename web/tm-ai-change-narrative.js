@@ -6,7 +6,7 @@
  * 暴露·TM.AIChange.Narrative·27 函数·涵盖·
  *   通用 narrative helper·cleanNarrativeToken / parseNarrativeNumber / entityLoosePattern 等
  *   region narrative·collectAdminDivisions / setRegionOwnerMirrors / setRegionGovernorMirrors 等
- *   faction narrative·setFactionLeader / setFactionRelationPair / applyNarrativeFactionFieldFallback 等
+ *   faction narrative·setFactionLeader / applyNarrativeFactionFieldFallback 等
  *   3 大入口·applyNarrativeArmyFieldFallback·applyNarrativeRegionFieldFallback·applyNarrativeFactionFieldFallback
  *   通用 entity merge·mergeUpdatesToEntity
  *
@@ -149,9 +149,16 @@
     if (!G || !Array.isArray(G.chars) || name == null) return null;
     var nm = String(name).trim();
     if (!nm) return null;
-    var ch = G.chars.find(function(c) {
-      return c && ((c.name != null && String(c.name).trim() === nm) || (c.id != null && String(c.id).trim() === nm));
+    var idMatches = G.chars.filter(function(c) {
+      return c && c.id != null && String(c.id).trim() === nm;
     });
+    var ch = idMatches.length === 1 ? idMatches[0] : null;
+    if (!ch && idMatches.length === 0) {
+      var nameMatches = G.chars.filter(function(c) {
+        return c && c.name != null && String(c.name).trim() === nm;
+      });
+      if (nameMatches.length === 1) ch = nameMatches[0];
+    }
     if (!ch || ch.alive === false || ch.dead) return null;
     return ch;
   }
@@ -216,6 +223,25 @@
     }) || null;
   }
 
+  // 地图地块与区划互认：先认名字（区划名去掉「承宣布政使司、布政使司」等后缀也算，地块「陕西」↔ 区划「陕西布政使司」），
+  // 认不出再认区划自带的 regionId。只有省级区划带 regionId，府州只带 mapRegionId——不拿 mapRegionId 认，
+  // 免得把「顺天府尹」这类府里的事记到整个北直隶地块上。
+  function _divisionForMapRegion(G, r) {
+    if (!r) return null;
+    var div = _findDivisionByNameFuzzy(G, r.name || r.id);
+    if (div) return div;
+    var hit = null;
+    _collectAdminDivisions(G).some(function(d) {
+      if (d && d.regionId != null && r.id != null && String(d.regionId) === String(r.id)) { hit = d; return true; }
+      return false;
+    });
+    return hit;
+  }
+  function _mapRegionForDivision(G, d) {
+    if (!d) return null;
+    return _mapRegionByNameOrId(G, d.name || d.id) || (d.regionId != null ? _mapRegionByNameOrId(G, d.regionId) : null);
+  }
+
   function _regionNarrativeRecords(G) {
     var records = [];
     var seen = {};
@@ -233,12 +259,11 @@
     }
     if (G && G.mapData && Array.isArray(G.mapData.regions)) {
       G.mapData.regions.forEach(function(r) {
-        var div = _findDivisionByNameOrId(G, r && (r.name || r.id));
-        add(r && r.name, r && r.id, r, div);
+        add(r && r.name, r && r.id, r, _divisionForMapRegion(G, r));
       });
     }
     _collectAdminDivisions(G).forEach(function(d) {
-      add(d && d.name, d && d.id, _mapRegionByNameOrId(G, d && (d.name || d.id)), d);
+      add(d && d.name, d && d.id, _mapRegionForDivision(G, d), d);
     });
     return records;
   }
@@ -271,58 +296,12 @@
   }
 
   function _setRegionOwnerMirrors(G, rec, fac, reason) {
-    if (!G || !rec || !fac) return false;
-    var facName = fac.name || fac.id || '';
-    var facId = fac.id || fac.name || '';
-    var regionRef = rec.id || rec.name;
-    var mapRegion = rec.mapRegion || _mapRegionByNameOrId(G, regionRef);
-    var oldOwner = mapRegion ? (mapRegion.ownerName || mapRegion.factionName || mapRegion.owner || '') : '';
-    var changed = false;
-    try {
-      if (global.TMMapRuntime && typeof global.TMMapRuntime.setRegionOwner === 'function') {
-        var updated = global.TMMapRuntime.setRegionOwner(regionRef, facName, { mapData:G.mapData, reason:reason || '叙事地块归属补录' });
-        if (updated) mapRegion = updated;
-      }
-    } catch(_) {}
-    if (mapRegion) {
-      if (_writeRegionOwnerAliases(mapRegion, facName, facId, true)) changed = true;
-      if (!mapRegion.data || typeof mapRegion.data !== 'object') mapRegion.data = {};
-      if (_writeRegionOwnerAliases(mapRegion.data, facName, facId, false)) changed = true;
-      if (fac.color) mapRegion.color = fac.color;
-    }
-    var div = rec.adminDiv || _findDivisionByNameOrId(G, rec.name || rec.id);
-    if (div) {
-      if (_writeRegionOwnerAliases(div, facName, facId, false)) changed = true;
-    }
-    if (!G._provinceToFaction) G._provinceToFaction = {};
-    try {
-      if (global.TM && TM.FactionMembership && typeof TM.FactionMembership.assignProvince === 'function') {
-        TM.FactionMembership.assignProvince(rec.name || rec.id, facName, { reason: reason || '叙事地块归属补录', silent: true });
-      }
-    } catch(_) {}
-    [rec.name, rec.id, mapRegion && mapRegion.name, mapRegion && mapRegion.id].filter(Boolean).forEach(function(k) {
-      G._provinceToFaction[k] = facName;
-    });
-    if (G.provinceStats && typeof G.provinceStats === 'object') {
-      var touched = false;
-      Object.keys(G.provinceStats).forEach(function(k) {
-        var st = G.provinceStats[k];
-        if (!st || typeof st !== 'object') return;
-        if ([rec.name, rec.id, mapRegion && mapRegion.name, mapRegion && mapRegion.id].filter(Boolean).some(function(v){ return _normalizeArmyKey(v) === _normalizeArmyKey(k); })) {
-          _writeRegionOwnerAliases(st, facName, facId, false);
-          touched = true;
-        }
-      });
-      if (!touched && (rec.id || rec.name)) {
-        G.provinceStats[rec.id || rec.name] = {};
-        _writeRegionOwnerAliases(G.provinceStats[rec.id || rec.name], facName, facId, false);
-      }
-    }
-    if (G._turnReport && oldOwner !== facName) {
-      G._turnReport.push({ type:'region_update', entity:rec.name || rec.id, field:'owner', old:oldOwner, new:facName, reason:reason || '叙事地块归属补录', turn:G.turn||0 });
-    }
-    _refreshMapFieldViews();
-    return changed || oldOwner !== facName;
+    if(!G || !rec || !fac)return false;
+    if(G!==global.GM)throw new Error('叙事易主不能修改非当前世界');
+    var membership=global.TM && TM.FactionMembership;
+    if(!membership || typeof membership.applyProvinceTransfers!=='function')throw new Error('叙事易主缺少统一领地写入模块');
+    var result=membership.applyProvinceTransfers([{regionRef:rec.mapRegion && rec.mapRegion.id || rec.adminDiv && rec.adminDiv.id || rec.id || rec.name,newOwner:fac.id || fac.name,reason:reason || '叙事地块归属补录'}],{silent:true});
+    return result.changed;
   }
 
   function _cleanRegionOfficeTitle(raw) {
@@ -381,8 +360,8 @@
     if (!G || !rec || !governor) return false;
     position = _cleanRegionOfficeTitle(position);
     var mapRegion = rec.mapRegion || _mapRegionByNameOrId(G, rec.id || rec.name);
-    var div = rec.adminDiv || _findDivisionByNameOrId(G, rec.name || rec.id);
-    var oldGov = (div && (div.governor || div.official)) || (mapRegion && (mapRegion.governor || mapRegion.official)) || '';
+    var div = rec.adminDiv || _findDivisionByNameFuzzy(G, rec.name || rec.id);
+    var oldGov =(div && (div.governor || div.official)) || (mapRegion && (mapRegion.governor || mapRegion.official)) || '';
     var changed = false;
     if (mapRegion) {
       if (_writeRegionGovernorAliases(mapRegion, governor, position)) changed = true;
@@ -628,9 +607,111 @@
     return count;
   }
 
+  // 与现有首领写口相邻，供独立写回入口和整批预检共用；不保存第二份名册。
+  var factionRoster = (function() {
+    const text = value => value == null ? '' : String(value).trim();
+    const active = f => f && !f.destroyed && f._dissolvedTurn == null;
+    function pick(rows, id, name) {
+      if (!Array.isArray(rows)) return null;
+      const stable = text(id), legacy = text(name), keyId = stable || legacy;
+      if (!keyId) return null;
+      let matches = rows.filter(it => it && text(it.id) === keyId);
+      if (!stable && !matches.length) matches = rows.filter(it => it && text(it.name) === legacy);
+      const hit = matches.length === 1 ? matches[0] : null;
+      if (!hit) return null;
+      const key = text(name);
+      return !key || key === text(hit.name) || key === text(hit.id) ? hit : null;
+    }
+    function side(id, name, world = global.GM) {
+      const f = pick(world.facs, id, name);
+      return active(f) ? f : null;
+    }
+    function living(id, name, world = global.GM) {
+      const ch = pick(world.chars, id, name);
+      return ch && ch.alive !== false && ch.dead !== true ? ch : null;
+    }
+    function player(f) { return global._tmIsPlayerFaction(f, global.GM, global.P); }
+    function leads(f, ch) {
+      if (!active(f)) return false;
+      const ids = [f.leaderId, f.leaderCharacterId, f.leaderInfo && f.leaderInfo.id].map(text).filter(Boolean);
+      if (ids.length) return ids.includes(text(ch.id));
+      return [f.leader, f.leaderName, f.ruler, f.leadership && f.leadership.ruler, f.leaderInfo && f.leaderInfo.name]
+        .map(text).some(n => n && (n === text(ch.name) || n === text(ch.id)));
+    }
+    function create(row, occupied, G = global.GM) {
+      const name = text(row && row.name);
+      if (!name) return { error: 'missing name' };
+      const facs = Array.isArray(G.facs) ? G.facs : [];
+      if (facs.some(f => f && (text(f.name) === name || text(row.factionId) && text(f.id) === text(row.factionId)))) {
+        return { error: 'duplicate active faction: ' + name };
+      }
+      if (text(row.strength) && (!Number.isFinite(+row.strength) || +row.strength < 1)) {
+        return { error: '立国实力必须大于零' };
+      }
+      const parent = side(row.parentFactionId, row.parentFaction, G);
+      if ((text(row.parentFactionId) || text(row.parentFaction)) && !parent) return { error: '原属势力未能唯一确定' };
+      const id = text(row.leaderId) || text(row.leaderCharacterId);
+      const refs = [row.leader, row.head, row.newLeader, row.new_leader, row.leaderName, row.leader_name, row.ruler]
+        .map(text).filter(Boolean);
+      const leader = living(id, refs[0], G);
+      if (id || refs.length) {
+        if (!leader || (text(row.leaderCharacterId) && text(row.leaderCharacterId) !== text(leader.id)) ||
+            refs.some(n => n !== text(leader.name) && n !== text(leader.id))) return { error: '首领未在世、同名或编号与姓名不符' };
+        if (facs.some(f => leads(f, leader)) || occupied && occupied.has(leader)) {
+          return { error: '首领已在别处领国：' + leader.name };
+        }
+        if (occupied) occupied.add(leader);
+      }
+      return { name, parent, leader };
+    }
+    function dissolve(row) {
+      const G = global.GM;
+      if (!row || !text(row.cause || row.reason)) return { error: 'missing cause/reason' };
+      const target = side(row.factionId || row.id, row.name);
+      if (!target || !text(target.id) || text(row.id) && text(row.id) !== text(target.id)) return { error: '亡国一方编号不明或名号不符' };
+      if (player(target)) return { protected:true, error: 'player faction cannot dissolve: ' + target.name };
+      const taken = row.cause === 'conquered' || row.cause === 'absorbed';
+      const named = !!(text(row.conquerorId) || text(row.conqueror));
+      const winner = named && side(row.conquerorId, row.conqueror);
+      if ((taken || named) && (!winner || winner === target)) return { error: '亡于谁须另有在册的一方' };
+      if (named && (row.cause === 'collapsed' || row.cause === 'seceded_all')) return { error: '自行崩解不写征服者' };
+      const members = [], chars = Array.isArray(G.chars) ? G.chars : [];
+      for (const ch of chars) {
+        if (!ch) continue;
+        const id = text(ch.factionId), name = text(ch.faction);
+        if (id !== text(target.id) && name !== text(target.name) && name !== text(target.id)) continue;
+        const belongs = side(id, name);
+        if (!belongs) return { error: '成员归属未能唯一确定：' + ch.name };
+        if (belongs === target) members.push(ch);
+      }
+      // 同名的另一家会在注销后变成唯一同名方。纯名军队、领地、约和战事不能因此自动改投它。
+      if (G.facs.some(f => f && f !== target && text(f.name) === text(target.name))) {
+        const legacy = value => typeof value === 'object' && value ? !text(value.id) && text(value.name) === text(target.name) :
+          text(value) === text(target.name);
+        const bare = (list, fields) => Array.isArray(list) && list.some(r => r && fields.some(k => legacy(r[k]) && !text(r[k + 'Id'])));
+        if (bare(G.armies, ['faction', 'owner']) || bare(G.facs, ['liege']) ||
+            bare(G.activeWars, ['attacker', 'defender']) || bare(G.factionRelations, ['from','to']) ||
+            bare(G.treaties, ['from','to']) || Array.isArray(G.treaties) && G.treaties.some(t => t && Array.isArray(t.parties) && t.parties.some(legacy)) ||
+            G._provinceToFaction && Object.values(G._provinceToFaction).some(legacy)) return { error: '同名势力尚有未标编号的旧归属' };
+      }
+      const fled = [];
+      if (row.refugees != null) {
+        if (!Array.isArray(row.refugees)) return { error: '出逃名单须为数组' };
+        for (const ref of row.refugees) {
+          const ch = living(null, ref);
+          if (!ch || !members.includes(ch) || fled.includes(ch)) return { error: '出逃者须是在世的本方成员，不能重列' };
+          fled.push(ch);
+        }
+      }
+      return { target, winner, taken, members, fled };
+    }
+    return Object.freeze({ side, living, player, create, dissolve });
+  })();
+
   function _setFactionLeader(fac, leader, G, reason) {
     if (!fac || leader == null) return false;
     leader = String(leader).trim();
+    var leaderId = '';
     // 非空首领必须精确解析到当前在册活人；这里是所有 faction leader 写入的最终 sink。
     // 空字符串用于明确出缺，允许同步清空所有镜像。
     if (leader) {
@@ -640,18 +721,25 @@
         return false;
       }
       leader = living.name;
+      leaderId = living.id == null ? '' : String(living.id);
     }
     var old = fac.leader || fac.ruler || (fac.leadership && fac.leadership.ruler) || '';
-    var mirrorsAlreadySynced = old === leader && fac.leader === leader && fac.leaderName === leader && fac.ruler === leader &&
-      fac.leadership && fac.leadership.ruler === leader && fac.leaderInfo && fac.leaderInfo.name === leader;
+    // 原生开局的势力另记首领编号 leaderCharacterId，席位、附身、视角认首领兼看它：有这一格的跟着改，出缺记 null（同死亡落账）
+    var nativeLeaderCid = Object.prototype.hasOwnProperty.call(fac, 'leaderCharacterId');
+    var mirrorsAlreadySynced = old === leader && fac.leader === leader && fac.leaderId === leaderId && fac.leaderName === leader && fac.ruler === leader &&
+      fac.leadership && fac.leadership.ruler === leader && fac.leaderInfo && fac.leaderInfo.name === leader && fac.leaderInfo.id === leaderId &&
+      (!nativeLeaderCid || fac.leaderCharacterId === (leaderId || null));
     if (mirrorsAlreadySynced) return false;
     fac.leader = leader;
+    fac.leaderId = leaderId;
     fac.leaderName = leader;
     fac.ruler = leader;
     if (!fac.leadership || typeof fac.leadership !== 'object') fac.leadership = {};
     fac.leadership.ruler = leader;
     if (!fac.leaderInfo || typeof fac.leaderInfo !== 'object' || Array.isArray(fac.leaderInfo)) fac.leaderInfo = {};
     fac.leaderInfo.name = leader;
+    fac.leaderInfo.id = leaderId;
+    if (nativeLeaderCid) fac.leaderCharacterId = leaderId || null;
     if (G && G._turnReport) G._turnReport.push({ type:'faction_update', entity:fac.name || fac.id, field:'leader', old:old, new:leader, reason:reason || '叙事首领补录', turn:G.turn||0 });
     return true;
   }
@@ -700,34 +788,6 @@
       G._turnReport.push({ type:'faction_update', entity:fac.name || fac.id, field:fields[0], old:old, new:value, reason:reason || '叙事势力字段补录', turn:G.turn||0 });
     }
     return changed;
-  }
-
-  function _setFactionRelationPair(G, a, b, kind) {
-    if (!G || !a || !b || a === b) return false;
-    var hostile = /绝交|断交|宣战|开战|敌对|犯界|寇边|背盟/.test(kind || '');
-    var friendly = /结盟|缔盟|和好|通使|修好|朝贡|纳贡|称臣|封贡/.test(kind || '');
-    if (!hostile && !friendly) return false;
-    var val = hostile ? -80 : 65;
-    var oldA = a.relations && a.relations[b.name || b.id];
-    var oldB = b.relations && b.relations[a.name || a.id];
-    if (!a.relations) a.relations = {};
-    if (!b.relations) b.relations = {};
-    a.relations[b.name || b.id] = val;
-    b.relations[a.name || a.id] = val;
-    a.attitude = hostile ? 'hostile' : (kind === '称臣' ? 'vassal' : 'friendly');
-    b.attitude = hostile ? 'hostile' : 'friendly';
-    var listName = hostile ? 'enemies' : 'allies';
-    var otherList = hostile ? 'allies' : 'enemies';
-    if (!Array.isArray(a[listName])) a[listName] = [];
-    if (!Array.isArray(b[listName])) b[listName] = [];
-    if (a[listName].indexOf(b.name || b.id) < 0) a[listName].push(b.name || b.id);
-    if (b[listName].indexOf(a.name || a.id) < 0) b[listName].push(a.name || a.id);
-    if (Array.isArray(a[otherList])) a[otherList] = a[otherList].filter(function(x){ return x !== (b.name || b.id); });
-    if (Array.isArray(b[otherList])) b[otherList] = b[otherList].filter(function(x){ return x !== (a.name || a.id); });
-    if (G._turnReport && (oldA !== val || oldB !== val)) {
-      G._turnReport.push({ type:'faction_update', entity:(a.name || a.id) + '/' + (b.name || b.id), field:'relation', old:oldA, new:val, reason:'叙事外交补录:' + kind, turn:G.turn||0 });
-    }
-    return oldA !== val || oldB !== val;
   }
 
   function _applyNarrativeFactionFieldFallback(G, aiOutput) {
@@ -808,22 +868,7 @@
         }
       });
     });
-    for (var i = 0; i < G.facs.length; i += 1) {
-      for (var j = 0; j < G.facs.length; j += 1) {
-        if (i === j) continue;
-        var a = G.facs[i], b = G.facs[j];
-        var aPat = _entityLoosePattern(a), bPat = _entityLoosePattern(b);
-        if (!aPat || !bPat) continue;
-        var relPat = new RegExp(aPat + '[^。；;\\n]{0,8}?(?:与|同|和)' + bPat + '[^。；;\\n]{0,8}?(绝交|断交|宣战|开战|结盟|缔盟|和好|修好|通使|朝贡|纳贡|称臣|封贡)', 'g');
-        var rm;
-        while ((rm = relPat.exec(narrative)) !== null) {
-          var rkey = (a.id || a.name) + '|' + (b.id || b.name) + '|' + rm[1];
-          if (seen[rkey]) continue;
-          seen[rkey] = true;
-          if (_setFactionRelationPair(G, a, b, rm[1])) count++;
-        }
-      }
-    }
+    // 叙事可写“未结盟”“拒绝开战”。外交事实只收结构化命令。
     try { if (global.TM && TM.FactionIndex && typeof TM.FactionIndex.rebuild === 'function') TM.FactionIndex.rebuild(); } catch(_) {}
     try {
       if (global.TMPhase8FormalBridge && typeof global.TMPhase8FormalBridge.refresh === 'function') {
@@ -887,7 +932,7 @@
       //   路径正常落(这些字段已入禁区堵万能键 anyPathChanges/changes·但 char_updates 经本闸判源后放行)。loyalty 另有 canonical 闸·不在此列。★宁漏勿误杀。
       var _c3approved = false;
       if (reportType === 'char_update' && !isAppend && /^(?:stance|grade|reputation|fame|faction)$/.test(realKey)) {
-        var _c3g = global.TM && global.TM.__acaParts && global.TM.__acaParts._sensitiveCharFieldSourced;
+        var _c3g = global.TM && global.TM.AIChange && global.TM.AIChange.WriteGuards && global.TM.AIChange.WriteGuards.sensitiveCharFieldSourced;
         if (_c3g && !_c3g(G, (aiOutput || null), entity, realKey, entityName)) return;   // 无源·validators 已留痕·跳过该敏感字段
         _c3approved = true;   // 有源·放行·豁免下方 _isPathBlocked(该字段已入禁区仅为堵万能键·char_updates 经本闸放行)
       }
@@ -984,7 +1029,7 @@
         var living = ref ? _narrativeResolveAliveChar(G, ref) : null;
         if (ref && !living) {
           if (Array.isArray(failed)) failed.push({ party_update:pu.name, reason:'party leader must be an existing living character: ' + ref });
-        } else if (_setPartyLeader(party, living ? living.name : '', G, pu.reason || 'AI党派首领变更')) count++;
+        } else if (_setPartyLeader(party, living ? (living.id || living.name) : '', G, pu.reason || 'AI党派首领变更')) count++;
       }
     }
     return count + _mergeUpdatesToEntity(party, updates, 'party_update', party.name, pu.reason || '', failed);
@@ -1015,10 +1060,10 @@
     setFactionCapital: _setFactionCapital,
     setFactionFields: _setFactionFields,
     setFactionLeader: _setFactionLeader,
+    factionRoster: factionRoster,
     setPartyLeader: _setPartyLeader,
     safeOwnCopy: _safeOwnCopy,
     resolveAliveChar: _narrativeResolveAliveChar,
-    setFactionRelationPair: _setFactionRelationPair,
     setRegionGovernorMirrors: _setRegionGovernorMirrors,
     setRegionOwnerMirrors: _setRegionOwnerMirrors,
     setRegionScalarMirrors: _setRegionScalarMirrors,

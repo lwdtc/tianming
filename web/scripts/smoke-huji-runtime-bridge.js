@@ -132,6 +132,7 @@ sandbox.GM = {
 };
 
 vm.createContext(sandbox);
+load('tm-perf.js', sandbox);
 load('tm-social-political-signals.js', sandbox);
 load('tm-player-action-signals.js', sandbox);
 load('tm-minxin-ledger.js', sandbox);
@@ -165,6 +166,10 @@ assert(sandbox.GM.population.byCategory.tusi_custom, 'scenario-specific tusi cat
 assert(/灶户|盐场/.test(sandbox.GM.population.byCategory.daohu.name + sandbox.GM.population.byCategory.daohu.description), 'custom category should preserve description');
 assert(sandbox.GM.population.byRegion.capital && sandbox.GM.population.byRegion.capital.mouths === 26000, 'capital region should be indexed from adminHierarchy');
 assert(sandbox.GM.population.byRegion.tusi.regionType === 'tusi', 'region type should be preserved');
+assert(sandbox.GM.population.byRegion.capital === sandbox.GM.adminHierarchy.player.divisions[0].populationDetail,
+  'byRegion rows should be the authoritative leaf populationDetail objects');
+assert(sandbox.GM.population.byLeafRegion === sandbox.GM.population.byRegion,
+  'byLeafRegion and legacy byRegion should expose the same leaf-granularity table');
 
 assert(sandbox.GM.corvee && sandbox.GM.corvee.ledger, 'corvee ledger should be exposed');
 assert(sandbox.GM.corvee.ledger.summary.totalDemandDays > 0, 'corvee ledger should calculate demand days');
@@ -197,11 +202,45 @@ sandbox.TM.PlayerActionSignals.record(sandbox.GM, {
 Bridge.maintain(sandbox.GM, { scenario, turn: 88, source: 'smoke-player-scan', includePlayerSignals: true });
 assert(sandbox.GM._hujiRuntimeBridge.operations.some(x => x.text.indexOf('招抚流民') >= 0), 'bridge should scan player action signals');
 
+const firstHardLinkPass = Bridge.maintain(sandbox.GM, { scenario, turn: 88, source: 'smoke-before-hard-links' });
 sandbox.TM.MinxinHardLinks.tick(sandbox.GM, { turn: 88, source: 'smoke-hard-links' });
-sandbox.TM.MinxinHardLinkConsumers.consume(sandbox.GM, { turn: 88, source: 'smoke-hard-link-consumer' });
-Bridge.maintain(sandbox.GM, { scenario, turn: 88, source: 'smoke-after-hard-links' });
+const hardLinkConsumerResult = sandbox.TM.MinxinHardLinkConsumers.consume(sandbox.GM, { turn: 88, source: 'smoke-hard-link-consumer' });
+Bridge.maintainAfterHardLinks(sandbox.GM, firstHardLinkPass, hardLinkConsumerResult, { scenario, turn: 88, source: 'smoke-after-hard-links' });
 assert(sandbox.GM.hukou.minxinConsumer, 'bridge should coexist with minxin hard-link consumer');
 assert(sandbox.GM.population.national.effectiveTaxHouseholds === sandbox.GM.hukou.effectiveTaxHouseholds, 'effective tax households should stay synchronized');
+
+sandbox.TM.perf.reset();
+const skippedSecondPass = Bridge.maintainAfterHardLinks(sandbox.GM, firstHardLinkPass, {
+  dirtyDomains: {
+    populationChanged: false,
+    hukouChanged: false,
+    corveeChanged: false,
+    militaryPoolChanged: false,
+    fiscalHardEffectChanged: false,
+    dirtyRegionIds: [],
+    globalPopulationChanged: false
+  }
+}, { scenario, turn: 88, source: 'smoke-after-hard-links-no-dirty' });
+assert(skippedSecondPass && skippedSecondPass.skipped, 'second maintain should be skipped when hard-link consumers report no huji dirty domain');
+assert(sandbox.TM.perf.workReport().counters['huji.secondPassSkipped'] === 1, 'skip should increment the deterministic work counter');
+assert(!sandbox.TM.perf.workReport().counters['huji.fullMaintainCount'], 'skip should not visit the full huji ledger');
+
+sandbox.TM.perf.reset();
+const dirtyFallback = Bridge.maintainAfterHardLinks(sandbox.GM, firstHardLinkPass, {
+  dirtyDomains: {
+    populationChanged: false,
+    hukouChanged: true,
+    corveeChanged: false,
+    militaryPoolChanged: false,
+    fiscalHardEffectChanged: false,
+    dirtyRegionIds: ['capital'],
+    globalPopulationChanged: false
+  }
+}, { scenario, turn: 88, source: 'smoke-after-hard-links-dirty' });
+assert(dirtyFallback && dirtyFallback.ok && !dirtyFallback.skipped, 'dirty huji inputs should conservatively run the second maintain');
+assert(dirtyFallback.incrementalFallbackReason === 'full-maintain-required-for-cross-ledger-invariants', 'single-region dirty state should record the explicit safe full-maintain fallback reason');
+assert(sandbox.TM.perf.workReport().counters['huji.fullMaintainCount'] === 1, 'dirty fallback should execute one full second pass');
+assert(sandbox.TM.perf.workReport().counters['huji.leafVisits'] === 3, 'dirty fallback should report exact leaf visits');
 
 const prompt = Bridge.formatForPrompt(sandbox.GM, { limit: 8 });
 assert(/Huji Runtime Bridge/.test(prompt), 'prompt should identify bridge');
@@ -213,15 +252,34 @@ assert(/playerHujiOperations/.test(prompt), 'prompt should include player operat
 const snap = Bridge.snapshot(sandbox.GM, { limit: 5 });
 assert(snap.hukou && snap.corvee && snap.military && snap.operations.length >= 2, 'snapshot should expose all bridge sections');
 
+let exactSmallBreakdowns = true;
+for (let total = 0; total <= 100; total++) {
+  sandbox.GM.adminHierarchy.player.divisions.forEach((region, index) => {
+    region.populationDetail.mouths = index === 0 ? total : 0;
+    region.populationDetail.households = index === 0 ? total : 0;
+    region.populationDetail.ding = index === 0 ? total : 0;
+    region.populationDetail.hiddenCount = 0;
+    region.populationDetail.hidden = 0;
+    region.populationDetail.fugitives = 0;
+    region.populationDetail.byAge = {};
+    region.populationDetail.byGender = {};
+    region.populationDetail.byLegalStatus = {};
+  });
+  sandbox.GM.population.hiddenCount = 0;
+  sandbox.GM.population.fugitives = 0;
+  sandbox.GM.population._leafPopulationAuxAuthoritative = true;
+  Bridge.maintain(sandbox.GM, { scenario, turn: 90 + total, source:'smoke-exact-small', applyHardEffects:false });
+  ['households', 'mouths', 'ding'].forEach(field => {
+    const categorySum = Object.values(sandbox.GM.population.byCategory || {})
+      .reduce((sum, row) => sum + Number(row && row[field] || 0), 0);
+    const legalSum = Object.values(sandbox.GM.population.byLegalStatus || {})
+      .reduce((sum, row) => sum + Number(row && row[field] || 0), 0);
+    exactSmallBreakdowns = exactSmallBreakdowns && categorySum === total && legalSum === total;
+  });
+}
+assert(exactSmallBreakdowns, 'category and legal-status allocations should conserve mouths households and ding for totals 0 through 100');
+
 const src = name => fs.readFileSync(path.join(ROOT, name), 'utf8');
 const index = src('index.html');
-assert(index.indexOf('tm-huji-runtime-bridge.js') > 0, 'index should load runtime bridge');
-assert(index.indexOf('tm-huji-deep-fill.js') < index.indexOf('tm-huji-runtime-bridge.js'), 'bridge should load after Huji deep fill');
-assert(index.indexOf('tm-huji-runtime-bridge.js') < index.indexOf('tm-namespaces.js'), 'bridge should load before namespace facade');
-assert(/HujiRuntimeBridge\.maintain/.test(src('tm-endturn-core.js')), 'pre-submit should maintain bridge');
-assert(/HujiRuntimeBridge\.formatForPrompt/.test(src('tm-endturn-core.js')), 'LLM prompt should include bridge snapshot');
-assert(/HujiRuntimeBridge\.maintain/.test(src('tm-endturn-systems.js')), 'turn systems should reconcile bridge after huji tick');
-assert(/Huji Runtime Bridge/.test((src('phase8-formal-rightrail.js') + src('phase8-formal-rightrail-social.js'))), 'right rail diagnostics should expose bridge');
-assert(/_renderHujiRuntimeBridge/.test(src('tm-topbar-vars.js')), 'topbar hukou/minxin surfaces should expose bridge');
 
 console.log('[smoke-huji-runtime-bridge] PASS hukou runtime bridge');

@@ -60,6 +60,8 @@
   var _rightAdminRenderSeq = 0;
   var _rightOfficeRenderSeq = 0;
   var _rightWenduiRenderSeq = 0;
+  var _rightArmySearch = null;
+  var _rightArmySearchSeq = 0;
 
   // ── late-bound wrappers for orchestration calls (bridge.X / window.X) ─
   function openPanel(slot){ return bridge.openPanel(slot); }
@@ -111,8 +113,10 @@
   }
 
   function rightIssueIsPlayer(p){
-    var playerName = (window.P && P.playerInfo && P.playerInfo.characterName) || '';
-    return !!(p && (p.isPlayer || p.player || personKey(p) === 'player' || (playerName && p.name === playerName)));
+    var player = (window.TM && TM.Player && typeof TM.Player.getCharacter === 'function')
+      ? TM.Player.getCharacter(window.GM)
+      : (window.GM && Array.isArray(GM.chars) ? GM.chars.find(function(c){ return c && c.isPlayer === true; }) : null);
+    return !!(p && (p === player || p.isPlayer || p.player || personKey(p) === 'player' || (player && p.id && p.id === player.id)));
   }
 
   function rightIssueAtCourt(p){
@@ -137,10 +141,6 @@
   function rightIssuePersonTitle(p){
     try { if (typeof window._offFormatCharTitles === 'function') { var _multi = window._offFormatCharTitles(p, { fallback: '' }); if (_multi) return _multi; } } catch(_) {}
     return rightIssueFirst(p, ['officialTitle','office','title','role','position'], '未仕');
-  }
-
-  function rightIssueFaction(p){
-    return rightIssueFirst(p, ['faction','party','class','group','camp'], '未录派系');
   }
 
   function rightCleanFactionName(value){
@@ -301,88 +301,10 @@
     });
   }
 
-  function rightIssueRows(rows){
-    return '<div class="tmrp-rows">' + rows.map(function(r){
-      return '<div><span>' + esc(r[0]) + '</span><b>' + esc(r[1] == null || r[1] === '' ? '未录' : r[1]) + '</b></div>';
-    }).join('') + '</div>';
-  }
-
-  function rightIssueBar(label, value){
-    var n = Math.max(0, Math.min(100, Number(value) || 0));
-    return '<div class="tmrp-bar"><span>' + esc(label) + '</span><i><b style="width:' + n + '%"></b></i><em>' + esc(Math.round(n)) + '</em></div>';
-  }
-
-  function rightIssuePersonButton(p, selectedKey){
-    var key = personKey(p);
-    var active = String(key) === String(selectedKey);
-    var sub = [rightIssuePersonTitle(p), rightIssueFaction(p), p.location || p.status || ''].filter(Boolean).join(' · ');
-    return '<button type="button" class="tmrp-person ' + (active ? 'active' : '') + '" data-right-action="wendui-select" data-id="' + attr(key) + '">' +
-      rightIssuePortrait(p) +
-      '<span><b>' + esc(p.name || key) + '</b><span>' + esc(sub) + '</span></span>' +
-      '<small>' + (rightIssueAtCourt(p) ? '可召' : '传书') + '</small>' +
-      '</button>';
-  }
-
-  function rightWenduiGroup(title, note, list, selectedKey){
-    return '<section class="tmrp-card tmrp-group-card"><div class="tmrp-card-title"><span>' + esc(title) + '</span><small>' + esc(note || (list.length + ' 人')) + '</small></div>' +
-      '<div class="tmrp-scroll compact">' +
-      (list.length ? list.map(function(p){ return rightIssuePersonButton(p, selectedKey); }).join('') : '<div class="tmrp-empty">暂无记录。</div>') +
-      '</div></section>';
-  }
-
   function rightWenduiHistory(name){
     var gm = window.GM || {};
     var hist = gm.wenduiHistory && gm.wenduiHistory[name];
     return Array.isArray(hist) ? hist : [];
-  }
-
-  function rightHistoryCard(h){
-    var role = h && h.role ? String(h.role) : '';
-    var who = role === 'npc' ? '臣' : (role === 'player' ? '上' : '记');
-    var text = typeof h === 'string' ? h : (h && (h.content || h.text || h.message || h.line || h.summary)) || '';
-    var delta = h && h.loyaltyDelta != null ? ('忠诚 ' + (Number(h.loyaltyDelta) > 0 ? '+' : '') + h.loyaltyDelta) : '';
-    return '<div class="tmrp-log"><b>' + esc(who) + '</b><span>' + esc(compactText(text, 110) || '无内容') + '</span>' + (delta ? '<em>' + esc(delta) + '</em>' : '') + '</div>';
-  }
-
-  function rightIssueTopicList(){
-    var rows = [];
-    var seen = {};
-    function add(title, type, text){
-      title = String(title || '').trim();
-      if (!title || seen[title]) return;
-      seen[title] = true;
-      rows.push({ title:title, type:type || '朝政', text:text || '' });
-    }
-    getIssues().filter(function(x){ return !issueIsResolved(x); }).slice(0, 8).forEach(function(x){
-      add(x.title, x.category || x.dept || x.severity, x.text || x.detail);
-    });
-    getMemorials().slice(0, 8).forEach(function(x){
-      add(x.title, x.dept || x.type || '奏疏', x.text || x.content);
-    });
-    var gm = window.GM || {};
-    (Array.isArray(gm._ccHeldItems) ? gm._ccHeldItems : []).slice(0, 5).forEach(function(x){
-      add(x.title || x.topic, x.dept || x.type || '留中', x.content || x.detail);
-    });
-    return rows.slice(0, 10);
-  }
-
-  function rightChaoyiRecords(){
-    var gm = window.GM || {};
-    var out = [];
-    (Array.isArray(gm.recentChaoyi) ? gm.recentChaoyi : []).forEach(function(r, i){
-      r = r || {};
-      out.push({ id:'recent-' + i, kind:r.kind || r.mode || '朝议', topic:r.topic || r.title || '未题', decision:r.decision || r.result || '', text:r.line || r.text || r.content || '' });
-    });
-    (Array.isArray(gm._courtRecords) ? gm._courtRecords : []).slice(-8).reverse().forEach(function(r, i){
-      r = r || {};
-      out.push({ id:'court-' + i, kind:r.mode || r.type || '朝议', topic:r.topic || r.title || '朝议记录', decision:r.finalRuling || r.decision || r.result || '', text:r.transcript || r.summary || r.content || '' });
-    });
-    (Array.isArray(gm.qijuHistory) ? gm.qijuHistory : []).forEach(function(r, i){
-      var text = String((r && (r.content || r.text || r.zhengwen)) || '');
-      if (!/朝议|常朝|廷议|御前会议|朔朝/.test(text)) return;
-      out.push({ id:'qiju-' + i, kind:'起居注', topic:r.title || compactText(text, 24) || '朝议', decision:r.date || '', text:text });
-    });
-    return out.slice(0, 6);
   }
 
   function rightSelectedWenduiPerson(){
@@ -395,8 +317,9 @@
 
   function rightWenduiHasUnansweredLetter(name){
     var gm = window.GM || {};
+    var route = typeof window._ltPlayerRoute === 'function' && window._ltPlayerRoute(gm);
     return (Array.isArray(gm.letters) ? gm.letters : []).some(function(l){
-      return l && l._npcInitiated && l.from === name && l._replyExpected && !l._playerReplied && l.status === 'returned';
+      return route && route.readable(l) === 'in' && l._npcInitiated && l.from === name && l._replyExpected && !l._playerReplied && l.status === 'returned';
     });
   }
 
@@ -418,7 +341,7 @@
 
   function rightWenduiIsSeeker(p){
     if (!p || !rightIssueAtCourt(p)) return false;
-    if (p._mourning || p._lastMetTurn === ((window.GM && GM.turn) || 1)) return false;
+    if (p._mourning || p._lastMetTurn === ((window.GM && GM.turn) || 1) || p._lastAudienceDeniedTurn === ((window.GM && GM.turn) || 1)) return false;
     // 单一真源：走 tm-wendui 的 _wdDeriveAudienceAgenda(与旧 UI【有臣求见】筛选、与本文件 rightWenduiSeekReason 同源)。
     // agenda 依赖 _npcCommitments/_wdRewardPunish/loyalty/stress 等真实处境，只挂在真身上→照 :409 取真身。
     var realCh = (typeof findCharByName === 'function' && findCharByName(p.name)) || p;
@@ -526,13 +449,8 @@
       '</div>';
   }
 
-  function renderRightWenduiPanel(){
-    var people = rightIssuePeople();
-    var gm = window.GM || {};
-    var rawPendingAudiences = Array.isArray(gm._pendingAudiences) ? gm._pendingAudiences : [];
-    // 清洗谓词(保留使节/剧本预置/后妃/本朝在场者·滤除混入的明确异势力求见者)。写口统一走 tm-wendui 的唯一
-    // 清洗 mutator(按谓词·非 index)，与旧 UI/各删除点同口，杜绝两套 UI 各持 render-time index 删错人。
-    var _wdKeep = function(q){
+  // 名单与导航红泡共用的只读筛选；角标读取不能清洗队列、补主键或生成新的请见。
+  function rightWenduiKeepPending(q){
       if (!q || !q.name) return false;
       if (!q.isConsort) {
         // 阵营闸(2026-07-04)：滤除旧版混入的明确异势力求见者(外邦君主)·使节/剧本预置/空 faction 者放行·与 tm-wendui 渲染清洗同款
@@ -549,19 +467,38 @@
         try { p = window.findCharByName(q.name); } catch(_) {}
       }
       return !!(p && rightIssueIsPlayerConsort(p));
+  }
+
+  function rightWenduiPendingState(){
+    var gm = window.GM || {};
+    var people = rightIssuePeople();
+    var pendingAudiences = (Array.isArray(gm._pendingAudiences) ? gm._pendingAudiences : []).filter(rightWenduiKeepPending);
+    var queued = new Set();
+    pendingAudiences.forEach(function(q){
+      var p = findPerson(q.name);
+      queued.add(p ? personKey(p) : 'name:' + q.name);
+    });
+    var atCourt = people.filter(rightIssueAtCourt);
+    var seekers = atCourt.filter(function(p){ return !queued.has(personKey(p)) && !queued.has('name:' + p.name) && rightWenduiIsSeeker(p); });
+    var pending = new Set(queued);
+    seekers.forEach(function(p){ pending.add(personKey(p)); });
+    return {
+      queue: pendingAudiences,
+      seekers: seekers,
+      waiting: atCourt.filter(function(p){ return !pending.has(personKey(p)) && !pending.has('name:' + p.name); }),
+      away: people.filter(function(p){ return !rightIssueAtCourt(p); }),
+      count: pending.size
     };
-    var pendingAudiences;
+  }
+
+  function renderRightWenduiPanel(){
+    // 保留既有清洗写口及稳定 _qid；红泡与名单均由上方只读查询派生。
     if (typeof window._wdCleansePendingAudiences === 'function') {
-      window._wdCleansePendingAudiences(_wdKeep);   // 唯一写口·仅在真有剔除时写回
-      pendingAudiences = Array.isArray(gm._pendingAudiences) ? gm._pendingAudiences : [];
-    } else {
-      pendingAudiences = rawPendingAudiences.filter(_wdKeep);   // 兜底：mutator 未载入时不写回·仅供本次渲染
+      window._wdCleansePendingAudiences(rightWenduiKeepPending);
     }
     if (typeof window._wdEnsurePendingQids === 'function') window._wdEnsurePendingQids();   // 渲染前补 _qid(队列按钮按 _qid 定位·非 index)
-    var atCourt = people.filter(rightIssueAtCourt);
-    var seekers = atCourt.filter(rightWenduiIsSeeker);
-    var waiting = atCourt.filter(function(p){ return seekers.indexOf(p) < 0; });
-    var away = people.filter(function(p){ return !rightIssueAtCourt(p); });
+    var pending = rightWenduiPendingState();
+    var pendingAudiences = pending.queue, seekers = pending.seekers, waiting = pending.waiting, away = pending.away;
     var waitingBody = waiting.length ? rightWenduiHydratedList('tmrp-wd-grid', waiting, function(p){
       return rightWenduiPersonCard(p, 'wendui-pick', '');
     }) : '';
@@ -573,6 +510,7 @@
     var queueBody = pendingAudiences.length ? '<div class="tmrp-wd-list">' + pendingAudiences.map(rightWenduiQueueItem).join('') + '</div>' : '';
     var seekerBody = seekers.length ? rightWenduiHydratedList('tmrp-wd-list', seekers, rightWenduiRequestItem) : '';
     return '<div class="tmrp-issue-shell tmrp-wendui">' +
+      '<div class="tmrp-meta" data-wendui-pending-count="' + pending.count + '" title="同一人多条来意保留，人数不重复计算">尚有 ' + pending.count + ' 人请见 · 点选下列人物接见，或暂却／不见。</div>' +
       '<div class="tmrp-summary cols4">' +
         '<div class="tmrp-stat"><b>' + esc(pendingAudiences.length) + '</b><span>候见</span></div>' +
         '<div class="tmrp-stat"><b>' + esc(seekers.length) + '</b><span>求见</span></div>' +
@@ -686,6 +624,63 @@
     return rightArmyFirst(a, ['name','id'], '未名部队');
   }
 
+  function rightArmyCommander(a){
+    return rightArmyFirst(a, ['commander','commanderName','commanderDisplayName','commander_name','general','generalName','leader','leaderName','commandingOfficer','chiefCommander','chiefGeneral','mainGeneral'], '未置统帅');
+  }
+
+  function rightArmyLocation(a){
+    var value = rightArmyFirst(a, ['location','garrison','station','theater','region'], '未置驻地');
+    var regions = (typeof GM !== 'undefined' && GM && GM.mapData && GM.mapData.regions) || [];
+    var region = regions.find(function(r){ return r && (r.id === value || r.name === value); });
+    return (region && region.name) || rightArmyFirst(a, ['locationName','garrisonName'], value);
+  }
+
+  function rightArmySearchState(){
+    var g = window.GM, p = window.P, gen = window._tmLoadGen || 0;
+    var identity = JSON.stringify([g && g.sid, g && g._campaignId, g && g._timelineId]);
+    if (!_rightArmySearch || _rightArmySearch.gm !== g || _rightArmySearch.p !== p || _rightArmySearch.gen !== gen || _rightArmySearch.identity !== identity) {
+      _rightArmySearch = { gm:g, p:p, gen:gen, identity:identity, query:'', token:'army-search-' + (++_rightArmySearchSeq) };
+    }
+    return _rightArmySearch;
+  }
+
+  function rightArmySearchText(value){
+    var text = String(value == null ? '' : value);
+    if (text.normalize) text = text.normalize('NFKC');
+    return text.toLowerCase().trim();
+  }
+
+  function rightFilterArmyRows(rows, query){
+    var words = rightArmySearchText(query).split(/\s+/).filter(Boolean);
+    if (!words.length) return rows;
+    return rows.filter(function(row){
+      var a = row.army;
+      var text = rightArmySearchText([rightArmyName(a), a && a.id, rightArmyCommander(a), rightArmyLocation(a), rightArmyType(a)].join(' '));
+      return words.every(function(word){ return text.indexOf(word) >= 0; });
+    });
+  }
+
+  function rightUpdateArmySearch(input){
+    var shell = input && input.closest && input.closest('[data-army-search-owner]');
+    var search = rightArmySearchState();
+    if (!shell || !shell.isConnected || shell.getAttribute('data-army-search-owner') !== search.token) return;
+    search.query = String(input.value || '');
+    var rows = rightArmyRowsForRender(rightArmyList());
+    var found = rightFilterArmyRows(rows, search.query);
+    var list = shell.querySelector('[data-army-list-token]');
+    if (!list) return;
+    // Invalidate the older deferred hydration before replacing only the list.
+    // Keep the input node, IME composition, focus and selection intact.
+    list.setAttribute('data-army-list-token', 'army-' + (++_rightArmyRenderSeq));
+    list.innerHTML = found.length ? rightArmyGroupsHtml(rightBuildArmyGroups(found), state.selectedArmy)
+      : '<div class="tmrp-empty">未找到匹配部队，请换个名称、统帅、驻地或兵种。</div>';
+    list.scrollTop = 0;
+    var count = shell.querySelector('[data-army-search-count]');
+    if (count) count.textContent = '显示 ' + found.length + ' / ' + rows.length + ' 支';
+    var clear = shell.querySelector('[data-army-search-clear]');
+    if (clear) clear.disabled = !search.query;
+  }
+
   function rightArmyKey(a, idx){
     return String(rightArmyFirst(a, ['id','name'], 'army-' + idx));
   }
@@ -715,11 +710,6 @@
     var ctx = rightArmyContext();
     var mine = raw.filter(function(a){ return rightArmyBelongsToPlayer(a, ctx); });
     return mine.length || !raw.length ? mine : raw;
-  }
-
-  function rightFindArmy(key){
-    var row = rightFindArmyRecord(key, false);
-    return row ? row.army : null;
   }
 
   function rightArmyRowsForRender(armies){
@@ -786,8 +776,8 @@
           var a = row.army;
           var key = row.key;
           var active = key === selectedKey;
-          var commander = rightArmyFirst(a, ['commander','commanderName','commanderDisplayName','commander_name','general','generalName','leader','leaderName','commandingOfficer','chiefCommander','chiefGeneral','mainGeneral'], '未置统帅');
-          var location = rightArmyFirst(a, ['location','garrison','station','theater','region'], '未置驻地');
+          var commander = rightArmyCommander(a);
+          var location = rightArmyLocation(a);
           return '<button type="button" class="tmrp-person ' + (active ? 'active' : '') + '" data-right-action="army-select" data-id="' + attr(key) + '">' +
             '<span class="tmrp-avatar">军</span><span><b>' + esc(rightArmyName(a)) + '</b><span>' + esc(commander) + ' · ' + esc(location) + '</span></span><small>' + esc(rightArmyFmtNum(row.soldiers)) + '</small></button>';
         }).join('');
@@ -880,8 +870,17 @@
 
   function rightArmyMoneyText(a){
     var value = rightArmyFirst(a, ['salary','annualSalary','yearlySalary','upkeep','cost','monthlyCost'], '');
+    var labels = {money:'钱',grain:'粮',cloth:'帛',silver:'银'};
+    if (Array.isArray(value)) {
+      return value.map(function(row){
+        if (!row || typeof row !== 'object') return String(row == null ? '' : row);
+        var kind = row.resource || row.type || row.name || row.currency || '';
+        var amount = row.amount != null ? row.amount : row.value;
+        return (labels[kind] || kind) + ' ' + rightArmyFmtNum(amount) + (row.unit || '') + (row.period ? '／' + row.period : '');
+      }).filter(Boolean).join(' / ') || '未录';
+    }
     if (value && typeof value === 'object') {
-      return Object.keys(value).map(function(k){ return k + ' ' + rightArmyFmtNum(value[k]); }).join(' / ');
+      return Object.keys(value).map(function(k){ return (labels[k] || k) + ' ' + rightArmyFmtNum(value[k]); }).join(' / ');
     }
     if (value !== '') return isFinite(Number(value)) ? rightArmyFmtNum(value) : value;
     return '未录';
@@ -911,7 +910,7 @@
     var mutiny = rightArmyPercent(a, ['mutinyRisk','rebellionRisk'], 0);
     var hot = morale < 45 || supply < 35 || mutiny >= 55;
     var commander = rightArmyFirst(a, ['commander','commanderName','commanderDisplayName','commander_name','general','generalName','leader','leaderName','commandingOfficer','chiefCommander','chiefGeneral','mainGeneral'], '未置统帅');
-    var location = rightArmyFirst(a, ['location','garrison','station','theater','region'], '未置驻地');
+    var location = rightArmyLocation(a);
     var activity = rightArmyActivityText(rightArmyFirst(a, ['activity','state','status','currentAction'], '驻防'));
     // 行军可视化(Wave2·右栏详情卡):在途军队「当前动态」附趋向目的地+进度(取 GM.marchOrders 真进度·同朝野内情抽屉/过回合报告一致)
     try {
@@ -928,11 +927,12 @@
       '<div><span>装备</span><b>' + esc(rightArmyEquipmentText(a)) + '</b></div>' +
       '</div>' +
       rightArmyRows([['当前动态', activity], ['说明', desc], ['所属', rightArmyFaction(a) || '未录'], ['补给/兵变险', Math.round(supply) + ' / ' + Math.round(mutiny)]]) +
+      ((window.TM && TM.CommandAuthority && TM.CommandAuthority.enabled(a)) ? '<div class="tm-command-context" style="font-size:13px;white-space:pre-wrap;line-height:1.8;padding:10px 0;">' + esc(TM.CommandAuthority.describe(a)) + '</div>' : '') +
       rightArmyBar('士气', morale) + rightArmyBar('训练', training) + rightArmyBar('忠诚', loyalty) + rightArmyBar('控制', control) +
       '<table class="tmrp-data-table"><thead><tr><th>项目</th><th>明细</th></tr></thead><tbody>' +
       '<tr><td>兵种构成</td><td>' + esc(rightArmyCompositionText(a.composition || a.unitsComposition || a.units)) + '</td></tr>' +
       '<tr><td>编制（队）</td><td>' + rightArmyUnitsHtml(a) + '</td></tr>' +
-      '<tr><td>岁饷</td><td>' + esc(rightArmyMoneyText(a)) + '</td></tr>' +
+      '<tr><td>饷给</td><td>' + esc(rightArmyMoneyText(a)) + '</td></tr>' +
       '<tr><td>军需</td><td>' + esc(rightArmyFirst(a, ['logistics','supplyState','supplyDepotId'], '未录')) + '</td></tr>' +
       '</tbody></table>' +
       '<div class="tmrp-action-row">' +
@@ -952,32 +952,18 @@
     return s === 'always' ? '若接战·必亲征' : s === 'delegate' ? '若接战·必委之' : '若接战·问我';
   }
 
-  // C4 流寇 UI：军情面板显在场流寇威胁（众/流窜省/势头）·仅有活贼才显（同军情预警 hot 卡范式）
-  function rightRovingCard(){
-    var G = rightSocGM();
-    var list = (Array.isArray(G.rovingRebels) ? G.rovingRebels : []).filter(function(r){ return r && !r.disbanded && (Number(r.strength) || 0) > 0; });
-    if (!list.length) return '';
-    var rows = list.slice(0, 6).map(function(r){
-      var str = Number(r.strength) || 0;
-      var regs = (r.regions && r.regions.length) ? r.regions.slice(0, 4).join('、') : '';
-      var tier = str >= 100000 ? ' · 燎原' : (str >= 30000 ? ' · 势盛' : ' · 啸聚');
-      return '<div class="tmrp-step"><b>' + esc(r.name || '流寇') + '</b>众 ' + esc(rightArmyFmtNum(str)) + (regs ? ' · 流窜 ' + esc(regs) : '') + tier + '</div>';
-    }).join('');
-    return '<section class="tmrp-card hot"><div class="tmrp-card-title"><span>流寇警报</span><small>民变啸聚成军·剿耗军饷战损/抚开赦贼恶例</small></div>' + rows + '</section>';
-  }
+  // C4 流寇卡（旧流寇池）11-21 删旧时删了：流寇只从各州起事来，各股在顶栏、民心页的「进行中民变」里列。
 
   // D1 国祚·崩坏临近度（聚合派生·纯读现有信号·治「干瞪眼看数字线性往下掉」）：
-  //   民变最高级(主死因链·5级=亡)/流寇燎原/皇权低(权臣篡位死因)/度支竭/民心地板 → 派生 0-100 + 具名档(安/隐忧/将危/濒亡) + 点明哪根杠杆在塌。
+  //   民变（股数、众数）/皇权低(权臣篡位死因)/度支竭/民心地板 → 派生 0-100 + 具名档(安/隐忧/将危/濒亡) + 点明哪根杠杆在塌。
   //   守 owner 铁律：这是「失败的可读性图层」·非胜利路线·不加逆天手段·仅让下坡可读。承平无危则不显(不制造无谓焦虑)。
+  //   11-21 删旧：民变不再按五级梯定危度（梯删了），按在的股数、众数算（尺度同原流寇一项：众三十万记满）；流寇、建制两项随旧账删了。
   function rightGuozuoCard(){
     var G = rightSocGM();
     var factors = [];
-    var revolts = (G.minxin && Array.isArray(G.minxin.revolts)) ? G.minxin.revolts.filter(function(r){ return r && (Number(r.level)||0) > 0 && !r._suppressed; }) : [];
-    var maxLv = revolts.reduce(function(m,r){ return Math.max(m, Number(r.level)||0); }, 0);
-    if (maxLv > 0) { var LVCN = ['','流言','聚啸','暴动','起义','改朝']; var _lv = Math.max(1, Math.min(5, Math.round(maxLv))); factors.push({ name:'民变', sev:[0,12,28,50,78,100][_lv]||0, note: revolts.length + ' 处·最烈「' + LVCN[_lv] + '」' }); }
-    var rebels = (Array.isArray(G.rovingRebels) ? G.rovingRebels : []).filter(function(r){ return r && !r.disbanded && (Number(r.strength)||0) > 0; });
-    var rebStr = rebels.reduce(function(s,r){ return s + (Number(r.strength)||0); }, 0);
-    if (rebStr > 0) factors.push({ name:'流寇', sev: Math.min(100, Math.round(rebStr/300000*100)), note: rebels.length + ' 股·众 ' + rightArmyFmtNum(rebStr) });
+    var revolts = (G.minxin && Array.isArray(G.minxin.revolts)) ? G.minxin.revolts.filter(function(r){ return r && r.status === 'ongoing'; }) : [];
+    var revMen = revolts.reduce(function(s,r){ return s + (Number(r.followers != null ? r.followers : r.scale) || 0); }, 0);
+    if (revolts.length) factors.push({ name:'民变', sev: Math.min(100, Math.max(12, Math.round(revMen/300000*100))), note: revolts.length + ' 股·众约 ' + rightArmyFmtNum(revMen) });
     var hq = (G.huangquan && typeof G.huangquan.index === 'number') ? G.huangquan.index : (typeof G.huangquan === 'number' ? G.huangquan : null);
     if (hq != null && hq < 45) factors.push({ name:'皇权', sev: Math.min(100, Math.round((45-hq)/45*100)), note: '皇权 ' + Math.round(hq) + '·权柄下移' });
     var money = (G.guoku && typeof G.guoku.money === 'number') ? G.guoku.money : null;
@@ -996,16 +982,10 @@
     var tier = null; for (var i=0;i<TIERS.length;i++){ if (prox >= TIERS[i][0]) { tier = TIERS[i]; break; } }
     var tierName = tier[1], tierColor = tier[2], barW = Math.max(3, prox);
     var levers = factors.slice(0,3).map(function(f){ return '<div class="tmrp-step"><b>' + esc(f.name) + '</b>' + esc(f.note) + '</div>'; }).join('');
-    // D4 一步之遥(第七轮B)：三处终局临界此前全静默骰点(民变4→5/篡位 cl>0.9/流寇建制)——可升级而未骰中·
-    //   玩家全然不知有多险。此处读侧具名告警(带省份/权臣名/巨寇名真数据)·纯读零改判定逻辑·守「失败可读性图层」铁律。
+    // D4 一步之遥(第七轮B)：终局临界此前全静默骰点——可升级而未骰中·玩家全然不知有多险。此处读侧具名告警(带权臣名真数据)·
+    //   纯读零改判定逻辑·守「失败可读性图层」铁律。民变「距改朝只欠一线」、巨寇「建制立国」两条 11-21 随五级梯与旧账删了。
     var junctures = [];
-    if (maxLv >= 4) {
-      var _lv4regs = revolts.filter(function(r){ return (Number(r.level)||0) >= 4; }).map(function(r){ return r.region || '某地'; }).slice(0, 2).join('、');
-      junctures.push('民变已至「起义」' + (_lv4regs ? '（' + _lv4regs + '）' : '') + '·距改朝只欠一线——剿抚迟则天命移');
-    }
-    if (pm && cl > 0.9) junctures.push((pm.name || '权臣') + '权柄已逾九分·距废立篡夺只欠一线——制衡迟则神器易主');
-    var _builtRebs = (Array.isArray(G._activeRevolts) ? G._activeRevolts : []).filter(function(r){ return r && r.organizationType === 'builtState'; });
-    if (_builtRebs.length) junctures.push((_builtRebs[0].leaderName || _builtRebs[0].name || '巨寇') + '已成建制立国之势·问鼎只在旦夕');
+    if (pm && pm.mode !== 'institutional' && cl > 0.9) junctures.push((pm.name || '权臣') + '权柄已逾九分·距废立篡夺只欠一线——制衡迟则神器易主');
     var juncHtml = junctures.slice(0, 3).map(function(t){ return '<div class="tmrp-step" style="color:#c9645a;"><b>一步之遥</b>' + esc(t) + '</div>'; }).join('');
     return '<section class="tmrp-card hot"><div class="tmrp-card-title"><span>国祚 · ' + esc(tierName) + '</span><small>王朝崩坏临近度·唯延缓·不可逆</small></div>' +
       '<div style="margin:2px 0 7px;"><div style="height:9px;border-radius:5px;background:rgba(0,0,0,.22);overflow:hidden;"><div style="height:100%;width:' + barW + '%;background:' + tierColor + ';"></div></div>' +
@@ -1044,10 +1024,12 @@
     var selectedRow = rightFindArmyRow(rows, state.selectedArmy) || rows[0] || null;
     if (selectedRow) state.selectedArmy = selectedRow.key;
     var selectedKey = selectedRow ? selectedRow.key : '';
-    var groups = rightBuildArmyGroups(rows);
+    var search = rightArmySearchState();
+    var found = rightFilterArmyRows(rows, search.query);
+    var groups = rightBuildArmyGroups(found);
     var listToken = 'army-' + (++_rightArmyRenderSeq);
     var armyTab = state.rightArmyTab === 'overview' ? 'overview' : 'roster';   // 页签早判·默认名册(行12=玩家找的就是名册)·概览页不渲名册不排水合
-    var deferredList = rows.length > RIGHT_ARMY_INITIAL_ROWS;
+    var deferredList = found.length > RIGHT_ARMY_INITIAL_ROWS;
     var syncGroups = deferredList ? rightSliceArmyGroups(groups, RIGHT_ARMY_INITIAL_ROWS) : groups;
     if (deferredList && armyTab === 'roster') rightScheduleArmyListHydration(listToken, groups, selectedKey);
     var armyAlerts = rows.map(function(row){
@@ -1069,8 +1051,10 @@
         (armyAlerts.length > 5 ? '<div class="tmrp-meta">另有 ' + esc(armyAlerts.length - 5) + ' 部待察。</div>' : '') + '</section>'
       : '<section class="tmrp-card"><div class="tmrp-card-title"><span>军情概览</span><small>诸军态势</small></div><div class="tmrp-meta">诸军暂无士气、粮饷或兵变之虞，边防大体安稳。点名册中部队，可于左侧展开军情明细。</div></section>';
     // 页签分栏(2026-07-11·玩家反馈行12——名册压在概览下方要滑动·不够明显)：概览/部队名册两页·镜像 issue-tab 惯例
-    var rosterCard = '<section class="tmrp-card"><div class="tmrp-card-title"><span>部队名册</span><small>点部队·左侧展开军情</small></div>' +
-      (rows.length ? '<div class="tmrp-scroll compact tmrp-army-list" data-army-list-token="' + attr(listToken) + '">' + rightArmyGroupsHtml(syncGroups, selectedKey) + (deferredList ? '<div class="tmrp-meta">余下部队正在载入...</div>' : '') + '</div>' : '<div class="tmrp-empty">麾下暂无军队。</div>') +
+    var rosterCard = '<section class="tmrp-card" data-army-search-owner="' + attr(search.token) + '"><div class="tmrp-card-title"><span>部队名册</span><small>点部队·左侧展开军情</small></div>' +
+      '<div style="display:flex;gap:6px;align-items:center;margin:4px 0 7px"><input type="search" data-army-search aria-label="搜索部队名称、统帅、驻地或兵种" placeholder="搜索部队 / 统帅 / 驻地 / 兵种" value="' + attr(search.query) + '" style="min-width:0;flex:1;width:100%;padding:8px 10px;border:1px solid #8e7547;border-radius:3px;background:#1e1810;color:#f3e5bf;font:inherit;font-size:13px"><button type="button" class="tmrp-btn" data-army-search-clear' + (search.query ? '' : ' disabled') + '>清除</button></div>' +
+      '<div class="tmrp-meta" data-army-search-count role="status" aria-live="polite">显示 ' + esc(found.length) + ' / ' + esc(rows.length) + ' 支</div>' +
+      '<div class="tmrp-scroll compact tmrp-army-list" data-army-list-token="' + attr(listToken) + '">' + (found.length ? rightArmyGroupsHtml(syncGroups, selectedKey) + (deferredList ? '<div class="tmrp-meta">余下部队正在载入...</div>' : '') : '<div class="tmrp-empty">' + (rows.length ? '未找到匹配部队，请换个搜索词。' : '麾下暂无军队。') + '</div>') + '</div>' +
       '</section>';
     return '<div class="tmrp-army-shell">' +
       '<div class="tmrp-summary"><div class="tmrp-stat"><b>' + esc(armies.length) + '</b><span>军队</span></div><div class="tmrp-stat"><b>' + esc(rightArmyFmtNum(total)) + '</b><span>总兵力</span></div><div class="tmrp-stat"><b>' + esc(avgMorale + '/' + avgTraining) + '</b><span>士气/训练</span></div></div>' +
@@ -1080,7 +1064,7 @@
       '</div>' +
       (armyTab === 'roster'
         ? rosterCard
-        : rightGuozuoCard() + armyOverviewCard + rightArmoryCard() + rightRovingCard()) +
+        : rightGuozuoCard() + armyOverviewCard + rightArmoryCard()) +
       '</div>';
   }
 
@@ -1165,6 +1149,11 @@
     return '';   // 无人
   }
 
+  function rightAdminGovernorText(x){
+    if (x.governor) return x.governor;
+    return x.governorUnrecorded ? '任官未详' : '空缺·待补';
+  }
+
   function rightAdminFromDivision(d, faction){
     d = d || {};
     var popObj = (d.population && typeof d.population === 'object') ? d.population : null;
@@ -1174,6 +1163,8 @@
       level: rightAdminLevelLabel(d.level || d.adminLevel || d.regionType || d.type || ''),
       faction: rightFactionDisplay(faction || d.dejureOwner || d.owner || d.factionName || d.faction || ''),
       governor: rightAdminLiveGovernor(d),
+      // 剧本从未记下任官者（没有 governor 字段）显示「任官未详」；写了却为空才是出缺（与方志、执行率管线同口径）
+      governorUnrecorded: !Object.prototype.hasOwnProperty.call(d, 'governor') && !(d.chief || d.holder || d.official),
       position: d.officialPosition || d.office || d.position || '',
       pop: (popObj && (popObj.mouths || popObj.population)) || d.population || detail.mouths || d.pop || 0,
       households: (popObj && popObj.households) || d.households || detail.households || 0,
@@ -1195,7 +1186,7 @@
       if (!d) return;
       out.push(rightAdminFromDivision(d, faction));
     }
-    var ah = (gm.adminHierarchy && Object.keys(gm.adminHierarchy).length ? gm.adminHierarchy : p.adminHierarchy) || null;
+    var ah = (gm.adminHierarchy && Object.keys(gm.adminHierarchy).length ? gm.adminHierarchy : null);   // 区划只留游戏里那份（GM）（2026-11-15）
     if (Array.isArray(ah)) {
       ah.forEach(function(root){ addDivision(root, root && (root.name || root.factionName)); });
     } else if (ah && typeof ah === 'object') {
@@ -1227,7 +1218,7 @@
       var hot = rightAdminNum(x.minxin, 60) < 45 || rightAdminNum(x.corruption, 0) > 55;
       return '<section class="tmrp-card tmrp-admin-card ' + (hot ? 'hot' : '') + '" style="--admin-c:' + ['#c9a84c','#70b097','#8e6aa8','#c95340','#5e8fb3'][i % 5] + '">' +
         '<div class="tmrp-admin-title"><b>' + esc(x.name) + '</b><small>' + esc(x.level) + '<br>' + esc(x.faction || '未录') + '</small></div>' +
-        '<div class="tmrp-mini-grid"><div><span>主官</span><b>' + esc(x.governor || '空缺·待补') + '</b></div><div><span>官职</span><b>' + esc(x.position || '未录') + '</b></div><div><span>人口</span><b>' + esc(rightAdminWan(x.pop)) + '</b></div><div><span>户数</span><b>' + esc(rightAdminWan(x.households)) + '</b></div></div>' +
+        '<div class="tmrp-mini-grid"><div><span>主官</span><b>' + esc(rightAdminGovernorText(x)) + '</b></div><div><span>官职</span><b>' + esc(x.position || '未录') + '</b></div><div><span>人口</span><b>' + esc(rightAdminWan(x.pop)) + '</b></div><div><span>户数</span><b>' + esc(rightAdminWan(x.households)) + '</b></div></div>' +
         rightArmyBar('民心', rightAdminNum(x.minxin, 50)) + rightArmyBar('繁荣', rightAdminNum(x.prosperity, 50)) + rightArmyBar('腐败', rightAdminNum(x.corruption, 0)) +
         rightArmyRows([['地形', x.terrain], ['特产', x.resources], ['税负', x.tax], ['下辖', Array.isArray(x.children) ? x.children.length + ' 处' : '未录']]) +
         '<div class="tmrp-action-row"><button type="button" class="tmrp-btn" data-right-action="admin-edict" data-kind="安民" data-name="' + attr(x.name) + '">安民</button><button type="button" class="tmrp-btn" data-right-action="admin-edict" data-kind="巡按" data-name="' + attr(x.name) + '">巡按</button><button type="button" class="tmrp-btn" data-right-action="admin-edict" data-kind="调粮" data-name="' + attr(x.name) + '">调粮</button><button type="button" class="tmrp-btn primary" data-right-action="admin-edict" data-kind="拟诏" data-name="' + attr(x.name) + '">拟诏</button></div>' +
@@ -1257,7 +1248,7 @@
       '<div class="tmrp-summary"><div class="tmrp-stat"><b>' + esc(items.length) + '</b><span>行政区</span></div><div class="tmrp-stat"><b>' + esc(rightAdminWan(totalPop)) + '</b><span>总人口</span></div><div class="tmrp-stat"><b>' + esc(crisis.length) + '</b><span>危机</span></div></div>' +
       '<section class="tmrp-card"><div class="tmrp-card-title"><span>各方据地</span><small>据有州县的诸方</small></div>' +
       (factions.length ? '<div class="tmrp-chip-list">' + factions.slice(0, 8).map(function(f){ return '<span class="tmrp-pill">' + esc(f) + '</span>'; }).join('') + (factions.length > 8 ? '<span class="tmrp-pill">…</span>' : '') + '</div>' : '<div class="tmrp-meta">疆域归属未录。</div>') + '</section>' +
-      (crisis.length ? '<section class="tmrp-card hot"><div class="tmrp-card-title"><span>区划预警</span><small>民心低 / 腐败高</small></div>' + crisis.slice(0, 4).map(function(x){ return '<div class="tmrp-step"><b>' + esc(x.name) + '</b> 民心 ' + esc(Math.round(rightAdminNum(x.minxin, 0))) + ' · 腐败 ' + esc(Math.round(rightAdminNum(x.corruption, 0))) + ' · ' + esc(x.governor || '空缺·待补') + '</div>'; }).join('') + '</section>' : '') +
+      (crisis.length ? '<section class="tmrp-card hot"><div class="tmrp-card-title"><span>区划预警</span><small>民心低 / 腐败高</small></div>' + crisis.slice(0, 4).map(function(x){ return '<div class="tmrp-step"><b>' + esc(x.name) + '</b> 民心 ' + esc(Math.round(rightAdminNum(x.minxin, 0))) + ' · 腐败 ' + esc(Math.round(rightAdminNum(x.corruption, 0))) + ' · ' + esc(rightAdminGovernorText(x)) + '</div>'; }).join('') + '</section>' : '') +
       (items.length ? '<div class="tmrp-scroll tall" data-admin-list-token="' + attr(listToken) + '">' + rightAdminCardsHtml(syncItems) + (deferredList ? '<div class="tmrp-meta">余下政区正在载入...</div>' : '') + '</div>' : '<section class="tmrp-card empty"><div class="tmrp-empty">天下州县尚未录入舆图。</div></section>') +
       '</div>';
   }
@@ -1337,9 +1328,9 @@
     } catch (_) {}
     return tag;
   }
-  function rightFinanceCascadeItems(kind){
+  function rightFinanceCascadeItems(kind, account, forecast){
     var gm = window.GM || {};
-    var g = gm.guoku || (window.P && P.guoku) || {};
+    var g = account || gm.guoku || (window.P && P.guoku) || {};
     var ledgers = g.ledgers || {};
     var customStats = g._customTaxStats || {};
     var mapKey = kind === 'expense' ? 'sinks' : 'sources';
@@ -1352,13 +1343,13 @@
       Object.keys(m).forEach(function(tag){
         var v = m[tag]; if (!v) return;
         seen[tag] = true;
-        out.push({ name: rightFinanceResolveTagName(tag, customStats) + '·' + u[1], amount: v, note: '本回合结算' });
+        out.push({ name: rightFinanceResolveTagName(tag, customStats) + '·' + u[1], amount: v, note: forecast ? '本期预计' : '本期交割' });
       });
     });
     // 自定义税：仅补 ledger 未枚举到的(去重)·且统一本回合口径(turnAmount·非年化 amount)——
     //   producer 已把自定义税本回合值写进 ledger.sources[sourceTag]，若无条件追加 _customTaxStats.amount 会
     //   同一税列两行且口径混用(本回合 vs 年化)。realized 税已在 seen 里跳过；未 realized 者 turnAmount=0 略过。
-    if (kind !== 'expense') {
+    if (kind !== 'expense' && !account) {
       Object.keys(customStats).forEach(function(k){
         if (seen[k]) return;
         var c = customStats[k]; if (!c) return;
@@ -1386,32 +1377,42 @@
   function renderFinanceRich(){
     var root = rightFinanceRoot();
     var g = root.guoku || {};
+    var statement = null;
+    if(window.FiscalEngine && FiscalEngine.readAccountStatement) statement = FiscalEngine.readAccountStatement({game:window.GM || {},account:g,scope:'central'});
+    else if(window.FiscalStatement) statement = FiscalStatement.read({game:window.GM || {},account:g,scope:'central'});
+    if(statement) g = statement.account;
+    var forecast = !!(statement && statement.forecast);
+    var periodLabel = forecast ? '预计' : statement && statement.periodStatus === 'previous' ? '上期' : '本期';
+    var periodNote = (g.turnIncome === null || g.turnExpense === null ? '交割缺项' : forecast ? '预计' : '已交割') + ' · ' + (g.turnDays || 30) + '日';
     var n = root.neitang || {};
     var f = root.fiscal || {};
-    var _rvM = rightFiscalReported('guoku.money', rightFinanceFirst(g, ['stockMoney','money','balance','silver','taicangMoney'], 0), 'good');
+    var _rvM = rightFiscalReported('guoku.money', rightFinanceFirst(g, ['money','stockMoney','balance','silver','taicangMoney'], 0), 'good');
     var money = _rvM.shown;
-    var grain = rightFiscalReported('guoku.grain', rightFinanceFirst(g, ['stockGrain','grain','grainStock','food'], 0), 'good').shown;
-    var cloth = rightFiscalReported('guoku.cloth', rightFinanceFirst(g, ['stockCloth','cloth','clothStock'], ''), 'good').shown;
+    var grain = rightFiscalReported('guoku.grain', rightFinanceFirst(g, ['grain','stockGrain','grainStock','food'], 0), 'good').shown;
+    var cloth = rightFiscalReported('guoku.cloth', rightFinanceFirst(g, ['cloth','stockCloth','clothStock'], ''), 'good').shown;
     var neitang = rightFinanceFirst(n, ['money','balance','silver'], '');
-    var income = rightFiscalReported('fiscal.turnIncome', rightFinanceFirst(g, ['turnIncome','monthlyIncome','income','lastIncome'], rightFinanceFirst(f, ['turnIncome','monthlyIncome','income'], 0)), 'good').shown;
-    var expense = rightFiscalReported('fiscal.turnExpense', rightFinanceFirst(g, ['turnExpense','monthlyExpense','expense','lastExpense'], rightFinanceFirst(f, ['turnExpense','monthlyExpense','expense'], 0)), 'bad').shown;
-    var net = rightAdminNum(income, 0) - rightAdminNum(expense, 0);
-    var _casIncome = rightFinanceCascadeItems('income');
-    var _casExpense = rightFinanceCascadeItems('expense');
-    var incomeFromCascade = _casIncome.length > 0;
-    var expenseFromCascade = _casExpense.length > 0;
+    var _rvIncome = rightFiscalReported('fiscal.turnIncome', statement && g.turnIncome === null ? '待核' : rightFinanceFirst(g, ['turnIncome','monthlyIncome','income','lastIncome'], rightFinanceFirst(f, ['turnIncome','monthlyIncome','income'], 0)), 'good');
+    var income = _rvIncome.shown;
+    var _rvExpense = rightFiscalReported('fiscal.turnExpense', statement && g.turnExpense === null ? '待核' : rightFinanceFirst(g, ['turnExpense','monthlyExpense','expense','lastExpense'], rightFinanceFirst(f, ['turnExpense','monthlyExpense','expense'], 0)), 'bad');
+    var expense = _rvExpense.shown;
+    var _rvFlowBadge = (window.TM && TM.ReportedView) ? TM.ReportedView.badge(_rvIncome.distorted ? _rvIncome : _rvExpense) : '';
+    var net = income === '待核' || expense === '待核' ? '待核' : rightAdminNum(income, 0) - rightAdminNum(expense, 0);
+    var _casIncome = rightFinanceCascadeItems('income', statement ? g : null, forecast);
+    var _casExpense = rightFinanceCascadeItems('expense', statement ? g : null, forecast);
+    var incomeFromCascade = !!statement || _casIncome.length > 0;
+    var expenseFromCascade = !!statement || _casExpense.length > 0;
     var incomeItems = incomeFromCascade ? _casIncome : rightFinanceCollect(['incomeItems','incomes','longTermIncome','recurringIncome','customTaxes','taxes']);
     var expenseItems = expenseFromCascade ? _casExpense : rightFinanceCollect(['expenseItems','expenses','longTermExpense','recurringExpense','fixedExpenses','spendingItems']);
     var _rvBadge = (_rvM.distorted && window.TM && TM.ReportedView) ? TM.ReportedView.badge(_rvM) : '';
     return '<div class="tmrp-finance-shell">' +
-      '<div class="tmrp-summary"><div class="tmrp-stat"><b>' + esc(rightFinanceMoney(money)) + '</b><span>太仓银</span></div><div class="tmrp-stat"><b>' + esc(rightFinanceMoney(grain)) + '</b><span>太仓粮</span></div><div class="tmrp-stat"><b>' + esc(rightFinanceMoney(net)) + '</b><span>本期结余</span></div></div>' +
+      '<div class="tmrp-summary"><div class="tmrp-stat"><b>' + esc(rightFinanceMoney(money)) + '</b><span>太仓银</span></div><div class="tmrp-stat"><b>' + esc(rightFinanceMoney(grain)) + '</b><span>太仓粮</span></div><div class="tmrp-stat"><b>' + esc(rightFinanceMoney(net)) + '</b><span>' + esc(periodLabel) + '结余' + _rvFlowBadge + '</span></div></div>' +
       '<section class="tmrp-card"><div class="tmrp-card-title"><span>库藏' + _rvBadge + '</span><small>国库 / 内帑 / 本回合</small></div>' +
       '<div class="tmrp-mini-grid"><div><span>太仓银</span><b>' + esc(rightFinanceMoney(money)) + '</b></div><div><span>太仓粮</span><b>' + esc(rightFinanceMoney(grain)) + '</b></div><div><span>库存布</span><b>' + esc(rightFinanceMoney(cloth)) + '</b></div><div><span>内帑银</span><b>' + esc(rightFinanceMoney(neitang)) + '</b></div></div></section>' +
-      '<section class="tmrp-card ' + (net < 0 ? 'hot' : '') + '"><div class="tmrp-card-title"><span>本期收支</span><small>' + esc(getTurnText(window.GM && GM.turn)) + '</small></div>' +
-      rightArmyRows([['本期收入', rightFinanceMoney(income)], ['本期支出', rightFinanceMoney(expense)], ['军饷', rightFinanceMoney(rightFinanceFirst(g, ['armyExpense','militaryExpense'], '待核'))], ['宗禄', rightFinanceMoney(rightFinanceFirst(g, ['royalExpense','clanExpense'], '待核'))]]) +
+      '<section class="tmrp-card ' + (net < 0 ? 'hot' : '') + '"><div class="tmrp-card-title"><span>' + esc(periodLabel) + '收支' + _rvFlowBadge + '</span><small>' + esc(periodNote) + '</small></div>' +
+      rightArmyRows([[periodLabel + '收入', rightFinanceMoney(income)], [periodLabel + '支出', rightFinanceMoney(expense)], ['军饷', rightFinanceMoney(rightFinanceFirst(g, ['armyExpense','militaryExpense'], '待核'))], ['宗禄', rightFinanceMoney(rightFinanceFirst(g, ['royalExpense','clanExpense'], '待核'))]]) +
       '<div class="tmrp-action-row"><button type="button" class="tmrp-btn primary" data-right-action="finance-module">帑廪详情</button><button type="button" class="tmrp-btn" data-right-action="finance-old" data-method="extraTax">加派</button><button type="button" class="tmrp-btn" data-right-action="finance-old" data-method="openGranary">开仓</button><button type="button" class="tmrp-btn" data-right-action="finance-old" data-method="loan">借贷</button><button type="button" class="tmrp-btn" data-right-action="finance-old" data-method="advisor">户部参议</button><button type="button" class="tmrp-btn" data-right-action="finance-edict" data-kind="拨内帑">拨内帑</button><button type="button" class="tmrp-btn" data-right-action="finance-edict" data-kind="核饷">核饷</button><button type="button" class="tmrp-btn" data-right-action="finance-edict" data-kind="清查税粮">清查税粮</button></div></section>' +
-      '<section class="tmrp-card"><div class="tmrp-card-title"><span>岁入分项</span><small>' + (incomeItems.length ? esc(incomeItems.length) + ' 项 · ' + (incomeFromCascade ? '本回合级联结算' : '盐课关税田赋等 · (概算)') : '盐课、关税、田赋等') + '</small></div>' + rightFinanceItemList(incomeItems, '暂无岁入分项。') + '</section>' +
-      '<section class="tmrp-card"><div class="tmrp-card-title"><span>岁出分项</span><small>' + (expenseItems.length ? esc(expenseItems.length) + ' 项 · ' + (expenseFromCascade ? '本回合级联结算' : '军饷宗禄工程赈济 · (概算)') : '军饷、宗禄、工程、赈济等') + '</small></div>' + rightFinanceItemList(expenseItems, '暂无岁出分项。') + '</section>' +
+      '<section class="tmrp-card"><div class="tmrp-card-title"><span>岁入分项</span><small>' + (incomeItems.length ? esc(incomeItems.length) + ' 项 · ' + (incomeFromCascade ? periodNote : '盐课关税田赋等 · (概算)') : '盐课、关税、田赋等') + '</small></div>' + rightFinanceItemList(incomeItems, '暂无岁入分项。') + '</section>' +
+      '<section class="tmrp-card"><div class="tmrp-card-title"><span>岁出分项</span><small>' + (expenseItems.length ? esc(expenseItems.length) + ' 项 · ' + (expenseFromCascade ? periodNote : '军饷宗禄工程赈济 · (概算)') : '军饷、宗禄、工程、赈济等') + '</small></div>' + rightFinanceItemList(expenseItems, '暂无岁出分项。') + '</section>' +
       '</div>';
   }
 
@@ -1429,37 +1430,34 @@
   }
 
   function rightWorks(){
-    var gm = window.GM || {};
-    var p = window.P || {};
-    var works = [];
-    function push(w, author, source, sourceIndex){
-      if (!w) return;
-      var meta = { _source: source || '', _sourceIndex: sourceIndex == null ? -1 : sourceIndex };
-      if (typeof w === 'string') {
-        works.push(Object.assign({ title: w, author: author || '无名', content: '', quality: 0 }, meta));
-      } else {
-        works.push(Object.assign({ author: author || w.author || '无名' }, w, meta));
-      }
+    var gm = window.GM || {}, p = window.P || {}, works = [], seen = Object.create(null);
+    function push(w, author, source, index){
+      if (!w || (w.sid && gm.sid && w.sid !== gm.sid)) return;
+      var row = typeof w === 'string' ? {title:w,author:author || '无名',content:'',quality:0} : Object.assign({author:author || w.author || w.creator || '无名'},w);
+      var key = row.id || (String(row.author || '') + '\n' + String(row.title || row.name || ''));
+      if (seen[key]) return;
+      seen[key] = true;
+      works.push(Object.assign(row,{_source:source,_sourceIndex:index}));
     }
-    [
-      ['GM.culturalWorks', gm.culturalWorks],
-      ['GM.works', gm.works],
-      ['GM.wenshiWorks', gm.wenshiWorks],
-      ['P.culturalWorks', p.culturalWorks],
-      ['P.presetWorks', p.presetWorks],
-      ['P.culturalConfig.presetWorks', p.culturalConfig && p.culturalConfig.presetWorks]
-    ].forEach(function(pair){
-      var source = pair[0];
-      var list = Array.isArray(pair[1]) ? pair[1] : [];
-      list.forEach(function(w, idx){ push(w, null, source, idx); });
-    });
-    if (!works.length) {
-      getPeople().forEach(function(c){
-        ['works','writings','documents','memorials'].forEach(function(k){
-          (Array.isArray(c && c[k]) ? c[k] : []).forEach(function(w, idx){ push(w, c.name, 'person.' + (c && c.name || '') + '.' + k, idx); });
-        });
+    function add(rows, source){ (Array.isArray(rows) ? rows : []).forEach(function(w,index){push(w,null,source,index);}); }
+    // The live collection is authoritative even when the player has deliberately emptied it.
+    if (Array.isArray(gm.culturalWorks)) {
+      add(gm.culturalWorks,'GM.culturalWorks');
+      if (gm.running || gm.sid || works.length) return works;
+    }
+    add(gm.works,'GM.works'); add(gm.wenshiWorks,'GM.wenshiWorks');
+    if (works.length) return works;
+    var sc = (Array.isArray(p.scenarios) ? p.scenarios : []).find(function(s){return s && s.id === gm.sid;});
+    if (!sc && p.scenario && (!gm.sid || p.scenario.id === gm.sid)) sc = p.scenario;
+    sc = sc || p;
+    add(sc.culturalWorks,'scenario.culturalWorks');
+    add(sc.presetWorks,'scenario.presetWorks');
+    add(sc.culturalConfig && sc.culturalConfig.presetWorks,'scenario.culturalConfig.presetWorks');
+    if (!works.length) getPeople().forEach(function(c){
+      ['works','writings','documents','memorials'].forEach(function(k){
+        (Array.isArray(c && c[k]) ? c[k] : []).forEach(function(w,index){push(w,c.name,'person.' + (c && c.name || '') + '.' + k,index);});
       });
-    }
+    });
     return works;
   }
 
@@ -1490,7 +1488,7 @@
     var kejuBadge = pk.currentExam ? '科举进行中' : (kejuEnabled ? ('进士 ' + jinshiCount + ' 名') : '未开科');
     return '<div class="tmrp-wenshi-shell">' +
       '<section class="tmrp-card tmrp-keju-hero">' +
-        '<div class="tmrp-card-title"><span>科举</span><small>开科取士·贡士·殿试·授官</small></div>' +
+        '<div class="tmrp-card-title"><span>科举</span><small>取士·考校·放榜·铨授</small></div>' +
         '<div class="tmrp-meta">' + esc(kejuBadge) + (pk.examSubjects ? ' · ' + esc(pk.examSubjects) : '') + '</div>' +
         '<div class="tmrp-action-row"><button type="button" class="tmrp-btn primary" data-right-action="keju-open">入科举主面板</button></div>' +
       '</section>' +
@@ -1512,7 +1510,7 @@
           '<div class="tmrp-card-title"><span>' + esc(title) + '</span><small>' + esc(rightWorkGenreLabel(w.genre || w.type)) + ' · ' + esc(w.triggerCategory || w.category || '文苑') + '</small></div>' +
           '<div class="tmrp-meta">' + esc(author) + ' · ' + esc(w.date || ('T' + (w.turn || '?'))) + ' · ' + esc(w.location || '未录') + '</div>' +
           '<div class="tmrp-meta">' + esc(excerpt || '暂无正文') + '</div>' +
-          '<div class="tmrp-chip-list"><span class="tmrp-pill">品 ' + esc(Math.round(Number(w.quality) || 0)) + '</span><span class="tmrp-pill">' + esc(rightWorkRiskLabel(w.politicalRisk || w.risk)) + '</span>' + (w.theme ? '<span class="tmrp-pill">' + esc(w.theme) + '</span>' : '') + '</div>' +
+          '<div class="tmrp-chip-list"><span class="tmrp-pill">' + esc(Number(w.quality) > 0 ? '品 ' + Math.round(Number(w.quality)) : '未品') + '</span><span class="tmrp-pill">' + esc(rightWorkRiskLabel(w.politicalRisk || w.risk)) + '</span>' + (w.theme ? '<span class="tmrp-pill">' + esc(w.theme) + '</span>' : '') + '</div>' +
           rightArmyRows([['创作背景', w.narrativeContext || w.background], ['政治暗线', w.politicalImplication || w.implication]]) +
           '<div class="tmrp-action-row"><button type="button" class="tmrp-btn" data-right-action="work-detail" data-index="' + attr(i) + '">详情</button><button type="button" class="tmrp-btn" data-right-action="work-action" data-index="' + attr(i) + '" data-work-action="appreciate">赏析</button><button type="button" class="tmrp-btn" data-right-action="work-action" data-index="' + attr(i) + '" data-work-action="inscribe">题序</button><button type="button" class="tmrp-btn" data-right-action="work-action" data-index="' + attr(i) + '" data-work-action="echo">追和</button><button type="button" class="tmrp-btn" data-right-action="work-action" data-index="' + attr(i) + '" data-work-action="circulate">传抄</button>' + (w.isForbidden ? '<button type="button" class="tmrp-btn primary" data-right-action="work-action" data-index="' + attr(i) + '" data-work-action="unban">解禁</button>' : '<button type="button" class="tmrp-btn ' + (hot ? 'primary' : '') + '" data-right-action="work-action" data-index="' + attr(i) + '" data-work-action="ban">查禁</button>') + '</div>' +
           '</div></section>';
@@ -1548,7 +1546,7 @@
       return;
     }
     var labels = { appreciate:'赐阅赏析', inscribe:'御题赐序', echo:'追和', circulate:'传抄', ban:'查禁', unban:'解禁' };
-    rightAddEdictSuggestion('文事艺府', w.author || '文苑', labels[wa] || wa, (labels[wa] || wa) + '《' + (w.title || w.name || '无题') + '》');
+    rightAddEdictSuggestion('文事艺府', '御前', labels[wa] || wa, (labels[wa] || wa) + '《' + (w.title || w.name || '无题') + '》');
     toast('已纳入诏书建议库：' + (labels[wa] || wa));
   }
 
@@ -1616,7 +1614,7 @@
     var hot = list.filter(function(item){ return /危|乱|叛|灾|兵|饷|腐|急|警|hot|warn/i.test(String(item.type || '') + String(item.title || '') + String(item.text || '')); }).length;
     return '<div class="tmrp-rumor-shell">' +
       '<div class="tmrp-summary"><div class="tmrp-stat"><b>' + esc(list.length) + '</b><span>风闻</span></div><div class="tmrp-stat"><b>' + esc(hot) + '</b><span>待察</span></div><div class="tmrp-stat"><b>' + esc(state.eventLookback || 3) + '</b><span>回合</span></div></div>' +
-      '<section class="tmrp-card"><div class="tmrp-card-title"><span>风闻情报</span><small>近事、邸报、人物与势力活动摘要</small></div><div class="tmrp-meta">这里读取事件栏同源数据，不另造静态传闻。可继续转入史官实录查看完整档案。</div></section>' +
+      '<section class="tmrp-card"><div class="tmrp-card-title"><span>风闻情报</span><small>近事、邸报、人物与势力活动摘要</small></div><div class="tmrp-meta">街巷传言、臣僚私语与远方来报汇于此处。言之凿凿，也未必就是实情。</div></section>' +
       (list.length ? '<div class="tmrp-scroll tall">' + list.map(function(item){
         var cls = /危|乱|叛|灾|兵|饷|腐|急|警|hot|warn/i.test(String(item.type || '') + String(item.title || '') + String(item.text || '')) ? 'hot' : '';
         return '<section class="tmrp-card ' + cls + '"><div class="tmrp-card-title"><span>' + esc(item.title || '未题') + '</span><small>' + esc(item.type || '近事') + ' · T' + esc(item.turn || '') + '</small></div><div class="tmrp-meta">' + esc(item.text || item.detail || item.time || '') + '</div></section>';
@@ -1629,8 +1627,8 @@
     var gm = window.GM || {};
     var p = window.P || {};
     // 单一真相源:渲染前从人物 officialTitle 派生官制树任职者(状态未变则跳过)
-    try { if (typeof window._offSyncHoldersFromChars === 'function') window._offSyncHoldersFromChars(((window.GM&&window.GM.chars||[]).some(function(c){return c&&c.alive!==false&&c.officialTitle;})?{ force: true }:{ ifChanged: true })); } catch (_) {}
-    if (Array.isArray(gm.officeTree) && gm.officeTree.length) return gm.officeTree;
+    try { if (typeof window._offSyncHoldersFromChars === 'function') window._offSyncHoldersFromChars({readOnly:true}); } catch (_) {}
+    if (Array.isArray(gm.officeTree)) return gm.officeTree;
     if (Array.isArray(p.officeTree) && p.officeTree.length) return p.officeTree;
     if (p.government && Array.isArray(p.government.nodes) && p.government.nodes.length) return p.government.nodes;
     if (p.government && p.government.officeTree) {
@@ -1763,8 +1761,8 @@
 
   var titles = {
     pcdebug: 'Party/Class Observability',
-    ol: '纲纪总览',
-    issue: '政务问对',
+    ol: '阶层与党派',
+    issue: '问对与朝议',
     policy: '文事科举',
     office: '钉选臣僚',
     army: '军务边防',
@@ -2583,7 +2581,17 @@
   function bindRightPanelActions(host){
     if (!host || host.__phase8RightPanelActions) return;
     host.__phase8RightPanelActions = true;
+    host.addEventListener('compositionstart', function(e){ if (e.target && e.target.matches('[data-army-search]')) e.target._tmArmyComposing = true; });
+    host.addEventListener('compositionend', function(e){ if (e.target && e.target.matches('[data-army-search]')) { e.target._tmArmyComposing = false; rightUpdateArmySearch(e.target); } });
+    host.addEventListener('input', function(e){ if (e.target && e.target.matches('[data-army-search]') && !e.isComposing && !e.target._tmArmyComposing) rightUpdateArmySearch(e.target); });
     host.addEventListener('click', function(e){
+      var clear = e.target && e.target.closest ? e.target.closest('[data-army-search-clear]') : null;
+      if (clear) {
+        e.preventDefault(); e.stopPropagation();
+        var shell = clear.closest('[data-army-search-owner]'), input = shell && shell.querySelector('[data-army-search]');
+        if (input) { input.value = ''; rightUpdateArmySearch(input); input.focus(); }
+        return;
+      }
       var btn = e.target && e.target.closest ? e.target.closest('[data-right-action]') : null;
       if (!btn) return;
       e.preventDefault();
@@ -2601,6 +2609,10 @@
   bridge.rightrail.titles = titles;
   bridge.rightrail.handleRightPanelAction = handleRightPanelAction;
   bridge.rightrail.bindRightPanelActions = bindRightPanelActions;
+  bridge.rightrail.pendingAudiences = rightWenduiPendingState;
+  // 通志页脚动作复用同一个诏书建议写入口（它同时记玩家行为信号），「本方」判定也与右栏一致
+  bridge.rightrail.addEdictSuggestion = rightAddEdictSuggestion;
+  bridge.rightrail.playerFactionNames = rightCollectPlayerFactionNames;
   bridge.rightrail.rightCloseArmyFlyout = rightCloseArmyFlyout;
   bridge.rightrail.rightOpenArmyFlyout = rightOpenArmyFlyout;
   bridge.rightrail.refreshArmyFlyout = typeof refreshArmyFlyout === "function" ? refreshArmyFlyout : null;

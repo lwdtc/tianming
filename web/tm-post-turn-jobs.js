@@ -40,6 +40,33 @@ var _POST_TURN_SAVE_REQUIRED_IDS = {
   sc25c: true
 };
 
+function _tmCaptureWorldLease() {
+  return {
+    gmRef: (typeof GM !== 'undefined') ? GM : null,
+    pRef: (typeof P !== 'undefined') ? P : null,
+    campaignId: (typeof GM !== 'undefined' && GM && GM._campaignId) || '',
+    timelineId: (typeof GM !== 'undefined' && GM && GM._timelineId) || '',
+    sid: (typeof GM !== 'undefined' && GM && GM.sid) || '',
+    turn: (typeof GM !== 'undefined' && GM && GM.turn) || 0,
+    loadGen: (typeof window !== 'undefined' && window._tmLoadGen) || 0
+  };
+}
+
+function _tmWorldLeaseCurrent(lease) {
+  if (!lease || typeof GM === 'undefined' || typeof P === 'undefined') return false;
+  return GM === lease.gmRef && P === lease.pRef &&
+    String((GM && GM._campaignId) || '') === String(lease.campaignId || '') &&
+    String((GM && GM._timelineId) || '') === String(lease.timelineId || '') &&
+    String((GM && GM.sid) || '') === String(lease.sid || '') &&
+    Number((GM && GM.turn) || 0) === Number(lease.turn || 0) &&
+    (((typeof window !== 'undefined' && window._tmLoadGen) || 0) === lease.loadGen);
+}
+
+if (typeof window !== 'undefined') {
+  window._tmCaptureWorldLease = _tmCaptureWorldLease;
+  window._tmWorldLeaseCurrent = _tmWorldLeaseCurrent;
+}
+
 function _isCriticalPostTurnJob(job) {
   return !!(job && _POST_TURN_CRITICAL_IDS[job.id]);
 }
@@ -62,7 +89,7 @@ function _snapshotTurnAiResultsForPostTurn() {
 }
 
 /** 方向 8：SC_L2_AI·每 5 回合 AI 语义化情景摘要 */
-async function _scL2AIGenerate(turnOverride) {
+async function _scL2AIGenerate(turnOverride, lease) {
   if (!GM || !P || !P.ai || !P.ai.key) return;
   // 【记忆管家 agent·S2/S4】开关开且未回落时 L2 rollup 由记忆管家接管·此 pass 跳过(shouldHandle 每回合缓存决策·与 followup 两处一致·模块缺失/连失回落则仍跑)
   if (typeof TM !== 'undefined' && TM.MemorySteward && TM.MemorySteward.shouldHandle(GM)) return;
@@ -85,7 +112,7 @@ async function _scL2AIGenerate(turnOverride) {
   if (bucketShiji.length) {
     tpL2 += '<shiji-history>\n';
     bucketShiji.forEach(function(s){
-      tpL2 += '  <turn n="' + s.turn + '">' + ((s.shizhengji || s.shilu_text || '').substring(0, 500)) + '</turn>\n';
+      tpL2 += '  <turn n="' + s.turn + '">' + ((window.TM && TM.AIResultContract ? TM.AIResultContract.historyText(s.shizhengji || s.shilu_text || '') : String(s.shizhengji || s.shilu_text || '')).substring(0, 500)) + '</turn>\n';
     });
     tpL2 += '</shiji-history>\n';
   }
@@ -109,6 +136,7 @@ async function _scL2AIGenerate(turnOverride) {
       { role: 'system', content: '你是天命游戏的史官·专长将散乱事件压缩为精炼的情景纲要·保留因果与情绪而非堆砌细节。' },
       { role: 'user', content: tpL2 }
     ], 3000, null, 'primary', { priority: 'background' });
+    if (lease && !_tmWorldLeaseCurrent(lease)) return;
     var parsedL2 = extractJSON(respL2);
     if (parsedL2 && parsedL2.summary) {
       // 替换或新增
@@ -166,7 +194,7 @@ async function _scL2AIGenerate(turnOverride) {
 }
 
 /** 方向 9：SC_L3_CONDENSE·每 30 回合 AI 年代纲要 */
-async function _scL3Condense(turnOverride) {
+async function _scL3Condense(turnOverride, lease) {
   if (!GM || !P || !P.ai || !P.ai.key) return;
   // 【记忆管家 agent·S2/S4】开关开且未回落时 L3 rollup 由记忆管家接管·此 pass 跳过(shouldHandle 每回合缓存决策·与 followup 两处一致·模块缺失/连失回落则仍跑)
   if (typeof TM !== 'undefined' && TM.MemorySteward && TM.MemorySteward.shouldHandle(GM)) return;
@@ -199,6 +227,7 @@ async function _scL3Condense(turnOverride) {
       { role: 'system', content: '你是天命游戏的编年史官·写年代纲要如《资治通鉴》综述·提炼主题与因果·非流水记事。' },
       { role: 'user', content: tpL3 }
     ], 4000, null, 'primary', { priority: 'background' });
+    if (lease && !_tmWorldLeaseCurrent(lease)) return;
     var parsedL3 = extractJSON(respL3);
     if (parsedL3 && parsedL3.theme) {
       var _l3Meta = null;
@@ -253,7 +282,7 @@ async function _scL3Condense(turnOverride) {
 }
 
 /** 方向 12：SC_REFLECT·对比上回合预测 vs 本回合实际·生成反省记录 */
-async function _scReflect(turnOverride, turnResultsOverride) {
+async function _scReflect(turnOverride, turnResultsOverride, lease) {
   if (!GM || !P || !P.ai || !P.ai.key) return;
   var jobTurn = turnOverride || (GM._postTurnJobs && GM._postTurnJobs.turn) || GM.turn || 0;
   var _turnResults = turnResultsOverride || GM._turnAiResults || {};
@@ -288,6 +317,7 @@ async function _scReflect(turnOverride, turnResultsOverride) {
       { role: 'system', content: '你是一个自省的 AI·客观比较预测与实际·提炼教训·不避讳自己的错误。' },
       { role: 'user', content: tpR }
     ], 1500, null, 'primary', { priority: 'background' });
+    if (lease && !_tmWorldLeaseCurrent(lease)) return;
     var parsedR = extractJSON(respR);
     if (parsedR && parsedR.lesson) {
       if (!GM._aiReflections) GM._aiReflections = [];
@@ -389,20 +419,144 @@ function _ensurePostTurnJobQueue() {
 
 // Phase 4 P3·post-turn DAG·_enqueuePostTurnJob 支持 dependsOn:['sc28', 'sc25c'] 正式 API
 // 与 _awaitPostTurnJobsById 互补·dependsOn 在入队时声明·调度时自动 await 前置
+function _runPostTurnJobAttempt(job) {
+  if (!job) return Promise.resolve({ ok: false, error: new Error('post-turn job missing') });
+  if (job.status === 'running' && job.promise) return job.promise;
+  if (job.status === 'done' && job.promise) return job.promise;
+  if (job.status === 'failed' && job.promise) return job.promise;
+  job.status = 'running';
+  job.failureObserved = false;
+  job.attempts = (job.attempts || 0) + 1;
+  job.totalAttempts = (job.totalAttempts || 0) + 1;
+  job.promise = Promise.resolve().then(async function() {
+    var value = await job.run();
+    if (value && value.ok === false) {
+      var error = value.error instanceof Error ? value.error : new Error('后台任务返回失败：' + job.id);
+      error.code = error.code || 'post-turn-result-failed'; throw error;
+    }
+    return value;
+  }).then(function(value) {
+    job.status = 'done';
+    job.value = value;
+    job.lastError = null;
+    // A settled receipt can be awaited again, but its runner must not retain
+    // a completed turn's context and rollback snapshots through detached jobs.
+    // Failed/retryable jobs keep their runner and lease for an explicit retry.
+    job.run = null;
+    return { ok: true, value: value, attempt: job.attempts, totalAttempt: job.totalAttempts, retryCycle: job.retryCycle || 0 };
+  }, function(error) {
+    job.lastError = error;
+    job.status = job.attempts < job.maxAttempts ? 'retryable' : 'failed';
+    try {
+      if (typeof recordMemoryDiagnostic === 'function') recordMemoryDiagnostic('post_turn_job', {
+        id: job.id,
+        status: job.status,
+        attempt: job.attempts,
+        maxAttempts: job.maxAttempts,
+        error: String(error && error.message || error)
+      });
+    } catch(_) {}
+    _dbg('[PostTurn]' + job.id + ' failed attempt ' + job.attempts + '/' + job.maxAttempts + ':', error);
+    return { ok: false, error: error, attempt: job.attempts, totalAttempt: job.totalAttempts, retryCycle: job.retryCycle || 0, retryable: job.status === 'retryable' };
+  });
+  return job.promise;
+}
+
+function _rearmTerminalPostTurnJob(job) {
+  if (!job || job.status !== 'failed' || !job.failureObserved) return false;
+  if (!Array.isArray(job.terminalFailures)) job.terminalFailures = [];
+  job.terminalFailures.push({
+    cycle: job.retryCycle || 0,
+    attempts: job.attempts || 0,
+    totalAttempts: job.totalAttempts || job.attempts || 0,
+    error: String(job.lastError && (job.lastError.message || job.lastError) || 'unknown')
+  });
+  if (job.terminalFailures.length > 5) job.terminalFailures = job.terminalFailures.slice(-5);
+  job.retryCycle = (job.retryCycle || 0) + 1;
+  job.attempts = 0;
+  job.status = 'retryable';
+  job.promise = null;
+  job.failureObserved = false;
+  try {
+    if (typeof recordMemoryDiagnostic === 'function') recordMemoryDiagnostic('post_turn_job_rearmed', {
+      id: job.id,
+      retryCycle: job.retryCycle,
+      totalAttempts: job.totalAttempts || 0
+    });
+  } catch(_) {}
+  return true;
+}
+
+function _postTurnJobPromiseForWait(job) {
+  if (!job) return Promise.resolve({ ok: false, error: new Error('post-turn job missing') });
+  // 第一次等待负责把失败明确交给调用者；只有该失败已经被观察过，下一次保存/过回合才重建 Promise。
+  // 达到 maxAttempts 的终态失败也必须能由下一次显式操作开启一个新周期，不能永久复用旧失败 Promise 锁死会话。
+  if (job.status === 'failed' && job.failureObserved) _rearmTerminalPostTurnJob(job);
+  if (job.status === 'retryable' && job.failureObserved) return _runPostTurnJobAttempt(job);
+  if (!job.promise) return _runPostTurnJobAttempt(job);
+  return job.promise;
+}
+
+async function _awaitPostTurnBatch(waiting, label) {
+  return Promise.all(waiting.map(function(job) {
+    return _postTurnJobPromiseForWait(job).then(function(result) {
+      if (result && result.ok === false) {
+        job.failureObserved = true;
+        var status = Number(result.error && result.error.status) || 0;
+        var error = new Error(label + job.id + (status ? '（HTTP ' + status + '）' : '') + '；必要记忆未完成，未宣布成功');
+        error.code = 'post-turn-critical-failed'; error.status = status;
+        error.postTurnFailures = [{ id:job.id, error:result.error, retryable:!!result.retryable, attempt:result.attempt }];
+        throw error;
+      }
+      return result;
+    });
+  }));
+}
+function _collectPostTurnFailures(waiting, results) {
+  var failed = [];
+  (results || []).forEach(function(result, index) {
+    if (result && result.ok === false) {
+      var job = waiting[index];
+      if (job) job.failureObserved = true;
+      failed.push({ id: job && job.id, error: result.error, retryable: !!result.retryable, attempt: result.attempt });
+    }
+  });
+  return failed;
+}
+
 function _enqueuePostTurnJob(id, fn, opts) {
   var q = _ensurePostTurnJobQueue();
   if (!q || typeof fn !== 'function') return null;
+  var lease = _tmCaptureWorldLease();
   var dependsOn = (opts && Array.isArray(opts.dependsOn)) ? opts.dependsOn : null;
-  var wrappedFn = dependsOn ? async function() {
-    try { await _awaitPostTurnJobsById(dependsOn); } catch(_dE) { _dbg('[PostTurn DAG] await deps fail for ' + id + ':', _dE); }
-    return fn();
-  } : fn;
-  var p = Promise.resolve().then(wrappedFn).catch(function(e){
-    try { if (typeof recordMemoryDiagnostic === 'function') recordMemoryDiagnostic('post_turn_job', { id: id, status: 'fail', error: String(e && e.message || e) }); } catch(_) {}
-    _dbg('[PostTurn]' + id + ' failed:', e);
-  });
-  q.pending.push({ id: id, promise: p, dependsOn: dependsOn });
-  return p;
+  var wrappedFn = async function() {
+    if (dependsOn) {
+      await _awaitPostTurnJobsById(dependsOn);
+    }
+    if (!_tmWorldLeaseCurrent(lease)) return { stale: true };
+    return fn(lease);
+  };
+  var configuredAttempts = Number(opts && opts.maxAttempts);
+  var maxAttempts = Number.isFinite(configuredAttempts) && configuredAttempts > 0
+    ? Math.floor(configuredAttempts)
+    : ((_isCriticalPostTurnJob({ id: id }) || _isSaveRequiredPostTurnJob({ id: id })) ? 3 : 2);
+  var job = {
+    id: id,
+    run: wrappedFn,
+    promise: null,
+    dependsOn: dependsOn,
+    lease: lease,
+    status: 'pending',
+    attempts: 0,
+    totalAttempts: 0,
+    maxAttempts: maxAttempts,
+    retryCycle: 0,
+    terminalFailures: [],
+    failureObserved: false,
+    lastError: null
+  };
+  q.pending.push(job);
+  return _runPostTurnJobAttempt(job);
 }
 
 async function _awaitPostTurnJobsById(ids) {
@@ -412,7 +566,14 @@ async function _awaitPostTurnJobsById(ids) {
     return job && ids.indexOf(job.id) >= 0;
   });
   if (!waiting.length) return;
-  await Promise.all(waiting.map(function(job) { return job.promise; }));
+  var results = await _awaitPostTurnBatch(waiting, '关键后台任务失败：');
+  var failed = _collectPostTurnFailures(waiting, results);
+  if (failed.length) {
+    var error = new Error('关键后台任务失败：' + failed.map(function(item) { return item.id; }).join(', '));
+    error.postTurnFailures = failed;
+    throw error;
+  }
+  return results;
 }
 
 function _launchPostTurnJobs() {
@@ -425,23 +586,26 @@ function _launchPostTurnJobs() {
   // 同步任务（不涉及 AI 调用）
   try { _updateFactionArcs(); } catch(e) { _dbg('[PostTurn] factionArcs:', e); }
   // 异步 AI 任务
-  if (jobTurn % 5 === 0) jobs.push({ id: 'l2_ai', fn: async function() {
+  if (jobTurn % 5 === 0) jobs.push({ id: 'l2_ai', fn: async function(lease) {
     await _awaitPostTurnJobsById(['sc25', 'sc28']);
-    return _scL2AIGenerate(jobTurn);
+    if (!_tmWorldLeaseCurrent(lease)) return;
+    return _scL2AIGenerate(jobTurn, lease);
   } });
-  if (jobTurn % 30 === 0) jobs.push({ id: 'l3_condense', fn: async function() {
+  if (jobTurn % 30 === 0) jobs.push({ id: 'l3_condense', fn: async function(lease) {
     await _awaitPostTurnJobsById(['l2_ai']);
-    return _scL3Condense(jobTurn);
+    if (!_tmWorldLeaseCurrent(lease)) return;
+    return _scL3Condense(jobTurn, lease);
   } });
   // 【调用优化·Cut1·降本】自省降频:偏差画像 GM._aiReflections(留 30 条)持久注入 sc0·不必每回合新增·
   //   默认每 3 回合反省一次(比对「距上次反省的预测 vs 现在」=多回合视角·noise 更低)·省 ~2/3 后台反省调用。
   //   P.conf.reflectIntervalTurns 可调(设 1 恢复每回合)。
   var _reflectItv = (typeof P !== 'undefined' && P && P.conf && Number(P.conf.reflectIntervalTurns) > 0) ? Number(P.conf.reflectIntervalTurns) : 3;
-  if (jobTurn % _reflectItv === 0) jobs.push({ id: 'reflect', fn: async function() {
+  if (jobTurn % _reflectItv === 0) jobs.push({ id: 'reflect', fn: async function(lease) {
     await _awaitPostTurnJobsById(['sc25']);
+    if (!_tmWorldLeaseCurrent(lease)) return;
     // 【自我反思 agent·S2】开关开且未回落时 agent 接管(比对 + 维护滚动偏差画像→sc0 注入)·此写死 pass 跳；默认关 / 连失回落 → _scReflect 原样跑零回归
     if (typeof TM !== 'undefined' && TM.ReflectionAgent && TM.ReflectionAgent.shouldHandle(GM)) return TM.ReflectionAgent.run(GM);
-    return _scReflect(jobTurn, turnResultsSnapshot);
+    return _scReflect(jobTurn, turnResultsSnapshot, lease);
   } });
   jobs.forEach(function(j) { _enqueuePostTurnJob(j.id, j.fn); });
   try {
@@ -473,9 +637,21 @@ async function _awaitPostTurnJobs(opts) {
   var waiting = criticalOnly ? pending.filter(_isCriticalPostTurnJob) : pending.slice();
   var remaining = criticalOnly ? pending.filter(function(job) { return !_isCriticalPostTurnJob(job); }) : [];
   _dbg('[PostTurn] wait', waiting.length, criticalOnly ? 'critical jobs' : 'jobs', 'detach', remaining.length);
-  try {
-    if (waiting.length) await Promise.all(waiting.map(function(job) { return job.promise; }));
-  } catch(_e) {}
+  var results = waiting.length ? await _awaitPostTurnBatch(waiting, '关键后台任务失败：') : [];
+  var failed = _collectPostTurnFailures(waiting, results);
+  if (failed.length) {
+    try {
+      if (typeof recordMemoryDiagnostic === 'function') recordMemoryDiagnostic('post_turn_await', {
+        status: 'failed',
+        count: waiting.length,
+        criticalOnly: criticalOnly,
+        failed: failed.map(function(item) { return item.id; })
+      });
+    } catch(_) {}
+    var failure = new Error('关键后台任务失败：' + failed.map(function(item) { return item.id; }).join(', '));
+    failure.postTurnFailures = failed;
+    throw failure;
+  }
   try {
     if (typeof recordMemoryDiagnostic === 'function') {
       recordMemoryDiagnostic('post_turn_await', {
@@ -504,7 +680,13 @@ async function _awaitPostTurnJobsForSave(ids) {
   }
   if (!wanted.length) return;
   _dbg('[PostTurn] wait before save:', wanted.map(function(job) { return job.id || '?'; }).join(','));
-  await Promise.all(wanted.map(function(job) { return job.promise; }));
+  var results = await _awaitPostTurnBatch(wanted, '保存前关键后台任务失败：');
+  var failed = _collectPostTurnFailures(wanted, results);
+  if (failed.length) {
+    var error = new Error('保存前关键后台任务失败：' + failed.map(function(item) { return item.id; }).join(', '));
+    error.postTurnFailures = failed;
+    throw error;
+  }
   if (!Array.isArray(ids) || !ids.length) {
     var saveIds = _postTurnSaveRequiredIds();
     if (Array.isArray(GM._postTurnDetachedJobs)) {
@@ -534,8 +716,10 @@ function _compressOldArchives(limit) {
 
   // 异步 AI 压缩（不阻塞游戏，后台生成更好的摘要替换）
   if (P.ai.key) {
+    var _archiveLease = _tmCaptureWorldLease();
     var prompt = '请将以下历史纪要压缩为一段100字以内的综述：\n' + overflow.map(function(a){ return a.content; }).join('\n');
     callAI(prompt, 300, null, 'primary', { priority: 'background' }).then(function(result) {
+      if (!_tmWorldLeaseCurrent(_archiveLease)) return;
       if (result && GM.memoryArchive[0] && GM.memoryArchive[0].compressed) {
         GM.memoryArchive[0].content = result.substring(0, 200);
         GM.memoryArchive[0].aiCompressed = true;

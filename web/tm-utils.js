@@ -572,7 +572,7 @@ var NotificationSystem = (function() {
       overlay.innerHTML = '<div class="notify-urgent-box">' +
         '<div class="notify-urgent-title">' + (typeof escHtml==='function'?escHtml(title):title) + '</div>' +
         (detail ? '<div class="notify-urgent-detail">' + (typeof escHtml==='function'?escHtml(detail):detail) + '</div>' : '') +
-        '<button class="notify-urgent-btn">\u673A\u5DF2\u77E5\u6089</button>' +
+        '<button class="notify-urgent-btn">朕已知悉</button>' +
         '</div>';
       overlay.querySelector('.notify-urgent-btn').onclick = function() {
         overlay.classList.add('closing');
@@ -589,32 +589,6 @@ function toast(m) { NotificationSystem.flash(m); }
 // 便捷别名
 function notifyPersist(msg, icon) { NotificationSystem.persist(msg, icon); }
 function notifyUrgent(title, detail, onConfirm) { NotificationSystem.urgent(title, detail, onConfirm); }
-
-/** 显示通知历史面板 */
-function showNotificationHistory() {
-  var hist = NotificationSystem.getHistory();
-  var html = '<div style="max-height:400px;overflow-y:auto;">';
-  if (hist.length === 0) {
-    html += '<div style="text-align:center;color:var(--color-foreground-muted);padding:2rem;">\u6682\u65E0\u901A\u77E5</div>';
-  } else {
-    hist.slice().reverse().forEach(function(n) {
-      var levelLabel = n.level === 'urgent' ? '\u2757' : n.level === 'persist' ? '\u2139' : '\u00B7';
-      var levelColor = n.level === 'urgent' ? 'var(--vermillion-400)' : n.level === 'persist' ? 'var(--gold-400)' : 'var(--color-foreground-muted)';
-      var timeStr = new Date(n.time).toLocaleTimeString();
-      html += '<div style="padding:0.3rem 0;border-bottom:1px solid var(--color-border-subtle);font-size:0.78rem;">';
-      html += '<span style="color:' + levelColor + ';">' + levelLabel + '</span> ';
-      html += '<span style="color:var(--color-foreground-muted);font-size:0.71rem;">T' + n.turn + ' ' + timeStr + '</span> ';
-      html += (typeof escHtml==='function'?escHtml(n.msg):n.msg);
-      html += '</div>';
-    });
-  }
-  html += '</div>';
-  if (typeof openGenericModal === 'function') {
-    openGenericModal('\u901A\u77E5\u5386\u53F2', html);
-  } else {
-    showTurnResult(html);
-  }
-}
 
 // 通用输入框（替代 prompt）
 function showPrompt(message, defaultValue, callback) {
@@ -639,8 +613,9 @@ function showPrompt(message, defaultValue, callback) {
   var cancelBtn = document.createElement('button');
   cancelBtn.textContent = '取消';
   cancelBtn.className = 'bt';
+  var closePrompt = function() { if (typeof _tmCloseModalLayer === 'function') _tmCloseModalLayer(overlay); else overlay.remove(); };
   cancelBtn.onclick = function() {
-    overlay.remove();
+    closePrompt();
     if (callback) callback(null);
   };
 
@@ -649,7 +624,7 @@ function showPrompt(message, defaultValue, callback) {
   okBtn.className = 'bt bp';
   okBtn.onclick = function() {
     var val = input.value;
-    overlay.remove();
+    closePrompt();
     if (callback) callback(val);
   };
 
@@ -669,7 +644,8 @@ function showPrompt(message, defaultValue, callback) {
   overlay.appendChild(box);
   document.body.appendChild(overlay);
 
-  setTimeout(function() { input.focus(); }, 100);
+  if (typeof _tmPresentModal === 'function') _tmPresentModal(overlay, cancelBtn.onclick, input);
+  else setTimeout(function() { if (overlay.isConnected !== false) input.focus(); }, 100);
 }
 
 // ============================================================
@@ -719,7 +695,7 @@ function restoreRng(state) {
  * 读取 NPC 认知画像并生成 prompt 就绪片段（由 sc07 在 endturn 生成·随 GM 持久化）
  * 用于回合内 AI 调用（问对/朝议/科议/奏疏回复）为该 NPC 注入"当下信息掌握"。
  * @param {string} name 角色名
- * @param {object} [opts] { short:true 返回 40-60字紧凑版；full 返回 150-200字完整版 }
+ * @param {object} [opts] short 为紧凑版；speakerOnly 为发言人视角，不读取其不知的内情。
  * @returns {string} 可直接拼入 prompt 的段落；无数据则返回空字符串
  */
 function getNpcCognitionSnippet(name, opts) {
@@ -727,6 +703,7 @@ function getNpcCognitionSnippet(name, opts) {
   var cog = window.GM._npcCognition[name];
   if (!cog) return '';
   var short = opts && opts.short;
+  var speakerOnly = opts && opts.speakerOnly;
   var bits = [];
   // 稳定自我画像（无论 short 都注入——全场景口吻一致之关键）
   if (cog.selfIdentity) bits.push('\u81EA\u8BC6\uFF1A' + cog.selfIdentity);
@@ -743,10 +720,11 @@ function getNpcCognitionSnippet(name, opts) {
   if (cog.attitudeTowardsPlayer) bits.push('\u5BF9\u5E1D\uFF1A' + cog.attitudeTowardsPlayer);
   if (!short) {
     if (Array.isArray(cog.knows) && cog.knows.length) bits.push('\u77E5\uFF1A' + cog.knows.slice(0,3).join('\uFF1B'));
-    if (Array.isArray(cog.doesntKnow) && cog.doesntKnow.length) bits.push('\u4E0D\u77E5\uFF1A' + cog.doesntKnow.slice(0,2).join('\uFF1B'));
+    if (!speakerOnly && Array.isArray(cog.doesntKnow) && cog.doesntKnow.length) bits.push('\u4E0D\u77E5\uFF1A' + cog.doesntKnow.slice(0,2).join('\uFF1B'));
     if (cog.worldviewShift) bits.push('\u5FC3\u5883\uFF1A' + cog.worldviewShift);
     if (cog.unspokenConcern) bits.push('\u6697\u62C5\uFF1A' + cog.unspokenConcern);
-    if (cog.infoAsymmetry) bits.push('\u72EC\u77E5\uFF1A' + cog.infoAsymmetry);
+    // sc07 的信息差描述双方各自所知，同一句里可能同时写到本人尚未得知的事。
+    if (!speakerOnly && cog.infoAsymmetry) bits.push('\u72EC\u77E5\uFF1A' + cog.infoAsymmetry);
     if (cog.recentMood) bits.push('\u5FC3\u7EEA\uFF1A' + cog.recentMood);
   }
   // 自作文苑作品（文事系统·NPC 对自己的作品应了如指掌）
@@ -839,6 +817,7 @@ function checkpointRng() {
 // This early-loaded definition is intentionally kept for scripts loaded before
 // tm-edict-lifecycle.js redefines the same helper. Centralize before removing.
 function _getDaysPerTurn() {
+  if (typeof TM !== 'undefined' && TM.SimTime && typeof GM !== 'undefined') { var locked = TM.SimTime.lockedDays(GM); if (locked != null) return locked; }
   if (!P || !P.time) return 30;
   // 新格式：直接读 daysPerTurn
   if (P.time.daysPerTurn && P.time.daysPerTurn > 0) return P.time.daysPerTurn;
@@ -1000,6 +979,23 @@ function uid(){
   return Date.now().toString(36) + _uidSeq.toString(36).padStart(3, '0') + random().toString(36).slice(2,7);
 }
 function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+
+/**
+ * 读取非负整数年龄；0 是合法年龄。数值字符串兼容旧剧本，非法值使用显式 fallback。
+ * @param {Object|number|string|null|undefined} subject
+ * @param {number} fallback
+ * @returns {number|null}
+ */
+function getValidAge(subject, fallback) {
+  var raw = subject && typeof subject === 'object' ? subject.age : subject;
+  var n = typeof raw === 'number' ? raw
+    : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
+  var allowNullFallback = fallback === null;
+  var fb = Number(fallback);
+  if (!Number.isFinite(fb) || fb < 0) fb = 0;
+  if (!Number.isFinite(n) || n < 0) return allowNullFallback ? null : Math.floor(fb);
+  return Math.floor(n);
+}
 
 // Character loyalty must not change without an attributable gameplay reason.
 (function(global){
@@ -1230,7 +1226,10 @@ function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
 function _aiDialogueWordHint(category) {
   category = category || 'cy';
   var r = (typeof _getCharRange === 'function') ? _getCharRange(category) : [150, 300];
-  return '（每条发言约 ' + r[0] + '-' + r[1] + ' 字）';
+  var hint = '（每条发言约 ' + r[0] + '-' + r[1] + ' 字）';
+  // 文风设置（tm-wenfeng.js）：问对、朝议各处都经这里。人物说话默认不跟总设置，返回空串；玩家打开「人物说话也随总设置」才接上
+  try { if (typeof TM !== 'undefined' && TM.Wenfeng) hint += TM.Wenfeng.directive('dialogue'); } catch (_wfE) {}
+  return hint;
 }
 
 /** 对话 max_tokens——按 speakerCount 预留 token 预算（保证多人场景每人都写足字数，不互相挤占）
@@ -1261,21 +1260,6 @@ function _aiDialogueTok(category, speakerCount) {
   return tok;
 }
 
-/** 开关对话字数 debug 日志——在浏览器控制台执行 _toggleDialogueDebug() 开启 */
-function _toggleDialogueDebug() {
-  window._dbgDialogueWC = !window._dbgDialogueWC;
-  console.log('[对话字数 debug]', window._dbgDialogueWC ? '✅ 已开启' : '❌ 已关闭');
-  if (window._dbgDialogueWC) {
-    console.log('当前档位 verbosity =', P.conf.verbosity);
-    console.log('问对自定义值 wdMin/wdMax =', P.conf.wdMin, '/', P.conf.wdMax);
-    console.log('朝议自定义值 cyMin/cyMax =', P.conf.cyMin, '/', P.conf.cyMax);
-    console.log('生效范围:');
-    console.log('  问对 _getCharRange(wd) =', _getCharRange('wd'));
-    console.log('  朝议 _getCharRange(cy) =', _getCharRange('cy'));
-  }
-  return window._dbgDialogueWC;
-}
-
 /** 显示数字——保留 1 位小数，四舍五入；整数不显示小数（AI 读取不变，仅 UI 用） */
 function _fmtNum1(v){
   if (v === undefined || v === null || v === '') return '0';
@@ -1294,6 +1278,10 @@ function escHtml(s){
   if(s===null||s===undefined)return'';
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
+/** 数值默认值：只在值不是有限 number 时回退；显式 0 必须原样保留。 */
+function finiteNumberOr(value, fallback){
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
 /**
  * 所在地别名表：同一城市/宫城的多种叫法。
  * 用于 _isSameLocation 匹配——"紫禁城·乾清宫"/"坤宁宫"/"京师·文渊阁"视为同城。
@@ -1302,7 +1290,8 @@ function escHtml(s){
 var _LOC_ALIASES = {
   '京城': '京城', '京师': '京城', '北京': '京城', '燕京': '京城', '顺天府': '京城',
   '紫禁城': '京城', '皇城': '京城', '宫中': '京城', '内廷': '京城', '禁中': '京城',
-  '南京': '南京', '应天府': '南京', '建康': '南京', '金陵': '南京', '陪都': '南京',
+  // 建康不进此组：绍宋的南京应天府在商丘，建康府是另一座城
+  '南京': '南京', '应天府': '南京', '金陵': '南京', '陪都': '南京',
   '盛京': '盛京', '沈阳': '盛京', '赫图阿拉': '盛京', '辽阳': '盛京',
   '杭州': '杭州', '临安': '杭州', '西湖': '杭州',
   '苏州': '苏州', '姑苏': '苏州', '吴中': '苏州',
@@ -1311,45 +1300,168 @@ var _LOC_ALIASES = {
   '成都': '成都', '蜀京': '成都',
   '汉城': '汉城', '汉阳': '汉城', '首尔': '汉城'
 };
+// 通称，不是实地：哪一朝都指当朝京城，跟着 GM._capital 走。北京、燕京、顺天府、紫禁城是实地，不在此列
+var _LOC_CAPITAL_WORDS = ['京城', '京师', '皇城', '宫中', '内廷', '禁中'];
+// 行在、随驾也不是实地，但指天子此刻所在，跟着人走不跟京城（剧本 locationBindingContract 同此口径）
+var _LOC_COURT_WORDS = { '行在': 1, '行在所': 1, '随驾': 1 };
+
+function _locCourtPlace() {
+  if (typeof GM === 'undefined' || !GM) return '';
+  var chars = GM.chars || [];
+  var live = function(test) { return chars.find(function(c) { return c && c.alive !== false && test(c); }); };
+  var map = GM.mapData || GM.map;
+  var courtId = map && map.locationBindingContract && map.locationBindingContract.courtCharacterId;
+  var leader = GM.playerInfo && GM.playerInfo.factionLeader;
+  var court = (courtId && live(function(c) { return c.id === courtId; }))
+    || (leader && live(function(c) { return c.name === leader; }))
+    || live(function(c) { return c.isPlayer; });
+  return (court && court.location) || '';
+}
+
+function _locAliasOf(part) {
+  if (_LOC_ALIASES[part]) return _LOC_ALIASES[part];
+  // 别名表覆盖更长前缀（如 "紫禁城·乾清宫"）
+  var keys = Object.keys(_LOC_ALIASES);
+  for (var k = 0; k < keys.length; k++) {
+    if (part.indexOf(keys[k]) === 0) return _LOC_ALIASES[keys[k]];
+  }
+  return '';
+}
+
+function _locIsCapitalWord(part) {
+  return _LOC_CAPITAL_WORDS.some(function(word) { return part.indexOf(word) === 0; });
+}
+
+/** 取主地点。literal 为真时通称不再换算成当朝京城（算京城自己的主地点时用，防递归） */
+function _locKey(text, literal) {
+  var parts = text.split(/[·・\/\,，、\s\-—>→→]+/);
+  for (var i = 0; i < parts.length; i++) {
+    var p = (parts[i] || '').trim();
+    if (!p) continue;
+    if (_LOC_COURT_WORDS[p]) {
+      // 「行在·福建」：行在后面写了实地，以实地为准
+      if (p !== '随驾' && parts.slice(i + 1).some(function(x) { return x && x.trim(); })) continue;
+      var court = literal ? '' : _locCourtPlace();
+      return court ? _locKey(String(court).trim(), true) : p;
+    }
+    var key = _locAliasOf(p);
+    if (!key) return p; // 首段未匹配即返回
+    if (key === '京城' && !literal && _locIsCapitalWord(p)) {
+      var cap = (typeof GM !== 'undefined' && GM && (GM._capital || GM.capital)) || '';
+      return cap ? _locKey(String(cap).trim(), true) : key;
+    }
+    return key;
+  }
+  return text;
+}
 /**
  * 把地点字符串规范化到"主地点"——取首段（按 · , /、空格等分割）后查别名表。
  * 例："紫禁城·乾清宫" → "紫禁城" → 查表得 "京城"
  *     "京师·文渊阁" → "京师" → "京城"
  *     "南京·户部衙门" → "南京" → "南京"
  *     "陕西·西安" → "陕西"（未在表中，返回自身）
+ *     "京师"、"宫中" 是通称，取当朝京城的主地点（晚唐即京兆府）；"行在"、"随驾" 取天子此刻所在
  */
 function _normalizeLocation(loc) {
   if (!loc || typeof loc !== 'string') return '';
   var s = String(loc).trim();
   if (!s) return '';
-  // 取首段——按常见分隔符拆分
-  var parts = s.split(/[·・\/\,，、\s\-—>→→]+/);
-  for (var i = 0; i < parts.length; i++) {
-    var p = (parts[i] || '').trim();
-    if (!p) continue;
-    if (_LOC_ALIASES[p]) return _LOC_ALIASES[p];
-    // 别名表覆盖更长前缀（如 "紫禁城·乾清宫"）
-    var keys = Object.keys(_LOC_ALIASES);
-    for (var k = 0; k < keys.length; k++) {
-      if (p.indexOf(keys[k]) === 0) return _LOC_ALIASES[keys[k]];
-    }
-    return p; // 首段未匹配即返回
-  }
-  return s;
+  return _locKey(s, false);
 }
 /**
  * 判定两地是否"视为同地"——同城/同宫室都算。
  * 规则：规范化后首段相等；或一方包含另一方的主键（如两者都含"紫禁城"或"京师"）。
  */
+/** 通称换成实地：京师、宫中是当朝京城，行在、随驾是天子此刻所在；本来就是实地的原样返回 */
+function _locRealPlaceText(text) {
+  var parts = String(text).split(/[·・\/\,，、\s]+/);
+  for (var i = 0; i < parts.length; i++) {
+    var p = (parts[i] || '').trim();
+    if (!p) continue;
+    if (_LOC_COURT_WORDS[p]) {
+      // 「行在·福建」：行在后面写了实地，以实地为准
+      if (p !== '随驾' && parts.slice(i + 1).some(function(x) { return x && x.trim(); })) continue;
+      return _locCourtPlace() || text;
+    }
+    if (_locIsCapitalWord(p) && typeof GM !== 'undefined' && GM) return (GM._capital || GM.capital || text);
+    return text;
+  }
+  return text;
+}
+
+/** 两段地名是否同一地块：两边都落到唯一地块才答得上，否则返回 null 交给文字比。出错也只返回 null */
+function _locSameRegion(a, b) {
+  try {
+    var locs = (typeof window !== 'undefined' && window.TMMapLocations) || (typeof TMMapLocations !== 'undefined' ? TMMapLocations : null);
+    if (!locs || !locs.placeRegionIds || typeof GM === 'undefined' || !GM) return null;
+    var ra = locs.placeRegionIds(a, GM);
+    if (ra.length !== 1) return null;
+    var rb = locs.placeRegionIds(b, GM);
+    return rb.length === 1 ? ra[0] === rb[0] : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 function _isSameLocation(a, b) {
   if (!a && !b) return true;
   if (!a || !b) return false;
+  if (a === b) return true;
+  // 同一最小地块才算同地；粗区、对不上地图的、没有地图的剧本，退回比文字
+  var sameRegion = _locSameRegion(a, b);
+  if (sameRegion !== null) return sameRegion;
   var na = _normalizeLocation(a);
   var nb = _normalizeLocation(b);
   if (na === nb) return true;
   // 原串相互包含亦算（兜底宽松匹配）
   if (a.indexOf(b) >= 0 || b.indexOf(a) >= 0) return true;
   return false;
+}
+
+/** 势力写的都城 → 运行时的京城名。去括注与占位；「北京·紫禁城」两段是一处留首段，「京兆府·长安」是府与城全留 */
+function _tmCleanCapitalName(raw) {
+  var s = String(raw == null ? '' : raw).replace(/[（(][^（）()]*[）)]/g, '').trim();
+  if (!s || /^(无|已无|未知|不详|流动|游牧|行在|随驾)/.test(s)) return '';
+  var parts = s.split(/[·・]/).map(function(x) { return x.trim(); }).filter(Boolean);
+  if (parts.length > 1) {
+    var first = _locKey(parts[0], true);
+    if (parts.every(function(x) { return _locKey(x, true) === first; })) return parts[0];
+  }
+  return s;
+}
+
+/** 从剧本推京城：玩家身份写的 → 本势力写的 → 君主所在（自编剧本常不写都城）。都没有返回空串，内核退回默认 */
+function _tmCapitalFromWorld(g, p) {
+  var pi = (g && g.playerInfo) || (p && p.playerInfo) || {};
+  var facs = (g && g.facs) || [];
+  var chars = (g && g.chars) || [];
+  var fac = facs.find(function(f) { return f && f.isPlayer; })
+    || facs.find(function(f) { return f && (f.name === pi.factionName || f.id === pi.factionId); });
+  var declared = [pi.capital, pi.capitalName, fac && fac.capital, fac && fac.capitalName];
+  for (var i = 0; i < declared.length; i++) {
+    var name = _tmCleanCapitalName(declared[i]);
+    if (name) return name;
+  }
+  var leader = pi.factionLeader || (fac && fac.leader);
+  var ruler = leader && chars.find(function(c) { return c && c.name === leader && c.alive !== false; });
+  return (ruler && _tmCleanCapitalName(ruler.location)) || '';
+}
+
+/** 开局、读档、存档前都走这里：_capital 是全内核读的京城，这里保证它有值且是最新的。只是兜底，出错不许拖垮存读档 */
+function _tmEnsureCapital(g, p) {
+  if (!g) return;
+  try {
+    // 老档的 AI 迁都只写过 GM.capital，它比 _capital 新
+    if (typeof g.capital === 'string' && g.capital && g.capital !== g._capital) {
+      g._capital = g.capital;
+      return;
+    }
+    if (g._capital) return;
+    var name = _tmCapitalFromWorld(g, p);
+    if (name) g._capital = name;
+  } catch (e) {
+    try { if (typeof TM !== 'undefined' && TM.errors && TM.errors.captureSilent) TM.errors.captureSilent(e, '_tmEnsureCapital'); } catch (_) {}
+  }
 }
 
 function _tmCleanIdentityName(value) {
@@ -1422,6 +1534,36 @@ function _tmPlayerFactionNames() {
   return out;
 }
 
+// 运行态角色回执优先；明确离籍是无所属，不可重新套回剧本模板。
+// 只有尚无运行态所属字段的旧档才读单一标记，再读开局模板。先按全册编号匹配，不让同名者抢走身份。
+function _tmPlayerFaction(world, cfg) {
+  var G=world || (typeof GM!=='undefined' ? GM : null);
+  var factions=G && Array.isArray(G.facs) ? G.facs : [];
+  function resolve(info) {
+    if (!info) return null;
+    var id=info.factionId==null ? '' : String(info.factionId).trim();
+    var name=info.factionName==null ? '' : String(info.factionName).trim();
+    if (!id && !name) return null;
+    var matches=factions.filter(function(f){return f && f.id!=null && String(f.id)===(id || name);});
+    if (!matches.length && !id) matches=factions.filter(function(f){return f && f.name===name;});
+    return matches.length===1 ? matches[0] : null;
+  }
+  var current=G && G.playerInfo;
+  if (current && (Object.prototype.hasOwnProperty.call(current,'factionId') ||
+      Object.prototype.hasOwnProperty.call(current,'factionName'))) return resolve(current);
+  var marked=factions.filter(function(f){return f && f.isPlayer;});
+  if (marked.length) return marked.length===1 ? marked[0] : null;
+  var p=cfg || (typeof P!=='undefined' ? P : null);
+  return resolve(p && p.playerInfo);
+}
+function _tmPlayerFactionName(world, cfg) {
+  var f = _tmPlayerFaction(world, cfg);
+  return f && f.name ? f.name : '';
+}
+function _tmIsPlayerFaction(fac, world, cfg) {
+  return !!fac && fac === _tmPlayerFaction(world, cfg);
+}
+
 function _tmCleanFactionName(value) {
   return String(value || '').replace(/[\s·\-—_、，。,.()（）【】\[\]]/g, '').replace(/(朝廷|王朝|政权|汗国|幕府|国)$/g, '').trim();
 }
@@ -1465,9 +1607,17 @@ function _tmIsForeignCourtChar(ch) {
   return !_tmIsPlayerFactionCharLoose(ch);
 }
 
-function _tmIsPlayerConsort(ch) {
+/** 判后妃要比对的玩家名单（已净名）。逐人判一整份名册时先取这一回，再逐个交给 _tmIsPlayerConsort(ch, names)：
+ *  名单要扫一遍全体人物，逐人现扫，几千人的名册就是几百万次（2026-12-01 实测新前端开人物窗、寻人各耗一两百毫秒）。
+ *  一串判断中途不改谁是玩家，结果与逐个现取一样。 */
+function _tmPlayerConsortNames() {
+  return _tmPlayerNames().map(_tmCleanIdentityName).filter(Boolean);
+}
+
+function _tmIsPlayerConsort(ch, playerNamesGiven) {
   if (!ch || ch.alive === false || ch.dead) return false;
-  var playerNames = _tmPlayerNames().map(_tmCleanIdentityName).filter(Boolean);
+  // 第二参只认数组（filter、map 直接传本函数时第二参是下标）
+  var playerNames = Array.isArray(playerNamesGiven) ? playerNamesGiven : _tmPlayerNames().map(_tmCleanIdentityName).filter(Boolean);
   var spouseFields = [ch.spouse, ch.spouseOf, ch.husband, ch.partner, ch.marriedTo, ch.consortOf, ch.belongsTo];
   for (var i = 0; i < spouseFields.length; i++) {
     var v = spouseFields[i];
@@ -1499,6 +1649,7 @@ function _tmIsAtPlayerLocation(ch) {
 
 /** 模糊查找角色（精确→去空格标点→前2字唯一→别名→null） */
 function _fuzzyFindChar(name) {
+  if (typeof TM !== 'undefined' && TM.StartContracts && typeof GM !== 'undefined' && GM.startContext) return TM.StartContracts.resolveCharacter(GM,name);
   if (!name || !GM.chars) return null;
   var n = String(name).trim();
   try {
@@ -1531,12 +1682,216 @@ function _fuzzyFindFac(name) {
   return GM.facs.find(function(f) { return f.name.replace(/[\s·\-—]/g, '') === cl; }) || null;
 }
 
-/** 从 AI 响应文本中提取 JSON（4级降级解析，借鉴 ChongzhenSim） */
+/**
+ * 从 AI 响应文本中解析 JSON：去 markdown 围栏 → 取最外层对象/数组 → 逐层修复（尾逗号/中文引号/未转义换行/截断补闭合）。
+ * 这是全站唯一实现（2026-10-15 从 tm-ai-infra-json.js 并回）：正式游戏与编辑器共用，
+ * 带超大响应 OOM 护栏；并列多个顶层 JSON 时主 JSON 可解则取主、否则退 null。
+ */
+function robustParseJSON(raw) {
+  if (!raw) return null;
+
+  function _balancedJsonAt(text, start) {
+    var opener = text[start];
+    if (opener !== '{' && opener !== '[') return null;
+    var stack = [], inString = false, escaped = false;
+    for (var bi = start; bi < text.length; bi++) {
+      var bc = text[bi];
+      if (escaped) { escaped = false; continue; }
+      if (bc === '\\') { escaped = true; continue; }
+      if (bc === '"') { inString = !inString; continue; }
+      if (inString) continue;
+      if (bc === '{' || bc === '[') stack.push(bc);
+      else if (bc === '}' || bc === ']') {
+        var expected = bc === '}' ? '{' : '[';
+        if (!stack.length || stack.pop() !== expected) return null;
+        if (!stack.length) return { end: bi, text: text.slice(start, bi + 1) };
+      }
+    }
+    return null;
+  }
+
+  function _hasAmbiguousSecondJson(text, after) {
+    for (var si = after; si < text.length; si++) {
+      if (text[si] !== '{' && text[si] !== '[') continue;
+      var second = _balancedJsonAt(text, si);
+      if (!second) continue;
+      try { JSON.parse(second.text); return true; } catch (_) { si = second.end; }
+    }
+    return false;
+  }
+
+  // 2026-06-07·超大响应 OOM 护栏。
+  // 下面的多层修复每步都对整段 raw 做正则 .replace()(全量复制字符串·一次解析约 10~15× raw 的瞬时分配)。
+  // 模型复读/代理失控可吐出数 MB 的 raw·回合「深度推演」阶段 20+ 个 AI 子调用并发各跑一遍·
+  // 瞬时分配叠加可把 Electron 渲染进程内存撑爆 → 深推时突然黑屏、必须重启 App。
+  // 合法子调用响应 ≤8000 tokens(数十 KB)·故超过上限者一律视为失控:只做一次零/低拷贝直解·失败即放弃(交上层截断重修)·绝不进多拷贝修复风暴。
+  // 2026-06-11·安卓 WebView 小堆·解析上限同步收紧(多层正则修复每步全量复制 raw·安卓上更易爆)。合法子调用仅几十 KB。
+  var _rpjIsCap = (function(){ try { if (typeof window !== 'undefined' && window.TM && window.TM.platform && window.TM.platform.kind) return window.TM.platform.kind === 'capacitor'; return !!(typeof window !== 'undefined' && window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); } catch(_) { return false; } })();
+  var MAX_PARSE_LEN = _rpjIsCap ? 262144 : 500000; // 安卓~256KB·桌面~500KB·均远超任何合法子调用·远低于致 OOM 量级
+  if (raw.length > MAX_PARSE_LEN) {
+    try { if (typeof window !== 'undefined' && typeof window._dbg === 'function') window._dbg('[robustParseJSON] 响应过大 ' + raw.length + ' 字符·跳过多层修复防 OOM'); } catch (_) {}
+    try { return JSON.parse(raw); } catch (_e0) {}
+    try {
+      var _objS = raw.indexOf('{'), _arrS = raw.indexOf('[');
+      var _s = _objS >= 0 && (_arrS < 0 || _objS < _arrS) ? _objS : _arrS;
+      var _first = _s >= 0 ? _balancedJsonAt(raw, _s) : null;
+      if (_first && !_hasAmbiguousSecondJson(raw, _first.end + 1)) return JSON.parse(_first.text);
+    } catch (_e1) {}
+    return null;
+  }
+
+  // Layer 1: 去掉 markdown 代码块后直接解析
+  var cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+  try { return JSON.parse(cleaned); } catch(e) {}
+
+  // Layer 2: 提取最外层 { } 或 [ ] 块
+  var objStart = cleaned.indexOf('{');
+  var arrStart = cleaned.indexOf('[');
+  var start = -1, openChar = '', closeChar = '';
+  if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) { start = objStart; openChar = '{'; closeChar = '}'; }
+  else if (arrStart >= 0) { start = arrStart; openChar = '['; closeChar = ']'; }
+  if (start >= 0) {
+    var depth = 0, end = -1, inStr = false, esc = false;
+    for (var i = start; i < cleaned.length; i++) {
+      var c = cleaned[i];
+      if (esc) { esc = false; continue; }
+      if (c === '\\') { esc = true; continue; }
+      if (c === '"') { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (c === openChar) depth++;
+      if (c === closeChar) depth--;
+      if (depth === 0) { end = i; break; }
+    }
+    if (end > start) {
+      var substr = cleaned.substring(start, end + 1);
+      // 两个并列 JSON 对象/数组没有唯一语义；禁止旧贪婪逻辑把它们拼成一块。
+      // 但「主 JSON 完整 + 尾巴残留可解析片段」是 max_tokens 截断后的常见现象——
+      //   模型写到一半被掐，下一段又开始新对象。把这种情况当歧义退回 null 会丢主 JSON，
+      //   跟玩家截图 SC1 报错「ambiguous multiple top-level JSON values」+ 主写回失败的链条吻合。
+      // 修法：主 JSON 优先；只当「主 JSON 自身不可解析」或「尾巴比主 JSON 更大（说明主的可能只是残片）」时
+      //   才视作真歧义退回 null。
+      if (_hasAmbiguousSecondJson(cleaned, end + 1)) {
+        var _mainParsed = null;
+        try { _mainParsed = JSON.parse(substr); } catch(_mainE) {}
+        if (_mainParsed && typeof _mainParsed === 'object') {
+          // 主 JSON 可解 → 尾巴是模型多嘴·静默丢弃（仍留 console.warn 方便诊断）
+          console.warn('[robustParseJSON] 主 JSON 已可解·丢弃尾随可解析片段（疑似截断后多嘴）');
+          return _mainParsed;
+        }
+        console.warn('[robustParseJSON] ambiguous multiple top-level JSON values');
+        return null;
+      }
+      // Layer 2a: 直接尝试
+      try { return JSON.parse(substr); } catch(e2) {}
+      // Layer 2b: 修复尾逗号
+      var fixed = substr.replace(/,\s*([}\]])/g, '$1');
+      try { return JSON.parse(fixed); } catch(e3) {}
+      // Layer 2c: 修复中文引号
+      fixed = fixed.replace(/\u201c|\u201d/g, '"').replace(/\u2018|\u2019/g, "'").replace(/'/g, '"');
+      try { return JSON.parse(fixed); } catch(e4) {}
+      // Layer 2d: 修复未转义换行符
+      fixed = fixed.replace(/(?<!\\)\n/g, '\\n').replace(/(?<!\\)\r/g, '\\r').replace(/(?<!\\)\t/g, '\\t');
+      try { return JSON.parse(fixed); } catch(e5) {}
+      // Phase 1 C-1·Layer 2.5·jsonrepair-style 强化 (项目零依赖·内嵌实现)
+      // 应对·max_tokens 截断的尾部不完整 / 字符串内部含未转义引号 / 缺逗号 / 多余逗号
+      try {
+        var rep = fixed;
+        // 1·删 ASCII 控制字符 (除 \t \n \r 已 escape)
+        rep = rep.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
+        // 2·`}{` / `]{` / `}[` / `][` 之间缺逗号·插入
+        rep = rep.replace(/\}(\s*)\{/g, '},$1{').replace(/\](\s*)\[/g, '],$1[').replace(/\}(\s*)\[/g, '},$1[').replace(/\](\s*)\{/g, '],$1{');
+        // 3·删重复逗号 `,,` 与 `,]` `,}`·已在 Layer 2b 部分处理·再扫一遍
+        rep = rep.replace(/,\s*,+/g, ',').replace(/,\s*([}\]])/g, '$1');
+        try { return JSON.parse(rep); } catch(e6) {}
+        // 4·闭合不匹配的 } / ]·扫从前到后括号深度·结尾补 missing closers
+        var stack25 = [], inStr25 = false, esc25 = false;
+        for (var j = 0; j < rep.length; j++) {
+          var ch = rep[j];
+          if (esc25) { esc25 = false; continue; }
+          if (ch === '\\') { esc25 = true; continue; }
+          if (ch === '"') { inStr25 = !inStr25; continue; }
+          if (inStr25) continue;
+          if (ch === '{' || ch === '[') stack25.push(ch);
+          else if (ch === '}' || ch === ']') stack25.pop();
+        }
+        var tail25 = rep;
+        if (inStr25) tail25 += '"';  // 截断在字符串中间·闭合
+        while (stack25.length) {
+          var open25 = stack25.pop();
+          tail25 += (open25 === '{') ? '}' : ']';
+        }
+        // 修补 trailing comma 后再 parse
+        tail25 = tail25.replace(/,\s*([}\]])/g, '$1');
+        try { return JSON.parse(tail25); } catch(e7) {}
+      } catch(e25) {}
+    }
+  }
+
+  // Layer 2.6·Layer 2 完全失败 (end<0·没闭合 brace)·从 start 截到末尾·按栈补全
+  // 应对·AI 完全没写收尾·`{"events":[{"type":"war"` 这种最严重的 max_tokens 截断
+  if (start >= 0) {
+    try {
+      var trunc = cleaned.substring(start);
+      var stack26 = [], inStr26 = false, esc26 = false;
+      for (var k = 0; k < trunc.length; k++) {
+        var c26 = trunc[k];
+        if (esc26) { esc26 = false; continue; }
+        if (c26 === '\\') { esc26 = true; continue; }
+        if (c26 === '"') { inStr26 = !inStr26; continue; }
+        if (inStr26) continue;
+        if (c26 === '{' || c26 === '[') stack26.push(c26);
+        else if (c26 === '}' || c26 === ']') stack26.pop();
+      }
+      var tail26 = trunc;
+      if (inStr26) tail26 += '"';
+      // 若最后是 `,` 或 `:` 后无值·补 null
+      tail26 = tail26.replace(/,\s*$/, '').replace(/:\s*$/, ':null');
+      while (stack26.length) {
+        var open26 = stack26.pop();
+        tail26 += (open26 === '{') ? '}' : ']';
+      }
+      tail26 = tail26.replace(/,\s*([}\]])/g, '$1');
+      try { return JSON.parse(tail26); } catch(e26b) {}
+    } catch(e26a) {}
+  }
+
+  // Layer 3: 按关键字段分段提取（适用于 AI 返回的半结构化文本）
+  try {
+    var result = {};
+    var fieldPatterns = [
+      { key: 'shizhengji', pattern: /["']?shizhengji["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ },
+      { key: 'zhengwen', pattern: /["']?zhengwen["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ },
+      { key: 'player_status', pattern: /["']?player_status["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ },
+      { key: 'player_inner', pattern: /["']?player_inner["']?\s*[:：]\s*["']([\s\S]*?)["']\s*[,}\n]/ }
+    ];
+    var found = false;
+    fieldPatterns.forEach(function(fp) {
+      var m = cleaned.match(fp.pattern);
+      if (m && m[1]) { result[fp.key] = m[1].trim(); found = true; }
+    });
+    if (found) return result;
+  } catch(e){try{window.TM&&TM.errors&&TM.errors.captureSilent(e,'tm-utils');}catch(_){}}
+
+  // Layer 4: 纯文本回退
+  if (cleaned.length > 20) {
+    console.warn('[robustParseJSON] 所有修复层级失败，使用纯文本回退');
+    return { zhengwen: cleaned.substring(0, 2000), shizhengji: '', player_status: '' };
+  }
+
+  return null;
+}
 /** extractJSON —— 保留为 robustParseJSON 的别名（向后兼容） */
 function extractJSON(text) { return robustParseJSON(text); }
+/** 兼容仍以 RegExp match 数组消费解析结果的旧编辑器调用点；不再执行贪婪截取。 */
+function extractJSONMatch(text, expectedType) {
+  var value = extractJSON(text);
+  if (value == null) return null;
+  if (expectedType === 'array' && !Array.isArray(value)) return null;
+  if (expectedType === 'object' && (Array.isArray(value) || typeof value !== 'object')) return null;
+  return [JSON.stringify(value)];
+}
 /** 调试日志：仅在 P.conf.debugLog 为 true 时输出（兼容旧调用，新代码用 DebugLog.log） */
 function _dbg(){if(P&&P.conf&&P.conf.debugLog)console.log.apply(console,arguments);}
-function gSid(s){var el=_$(s);return el?el.value:(P.scenarios[0]?P.scenarios[0].id:"");}
 var _aiProgressTimer=null;
 var _LOADING_HINTS=['运筹帷幄之中','决胜千里之外','天下大势，分合有时','时来天地皆同力','万事俱备','风云际会','暗潮涌动','大势将至','变局已生','棋局已布'];
 var _loadingMaxPct = 0;  // 单调递增的最大值·防止进度条倒退
@@ -1598,6 +1953,9 @@ function _flushPostTurnModalQueue() {
 }
 
 function showTurnResult(html, idx){
+  // 结束回合仍在事务 commit barrier 内时只暂存结果。最终 autosave + slot_0 都成功后
+  // 由 _tmCommitEndTurnTransaction 放出；失败回滚时丢弃，避免 UI 先宣告一个未提交回合。
+  if (typeof _tmMaybeStageTurnResult === 'function' && _tmMaybeStageTurnResult(html, idx)) return;
   // 后朝进行中·排队延后（朝会结束后再弹）
   if (typeof _isPostTurnActive === 'function' && _isPostTurnActive()) {
     _queuePostTurnModal(function(){ showTurnResult(html, idx); }, '史记');
@@ -1665,10 +2023,10 @@ function _trDetectCritical(sj){
   if (!sj) return tags;
   var t = (sj.shizhengji||'') + ' ' + (sj.shilu||'') + ' ' + (sj.html||'');
   if (/\u6218\u4E8B|\u6218\u5F79|\u653B\u57CE|\u5927\u6377|\u51FA\u5175|\u65CB\u5E08|\u5931\u9677/.test(t)) tags.push({cls:'war', txt:'\u6218 \u4E8B'});
-  if (/\u6B81|\u5D29|\u55E1|\u4EBA\u6BBA|\u75C5\u6B7B|\u81EA\u5208/.test(t)) tags.push({cls:'death', txt:'\u4EBA \u6B81'});
-  if (/\u5BC6\u8C0B|\u963F\u8C0B|\u9634\u8C0B|\u8C0B\u907F/.test(t)) tags.push({cls:'scheme', txt:'\u5BC6 \u8C0B'});
+  if (/殁|崩|薨|宾天|病死|自刎/.test(t)) tags.push({cls:'death', txt:'人 殁'});
+  if (/密谋|阿谋|阴谋|谋逆/.test(t)) tags.push({cls:'scheme', txt:'密 谋'});
   if (/\u515A\u4E89|\u515A\u6D3E|\u4E1C\u6797|\u9609\u515A/.test(t)) tags.push({cls:'faction', txt:'\u515A \u4E89'});
-  if (/\u65F1\u707E|\u6D2A\u707E|\u96EA\u707E|\u9707\u707E|\u75AB|\u7792|\u5929\u706B|\u5730\u9707|\u5929\u5E1D\u6C44/.test(t)) tags.push({cls:'calamity', txt:'\u707E \u5F02'});
+  if (/旱灾|洪灾|雪灾|震灾|疫|蝗|天火|地震|天帝汄/.test(t)) tags.push({cls:'calamity', txt:'灾 异'});
   return tags.slice(0, 4);
 }
 
@@ -1704,17 +2062,7 @@ function _trDownloadTxt(txt, turn){
   a.download='shiji_T'+turn+'.txt';a.click();
   if (typeof toast === 'function') toast('\u5DF2\u5BFC\u51FA');
 }
-function saveP(){
-  // P 永不该拥有 gameState——合法附带只发生在 60s autosave 的克隆件上(save-lifecycle:1327)。
-  // 存量僵尸(旧 fullLoadGame 格式A遗留·整棵旧局 GM 挂 P 随每次持久化序列化=配额爆炸+启动误恢复已弃旧局)
-  // 在写入咽喉一律斩除(2026-07-04 审查定罪)
-  try { if (P && P.gameState) delete P.gameState; } catch(_zg) {} // arch-ok 僵尸字段斩除·裁定见上
-  // 1. 写入 IndexedDB（主存储，无容量限制）
-  if (typeof TM_SaveDB !== 'undefined') {
-    TM_SaveDB.saveProject(_tmStripAiKeyInPlace(deepClone(P))).catch(function(e) {
-      (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveP') : console.warn('[saveP] IndexedDB写入失败:', e); });
-  }
-  // 2. 写入 localStorage 骨架（轻量，<10KB，用于快速启动）
+function _tmPersistLiteSkeleton() {
   try {
     var lite = {
       scenarios: (P.scenarios || []).map(function(s) { return {id:s.id, name:s.name, era:s.era, role:s.role}; }),
@@ -1725,9 +2073,112 @@ function saveP(){
       conf: _tmLiteSafeConf(P.conf),
       _hasFullData: true // 标记：完整数据在IndexedDB
     };
-    localStorage.setItem('tm_P_lite', JSON.stringify(lite));
-    localStorage.removeItem('tm_P');
+    (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem('tm_P_lite', JSON.stringify(lite));
+    (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_P');
   } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveP] localStorage骨架写入失败:') : console.warn('[saveP] localStorage骨架写入失败:', e); }
+}
+
+var _tmLastSavePPrefsSig = '';
+var _tmLastSavePLibSig = '';
+function _tmProjectPersistSignatures() {
+  if (typeof P === 'undefined' || !P) return { prefs: '', lib: '' };
+  var prefs = '';
+  try {
+    prefs = JSON.stringify({ ai: _tmStripAiKeyView(P).ai, conf: _tmLiteSafeConf(P.conf) });
+  } catch (_e) { /* 序列化失败时强制视为变更 */ prefs = String(Date.now()); }
+  var scns = Array.isArray(P.scenarios) ? P.scenarios : [];
+  var parts = [scns.length];
+  for (var i = 0; i < scns.length; i++) {
+    var s = scns[i];
+    if (!s) continue;
+    parts.push(String(s.id || '') + ':' + String(s.name || '') + ':' + (s._officialModified ? 1 : 0) + ':' + (s._dirtyGen || 0));
+  }
+  parts.push(Array.isArray(P.characters) ? P.characters.length : 0);
+  parts.push(Array.isArray(P.factions) ? P.factions.length : 0);
+  return { prefs: prefs, lib: parts.join('|') };
+}
+
+function _tmSavePIfDirty() {
+  if (typeof P === 'undefined' || !P) return false;
+  var sig = _tmProjectPersistSignatures();
+  if (sig.prefs === _tmLastSavePPrefsSig && sig.lib === _tmLastSavePLibSig) return false;
+  if (sig.lib === _tmLastSavePLibSig) return saveP({ light: true });
+  return saveP();
+}
+if (typeof window !== 'undefined') window._tmSavePIfDirty = _tmSavePIfDirty;
+
+function saveP(options){
+  options = options || {};
+  if(window.tianming&&window.tianming.isDesktop&&typeof TM_SaveDB==='undefined')return false;
+  try{if(typeof TM_SaveDB!=='undefined'&&TM_SaveDB.assertWritable)TM_SaveDB.assertWritable();}
+  catch(storageError){console.warn('[saveP] 存储未就绪，已保留旧配置:',storageError&&storageError.message);return false;}
+  // P 永不该拥有 gameState——合法附带只发生在 60s autosave 的克隆件上(save-lifecycle:1327)。
+  // 存量僵尸(旧 fullLoadGame 格式A遗留·整棵旧局 GM 挂 P 随每次持久化序列化=配额爆炸+启动误恢复已弃旧局)
+  // 在写入咽喉一律斩除(2026-07-04 审查定罪)
+  try { if (P && P.gameState) delete P.gameState; } catch(_zg) { /* 忽略不可删僵尸字段 */ } // arch-ok 僵尸字段斩除·裁定见上
+  var _savePFail = function(e) {
+    (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveP') : console.warn('[saveP] IndexedDB写入失败:', e);
+  };
+  // 轻量保存（B1）：只改了 P.conf / P.ai 等机器级配置时，写 tm_P_lite + IDB project_prefs，不重写整份 P。
+  if (options.light === true) {
+    if (typeof TM_SaveDB !== 'undefined' && typeof TM_SaveDB.saveProjectPrefs === 'function') {
+      try {
+        var _prefsView = { ai: _tmStripAiKeyView(P).ai, conf: P.conf || {} };
+        TM_SaveDB.saveProjectPrefs(_prefsView).catch(_savePFail);
+      } catch (_pe) { _savePFail(_pe); }
+    }
+    if (typeof _tmPersistLiteSkeleton === 'function') _tmPersistLiteSkeleton();
+    else {
+      try {
+        (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem('tm_P_lite', JSON.stringify({
+          scenarios: (P.scenarios || []).map(function(s) { return {id:s.id, name:s.name, era:s.era, role:s.role}; }),
+          ai: _tmStripAiKeyView(P).ai,
+          conf: _tmLiteSafeConf(P.conf),
+          _hasFullData: true
+        }));
+        (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_P');
+      } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveP] localStorage骨架写入失败:') : console.warn('[saveP] localStorage骨架写入失败:', e); }
+    }
+    try { if (typeof _tmProjectPersistSignatures === 'function') _tmLastSavePPrefsSig = _tmProjectPersistSignatures().prefs; } catch (_se) { /* 签名更新失败不碍保存 */ }
+    return true;
+  }
+  // 1. 写入 IndexedDB（主存储，无容量限制）
+  if (typeof TM_SaveDB !== 'undefined') {
+    // B2：持久化前剔除未改动官方剧本与其地图模板（浅拷视图，零 deepClone；自建/修改剧本原样完整保留）。
+    var _pPersist = (typeof window !== 'undefined' && window.TMOfficialScenarioLoader && typeof window.TMOfficialScenarioLoader.slimProjectForPersistence === 'function')
+      ? window.TMOfficialScenarioLoader.slimProjectForPersistence(P, (typeof GM !== 'undefined' && GM && GM.sid) || '')
+      : P;
+    // 库已开：交浅视图（只 ai 一层另拷、去 key），put 当场把它结构化克隆进库——落的与「先 deepClone(P) 再剥 key」一样，
+    //   省掉一整份 P 的克隆（2026-12-01 实测绍宋 4.7–7.9 秒，另有几百 MB 的回收）。库还没开，或 P 里有结构化克隆不了的东西
+    //   （库以 DataCloneError 拒收），照旧先克隆（克隆不了退 JSON）再落
+    var _now = TM_SaveDB.saveProjectNow ? TM_SaveDB.saveProjectNow(_tmStripAiKeyView(_pPersist)) : null;
+    if (_now) _now.catch(function(e) {
+      if (e && e.name === 'DataCloneError') return TM_SaveDB.saveProject(_tmStripAiKeyInPlace(deepClone(_pPersist)));
+      throw e;
+    }).catch(_savePFail);
+    else TM_SaveDB.saveProject(_tmStripAiKeyInPlace(deepClone(_pPersist))).catch(_savePFail);
+  }
+  // 2. 写入 localStorage 骨架（轻量，<10KB，用于快速启动）
+  if (typeof _tmPersistLiteSkeleton === 'function') _tmPersistLiteSkeleton();
+  else {
+    try {
+      var lite = {
+        scenarios: (P.scenarios || []).map(function(s) { return {id:s.id, name:s.name, era:s.era, role:s.role}; }),
+        ai: _tmStripAiKeyView(P).ai,
+        conf: _tmLiteSafeConf(P.conf),
+        _hasFullData: true
+      };
+      (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).setItem('tm_P_lite', JSON.stringify(lite));
+      (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_P');
+    } catch(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'saveP] localStorage骨架写入失败:') : console.warn('[saveP] localStorage骨架写入失败:', e); }
+  }
+  try {
+    if (typeof _tmProjectPersistSignatures === 'function') {
+      var _sig = _tmProjectPersistSignatures();
+      _tmLastSavePPrefsSig = _sig.prefs;
+      _tmLastSavePLibSig = _sig.lib;
+    }
+  } catch (_se2) { /* 签名更新失败不碍保存 */ }
   // 桌面 canonical __autosave__.json 只允许完整 P+GM 对局快照。
   // 纯 P 已由上方 IndexedDB project + tm_P_lite 持久化；再写 canonical 会在启动恢复前或退出对局后
   // 把最后一份可恢复游戏降级成无 gameState 的项目文件。
@@ -1764,7 +2215,7 @@ function _tmIsIncompleteOfficialProject(project) {
 function _tmRehydrateAiFromDevice() {
   try {
     if (typeof localStorage === 'undefined') return;
-    var raw = localStorage.getItem('tm_api');
+    var raw = (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_api');
     if (!raw) return;
     var dev = JSON.parse(raw);
     if (!dev || typeof dev !== 'object') return;
@@ -1776,6 +2227,28 @@ function _tmRehydrateAiFromDevice() {
 }
 if (typeof window !== 'undefined') { window._tmRehydrateAiFromDevice = _tmRehydrateAiFromDevice; }
 
+// saveP writes these explicit call preferences to the synchronous lite cache.
+// An older asynchronous project/autosave may restore world data, but not roll them back.
+function _tmRehydrateCallPreferences() {
+  try {
+    if (typeof P === 'undefined' || !P || typeof localStorage === 'undefined') return;
+    var text = (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_P_lite');
+    if (!text) return;
+    var lite = JSON.parse(text), conf = lite && lite.conf;
+    if (!conf || typeof conf !== 'object' || Array.isArray(conf)) return;
+    ['aiCallRetryOverrides'].forEach(function(key) {
+      if (!Object.prototype.hasOwnProperty.call(conf, key) || !conf[key] || typeof conf[key] !== 'object' || Array.isArray(conf[key])) return;
+      if (!P.conf) P.conf = {}; // arch-ok: project-restoration owner reapplies the latest explicit device call preferences.
+      P.conf[key] = conf[key]; // arch-ok: only the named call-preference map, never game state or other project settings.
+    });
+    var secondaryRetries = conf.aiSecondaryRetryCount;
+    if (Object.prototype.hasOwnProperty.call(conf, 'aiSecondaryRetryCount') && Number.isInteger(secondaryRetries) && secondaryRetries >= 0 && secondaryRetries <= 20) {
+      if (!P.conf) P.conf = {}; // arch-ok: project-restoration owner initializes call preferences.
+      P.conf.aiSecondaryRetryCount = secondaryRetries; // arch-ok: restore the latest validated device preference, including explicit zero.
+    }
+  } catch (_) { /* A damaged optional cache must not block valid project restoration. */ }
+}
+
 function _tmApplyMachinePrefsFromProject(project) {
   if (!project) return;
   if (project.ai) { P.ai = project.ai; _tmRehydrateAiFromDevice(); }
@@ -1785,6 +2258,7 @@ function _tmApplyMachinePrefsFromProject(project) {
       if (project.conf.hasOwnProperty(k)) P.conf[k] = project.conf[k];
     }
   }
+  _tmRehydrateCallPreferences();
 }
 
 // 当缓存被判为「官方剧本不完整」而整体跳过恢复时，会连用户自建剧本一起丢（安卓/网页无桌面 autoSave 兜底）。
@@ -1839,6 +2313,7 @@ function _tmMergeCustomScenariosFromProject(project) {
 }
 
 function _tmEmitPRestored(source) {
+  _tmRehydrateCallPreferences();
   try {
     if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
     var ev;
@@ -1852,19 +2327,20 @@ function _tmEmitPRestored(source) {
   } catch(_) {}
 }
 
-// 启动时恢复P（三层恢复：localStorage骨架 → IndexedDB完整 → 桌面端autoSave）
+// 启动恢复以 IndexedDB 项目为主；只有缺失/读取失败时才读取桌面备份。
 (function _restoreP(){
+  var desktopRestoreRequested = false;
   // 层1: localStorage 骨架（同步，秒级启动）
   try {
     // 尝试旧格式 tm_P
-    var s = localStorage.getItem('tm_P');
+    var s = (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_P');
     if (s) {
       var saved = JSON.parse(s);
       if (_tmIsIncompleteOfficialProject(saved)) {
         _tmApplyMachinePrefsFromProject(saved);
         // 不整体丢弃：保留刚注册的官方剧本，仅把用户自建剧本合并回来
         var _mergedLite = _tmMergeCustomScenariosFromProject(saved);
-        try { localStorage.removeItem('tm_P'); } catch(_){}
+        try { (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_P'); } catch(_){}
         console.warn('[restoreP] incomplete official cache from tm_P·保留官方·合并自建剧本 ' + _mergedLite + ' 个');
       } else {
         for (var key in saved) {
@@ -1876,7 +2352,7 @@ function _tmEmitPRestored(source) {
         (function _tmMigrateTmPWhenReady(tries) {
           if (typeof TM_SaveDB === 'undefined') { if (tries < 100 && typeof setTimeout === 'function') setTimeout(function() { _tmMigrateTmPWhenReady(tries + 1); }, 100); return; }
           TM_SaveDB.saveProject(_tmStripAiKeyInPlace(deepClone(P))).then(function() {
-            try { localStorage.removeItem('tm_P'); } catch(e) {}
+            try { (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).removeItem('tm_P'); } catch(e) {}
             console.log('[restoreP] 已迁移tm_P到IndexedDB');
           });
         })(0);
@@ -1884,7 +2360,7 @@ function _tmEmitPRestored(source) {
     } else {
       // 新格式：从lite骨架恢复API配置 (R153 包内 try·防嵌套被外层 catch 误吞)
       var lite = null;
-      try { lite = localStorage.getItem('tm_P_lite'); } catch(_){}
+      try { lite = (globalThis.TM?.RefereeRehearsalStorage?.scopedStorage?.()||globalThis.localStorage).getItem('tm_P_lite'); } catch(_){}
       if (lite) {
         var liteData = JSON.parse(lite);
         if (liteData.ai) { P.ai = liteData.ai; _tmRehydrateAiFromDevice(); } // lite.ai 无 key·覆盖后回灌
@@ -1907,39 +2383,70 @@ function _tmEmitPRestored(source) {
   (function _tmIdbRestoreWhenReady(tries) {
     if (typeof TM_SaveDB === 'undefined') {
       if (tries < 100 && typeof setTimeout === 'function') setTimeout(function() { _tmIdbRestoreWhenReady(tries + 1); }, 100); // vm 沙箱无 timer 则放弃(沙箱本就无 IDB)
-      else if (tries >= 100) console.warn('[restoreP] TM_SaveDB 10s 未就位·IndexedDB 恢复层跳过');
+      else if (tries >= 100 && typeof document !== 'undefined' && document.readyState === 'loading' && typeof document.addEventListener === 'function') {
+        // The bounded polling window may end before large script sets finish loading.
+        // Retry once on the actual script-ready event, not with an unbounded timer.
+        document.addEventListener('DOMContentLoaded', function() { _tmIdbRestoreWhenReady(101); }, { once: true });
+      }
+      else if (tries >= 100) { console.warn('[restoreP] 页面脚本已加载，但 TM_SaveDB 仍不可用·尝试桌面恢复'); restoreDesktopProject(); }
       return;
     }
-    TM_SaveDB.loadProject().then(function(fullP) {
-      if (fullP && fullP.scenarios) {
-        if (_tmIsIncompleteOfficialProject(fullP)) {
+    var projectRead;
+    try { projectRead = TM_SaveDB.loadProject(); }
+    catch (error) { console.warn("[restoreP] 项目读取失败:", error && error.message); restoreDesktopProject(); return; }
+    var prefsRead = (typeof TM_SaveDB.loadProjectPrefs === 'function')
+      ? Promise.resolve(TM_SaveDB.loadProjectPrefs()).catch(function() { return null; })
+      : Promise.resolve(null);
+    Promise.all([Promise.resolve(projectRead), prefsRead]).then(function(pair) {
+      var fullP = pair[0];
+      var latestPrefs = pair[1];
+      if (fullP && Array.isArray(fullP.scenarios)) {
+        if (fullP._officialRefsStripped === true || _tmIsIncompleteOfficialProject(fullP)) {
           _tmApplyMachinePrefsFromProject(fullP);
+          if (latestPrefs) _tmApplyMachinePrefsFromProject(latestPrefs);
           // 不整体丢弃：保留刚注册的官方剧本，仅把用户自建剧本合并回来（修安卓/网页重启自建剧本消失）
           var _mergedN = _tmMergeCustomScenariosFromProject(fullP);
-          console.warn('[restoreP] incomplete official cache from IndexedDB·保留官方·合并自建剧本 ' + _mergedN + ' 个');
+          if (fullP._officialRefsStripped === true) {
+            console.log('[restoreP] 从精简项目恢复配置与自建剧本 ' + _mergedN + ' 个');
+          } else {
+            console.warn('[restoreP] incomplete official cache from IndexedDB·保留官方·合并自建剧本 ' + _mergedN + ' 个');
+          }
           if (_mergedN && typeof showScnManage === 'function' && document.querySelector('.scn-page.show')) {
             showScnManage();
           }
-          _tmEmitPRestored('indexeddb-incomplete-merge-custom');
+          _tmEmitPRestored(fullP._officialRefsStripped === true ? 'indexeddb-slim' : 'indexeddb-incomplete-merge-custom');
           return;
         }
         for (var key in fullP) {
           if (fullP.hasOwnProperty(key) && key !== 'gameState' && key !== '_saveMeta') P[key] = fullP[key]; // 跳僵尸键·与层3同口径
         }
+        if (latestPrefs) _tmApplyMachinePrefsFromProject(latestPrefs);
         _tmRehydrateAiFromDevice(); // IDB project 系剥 key 落盘·此层异步晚到曾冲掉启动时补回的 key(进游戏必重填·2026-07-11)
+        _tmRehydrateCallPreferences();
         console.log('[restoreP] 从IndexedDB恢复完整P, scenarios:', P.scenarios.length);
         // 如果已在剧本管理页，刷新显示
         if (typeof showScnManage === 'function' && document.querySelector('.scn-page.show')) {
           showScnManage();
         }
         _tmEmitPRestored('indexeddb');
+      } else {
+        if (latestPrefs) _tmApplyMachinePrefsFromProject(latestPrefs);
+        restoreDesktopProject();
       }
-    }).catch(function(e) { (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'restoreP] IndexedDB恢复失败:') : console.warn('[restoreP] IndexedDB恢复失败:', e); });
+    }).catch(function(e) {
+      (window.TM && TM.errors && TM.errors.capture) ? TM.errors.capture(e, 'restoreP] IndexedDB恢复失败:') : console.warn('[restoreP] IndexedDB恢复失败:', e);
+      restoreDesktopProject();
+    });
   })(0);
 
-  // 层3: 桌面端 autoSave
-  if (window.tianming && window.tianming.isDesktop) {
-    window.tianming.loadAutoSave().then(function(r) {
+  // One fallback owner: do not deserialize a full game just to refresh settings.
+  function restoreDesktopProject() {
+    if (desktopRestoreRequested || !window.tianming || !window.tianming.isDesktop || typeof window.tianming.loadAutoSave !== 'function') return;
+    if (window.GM && window.GM.running) return;
+    desktopRestoreRequested = true;
+    var projectAtStart = P, worldAtStart = window.GM;
+    Promise.resolve().then(function() { return window.tianming.loadAutoSave(); }).then(function(r) {
+      if (P !== projectAtStart || (window.GM && window.GM.running) || (worldAtStart && window.GM !== worldAtStart)) return;
       if (r && r.success && r.data && r.data.scenarios) {
         for (var key in r.data) {
           if (r.data.hasOwnProperty(key) && key !== 'gameState' && key !== '_saveMeta') {
@@ -1947,6 +2454,7 @@ function _tmEmitPRestored(source) {
           }
         }
         _tmRehydrateAiFromDevice(); // 桌面 autoSave 亦剥 key·覆盖后回灌
+        _tmRehydrateCallPreferences();
         console.log('[restoreP] 从desktop autoSave补充恢复');
         _tmEmitPRestored('desktop-autosave');
       }
@@ -1980,6 +2488,9 @@ function _getAITier(tier) {
       key: _s.key,
       url: _s.url,
       model: _s.model || P.ai.model || 'gpt-4o-mini',
+      thinking: _s.thinking,
+      thinkingProtocol: _s.thinkingProtocol,
+      queueTimeoutMs: _s.queueTimeoutMs, firstResponseTimeoutMs: _s.firstResponseTimeoutMs, totalResponseTimeoutMs: _s.totalResponseTimeoutMs,
       tier: 'secondary'
     };
   }
@@ -1987,6 +2498,9 @@ function _getAITier(tier) {
     key: (P.ai && P.ai.key) || '',
     url: (P.ai && P.ai.url) || '',
     model: (P.ai && P.ai.model) || 'gpt-4o',
+    thinking: P.ai && P.ai.thinking,
+    thinkingProtocol: P.ai && P.ai.thinkingProtocol,
+    queueTimeoutMs: P.ai && P.ai.queueTimeoutMs, firstResponseTimeoutMs: P.ai && P.ai.firstResponseTimeoutMs, totalResponseTimeoutMs: P.ai && P.ai.totalResponseTimeoutMs,
     tier: 'primary'
   };
 }
@@ -2003,9 +2517,9 @@ function _tmStripAiKeyInPlace(o){ // 用于 deepClone 出的独立副本：原�
   if(o && o.ai && typeof o.ai==='object'){ try{ delete o.ai.key; if(o.ai.secondary&&typeof o.ai.secondary==='object') delete o.ai.secondary.key; }catch(_){} }
   return o;
 }
-function _tmStripAiKeyView(o){ // 用于直接序列化运行时 P：返回浅拷视图，不改原 o
+function _tmStripAiKeyView(o){ // 用于直接序列化运行时 P：返回浅拷视图，不改原 o（同时剔除派生索引 _indices 免 structuredClone 顺着 Map 拖回整本官方剧本）
   if(!o || !o.ai || typeof o.ai!=='object') return o;
-  var v={},k; for(k in o) if(Object.prototype.hasOwnProperty.call(o,k)) v[k]=o[k];
+  var v={},k; for(k in o) if(Object.prototype.hasOwnProperty.call(o,k) && k!=='_indices') v[k]=o[k];
   var ai={}; for(k in o.ai) if(Object.prototype.hasOwnProperty.call(o.ai,k)) ai[k]=o.ai[k];
   delete ai.key;
   if(ai.secondary&&typeof ai.secondary==='object'){ var s={},k2; for(k2 in ai.secondary) if(Object.prototype.hasOwnProperty.call(ai.secondary,k2)) s[k2]=ai.secondary[k2]; delete s.key; ai.secondary=s; }

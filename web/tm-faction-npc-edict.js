@@ -34,50 +34,6 @@
   'use strict';
 
   function _safeNum(v) { return (typeof v === 'number' && isFinite(v)) ? v : 0; }
-  function _arr(v) { return Array.isArray(v) ? v : []; }
-  function _normFactionName(v) { return String(v == null ? '' : v).replace(/\s+/g, '').trim(); }
-  function _isMarkedPlayerFaction(f) {
-    return !!(f && (f.isPlayer || f.playerControlled || f.controlledBy === 'player' || f.controller === 'player' || f.controlType === 'player'));
-  }
-  function _resolvePlayerFactionNames() {
-    var G = global.GM || {};
-    var P0 = global.P || {};
-    var names = [];
-    function push(v) {
-      var s = String(v == null ? '' : v).trim();
-      var k = _normFactionName(s);
-      if (s && names.map(_normFactionName).indexOf(k) < 0) names.push(s);
-    }
-    var pi = P0.playerInfo || {};
-    push(pi.factionName);
-    push(P0.playerFactionName);
-    push(P0.playerFaction);
-    push(G.playerFactionName);
-    push(G.playerFaction);
-    if (G.playerInfo) push(G.playerInfo.factionName);
-    _arr(G.facs).forEach(function(f){ if (_isMarkedPlayerFaction(f)) push(f.name); });
-    _arr(G.chars).forEach(function(c){ if (c && (c.isPlayer || c.playerControlled || c.controlledBy === 'player')) push(c.faction || c.factionName || c.ownerFaction); });
-    return names;
-  }
-  function _isPlayerFaction(f, playerFactionNames) {
-    if (!f) return false;
-    if (_isMarkedPlayerFaction(f)) return true;
-    var k = _normFactionName(f.name);
-    return !!k && _arr(playerFactionNames).some(function(n){ return _normFactionName(n) === k; });
-  }
-  function _isAlive(c) {
-    if (!c) return false;
-    if (c.alive === false) return false;
-    if (c.dead === true) return false;
-    return true;
-  }
-  function _classifyChar(c) {
-    if (global.TM && global.TM.FactionNpcMemorial && global.TM.FactionNpcMemorial._classifyChar) {
-      return global.TM.FactionNpcMemorial._classifyChar(c);
-    }
-    return 'other';
-  }
-  function _clampLoyalty(v) { return Math.max(0, Math.min(100, v)); }
 
   // 诏令模板·每个 (type) 对应 trigger / 文 / effects
   var EDICT_TEMPLATES = {
@@ -170,34 +126,6 @@
     return ['赏赐', '巡抚', '巡抚'][Math.floor(Math.random() * 3)];
   }
 
-  function _applyEffects(fac, edict, allCharsInFac) {
-    var eff = edict.effects || {};
-    // treasury
-    if (eff.treasuryDelta && fac.treasury && typeof fac.treasury === 'object') {
-      var newM = _safeNum(fac.treasury.money) + eff.treasuryDelta;
-      fac.treasury.money = Math.max(0, newM);
-    }
-    // loyalty by role
-    var roleKeys = ['court', 'general', 'clan', 'other', 'ruler'];
-    roleKeys.forEach(function(r) {
-      var key = 'loyaltyDelta_' + r;
-      if (typeof eff[key] !== 'number') return;
-      allCharsInFac.forEach(function(c) {
-        var role = _classifyChar(c);
-        if (role !== r) return;
-        if (typeof c.loyalty !== 'number') c.loyalty = 50;
-        c.loyalty = _clampLoyalty(c.loyalty + eff[key]);
-      });
-    });
-    // fiscalStress·写到 fac._fiscalStressOverride·下 derived 重算时混
-    // (实际 derived recompute 会重新算·此 override 仅为本回合 reflect)
-    if (typeof eff.fiscalStressDelta === 'number' && fac.derivedEconomy) {
-      fac.derivedEconomy.fiscalStress = Math.max(0, Math.min(100, _safeNum(fac.derivedEconomy.fiscalStress) - eff.fiscalStressDelta));
-      fac.derivedEconomy.economyHealth = 100 - fac.derivedEconomy.fiscalStress;
-    }
-    edict.applied = true;
-  }
-
   function _triggerLabel(type) {
     var map = { 催征: '财政危', 减俸: '财政危', 补饷: '军权弱', 整军: '军权弱',
       安抚: '朝堂裂', 罢党争: '朝堂裂', 怀柔: '族群弱',
@@ -206,61 +134,8 @@
   }
 
   function generateNpcEdicts() {
-    if (typeof global.GM === 'undefined') return null;
-    var GM = global.GM;
-    if (!Array.isArray(GM.facs)) return null;
-    var turn = _safeNum(GM.turn) || 1;
-    var playerFacNames = _resolvePlayerFactionNames();
-
-    var totalIssued = 0;
-    GM.facs.forEach(function(fac) {
-      if (!fac || !fac.name) return;
-      if (_isPlayerFaction(fac, playerFacNames)) return;
-      var entry = GM._facIndex && GM._facIndex[fac.name];
-      if (!entry) return;
-      var alive = (entry.chars || []).filter(_isAlive);
-      if (alive.length === 0) return;
-
-      var ruler = alive.find(function(c){ return _classifyChar(c) === 'ruler'; });
-      if (!ruler) ruler = alive[0];
-
-      var type = _decideEdictType(fac, ruler);  // F1·传 ruler personality
-      var tpl = EDICT_TEMPLATES[type] || EDICT_TEMPLATES['赏赐'];
-
-      var edict = {
-        id: 'npce_' + turn + '_' + fac.name,
-        issuer: ruler.name,
-        turn: turn,
-        type: type,
-        content: tpl.content,
-        trigger: _triggerLabel(type),
-        effects: Object.assign({}, tpl.effects),
-        applied: false
-      };
-
-      _applyEffects(fac, edict, alive);
-
-      if (!Array.isArray(fac.npcEdicts)) fac.npcEdicts = [];
-      if (fac.npcEdicts.length > 30) fac.npcEdicts = fac.npcEdicts.slice(-30);
-      fac.npcEdicts.push(edict);
-      if (global.TM && global.TM.FactionActionEngine && typeof global.TM.FactionActionEngine.recordLocalAction === 'function') {
-        try {
-          global.TM.FactionActionEngine.recordLocalAction(fac, 'edict', {
-            type: edict.type,
-            content: edict.content,
-            trigger: edict.trigger,
-            treasuryDelta: edict.effects && edict.effects.treasuryDelta,
-            loyaltyDeltas: edict.effects && edict.effects.loyaltyDeltas
-          }, edict);
-        } catch(_){}
-      }
-      // Phase H2·诏令全入近事快报
-      if (global.TM && global.TM.FactionNpcNewsBridge) {
-        try { global.TM.FactionNpcNewsBridge.pushEdict(fac, edict); } catch(_){}
-      }
-      totalIssued++;
-    });
-    return { issued: totalIssued };
+    var boundary=global.TM&&TM.PoliticalActions;
+    return boundary?boundary.localCandidates('edict'):{actions:0,issued:0,run:0,generated:0,reason:'political_boundary_unavailable'};
   }
 
   function getNpcEdictsFor(facName) {

@@ -9,6 +9,26 @@
   var TM = global.TM = global.TM || {};
   var MAX_OPERATIONS = 80;
   var DEFAULT_MOUTHS_PER_HOUSEHOLD = 5;
+  var LEDGER_FIELDS = ['registeredMouths','registeredHouseholds','registeredDing','taxableMouths','taxableHouseholds','hiddenDing','fledDing','baselineExemptDing'];
+  function explicitPopulation(root, scenario) {
+    return !!(global.HujiEngine && typeof global.HujiEngine.isPopulationLedgerV2 === 'function' && global.HujiEngine.isPopulationLedgerV2(root,scenario));
+  }
+
+  function perfCount(name, delta) {
+    var perf = TM && TM.perf;
+    if (perf && typeof perf.count === 'function') perf.count(name, delta == null ? 1 : delta);
+  }
+
+  function perfSpan(name, fn, metadata) {
+    var perf = TM && TM.perf;
+    if (perf && typeof perf.withSpan === 'function') return perf.withSpan(name, fn, metadata);
+    return fn();
+  }
+
+  function safeRevision(value) {
+    var revision = Number(value);
+    return isFinite(revision) && revision >= 0 ? Math.floor(revision) : 0;
+  }
 
   function pickRoot(root) {
     if (root && typeof root === 'object') return root;
@@ -41,12 +61,73 @@
     return isFinite(n) ? n : (Number(fallback) || 0);
   }
 
+  function firstDefinedFinite(values, fallback) {
+    for (var i = 0; i < values.length; i++) {
+      var value = values[i];
+      if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) continue;
+      var n = Number(value);
+      if (isFinite(n)) return { found:true, value:n };
+    }
+    return { found:false, value:number(fallback, 0) };
+  }
+
   function round(v) {
     return Math.max(0, Math.round(number(v, 0)));
   }
 
+  // 最大余数法：所有人口分类统一从这里取得精确整数分配，避免小总量下
+  // 多个 Math.round() 使分项合计超过总数。
+  function allocateExact(total, weights) {
+    total = round(total);
+    weights = weights && typeof weights === 'object' ? weights : {};
+    var keys = Object.keys(weights);
+    var out = {};
+    keys.forEach(function(key) { out[key] = 0; });
+    if (!keys.length || !total) return out;
+    var weightTotal = keys.reduce(function(sum, key) {
+      return sum + Math.max(0, number(weights[key], 0));
+    }, 0);
+    if (!(weightTotal > 0)) {
+      keys.forEach(function(key) { weights[key] = 1; });
+      weightTotal = keys.length;
+    }
+    var ranked = [];
+    var assigned = 0;
+    keys.forEach(function(key, index) {
+      var quota = total * Math.max(0, number(weights[key], 0)) / weightTotal;
+      var value = Math.floor(quota);
+      out[key] = value;
+      assigned += value;
+      ranked.push({ key:key, index:index, fraction:quota - value });
+    });
+    ranked.sort(function(a, b) { return b.fraction - a.fraction || a.index - b.index; });
+    for (var i = 0; i < total - assigned; i++) out[ranked[i % ranked.length].key]++;
+    return out;
+  }
+
   function round2(v) {
     return Math.round(number(v, 0) * 100) / 100;
+  }
+
+  function addNumericBuckets(target, source) {
+    Object.keys(source || {}).forEach(function(key) {
+      var value = Number(source[key]);
+      if (!isFinite(value)) return;
+      target[key] = (Number(target[key]) || 0) + Math.max(0, Math.round(value));
+    });
+    return target;
+  }
+
+  function addPopulationBreakdown(target, source) {
+    Object.keys(source || {}).forEach(function(key) {
+      var row = source[key];
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return;
+      if (!target[key]) target[key] = { households:0, mouths:0, ding:0 };
+      target[key].households += round(row.households);
+      target[key].mouths += round(row.mouths);
+      target[key].ding += round(row.ding);
+    });
+    return target;
   }
 
   function clamp(n, min, max) {
@@ -159,6 +240,68 @@
     return (scenario && scenario.populationConfig) || (root && root.populationConfig) || {};
   }
 
+  function normalizedIdentity(value) {
+    return String(value == null ? '' : value).replace(/[\s·（）()\-—_]/g, '').toLowerCase();
+  }
+
+  function playerIdentityAliases(root) {
+    var aliases = [];
+    function add(value) {
+      var normalized = normalizedIdentity(value);
+      if (normalized && aliases.indexOf(normalized) < 0) aliases.push(normalized);
+    }
+    add(global.P && global.P.playerInfo && global.P.playerInfo.factionId);
+    add(global.P && global.P.playerInfo && global.P.playerInfo.factionName);
+    add(global.P && global.P.playerFactionId);
+    add(global.P && global.P.playerFaction);
+    add(root && root.playerFactionId);
+    add(root && root.playerFaction);
+    (root && Array.isArray(root.facs) ? root.facs : []).forEach(function(faction) {
+      if (faction && faction.isPlayer) {
+        add(faction.id); add(faction.name); add(faction.key); add(faction.factionName);
+      }
+    });
+    return aliases;
+  }
+
+  function strictPlayerAdminKey(root, hierarchy) {
+    if (!hierarchy || typeof hierarchy !== 'object') return null;
+    if (Object.prototype.hasOwnProperty.call(hierarchy, 'player')) return 'player';
+    if (Array.isArray(hierarchy.divisions)) return 'divisions';
+    try {
+      if (typeof global._tmResolvePlayerAdminKey === 'function') {
+        var resolved = global._tmResolvePlayerAdminKey(hierarchy, global.P || null, { allowSoleBranchFallback:false });
+        if (resolved) return resolved;
+      }
+    } catch (_) {}
+    var wanted = playerIdentityAliases(root);
+    var keys = Object.keys(hierarchy).filter(function(key) {
+      var branch = hierarchy[key];
+      return Array.isArray(branch) || (branch && Array.isArray(branch.divisions));
+    });
+    for (var i = 0; i < keys.length; i++) {
+      var branch = hierarchy[keys[i]] || {};
+      if (branch && branch.isPlayer) return keys[i];
+      var values = [keys[i], branch.id, branch.key, branch.factionId, branch.factionName, branch.name]
+        .map(normalizedIdentity).filter(Boolean);
+      if (values.some(function(value) { return wanted.indexOf(value) >= 0; })) return keys[i];
+    }
+    return null;
+  }
+
+  function hasAuthoritativePlayerPopulation(root) {
+    var hierarchy = root && root.adminHierarchy;
+    if (!hierarchy || typeof hierarchy !== 'object') return false;
+    if (Array.isArray(hierarchy.divisions)) return true;
+    var branchKeys = Object.keys(hierarchy).filter(function(key) {
+      var branch = hierarchy[key];
+      return Array.isArray(branch) || (branch && Array.isArray(branch.divisions));
+    });
+    if (!branchKeys.length) return false;
+    if (strictPlayerAdminKey(root, hierarchy)) return true;
+    return playerIdentityAliases(root).length > 0;
+  }
+
   function walkAdminNode(node, out) {
     if (!node) return;
     if (Array.isArray(node)) {
@@ -177,17 +320,18 @@
   function getLeafRegions(root) {
     root = pickRoot(root);
     var leaves = [];
+    var authoritativePlayerPopulation = hasAuthoritativePlayerPopulation(root);
     if (root.adminHierarchy) {
-      if (global.IntegrationBridge && typeof global.IntegrationBridge.getLeafDivisions === 'function') {
-        try { leaves = global.IntegrationBridge.getLeafDivisions(root.adminHierarchy) || []; } catch (_) { leaves = []; }
+      var hierarchy = root.adminHierarchy || {};
+      var playerKey = strictPlayerAdminKey(root, hierarchy);
+      if (playerKey === 'divisions') {
+        walkAdminNode(hierarchy.divisions, leaves);
+      } else if (playerKey && global.IntegrationBridge && typeof global.IntegrationBridge.getLeafDivisions === 'function') {
+        try { leaves = global.IntegrationBridge.getLeafDivisions(hierarchy, playerKey) || []; } catch (_) { leaves = []; }
       }
-      if (!leaves.length) {
-        Object.keys(root.adminHierarchy || {}).forEach(function(k) {
-          walkAdminNode(root.adminHierarchy[k], leaves);
-        });
-      }
+      if (!leaves.length && playerKey && playerKey !== 'divisions') walkAdminNode(hierarchy[playerKey], leaves);
     }
-    if (!leaves.length && Array.isArray(root.regions)) leaves = root.regions.slice();
+    if (!leaves.length && !authoritativePlayerPopulation && Array.isArray(root.regions)) leaves = root.regions.slice();
     var seen = {};
     return leaves.filter(function(row, idx) {
       if (!row || typeof row !== 'object') return false;
@@ -198,70 +342,175 @@
     });
   }
 
-  function detailFromRegion(region) {
+  function detailFromRegion(region, root, config) {
     region = region || {};
     var raw = region.populationDetail || region.population || region.hukou || {};
     if (typeof raw === 'number') raw = { mouths: raw };
-    var mouths = round(raw.mouths || raw.people || raw.population || region.mouths || region.people || region.population || 0);
-    var households = round(raw.households || raw.hh || raw.registeredHouseholds || region.households || 0);
-    var ding = round(raw.ding || raw.laborDing || raw.maleDing || raw.adultMale || region.ding || 0);
-    if (!households && mouths) households = round(mouths / DEFAULT_MOUTHS_PER_HOUSEHOLD);
-    if (!mouths && households) mouths = round(households * DEFAULT_MOUTHS_PER_HOUSEHOLD);
-    if (!ding && mouths) ding = round(mouths * 0.30);
-    var hidden = round(raw.hiddenCount || raw.hidden || raw.hiddenPopulation || raw.unregistered || region.hiddenCount || region.hidden || 0);
-    var fugitives = round(raw.fugitives || raw.refugees || raw.escapees || raw.taoohu || region.fugitives || region.refugees || 0);
-    return {
+    var mouthValue = firstDefinedFinite([raw.mouths, raw.people, raw.population, region.mouths, region.people, region.population], 0);
+    var householdValue = firstDefinedFinite([raw.households, raw.hh, raw.registeredHouseholds, region.households], 0);
+    var dingValue = firstDefinedFinite([raw.ding, raw.laborDing, raw.maleDing, raw.adultMale, region.ding], 0);
+    var hiddenValue = firstDefinedFinite([raw.hiddenCount, raw.hidden, raw.hiddenPopulation, raw.unregistered, region.hiddenCount, region.hidden], 0);
+    var fugitiveValue = firstDefinedFinite([raw.fugitives, raw.refugees, raw.escapees, raw.taoohu, region.fugitives, region.refugees], 0);
+    var mouths = round(mouthValue.value);
+    var households = round(householdValue.value);
+    var ding = round(dingValue.value);
+    if (!householdValue.found && mouths) households = round(mouths / DEFAULT_MOUTHS_PER_HOUSEHOLD);
+    if (!mouthValue.found && households) mouths = round(households * DEFAULT_MOUTHS_PER_HOUSEHOLD);
+    if (!dingValue.found && mouths) ding = round(mouths * 0.30);
+    var hidden = round(hiddenValue.value);
+    var fugitives = round(fugitiveValue.value);
+    var ledger = {};
+    if (explicitPopulation(root,{populationConfig:config})) LEDGER_FIELDS.forEach(function(key) { ledger[key] = round(firstDefinedFinite([raw[key]],0).value); });
+    return Object.assign(ledger, {
       households: households,
       mouths: mouths,
       ding: ding,
       hiddenCount: hidden,
-      fugitives: fugitives
-    };
+      fugitives: fugitives,
+      byAge: clone(raw.byAge || region.byAge || {}),
+      byGender: clone(raw.byGender || region.byGender || {}),
+      byLegalStatus: clone(raw.byLegalStatus || region.byLegalStatus || {})
+    });
   }
 
-  function aggregatePopulation(root, config, leaves) {
+  function hasExplicitFiniteField(object, fields) {
+    if (!object || typeof object !== 'object') return false;
+    return fields.some(function(field) {
+      return Object.prototype.hasOwnProperty.call(object, field)
+        && firstDefinedFinite([object[field]], 0).found;
+    });
+  }
+
+  function regionHasAuthoritativeAux(region, fields) {
+    if (!region || typeof region !== 'object') return false;
+    if (region.populationDetail && typeof region.populationDetail === 'object') {
+      return hasExplicitFiniteField(region.populationDetail, fields);
+    }
+    var raw = region.population || region.hukou;
+    return hasExplicitFiniteField(raw, fields) || hasExplicitFiniteField(region, fields);
+  }
+
+  function aggregatePopulation(root, config, leaves, options) {
+    options = options || {};
     var initial = (config && config.initial) || {};
     var byRegion = {};
     var totals = { households: 0, mouths: 0, ding: 0, hiddenCount: 0, fugitives: 0 };
+    var v2 = explicitPopulation(root,{populationConfig:config});
+    if (v2) LEDGER_FIELDS.forEach(function(key) { totals[key] = 0; });
+    var byAge = {};
+    var byGender = {};
+    var byLegalStatus = {};
+    var hiddenAuthorityComplete = leaves.length > 0;
+    var fugitiveAuthorityComplete = leaves.length > 0;
     leaves.forEach(function(region, idx) {
-      var d = detailFromRegion(region);
+      hiddenAuthorityComplete = hiddenAuthorityComplete
+        && regionHasAuthoritativeAux(region, ['hiddenCount', 'hidden', 'hiddenPopulation', 'unregistered']);
+      fugitiveAuthorityComplete = fugitiveAuthorityComplete
+        && regionHasAuthoritativeAux(region, ['fugitives', 'refugees', 'escapees', 'taoohu']);
+      var d = detailFromRegion(region,root,config);
       var id = String(region.id || region.name || ('region-' + idx));
       totals.households += d.households;
       totals.mouths += d.mouths;
       totals.ding += d.ding;
       totals.hiddenCount += d.hiddenCount;
       totals.fugitives += d.fugitives;
-      region.populationDetail = Object.assign({}, region.populationDetail || {}, d);
-      byRegion[id] = Object.assign({}, d, {
+      if (v2) LEDGER_FIELDS.forEach(function(key) { totals[key] += d[key] || 0; });
+      addNumericBuckets(byAge, d.byAge);
+      addNumericBuckets(byGender, d.byGender);
+      addPopulationBreakdown(byLegalStatus, d.byLegalStatus);
+      var canonical = Object.assign({}, region.populationDetail || {}, d, {
         id: id,
         name: region.name || id,
         regionType: region.regionType || region.type || region.kind || '',
+        byAge: clone(d.byAge),
+        byGender: clone(d.byGender),
+        byLegalStatus: clone(d.byLegalStatus),
         bySettlement: clone(region.bySettlement || (region.populationDetail && region.populationDetail.bySettlement) || {}),
         byEthnicity: clone(region.byEthnicity || (region.populationDetail && region.populationDetail.byEthnicity) || {}),
         byFaith: clone(region.byFaith || region.byReligion || (region.populationDetail && region.populationDetail.byFaith) || {}),
         minxin: number(region.minxinLocal || region.minxin || (region.minxinDetail && region.minxinDetail.trueIndex), 0),
         corruption: number(region.corruptionLocal || region.corruption || (region.corruptionDetail && region.corruptionDetail.true), 0),
         taxLevel: region.taxLevel || '',
+        baojiaUnits: round(region.baojiaUnits || (region.populationDetail && region.populationDetail.baojiaUnits) || 0),
+        lijiaUnits: round(region.lijiaUnits || (region.populationDetail && region.populationDetail.lijiaUnits) || 0),
         fiscalDetail: clone(region.fiscalDetail || {}),
         corveeDetail: clone(region.corveeDetail || {}),
         militaryDetail: clone(region.militaryDetail || {})
       });
+      region.populationDetail = canonical;
+      region.byAge = canonical.byAge;
+      region.byGender = canonical.byGender;
+      region.byLegalStatus = canonical.byLegalStatus;
+      if (region.population && typeof region.population === 'object' && region.population !== canonical) {
+        region.population.mouths = canonical.mouths;
+        region.population.households = canonical.households;
+        region.population.ding = canonical.ding;
+        region.population.hiddenCount = canonical.hiddenCount;
+        region.population.fugitives = canonical.fugitives;
+        if (v2) LEDGER_FIELDS.forEach(function(key) { region.population[key] = canonical[key]; });
+      }
+      // byRegion 是叶级权威表；值与 division.populationDetail 保持同一引用，
+      // 任何保甲、逃户或人口治理修改都会真正落到行政区账本。
+      byRegion[id] = canonical;
     });
 
-    var hasRegionalTotals = totals.households || totals.mouths || totals.ding;
-    var households = hasRegionalTotals ? totals.households : round(initial.nationalHouseholds || (root.population && root.population.national && root.population.national.households) || 0);
-    var mouths = hasRegionalTotals ? totals.mouths : round(initial.nationalMouths || (root.population && root.population.national && root.population.national.mouths) || households * DEFAULT_MOUTHS_PER_HOUSEHOLD);
-    var ding = hasRegionalTotals ? totals.ding : round(initial.nationalDing || (root.population && root.population.national && root.population.national.ding) || mouths * 0.30);
-    var scenarioHidden = round(initial.hiddenPopulation || initial.hiddenCount || initial.unregisteredPopulation || 0);
-    var existingHidden = round(root.population && (root.population.hiddenCount || root.population.hiddenPopulation || root.population.unregisteredPopulation) || 0);
-    var hiddenCount = Math.max(totals.hiddenCount, scenarioHidden, existingHidden);
-    var fugitives = Math.max(totals.fugitives, round(root.population && root.population.fugitives || 0), round(root.hukou && (root.hukou.refugees || root.hukou.fugitives) || 0));
+    var hasRegionalTotals = leaves.length > 0 || totals.households || totals.mouths || totals.ding;
+    var useRegionalTruth = options.authoritativePlayerPopulation === true || !!hasRegionalTotals;
+    var households = useRegionalTruth ? totals.households : round(firstDefinedFinite([initial.nationalHouseholds, root.population && root.population.national && root.population.national.households], 0).value);
+    var mouths = useRegionalTruth ? totals.mouths : round(firstDefinedFinite([initial.nationalMouths, root.population && root.population.national && root.population.national.mouths], households * DEFAULT_MOUTHS_PER_HOUSEHOLD).value);
+    var ding = useRegionalTruth ? totals.ding : round(firstDefinedFinite([initial.nationalDing, root.population && root.population.national && root.population.national.ding], mouths * 0.30).value);
+    var scenarioHidden = round(firstDefinedFinite([initial.hiddenPopulation, initial.hiddenCount, initial.unregisteredPopulation], 0).value);
+    var existingHidden = round(firstDefinedFinite([root.population && root.population.hiddenCount, root.population && root.population.hiddenPopulation, root.population && root.population.unregisteredPopulation], 0).value);
+    var emptyAuthoritativePlayer = options.authoritativePlayerPopulation === true && leaves.length === 0;
+    var existingFugitives = Math.max(
+      round(firstDefinedFinite([root.population && root.population.fugitives], 0).value),
+      round(firstDefinedFinite([root.hukou && root.hukou.refugees, root.hukou && root.hukou.fugitives], 0).value)
+    );
+    if (options.authoritativePlayerPopulation === true && leaves.length && root.population._leafPopulationAuxAuthoritative !== true) {
+      // 剧本 initial.hiddenPopulation 是新局一次性播种来源；旧 national/hukou
+      // 镜像仅在叶级没有明确 hidden 字段时迁入，避免显式 0 被旧值复活。
+      var targetHidden = hiddenAuthorityComplete
+        ? Math.max(totals.hiddenCount, scenarioHidden)
+        : Math.max(totals.hiddenCount, scenarioHidden, existingHidden);
+      var targetFugitives = fugitiveAuthorityComplete ? totals.fugitives : Math.max(totals.fugitives, existingFugitives);
+      var weights = {};
+      leaves.forEach(function(region, index) {
+        var id = String(region.id || region.name || ('region-' + index));
+        weights[id] = Math.max(0, number(byRegion[id] && byRegion[id].mouths, 0));
+      });
+      var hiddenAdditions = allocateExact(targetHidden - totals.hiddenCount, weights);
+      var fugitiveAdditions = allocateExact(targetFugitives - totals.fugitives, weights);
+      leaves.forEach(function(region, index) {
+        var id = String(region.id || region.name || ('region-' + index));
+        var row = byRegion[id];
+        row.hiddenCount = round(row.hiddenCount) + round(hiddenAdditions[id]);
+        row.hidden = row.hiddenCount;
+        row.fugitives = round(row.fugitives) + round(fugitiveAdditions[id]);
+        region.hiddenCount = row.hiddenCount;
+        region.hidden = row.hiddenCount;
+        region.fugitives = row.fugitives;
+      });
+      totals.hiddenCount = targetHidden;
+      totals.fugitives = targetFugitives;
+      root.population._leafPopulationAuxAuthoritative = true;
+    }
+    var hiddenCount = emptyAuthoritativePlayer ? 0 : (options.authoritativePlayerPopulation === true ? totals.hiddenCount : Math.max(totals.hiddenCount, scenarioHidden, existingHidden));
+    var fugitives = emptyAuthoritativePlayer ? 0 : (options.authoritativePlayerPopulation === true ? totals.fugitives : Math.max(totals.fugitives, existingFugitives));
+    var national = { households:households, mouths:mouths, ding:ding };
+    if (v2) {
+      national.actualMouths = mouths;
+      LEDGER_FIELDS.forEach(function(key) { national[key] = useRegionalTruth ? (totals[key] || 0) : round(firstDefinedFinite([initial[key],root.population && root.population.national && root.population.national[key]],0).value); });
+    }
     return {
-      national: { households: households, mouths: mouths, ding: ding },
+      ledgerV2:v2,
+      national: national,
       hiddenCount: hiddenCount,
       fugitives: fugitives,
       regionalHidden: totals.hiddenCount,
       regionalFugitives: totals.fugitives,
+      byAge: byAge,
+      byGender: byGender,
+      byLegalStatus: byLegalStatus,
       byRegion: byRegion
     };
   }
@@ -290,7 +539,7 @@
   function materializeCategories(root, config, aggregate) {
     var existing = root.population && root.population.byCategory || {};
     var descs = (config && config.categoryDescriptions) || {};
-    var enabled = unique((config && config.categoryEnabled) || Object.keys(existing));
+    var enabled = unique(((config && config.categoryEnabled) || Object.keys(existing)).concat(Object.keys(existing)));
     if (!enabled.length) enabled = ['bianhu', 'junhu', 'jianghu', 'sengdao', 'yuehu'];
     var rawShares = {};
     var totalShare = 0;
@@ -303,28 +552,21 @@
       totalShare = 0.98;
     }
     var out = {};
-    var assigned = { households: 0, mouths: 0, ding: 0 };
-    enabled.forEach(function(cat, idx) {
+    var allocations = {
+      households:allocateExact(aggregate.national.households, rawShares),
+      mouths:allocateExact(aggregate.national.mouths, rawShares),
+      ding:allocateExact(aggregate.national.ding, rawShares)
+    };
+    enabled.forEach(function(cat) {
       var desc = descs[cat] || (existing[cat] && (existing[cat].description || existing[cat].name)) || cat;
       var tmpl = templateForCategory(cat, desc);
-      var share = totalShare > 0 ? rawShares[cat] / totalShare : (1 / enabled.length);
-      var isLast = idx === enabled.length - 1;
-      var households = isLast ? Math.max(0, aggregate.national.households - assigned.households) : round(aggregate.national.households * share);
-      var mouths = isLast ? Math.max(0, aggregate.national.mouths - assigned.mouths) : round(aggregate.national.mouths * share);
-      var ding = isLast ? Math.max(0, aggregate.national.ding - assigned.ding) : round(aggregate.national.ding * share);
-      assigned.households += households;
-      assigned.mouths += mouths;
-      assigned.ding += ding;
-      out[cat] = Object.assign({}, tmpl, {
+      out[cat] = Object.assign({}, existing[cat] || {}, tmpl, {
         id: cat,
-        households: households,
-        mouths: mouths,
-        ding: ding,
+        households: allocations.households[cat] || 0,
+        mouths: allocations.mouths[cat] || 0,
+        ding: allocations.ding[cat] || 0,
         source: 'scenario-runtime-bridge'
       });
-    });
-    Object.keys(existing).forEach(function(cat) {
-      if (!out[cat]) out[cat] = clone(existing[cat]);
     });
     return out;
   }
@@ -338,42 +580,93 @@
     var national = aggregate.national;
     var hiddenHouseholds = estimateHiddenHouseholds(aggregate.hiddenCount, national);
     var fugitiveHouseholds = estimateHiddenHouseholds(aggregate.fugitives, national);
-    var visibleHouseholds = Math.max(0, national.households - hiddenHouseholds - fugitiveHouseholds);
-    var visibleMouths = Math.max(0, national.mouths - aggregate.hiddenCount - aggregate.fugitives);
-    var visibleDing = Math.max(0, national.ding - round((aggregate.hiddenCount + aggregate.fugitives) * 0.30));
-    return Object.assign({}, root.population && root.population.byLegalStatus || {}, {
-      huangji: {
-        households: round(visibleHouseholds * 0.94),
-        mouths: round(visibleMouths * 0.94),
-        ding: round(visibleDing * 0.94)
-      },
-      baiji: {
-        households: round(visibleHouseholds * 0.06),
-        mouths: round(visibleMouths * 0.06),
-        ding: round(visibleDing * 0.06)
-      },
-      taoohu: {
-        households: fugitiveHouseholds,
-        mouths: round(aggregate.fugitives),
-        ding: round(aggregate.fugitives * 0.30)
-      },
-      yinhu: {
-        households: hiddenHouseholds,
-        mouths: round(aggregate.hiddenCount),
-        ding: round(aggregate.hiddenCount * 0.30)
-      }
+    if (aggregate.ledgerV2) {
+      var registered = {mouths:national.registeredMouths,households:national.registeredHouseholds,ding:national.registeredDing};
+      var hidden = {mouths:aggregate.hiddenCount,households:hiddenHouseholds,ding:national.hiddenDing};
+      var fled = {mouths:aggregate.fugitives,households:fugitiveHouseholds,ding:national.fledDing};
+      var legal = {huangji:{name:'在籍在地'},taoohu:{name:'籍内逃口'},yinhu:{name:'查估隐口'},unrecorded:{name:'未详入册'}};
+      ['mouths','households','ding'].forEach(function(key) {
+        var f = Math.min(round(registered[key]),round(fled[key]));
+        var h = Math.min(round(hidden[key]),Math.max(0,round(national[key])-round(registered[key])));
+        legal.huangji[key] = Math.max(0,round(registered[key])-f);
+        legal.taoohu[key] = f; legal.yinhu[key] = h;
+        legal.unrecorded[key] = Math.max(0,round(national[key])-round(registered[key])-h);
+      });
+      return legal;
+    }
+    var extras = clone(aggregate.byLegalStatus || {});
+    ['huangji', 'baiji', 'taohu', 'yinhu'].forEach(function(key) { delete extras[key]; });
+    function legalWeights(field, total, hiddenValue, fugitiveValue) {
+      var weights = {};
+      var classified = 0;
+      Object.keys(extras).forEach(function(key) {
+        var value = round(extras[key] && extras[key][field]);
+        weights[key] = value;
+        classified += value;
+      });
+      hiddenValue = round(hiddenValue);
+      fugitiveValue = round(fugitiveValue);
+      var visible = Math.max(0, round(total) - hiddenValue - fugitiveValue - classified);
+      weights.huangji = visible * 0.94;
+      weights.baiji = visible * 0.06;
+      weights.taoohu = fugitiveValue;
+      weights.yinhu = hiddenValue;
+      return allocateExact(total, weights);
+    }
+    var allocations = {
+      households:legalWeights('households', national.households, hiddenHouseholds, fugitiveHouseholds),
+      mouths:legalWeights('mouths', national.mouths, aggregate.hiddenCount, aggregate.fugitives),
+      ding:legalWeights('ding', national.ding, round(aggregate.hiddenCount * 0.30), round(aggregate.fugitives * 0.30))
+    };
+    var out = {};
+    var keys = unique(Object.keys(extras).concat(['huangji', 'baiji', 'taoohu', 'yinhu']));
+    keys.forEach(function(key) {
+      out[key] = Object.assign({}, extras[key] || {}, {
+        households:allocations.households[key] || 0,
+        mouths:allocations.mouths[key] || 0,
+        ding:allocations.ding[key] || 0
+      });
     });
+    return out;
   }
 
-  function syncHukou(root, aggregate, options) {
-    root.population = root.population || {};
-    root.hukou = root.hukou || {};
+  // 只算户籍显示口径，不动财政、征役、军务和事件。修镜像时与正式桥共用这一步。
+  function populationReadout(aggregate) {
     var national = aggregate.national;
     var hiddenHouseholds = estimateHiddenHouseholds(aggregate.hiddenCount, national);
     var fugitiveHouseholds = estimateHiddenHouseholds(aggregate.fugitives, national);
     var hiddenTaxCap = round(national.households * 0.65);
     var taxHiddenHouseholds = Math.min(hiddenTaxCap, hiddenHouseholds + fugitiveHouseholds);
-    var effectiveTaxHouseholds = Math.max(0, national.households - taxHiddenHouseholds);
+    var v2 = aggregate.ledgerV2;
+    var effectiveTaxHouseholds = v2 ? round(national.taxableHouseholds) : Math.max(0,national.households-taxHiddenHouseholds);
+    var registeredHouseholds = v2 ? round(national.registeredHouseholds) : national.households;
+    var registeredMouths = v2 ? round(national.registeredMouths) : national.mouths;
+    var registeredDing = v2 ? round(national.registeredDing) : national.ding;
+    var h = {};
+    h.registeredHouseholds = registeredHouseholds;
+    h.registeredMouths = registeredMouths;
+    h.registeredDing = registeredDing;
+    h.registeredTotal = registeredMouths;
+    h.ding = registeredDing;
+    if (v2) { h.mouths = registeredMouths; h.actualMouths = national.mouths; h.taxableMouths = national.taxableMouths; h.taxableHouseholds = effectiveTaxHouseholds; }
+    h.estimatedHidden = aggregate.hiddenCount;
+    h.hiddenHouseholds = hiddenHouseholds;
+    h.refugees = aggregate.fugitives;
+    h.fugitives = aggregate.fugitives;
+    h.fugitiveHouseholds = fugitiveHouseholds;
+    h.effectiveTaxHouseholds = effectiveTaxHouseholds;
+    h.taxBaseRatio = registeredHouseholds ? Number((effectiveTaxHouseholds / Math.max(1,registeredHouseholds)).toFixed(3)) : 0;
+    return h;
+  }
+
+  function syncHukou(root, aggregate, options) {
+    root.population = root.population || {};
+    root.hukou = root.hukou || {};
+    var national = aggregate.national, v2 = aggregate.ledgerV2, h = populationReadout(aggregate);
+    var hiddenHouseholds = h.hiddenHouseholds, fugitiveHouseholds = h.fugitiveHouseholds;
+    var registeredHouseholds = h.registeredHouseholds, registeredMouths = h.registeredMouths;
+    var registeredDing = h.registeredDing, effectiveTaxHouseholds = h.effectiveTaxHouseholds;
+    if (v2) root.population.accounting = Object.assign({},getPopulationConfig(root,options).accounting || {schema:'tm-population-ledger/2',displayBasis:'registered'});
     root.population.national = Object.assign({}, root.population.national || {}, national, {
       hiddenCount: aggregate.hiddenCount,
       fugitives: aggregate.fugitives,
@@ -383,25 +676,30 @@
     });
     root.population.hiddenCount = aggregate.hiddenCount;
     root.population.fugitives = aggregate.fugitives;
+    root.population.byLeafRegion = aggregate.byRegion;
     root.population.byRegion = aggregate.byRegion;
+    root.population.byAge = clone(aggregate.byAge || {});
+    root.population.ageLayers = clone(aggregate.byAge || {});
+    root.population.byGender = clone(aggregate.byGender || {});
+    root.population.gender = {
+      male:round(aggregate.byGender && aggregate.byGender.male),
+      female:round(aggregate.byGender && aggregate.byGender.female),
+      total:round(aggregate.byGender && aggregate.byGender.male) + round(aggregate.byGender && aggregate.byGender.female),
+      ratio:round(aggregate.byGender && aggregate.byGender.male) / Math.max(1, round(aggregate.byGender && aggregate.byGender.female))
+    };
+    root.population.agePyramidFine = Object.assign({}, clone(aggregate.byAge || {}), {
+      _newlyAdult:number(root.population.agePyramidFine && root.population.agePyramidFine._newlyAdult, 0),
+      _leavingDing:number(root.population.agePyramidFine && root.population.agePyramidFine._leavingDing, 0)
+    });
     root.population.byCategory = materializeCategories(root, getPopulationConfig(root, options), aggregate);
     root.population.byLegalStatus = materializeLegalStatus(root, aggregate);
-    root.hukou.registeredHouseholds = national.households;
-    root.hukou.registeredMouths = national.mouths;
-    root.hukou.registeredDing = national.ding;
-    root.hukou.registeredTotal = national.mouths;
-    root.hukou.ding = national.ding;
-    root.hukou.estimatedHidden = aggregate.hiddenCount;
-    root.hukou.hiddenHouseholds = hiddenHouseholds;
-    root.hukou.refugees = aggregate.fugitives;
-    root.hukou.fugitives = aggregate.fugitives;
-    root.hukou.fugitiveHouseholds = fugitiveHouseholds;
-    root.hukou.effectiveTaxHouseholds = effectiveTaxHouseholds;
-    root.hukou.taxBaseRatio = national.households ? Number((effectiveTaxHouseholds / Math.max(1, national.households)).toFixed(3)) : 0;
+    Object.assign(root.hukou, h);
     return {
-      registeredHouseholds: national.households,
-      registeredMouths: national.mouths,
-      registeredDing: national.ding,
+      registeredHouseholds: registeredHouseholds,
+      registeredMouths: registeredMouths,
+      registeredDing: registeredDing,
+      actualMouths: national.mouths,
+      taxableMouths: v2 ? national.taxableMouths : undefined,
       hiddenCount: aggregate.hiddenCount,
       hiddenHouseholds: hiddenHouseholds,
       fugitives: aggregate.fugitives,
@@ -423,9 +721,12 @@
     var byRegion = Object.keys(aggregate.byRegion || {}).map(function(id) {
       var row = aggregate.byRegion[id] || {};
       var demand = round((row.ding || 0) * annualDays);
-      var localPenalty = row.minxin ? clamp(row.minxin / 100, 0.35, 1.05) : 0.75;
-      var fulfilled = round(demand * executionRate * localPenalty);
       var commuted = round(demand * commutationRate);
+      // 折银那部分已拿银子了结，算兑现；实役那部分按本州役法执行率（民心硬联动按本州民心、隐户、负担算的
+      // corveeDetail.executionEfficiency），没算过才用全国执行率。旧写法是全部役日 × 全国执行率 × 民心/100：
+      // 民心算了两遍、折银的也当没兑现，天启缺口比 0.85，民心 90 的州也算出七成没兑现（11-08）。
+      var eff = Number(row.corveeDetail && row.corveeDetail.executionEfficiency);
+      var fulfilled = round(commuted + (demand - commuted) * clamp(eff > 0 ? eff : executionRate, 0, 1));
       return {
         id: id,
         name: row.name || id,
@@ -571,6 +872,12 @@
     return priorBase;
   }
 
+  function unifiedFiscal(root, options) {
+    if(global.CascadeTax&&typeof global.CascadeTax.isUnified==='function')return global.CascadeTax.isUnified(root,'player');
+    var sc=getScenario(root,options)||{},p=root.playerInfo||(global.P||{}).playerInfo||{},fac=(root.facs||[]).find(function(f){return f&&(f.id===p.factionId||f.name===p.factionName||f.isPlayer);});
+    var cfg=Object.assign({},(global.P||{}).fiscalConfig,sc.fiscalConfig,root.fiscalConfig,fac&&fac.fiscalConfig);
+    return !!(cfg.accounting&&cfg.accounting.schema==='tm-fiscal-ledger/2');
+  }
   function applyFiscalHardEffect(root, hukou, options) {
     root.guoku = root.guoku && typeof root.guoku === 'object' ? root.guoku : {};
     root.fiscal = root.fiscal && typeof root.fiscal === 'object' ? root.fiscal : {};
@@ -578,16 +885,20 @@
     var taxBaseRatio = clamp(hukou.taxBaseRatio != null ? hukou.taxBaseRatio : 1, 0, 1);
     var hiddenPressure = 1 - taxBaseRatio;
     var fugitivePressure = hukou.registeredMouths ? clamp((Number(hukou.fugitives) || 0) / Math.max(1, hukou.registeredMouths), 0, 0.5) : 0;
-    var collectionMultiplier = round2(clamp(taxBaseRatio - hiddenPressure * 0.08 - fugitivePressure * 0.18, 0.22, 1));
+    var scenario = getScenario(root,options) || {};
+    var playerFac = (root.facs || []).find(function(f) { return f && (f.isPlayer || String(f.id) === String(root.playerFactionId || '')); });
+    var fiscalConfig = (playerFac && playerFac.fiscalConfig) || root.fiscalConfig || scenario.fiscalConfig || {};
+    var explicitTax = unifiedFiscal(root, options); // Per-tax CascadeTax already consumes registered bases or its one legacy-base flee adjustment.
+    var collectionMultiplier = explicitTax ? 1 : round2(clamp(taxBaseRatio - hiddenPressure * 0.08 - fugitivePressure * 0.18, 0.22, 1));
     var monthlyBase = baseIncomeValue(root, 'monthlyIncome', root.guoku.monthlyIncome || root.guoku.turnIncome || root.fiscal.expectedRevenue || 0);
     var turnBase = baseIncomeValue(root, 'turnIncome', root.guoku.turnIncome || root.guoku.monthlyIncome || root.fiscal.expectedRevenue || 0);
     var monthly = round(monthlyBase * collectionMultiplier);
     var turnIncome = round(turnBase * collectionMultiplier);
-    root.guoku.monthlyIncome = monthly;
-    root.guoku.turnIncome = turnIncome;
-    root.guoku.plannedMonthlyIncome = monthlyBase;
-    root.guoku.plannedTurnIncome = turnBase;
-    root.guoku.actualTaxRate = Math.min(number(root.guoku.actualTaxRate, 1) || 1, collectionMultiplier);
+    if (!explicitTax) {
+      root.guoku.monthlyIncome = monthly;root.guoku.turnIncome = turnIncome;
+      root.guoku.plannedMonthlyIncome = monthlyBase;root.guoku.plannedTurnIncome = turnBase;
+      root.guoku.actualTaxRate = Math.min(number(root.guoku.actualTaxRate, 1) || 1, collectionMultiplier);
+    }
     root.fiscal.effectiveRevenue = turnIncome;
     root.fiscal.hujiCollectionMultiplier = collectionMultiplier;
     var effect = {
@@ -622,6 +933,13 @@
     return effect;
   }
 
+  // 过回合开头「交推演前」那两遍（source 以 pre-submit 起头）只预算不落账，每月该落的是回合数加一之后那遍
+  // （endturn-huji-runtime-bridge）。两遍按回合数去重，可新局头一回合前一遍记在 T、后一遍记在 T+1，
+  // 士气、民心都扣了两次（11-08 天启实测：徭役那笔头一回合两笔）。
+  function isPreSubmitPass(options) {
+    return /^pre-submit/.test(String(options && options.source || ''));
+  }
+
   function applyMilitaryHardEffect(root, servicePool, options) {
     root.military = root.military && typeof root.military === 'object' ? root.military : {};
     servicePool = servicePool || {};
@@ -636,7 +954,7 @@
     root.military.recruitmentShortfall = shortfall;
     var penalty = shortfall > 0 ? Math.max(1, Math.ceil(ratio * 8)) : 0;
     var turn = Number(options && options.turn) || Number(root.turn) || 0;
-    if (penalty && root.military._hujiHardMoraleTurn !== turn && Array.isArray(root.armies)) {
+    if (penalty && !isPreSubmitPass(options) && root.military._hujiHardMoraleTurn !== turn && Array.isArray(root.armies)) {
       root.armies.forEach(function(army) {
         if (!army || typeof army !== 'object') return;
         if (typeof army.morale === 'number') army.morale = clamp(army.morale - penalty, 0, 100);
@@ -676,15 +994,23 @@
     return effect;
   }
 
+  // 役负常例：人均每年 8 个役日（一丁约一月），超过才算重。
+  var CORVEE_BURDEN_NORM = 8;
+
+  // 扣到役负超过常例的州：按「超出几日 × 口数」排，取前八，按编号精确认州（11-08）。
+  // 旧写法取「有缺口的前八个」——缺口处处都有，取到的就是列表最前的八个（天启全落在北直隶八府），
+  // 且按名字模糊认州，编号「…_1」会连「…_12」一起扣。
   function corveeTargetRegions(ledger) {
-    return toArray(ledger && ledger.byRegion).filter(function(row) {
-      return row && row.gapDays > 0;
-    }).slice(0, 8).map(function(row) {
-      return {
-        region: row.id || row.name,
-        weight: Math.max(1, Number(row.gapDays) || 1),
-        deltaTrue: null
-      };
+    return toArray(ledger && ledger.byRegion).map(function(row) {
+      var burden = Number(row && row.burden) || 0;
+      var mouths = burden > 0 ? (Number(row.demandDays) || 0) / burden : 0;
+      return { row: row, weight: Math.max(0, burden - CORVEE_BURDEN_NORM) * mouths };
+    }).filter(function(x) {
+      return x.weight > 0 && (x.row.id || x.row.name);
+    }).sort(function(a, b) {
+      return b.weight - a.weight;
+    }).slice(0, 8).map(function(x) {
+      return { region: x.row.id || x.row.name, weight: x.weight, deltaTrue: null, exact: true };
     });
   }
 
@@ -696,14 +1022,17 @@
     var gap = Math.max(0, Number(summary.gapDays) || 0);
     var gapRatio = clamp(gap / demand, 0, 1);
     var burden = Number(summary.burden) || 0;
-    var burdenPressure = clamp((burden - 8) / 16, 0, 1);
-    var minxinDelta = -round2(clamp(gapRatio * 5 + burdenPressure * 3, 0, 8));
+    var burdenPressure = clamp((burden - CORVEE_BURDEN_NORM) / 16, 0, 1);
+    // 只按役负扣（11-08）：缺口是民心的影子（民心低→役法执行差→缺口大），不是民心下降的原因。旧写法按缺口比
+    // 每回合扣到 5 分，天启缺口比 0.85，每回合 −4，累计到这一源的封顶 −20 才停。官方三部年役 20 日、人均役负 5~6 日，
+    // 不扣；诏令加役或剧本给重役，人均超过 8 日才扣。缺口照记，只拿去议政（徭役壅滞）和右栏显示。
+    var minxinDelta = -round2(clamp(burdenPressure * 3, 0, 3));
     // A2b 激活·役负满意度去重：已种子地域之役负→农户满意度归 Renli(过 gateSatisfaction)·此处按未种子丁占比缩减·避双扣农户
     var _rlShare = (function(){ var rl = (typeof TM !== 'undefined' && TM && TM.Renli) ? TM.Renli : null; return (rl && rl.seededDingShare) ? rl.seededDingShare() : 0; })();
     if (_rlShare > 0) minxinDelta = round2(minxinDelta * (1 - _rlShare));
     var turn = Number(options && options.turn) || Number(root.turn) || 0;
     var applied = false;
-    if (minxinDelta < 0 && root.corvee._hujiHardMinxinTurn !== turn) {
+    if (minxinDelta < 0 && !isPreSubmitPass(options) && root.corvee._hujiHardMinxinTurn !== turn) {
       if (TM.MinxinLedger && typeof TM.MinxinLedger.recordAndApply === 'function') {
         try {
           TM.MinxinLedger.recordAndApply(root, {
@@ -716,9 +1045,9 @@
               { name: '匠役', weight: 0.3 }
             ],
             deltaTrue: minxinDelta,
-            intensity: clamp(gapRatio + burdenPressure, 0, 1),
+            intensity: burdenPressure,
             confidence: 0.84,
-            reason: 'corvee demand gap and burden lower local minxin'
+            reason: 'corvee burden above the customary days lowers local minxin'
           }, { turn: turn, source: 'huji-hard-effects-corvee' });
           applied = true;
         } catch (_) {}
@@ -732,8 +1061,8 @@
       recordHardSignal(root, {
         kind: 'corvee-gap-burden',
         tags: ['corvee', 'minxin', 'hukou'],
-        intensity: clamp(gapRatio + burdenPressure, 0, 1),
-        reason: 'corvee demand gap and burden lowered minxin',
+        intensity: burdenPressure,
+        reason: 'corvee burden above the customary days lowered minxin',
         affectedClasses: [
           { name: '农户', deltaSatisfaction: minxinDelta * 0.6, deltaPressure: Math.abs(minxinDelta) * 0.4, reason: 'corvee burden' },
           { name: '匠役', deltaSatisfaction: minxinDelta * 0.4, deltaPressure: Math.abs(minxinDelta) * 0.3, reason: 'labor mobilization' }
@@ -898,6 +1227,7 @@
   function enforceAfterFiscalTick(root, options) {
     root = pickRoot(root);
     options = options || {};
+    if(unifiedFiscal(root,options))return {ok:true,skipped:'per-tax-ledger-already-applied',adjustment:0};
     var hard = ensureHardEffectStore(root);
     var fiscal = hard.fiscal || (root.guoku && root.guoku.hujiHardEffects) || (root.fiscal && root.fiscal.hujiHardEffects) || null;
     if (!fiscal || !fiscal.collectionMultiplier) return { ok: false, reason: 'no-fiscal-hard-effect' };
@@ -935,8 +1265,8 @@
     root.fiscal.effectiveRevenue = nextTurn;
     if (g.ledgers && g.ledgers.money) {
       var ledger = g.ledgers.money;
-      ledger.thisTurnIn = Math.min(number(ledger.thisTurnIn, nextTurn), nextTurn);
-      ledger.lastTurnIn = Math.min(number(ledger.lastTurnIn, nextTurn), nextTurn);
+      // 账上本期收入照实入记：真从库里扣了折损的，上面已一并减过。原先这里一律截到 nextTurn，库里一文没少、册上少记，
+      // 帑廪收减支对不上库存之变（绍宋第一回合差 37389 两）；turnIncome 仍是受户籍折损约束的数
       g.lastDelta = number(ledger.thisTurnIn, nextTurn) - number(ledger.thisTurnOut, g.turnExpense || 0);
     } else {
       g.lastDelta = nextTurn - number(g.turnExpense || g.monthlyExpense, 0);
@@ -1114,40 +1444,68 @@
   function maintain(root, options) {
     root = pickRoot(root);
     options = options || {};
-    var store = ensureStore(root);
-    var config = getPopulationConfig(root, options);
-    var leaves = getLeafRegions(root);
-    var aggregate = aggregatePopulation(root, config, leaves);
-    var hukouLedger = syncHukou(root, aggregate, options);
-    var corveeLedger = buildCorveeLedger(root, config, aggregate, options);
-    var militaryServicePool = buildMilitaryPool(root, config, aggregate, options);
-    if (options.includePlayerSignals) scanPlayerSignals(root, store, options);
-    var hardEffects = null;
-    if (options.applyHardEffects !== false) {
-      hardEffects = applyHardEffects(root, {
+    var isSecondPass = /after-hard-links|second/i.test(String(options.source || ''));
+    var spanName = isSecondPass ? 'huji.maintain.second' : 'huji.maintain.first';
+    return perfSpan(spanName, function() {
+      var store = ensureStore(root);
+      var config = getPopulationConfig(root, options);
+      var leaves = getLeafRegions(root);
+      perfCount('huji.fullMaintainCount', 1);
+      perfCount('huji.leafVisits', leaves.length);
+      if (options.incrementalRequested === true) {
+        perfCount('huji.incrementalMaintainCount', 0);
+      }
+      var aggregate = aggregatePopulation(root, config, leaves, {
+        authoritativePlayerPopulation:hasAuthoritativePlayerPopulation(root)
+      });
+      var hukouLedger = syncHukou(root, aggregate, options);
+      var corveeLedger = buildCorveeLedger(root, config, aggregate, options);
+      var militaryServicePool = buildMilitaryPool(root, config, aggregate, options);
+      if (options.includePlayerSignals) scanPlayerSignals(root, store, options);
+      var hardEffects = null;
+      if (options.applyHardEffects !== false) {
+        hardEffects = applyHardEffects(root, {
+          hukou: hukouLedger,
+          corvee: corveeLedger,
+          military: militaryServicePool
+        }, options);
+      }
+      var snap = {
+        turn: Number(options.turn) || Number(root.turn) || 0,
+        source: options.source || 'huji-runtime-bridge',
         hukou: hukouLedger,
-        corvee: corveeLedger,
-        military: militaryServicePool
-      }, options);
-    }
-    var snap = {
-      turn: Number(options.turn) || Number(root.turn) || 0,
-      source: options.source || 'huji-runtime-bridge',
-      hukou: hukouLedger,
-      corvee: {
-        summary: clone(corveeLedger.summary),
-        byRegion: clone(corveeLedger.byRegion)
-      },
-      military: clone(militaryServicePool),
-      hardEffects: clone(hardEffects || store.hardEffects || root._hujiHardEffects || null),
-      operations: store.operations.slice(-8).map(clone),
-      stats: clone(store.stats)
-    };
-    store.turn = snap.turn;
-    store.snapshot = snap;
-    store.stats.maintained = (Number(store.stats.maintained) || 0) + 1;
-    root._hujiRuntimeBridgeSnapshot = snap;
-    return { ok: true, snapshot: clone(snap) };
+        corvee: {
+          summary: clone(corveeLedger.summary),
+          byRegion: clone(corveeLedger.byRegion)
+        },
+        military: clone(militaryServicePool),
+        hardEffects: clone(hardEffects || store.hardEffects || root._hujiHardEffects || null),
+        operations: store.operations.slice(-8).map(clone),
+        stats: clone(store.stats)
+      };
+      store.turn = snap.turn;
+      store.snapshot = snap;
+      store.stats.maintained = (Number(store.stats.maintained) || 0) + 1;
+      root._hujiRuntimeBridgeSnapshot = snap;
+      var regionRevisions = {};
+      leaves.forEach(function(leaf, index) {
+        var id = String(leaf && (leaf.id || leaf.regionId || leaf.name) || ('leaf-' + index));
+        var detail = leaf && (leaf.populationDetail || leaf.population) || {};
+        regionRevisions[id] = safeRevision(detail._revision || leaf._populationRevision);
+      });
+      return {
+        ok: true,
+        sourceRevision: safeRevision(root._hujiSourceRevision),
+        populationRevision: safeRevision(root._populationRevision),
+        regionRevisions: regionRevisions,
+        dirtyDomains: options.dirtyDomains || null,
+        aggregate: aggregate,
+        snapshot: clone(snap),
+        incrementalFallbackReason: options.incrementalRequested === true
+          ? 'full-maintain-required-for-cross-ledger-invariants'
+          : ''
+      };
+    }, { source: options.source || 'huji-runtime-bridge' });
   }
 
   function snapshot(root, options) {
@@ -1159,6 +1517,38 @@
     var limit = Math.max(1, Math.min(40, Number(options.limit || 8) || 8));
     snap.operations = store.operations.slice(-limit).map(clone);
     return snap;
+  }
+
+  function maintainAfterHardLinks(root, firstPass, consumerResult, options) {
+    root = pickRoot(root);
+    options = options || {};
+    var dirty = consumerResult && consumerResult.dirtyDomains;
+    var needsSecondPass = !dirty || !!(
+      dirty.populationChanged ||
+      dirty.hukouChanged ||
+      dirty.corveeChanged ||
+      dirty.militaryPoolChanged ||
+      dirty.fiscalHardEffectChanged ||
+      dirty.globalPopulationChanged ||
+      (Array.isArray(dirty.dirtyRegionIds) && dirty.dirtyRegionIds.length)
+    );
+    if (!needsSecondPass) {
+      perfCount('huji.secondPassSkipped', 1);
+      root._hujiSecondPassDecision = {
+        turn: Number(options.turn) || Number(root.turn) || 0,
+        skipped: true,
+        reason: 'no-huji-dirty-domain',
+        sourceRevision: firstPass && firstPass.sourceRevision,
+        populationRevision: firstPass && firstPass.populationRevision
+      };
+      return { ok: true, skipped: true, reason: 'no-huji-dirty-domain', dirtyDomains: dirty };
+    }
+    return maintain(root, {
+      source: options.source || 'pre-submit-huji-runtime-bridge-after-hard-links',
+      turn: options.turn != null ? options.turn : root.turn,
+      dirtyDomains: dirty || null,
+      incrementalRequested: !!(dirty && Array.isArray(dirty.dirtyRegionIds) && dirty.dirtyRegionIds.length && !dirty.globalPopulationChanged)
+    });
   }
 
   function formatForPrompt(root, options) {
@@ -1239,7 +1629,9 @@
   }
 
   TM.HujiRuntimeBridge = {
+    populationReadout: populationReadout,
     maintain: maintain,
+    maintainAfterHardLinks: maintainAfterHardLinks,
     applyHardEffects: applyHardEffects,
     enforceAfterFiscalTick: enforceAfterFiscalTick,
     recordPlayerOperation: recordPlayerOperation,

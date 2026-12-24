@@ -185,12 +185,12 @@ var P={
   },
   warConfig:{
     casusBelliTypes:[
-      {id:'rebellion',name:'平叛讨逆',legitimacyCost:0,truceMonths:12},
-      {id:'border',name:'边境争端',legitimacyCost:0,truceMonths:12},
-      {id:'claim',name:'宣称领土',legitimacyCost:10,truceMonths:36},
-      {id:'holy',name:'天子讨不臣',legitimacyCost:0,truceMonths:36},
-      {id:'subjugation',name:'武力征服',legitimacyCost:20,truceMonths:48},
-      {id:'none',name:'无端开衅',legitimacyCost:40,truceMonths:60}
+      {id:'rebellion',name:'平叛讨逆',truceMonths:12},
+      {id:'border',name:'边境争端',truceMonths:12},
+      {id:'claim',name:'宣称领土',truceMonths:36},
+      {id:'holy',name:'天子讨不臣',truceMonths:36},
+      {id:'subjugation',name:'武力征服',truceMonths:48},
+      {id:'none',name:'无端开衅',truceMonths:60}
     ]
   },
   diplomacyConfig:{
@@ -291,7 +291,7 @@ var P={
   government:{name:'',description:'',selectionSystem:'',promotionSystem:'',nodes:[]},
   adminHierarchy:{},
   timeline:{past:[],future:[]},
-  conf:{difficulty:"\u666E\u901A",style:"\u6587\u5B66\u5316",maxWords:500,sugCount:4,win:"",lose:"",themeColor:"#c9a84c",gameTitle:"\u5929\u547D",memorialMin:2,memorialMax:4,qijuLookback:5,shijiLookback:5,summaryRule:"",verbosity:"standard",szjMin:300,szjMax:600,zwMin:400,zwMax:800,memLoyalMin:400,memLoyalMax:600,memNormalMin:200,memNormalMax:350,memSecretMin:150,memSecretMax:250,wdMin:120,wdMax:250,cyMin:120,cyMax:250,chronicleMin:800,chronicleMax:1500,commentMin:80,commentMax:200,csMin:100,csMax:200,bvMin:50,bvMax:150,customStyle:"",styleSzj:"",styleZw:"",gameMode:"yanyi",showRelation:true,refText:"",refFiles:[],memoryAnchorKeep:40,memoryArchiveKeep:20,characterArcKeep:10,playerDecisionKeep:30,chronicleKeep:10,convKeep:40,autoSaveTurns:5,npcAiPrecision:true,npcAiPrecisionMode:"eager",npcAiPrecisionMaxPerTurn:2,npcInTurnMaxPerTurn:8},
+  conf:{difficulty:"\u666E\u901A",style:"\u6587\u5B66\u5316",maxWords:500,sugCount:4,win:"",lose:"",themeColor:"#c9a84c",gameTitle:"\u5929\u547D",memorialMin:2,memorialMax:4,qijuLookback:5,shijiLookback:5,summaryRule:"",verbosity:"standard",szjMin:300,szjMax:600,zwMin:400,zwMax:800,memLoyalMin:400,memLoyalMax:600,memNormalMin:200,memNormalMax:350,memSecretMin:150,memSecretMax:250,wdMin:120,wdMax:250,cyMin:120,cyMax:250,chronicleMin:800,chronicleMax:1500,commentMin:80,commentMax:200,csMin:100,csMax:200,bvMin:50,bvMax:150,customStyle:"",styleSzj:"",styleZw:"",gameMode:"yanyi",showRelation:true,refText:"",refFiles:[],memoryAnchorKeep:40,memoryArchiveKeep:20,characterArcKeep:10,playerDecisionKeep:30,chronicleKeep:10,convKeep:40,autoSaveTurns:5,npcAiPrecisionMode:"eager",npcAiPrecisionMaxPerTurn:2,npcInTurnMaxPerTurn:8},
   ai:{key:"",url:"https://api.openai.com/v1/chat/completions",model:"gpt-4o",temp:0.8,tok:2000,mem:20,prompt:"",rules:""},
   traitDefinitions: [
     // ===== 17对对立特质（参考CK3性格特质系统，适配天命全朝代） =====

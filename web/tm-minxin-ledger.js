@@ -240,6 +240,14 @@
     return names.some(function(x) { return x === n || x.indexOf(n) >= 0 || n.indexOf(x) >= 0; });
   }
 
+  // 精确认州：调用方已经从叶级区划本身取了编号或名字（exact:true），只认编号/名字完全相同的那一个。
+  // 上面的模糊认法按「包含」认，点名「杞县」会连名字里含「杞县」的州一起扣，编号「…_1」也会连「…_12」一起扣。
+  function exactRegion(div, wanted) {
+    var k = explicitKey(wanted);
+    if (!k || !div) return false;
+    return [div.id, div.name, div.regionId, div.mapRegionId].some(function(v) { return v != null && explicitKey(v) === k; });
+  }
+
   function targetRegionRows(raw) {
     var rows = [];
     toArray(raw && (raw.targetRegions || raw.regions || raw.regionWeights || raw.affectedRegions)).forEach(function(r) {
@@ -251,7 +259,9 @@
       // 行未显式给 delta 就留 null → apply 端按权重摊「削顶后」的信号 delta。
       // （旧写法回退到 raw.deltaTrue：每个命中区各吃全额未封顶原始值·权重拆分成死路·P-ZV7 封顶被架空·2026-07-04 审查定罪）
       var delta = Number(r.deltaTrue != null ? r.deltaTrue : (r.delta != null ? r.delta : NaN));
-      rows.push({ region: region, weight: weight, deltaTrue: isFinite(delta) ? delta : null });
+      var row = { region: region, weight: weight, deltaTrue: isFinite(delta) ? delta : null };
+      if (r.exact === true) row.exact = true;
+      rows.push(row);
     });
     return rows;
   }
@@ -370,32 +380,45 @@
       return { name: classNameOf(cls), classKey: classKeyOf(cls), weight: classShare(cls) };
     });
     if (!classes.length) return;
+    var resolvedClasses = classes.map(function(target) {
+      var cls = findClassByTarget(root, target) || target;
+      var ck = target.classKey || classKeyOf(cls);
+      return {
+        ck: ck,
+        className: target.name || classNameOf(cls) || ck,
+        weight: Number(target.weight) || classShare(cls) || 0.08
+      };
+    });
+    var effDelta = gatedDelta != null ? gatedDelta : signal.deltaTrue;
+    var linkedIssue = signal.linkedIssue || '';
     regionDivs.forEach(function(div) {
       var rid = regionIdOf(div);
-      if (!mx.matrix[rid]) mx.matrix[rid] = {};
-      classes.forEach(function(target) {
-        var cls = findClassByTarget(root, target) || target;
-        var ck = target.classKey || classKeyOf(cls);
-        var prev = mx.matrix[rid][ck] || {};
+      var rname = regionNameOf(div);
+      var row = mx.matrix[rid];
+      if (!row) row = mx.matrix[rid] = {};
+      for (var ci = 0; ci < resolvedClasses.length; ci += 1) {
+        var rc = resolvedClasses[ci];
+        var ck = rc.ck;
+        var prev = row[ck] || {};
         var base = Number(prev.true != null ? prev.true : (prev.index != null ? prev.index : div.minxin));
         if (!isFinite(base)) base = Number(div.minxin);
         if (!isFinite(base)) base = mx.trueIndex;
         // 矩阵细项与叶子同口径：吃「削顶后」delta（旧写法吃原始 signal.deltaTrue·越触顶越漂移·2026-07-04 审查定罪）
-        var next = round2(clamp(base + (gatedDelta != null ? gatedDelta : signal.deltaTrue), 0, 100));
-        mx.matrix[rid][ck] = {
+        var next = round2(clamp(base + effDelta, 0, 100));
+        row[ck] = {
           regionId: rid,
-          regionName: regionNameOf(div),
+          regionName: rname,
           classKey: ck,
-          className: target.name || classNameOf(cls) || ck,
+          className: rc.className,
           true: next,
           index: next,
           perceived: prev.perceived != null ? prev.perceived : next,
-          weight: Number(target.weight) || classShare(cls) || 0.08,
+          weight: rc.weight,
           lastTurn: signal.turn,
           lastReason: signal.reason,
-          linkedIssue: signal.linkedIssue || ''
+          linkedIssue: linkedIssue
         };
-      });
+      }
     });
   }
 
@@ -428,7 +451,12 @@
       if (targetRows.length && leaves.length) {
         var total = targetRows.reduce(function(sum, r) { return sum + Math.max(0, Number(r.weight) || 0); }, 0) || 1;
         targetRows.forEach(function(r) {
-          var matched = leaves.filter(function(div) { return matchRegion(div, r.region); });
+          // 点名正好是某一州的编号或名字，就只认那一州（同 exact）；对不上任何一州时才按「包含」模糊认。
+          //   模糊认法双向包含：府的编号（div_pref_ming_01_03）含着全省共用的地图编号（ming-01），点一个府会认中全省各府，
+          //   每府还吃整笔——天启户籍治理的信号每条点北直隶八府，十一府各吃八倍，第二回合顺天府一回合跌 13（应约 1.7）。
+          var exactHit = r.exact ? null : leaves.filter(function(div) { return exactRegion(div, r.region); });
+          var matched = r.exact ? leaves.filter(function(div) { return exactRegion(div, r.region); })
+            : (exactHit.length ? exactHit : leaves.filter(function(div) { return matchRegion(div, r.region); }));
           var perRegionDelta = r.deltaTrue != null ? Number(r.deltaTrue) : delta * ((Number(r.weight) || 1) / total);
           matched.forEach(function(div) {
             var before = Number(div.minxin != null ? div.minxin : div.minxinLocal);
@@ -437,7 +465,8 @@
             affected.push({ region: regionNameOf(div), regionId: regionIdOf(div), before: round2(before), after: round2(div.minxin), delta: round2(div.minxin - before) });
           });
         });
-        if (!affected.length) {
+        // 精确点名的州是调用方当回合从叶级区划本身取的，配不上只能是那州已不在玩家治下，不该转去扣全国。
+        if (!affected.length && targetRows.some(function(r) { return !r.exact; })) {
           // 目标区域全失配（跨剧本别名/AI 生成地名）：全国兜底摊布——旧行为是静默丢弃效果却仍烧封顶额度(2026-07-04 审查定罪)
           leaves.forEach(function(div) {
             var before = Number(div.minxin != null ? div.minxin : div.minxinLocal);
@@ -461,9 +490,16 @@
       var sourceKey = signal.kind || signal.sourceSystem || 'minxin';
       mx.sources[sourceKey] = round2((Number(mx.sources[sourceKey]) || 0) + delta);
     }
-    if (affected.length) applyToMatrix(root, signal, affected.map(function(a) {
-      return leaves.filter(function(div) { return regionIdOf(div) === a.regionId; })[0] || { id: a.regionId, name: a.region, minxin: a.after };
-    }));
+    if (affected.length) {
+      var leafById = Object.create(null);
+      for (var li = 0; li < leaves.length; li++) {
+        var lrid = regionIdOf(leaves[li]);
+        if (!Object.prototype.hasOwnProperty.call(leafById, lrid)) leafById[lrid] = leaves[li];
+      }
+      applyToMatrix(root, signal, affected.map(function(a) {
+        return leafById[a.regionId] || { id: a.regionId, name: a.region, minxin: a.after };
+      }));
+    }
     if (options.deferFinalize === true) {
       // 2026-06-10·性能:批量路径下整体级收口(aggregateTrue/rebuildMatrix/updatePerception)挪到批末
       // finalizeBatch 一次。原先每笔 apply 都全量重建 叶子×阶层 矩阵+两次全树聚合——真存档实测
@@ -472,8 +508,8 @@
       if (_deferredFinalize) _deferredFinalize.set(root, true);
     } else {
       aggregateTrue(root);
-      rebuildMatrix(root, { preserveExisting: true, source: options.source || signal.sourceSystem });
-      updatePerception(root, options);
+      rebuildMatrix(root, { preserveExisting: true, source: options.source || signal.sourceSystem, skipAggregateViews: true });
+      updatePerception(root, Object.assign({}, options, { skipAggregateTrue: true }));
     }
     signal.applied = true;
     signal.appliedTurn = Number(options.turn != null ? options.turn : root.turn) || signal.turn || 0;
@@ -498,8 +534,8 @@
     options = options || {};
     if (_deferredFinalize && _deferredFinalize.get(root) !== true && options.force !== true) return false;
     aggregateTrue(root);
-    rebuildMatrix(root, { preserveExisting: true, source: options.source || 'minxin-ledger-batch' });
-    updatePerception(root, options);
+    rebuildMatrix(root, { preserveExisting: true, source: options.source || 'minxin-ledger-batch', skipAggregateViews: true });
+    updatePerception(root, Object.assign({}, options, { skipAggregateTrue: true }));
     if (_deferredFinalize) _deferredFinalize.delete(root);
     return true;
   }
@@ -527,59 +563,103 @@
     var matrix = {};
     var leaves = getLeafDivisions(root);
     var classes = getClasses(root);
-    leaves.forEach(function(div) {
-      if (!div || typeof div !== 'object') return;
+    // 预归一各阶层与地区变体名，避免 leaves × classes × regionalVariants 三层循环内重复跑正则 normalizeName
+    var preClasses = [];
+    for (var ci = 0; ci < classes.length; ci++) {
+      var cls = classes[ci];
+      if (!cls) continue;
+      var ck = classKeyOf(cls);
+      var rawVars = toArray(cls.regionalVariants || cls.regionWeights || cls.regions);
+      var preVars = [];
+      for (var vi = 0; vi < rawVars.length; vi++) {
+        var rv = rawVars[vi];
+        if (!rv) continue;
+        var rname = rv.region || rv.regionName || rv.name || rv.id;
+        if (!rname) continue;
+        var satRaw = Number(rv.satisfaction != null ? rv.satisfaction : rv.true);
+        preVars.push({ nname: normalizeName(rname), sat: isFinite(satRaw) ? clamp(satRaw, 0, 100) : null });
+      }
+      preClasses.push({
+        ck: ck,
+        className: classNameOf(cls) || ck,
+        weight: classShare(cls),
+        baseSat: classSatisfaction(cls, 50),
+        influence: round2(classInfluence(cls)),
+        preVars: preVars
+      });
+    }
+    for (var li = 0; li < leaves.length; li++) {
+      var div = leaves[li];
+      if (!div || typeof div !== 'object') continue;
       var rid = regionIdOf(div);
+      var rName = regionNameOf(div);
+      var nRegion = normalizeName(rName);
       var regionTrue = Number(div.minxin != null ? div.minxin : div.minxinLocal);
       if (!isFinite(regionTrue)) regionTrue = mx.trueIndex;
-      matrix[rid] = matrix[rid] || {};
-      classes.forEach(function(cls) {
-        if (!cls) return;
-        var ck = classKeyOf(cls);
-        var prev = old[rid] && old[rid][ck] || {};
-        var regionalSat = regionalVariantSatisfaction(cls, div);
-        var sat = regionalSat != null ? regionalSat : classSatisfaction(cls, 50);
+      var row = matrix[rid] = matrix[rid] || {};
+      var oldRow = old[rid];
+      for (var cj = 0; cj < preClasses.length; cj++) {
+        var entry = preClasses[cj];
+        var prev = (oldRow && oldRow[entry.ck]) || null;
+        var regionalSat = null;
+        var pvs = entry.preVars;
+        for (var vk = 0; vk < pvs.length; vk++) {
+          var pv = pvs[vk];
+          if (pv.nname === nRegion || nRegion.indexOf(pv.nname) >= 0 || pv.nname.indexOf(nRegion) >= 0) {
+            if (pv.sat !== null) { regionalSat = pv.sat; break; }
+          }
+        }
+        var sat = regionalSat != null ? regionalSat : entry.baseSat;
         var bias = (sat - 50) * 0.18;
-        var trueValue = prev.true != null ? Number(prev.true) : regionTrue + bias;
+        var trueValue = (prev && prev.true != null) ? Number(prev.true) : regionTrue + bias;
         if (!isFinite(trueValue)) trueValue = regionTrue;
-        matrix[rid][ck] = {
+        var clamped = round2(clamp(trueValue, 0, 100));
+        row[entry.ck] = {
           regionId: rid,
-          regionName: regionNameOf(div),
-          classKey: ck,
-          className: classNameOf(cls) || ck,
-          true: round2(clamp(trueValue, 0, 100)),
-          index: round2(clamp(trueValue, 0, 100)),
-          perceived: prev.perceived != null ? prev.perceived : round2(clamp(trueValue, 0, 100)),
-          weight: classShare(cls),
+          regionName: rName,
+          classKey: entry.ck,
+          className: entry.className,
+          true: clamped,
+          index: clamped,
+          perceived: (prev && prev.perceived != null) ? prev.perceived : clamped,
+          weight: entry.weight,
           satisfaction: round2(sat),
-          influence: round2(classInfluence(cls)),
-          lastReason: prev.lastReason || (regionalSat != null ? 'regionalVariant' : 'dynamic-inference'),
-          linkedIssue: prev.linkedIssue || ''
+          influence: entry.influence,
+          lastReason: (prev && prev.lastReason) || (regionalSat != null ? 'regionalVariant' : 'dynamic-inference'),
+          linkedIssue: (prev && prev.linkedIssue) || ''
         };
-      });
-    });
+      }
+    }
     mx.matrix = matrix;
-    aggregateViews(root);
+    if (!options.skipAggregateViews) aggregateViews(root);
     return matrix;
   }
 
-  function aggregateViews(root) {
+  function aggregateViews(root, perceptionBias) {
     root = pickRoot(root);
     var mx = ensureMinxin(root);
     var leaves = getLeafDivisions(root);
+    var hasBias = typeof perceptionBias === 'number' && isFinite(perceptionBias);
     var byRegion = {};
     leaves.forEach(function(div) {
       var rid = regionIdOf(div);
       var truth = Number(div.minxin != null ? div.minxin : div.minxinLocal);
       if (!isFinite(truth)) truth = mx.trueIndex;
+      var trueVal = round2(clamp(truth, 0, 100));
+      var perceivedVal = hasBias
+        ? round2(clamp(trueVal + perceptionBias, 0, 100))
+        : (mx.byRegion && mx.byRegion[rid] && mx.byRegion[rid].perceived != null ? mx.byRegion[rid].perceived : trueVal);
+      var visTier = hasBias
+        ? visibilityTierFromBias(perceivedVal - trueVal)
+        : (mx.byRegion && mx.byRegion[rid] && mx.byRegion[rid].visibilityTier || mx.visibilityTier || 'moderate');
       byRegion[rid] = {
         regionId: rid,
         regionName: regionNameOf(div),
-        true: round2(clamp(truth, 0, 100)),
-        index: round2(clamp(truth, 0, 100)),
-        perceived: mx.byRegion && mx.byRegion[rid] && mx.byRegion[rid].perceived != null ? mx.byRegion[rid].perceived : round2(clamp(truth, 0, 100)),
+        true: trueVal,
+        index: trueVal,
+        perceived: perceivedVal,
         phase: getPhase(truth),
-        visibilityTier: mx.byRegion && mx.byRegion[rid] && mx.byRegion[rid].visibilityTier || mx.visibilityTier || 'moderate',
+        visibilityTier: visTier,
         population: getPopulation(div)
       };
     });
@@ -645,7 +725,7 @@
     root = pickRoot(root);
     options = options || {};
     var mx = ensureMinxin(root);
-    aggregateTrue(root);
+    if (!options.skipAggregateTrue) aggregateTrue(root);
     var corr = corruptionIndex(root);
     var audit = auditStrength(root, options);
     var baseBias = corr * 0.22 * (1 - audit);
@@ -654,19 +734,13 @@
     mx.perceivedIndex = round2(clamp(mx.trueIndex + bias, 0, 100));
     mx.visibilityTier = visibilityTierFromBias(mx.perceivedIndex - mx.trueIndex);
     mx.perception = { turn: Number(options.turn != null ? options.turn : root.turn) || 0, corruption: corr, auditStrength: round2(audit), bias: bias, visibilityTier: mx.visibilityTier };
-    Object.keys(mx.byRegion || {}).forEach(function(rid) {
-      var row = mx.byRegion[rid];
-      var localBias = bias;
-      row.perceived = round2(clamp((Number(row.true) || 0) + localBias, 0, 100));
-      row.visibilityTier = visibilityTierFromBias(row.perceived - row.true);
-    });
     Object.keys(mx.matrix || {}).forEach(function(rid) {
       Object.keys(mx.matrix[rid] || {}).forEach(function(ck) {
         var row = mx.matrix[rid][ck];
         row.perceived = round2(clamp((Number(row.true) || 0) + bias, 0, 100));
       });
     });
-    aggregateViews(root);
+    aggregateViews(root, bias);
     return clone(mx.perception);
   }
 
@@ -729,30 +803,43 @@
     return found;
   }
 
-  function syncRevoltFromChain(root, chain) {
-    var mx = ensureMinxin(root);
-    if (!chain || chain.level < 3) return null;
-    var existing = mx.revolts.filter(function(r) { return r && r.sourceChainId === chain.id && r.status === 'ongoing'; })[0];
-    if (existing) return existing;
-    var _t = Number(root.turn) || 0;
-    // 复燃冷却：同链上一场民变结束后 12 回合内不自动补位——旧行为=镇压次回合原地复活成永动民变(2026-07-04 审查定罪)
-    if (chain._lastSpawnTurn != null && (_t - chain._lastSpawnTurn) < 12) return null;
-    var scale = chain.level >= 4 ? 200000 : 30000;
-    var revolt = {
-      id: 'revolt-' + chain.id + '-t' + _t, // 带回合号唯一 id·旧写法复用同 id 令镇压 find 命中旧尸体(按 id 镇不掉复燃场)
-      turn: chain.turn || root.turn || 0,
-      region: chain.region || 'unknown',
-      className: chain.className || '',
-      level: chain.level,
-      scale: scale,
-      status: 'ongoing',
-      cause: chain.cause,
-      linkedIssue: chain.linkedIssue || '',
-      sourceChainId: chain.id
+  var CHAIN_RESPAWN_COOLDOWN = 12;
+  var CHAIN_CAP = 80;
+
+  // 链数封顶 80。已生过民变的链（民变还在进行，或剿平后还在复燃冷却里）一条不挤；挤只挤酝酿中的，先挤早立的。
+  // 旧写法 slice(-80) 一律按先后挤，最早立的链先出——正是那些已经起事的（天启第七回合链数就到了顶）。
+  // 挤掉的链下回合原地重立，冷却记录跟着丢了：剿平的民变次回合就在原地复起。
+  function trimChains(mx, turn) {
+    var chains = mx.uprisingChain;
+    if (chains.length <= CHAIN_CAP) return chains;
+    var live = {};
+    toArray(mx.revolts).forEach(function(r) { if (r && r.status === 'ongoing' && r.sourceChainId) live[r.sourceChainId] = true; });
+    function pinned(c) { return !!live[c.id] || (c._lastSpawnTurn != null && (turn - c._lastSpawnTurn) < CHAIN_RESPAWN_COOLDOWN); }
+    var pinnedCount = chains.filter(pinned).length;
+    var drop = (chains.length - pinnedCount) - Math.max(0, CHAIN_CAP - pinnedCount);
+    return chains.filter(function(c) {
+      if (pinned(c)) return true;
+      if (drop > 0) { drop--; return false; }
+      return true;
+    });
+  }
+
+  // 地名落成州名：阶层候选的地方有时是区划编号（压力记录里带的是编号，如 div_pref_ming_11_10 即洮州卫），
+  // 旧写法照抄编号当地名，事件里直接露出「div_pref_ming_11_10 升级为 改朝」。只认叶级、同名同号；认不出的原样留着。
+  function placeNamer(root) {
+    var names = {};
+    getLeafDivisions(root).forEach(function(div) {
+      var name = regionNameOf(div);
+      if (!name) return;
+      [div.id, div.name, div.regionId, div.mapRegionId].forEach(function(v) {
+        var k = explicitKey(v);
+        if (k && !names[k]) names[k] = name;
+      });
+    });
+    return function(ref) {
+      var k = explicitKey(ref);
+      return (k && names[k]) || String(ref == null ? '' : ref).trim();
     };
-    mx.revolts.push(revolt);
-    chain._lastSpawnTurn = _t;
-    return revolt;
   }
 
   function advanceUprisingChain(root, options) {
@@ -761,11 +848,20 @@
     if (options.turn == null) options.turn = Number(root.turn) || 0; // 统一回合锚·upsert 的 _touchedTurn 与下方衰减判据同源
     var mx = ensureMinxin(root);
     if (!Array.isArray(mx.uprisingChain)) mx.uprisingChain = [];
+    var _candTurn = Number(options.turn) || 0;
+    var placeOf = placeNamer(root);
     toArray(mx.uprisingCandidates).forEach(function(c) {
       if (!c) return;
+      // 候选只在生出的当回合和下一回合推链（阶层桥与账本收口先后不定）。旧写法留着的八十条候选回回都推，
+      // 链永不消退，民变剿了冷却过后又原地复起。
+      var _ct = Number(c.turn);
+      if (isFinite(_ct) && _ct < _candTurn - 1) return;
+      var place = c.region ? placeOf(c.region) : '';
       upsertChain(mx, {
-        id: c.id ? 'mxchain-' + c.id : '',
-        region: c.region || '',
+        // 同一阶层同一地方只认一条链。候选编号带回合号（阶层桥每回合拿最近的压力记录重出候选），
+        // 旧写法拿它当链号，每回合另立新链、各生一股民变：天启第四回合陕西十五州一口气多出十五股，照此每回合还要再多。
+        id: chainId(place, c.className || c.classKey),
+        region: place,
         className: c.className || '',
         classKey: c.classKey || '',
         momentum: c.momentum || 25,
@@ -803,8 +899,9 @@
       }
       return chain.momentum > 0;
     });
-    mx.uprisingChain = mx.uprisingChain.slice(-80);
-    mx.uprisingChain.forEach(function(chain) { syncRevoltFromChain(root, chain); });
+    // 链只记民情酝酿，不再直接生民变（民变重做·民2a，11-14）：原先链到三级（州民心 ≤24）就生一股、规模写死 3 万。
+    //   现由 tm-revolt-cases.js 按四样实账与地方官判起事，tm-revolt-rising.js 落成真人真数的民变。
+    mx.uprisingChain = trimChains(mx, _nowTurn);
     root._minxinLedgerUprising = { turn: Number(options.turn != null ? options.turn : root.turn) || 0, chains: mx.uprisingChain.length, revolts: toArray(mx.revolts).filter(function(r) { return r && r.status === 'ongoing'; }).length };
     return clone(root._minxinLedgerUprising);
   }

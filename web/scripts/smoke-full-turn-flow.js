@@ -44,6 +44,20 @@ function loadHeadlessHelpers() {
 const helpers = loadHeadlessHelpers();
 
 function installNodeExtras(win, flow) {
+  // Match Electron native encoding/checksum APIs; legacy fallbacks have their own canonical-UTF8 smoke.
+  win.TextEncoder = TextEncoder;
+  win.TextDecoder = TextDecoder;
+  win.crypto = require('crypto').webcrypto;
+  // The Electron codec uses these native Web APIs as a group. Keep legacy
+  // no-compression behavior in the dedicated storage fallback tests.
+  Object.assign(win, { Blob, Response, CompressionStream, DecompressionStream });
+  assert(win.Blob === Blob && win.Response === Response
+    && win.CompressionStream === CompressionStream && win.DecompressionStream === DecompressionStream
+    && [win.Blob, win.Response, win.CompressionStream, win.DecompressionStream].every(api => typeof api === 'function'),
+    'integration fixture requires the actual native save codec APIs');
+  assert(typeof win.TextEncoder === 'function' && typeof win.TextDecoder === 'function'
+    && win.crypto && win.crypto.subtle && typeof win.crypto.subtle.digest === 'function',
+    'integration fixture requires native UTF-8 and Web Crypto APIs');
   win.__flow = flow;
   win.location.href = 'http://localhost/index.html';
   win.location.search = '';
@@ -78,6 +92,19 @@ function installNodeExtras(win, flow) {
   };
 }
 
+async function verifyNativeSaveCodec(sandbox) {
+  assert(sandbox.SaveCompression.supported && sandbox.SaveCompression.decompressionSupported,
+    'the production save codec must detect native compression and decompression');
+  const text = JSON.stringify({ text: '完整保存与🙂\n'.repeat(512), zero: 0, empty: '', array: [1, null, false] });
+  const compressed = await sandbox.SaveCompression.compress(text);
+  assert(compressed instanceof Blob && compressed instanceof sandbox.Blob, 'production compression must return a real native Blob, never its string fallback');
+  assert(compressed.size > 0 && compressed.size < new TextEncoder().encode(text).byteLength, 'real gzip must reduce this repeated fixture');
+  const bytes = new Uint8Array(await new sandbox.Response(compressed).arrayBuffer());
+  assert(bytes.byteLength === compressed.size && bytes[0] === 0x1f && bytes[1] === 0x8b, 'native Response must expose the actual gzip bytes');
+  assert(await sandbox.SaveCompression.decompress(compressed) === text, 'the production native codec must restore the entire exact JSON');
+  console.log('[native-save-codec] PASS gzip Blob and exact production roundtrip');
+}
+
 function loadGame() {
   const flow = {
     logs: [],
@@ -102,15 +129,27 @@ function loadGame() {
   };
   installNodeExtras(env.win, flow);
   const sandbox = vm.createContext(env.win);
-  const scripts = helpers.parseIndexHtmlScripts();
+  const scripts = helpers.parseIndexHtmlScripts({ includeLazyScenarios: false });
   const cutoff = scripts.findIndex((src) => path.basename(src) === 'tm-test-harness.js');
   const loadScripts = cutoff >= 0 ? scripts.slice(0, cutoff) : scripts;
+  // Match the production lazy-loading path: load the entire selected scenario, not two unrelated worlds.
+  const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, 'bundled-scenarios/manifest.json'), 'utf8'));
+  const selected = catalog.entries.find(entry => entry.id === SID);
+  assert(selected && selected.scriptUrl, 'full selected scenario must be present in the canonical catalog');
+  assert(selected.counts.characters >= 100 && selected.counts.factions >= 10, 'selected fixture must retain its complete official population');
+  const selectedBytes = fs.readFileSync(path.join(ROOT, selected.scriptUrl));
+  assert(selectedBytes.length === selected.bytes, 'the complete official script byte count must match the catalog');
+  assert(require('crypto').createHash('sha256').update(selectedBytes).digest('hex') === selected.sha256, 'the complete official script hash must match; no reduced fixture');
+  if (!loadScripts.includes(selected.scriptUrl)) loadScripts.push(selected.scriptUrl);
 
   loadScripts.forEach((src) => {
     const abs = path.join(ROOT, src);
     assert(fs.existsSync(abs), 'script missing: ' + src);
     const code = fs.readFileSync(abs, 'utf8');
-    vm.runInContext(code, sandbox, { filename: src, displayErrors: true, timeout: 10000 });
+    const scriptNode = sandbox.document.createElement('script');
+    scriptNode.src = new URL(src, 'http://localhost/index.html').href;
+    sandbox.document.currentScript = scriptNode;
+    try { vm.runInContext(code, sandbox, { filename: src, displayErrors: true, timeout: 10000 }); } finally { sandbox.document.currentScript = null; }
   });
 
   vm.runInContext(`
@@ -146,6 +185,10 @@ function loadGame() {
     P.ai.model = 'mock-model';
     if (!P.conf) P.conf = {};
     P.conf.npcAiPrecision = false;
+    // 本集成用例验证完整回合事务，不验证 IndexedDB 驱动；给前置恢复点提供确定性成功写口。
+    if (typeof TM_SaveDB !== 'undefined' && TM_SaveDB) {
+      TM_SaveDB.save = async function(){ window.__flow.preEndTurnSave = (window.__flow.preEndTurnSave || 0) + 1; return true; };
+    }
   `, sandbox);
 
   sandbox.__flow = flow;
@@ -189,7 +232,9 @@ function installInputNodes(sandbox) {
       document.getElementById = function(id) { return nodes[id] || prevGet(id); };
       window.__flow.inputNodeIds = Object.keys(nodes);
     })();
-  `, sandbox, { timeout: 10000 });
+  // 完整官方剧本会在此同步初始化 200+ 人物、22 派系以及回合反馈模块；
+  // 并发门禁下脚本编译/首轮索引可能超过 10 秒，但不应改变后续断言或回合逻辑。
+  `, sandbox, { timeout: 30000 });
 }
 
 function installMockAi(sandbox) {
@@ -429,6 +474,7 @@ async function main() {
     doActualStart('${SID}');
   `, sandbox, { timeout: 10000 });
   await delay(160);
+  await verifyNativeSaveCodec(sandbox);
 
   assert(sandbox.GM && sandbox.GM.running, 'game should be running after doActualStart');
   assert(Array.isArray(sandbox.GM.chars) && sandbox.GM.chars.length >= 100, 'characters should load');
@@ -450,10 +496,14 @@ async function main() {
   // ci-smokes 走 run-smokes --no-retry·最多 8 路并行(单脚本硬杀 120s)·CPU 争抢下本段墙钟被拉长
   //   (实测隔离 10-11s → 8 路并行 22.7s)·原 20s 软死线正卡在争抢边缘·重负载偶超 → 假红
   //   "timeout waiting for deferred AI payload"。放宽到 60s(远低于 120s 硬杀)吸收并行争抢·不改断言/逻辑。
-  await waitFor('deferred AI payload', () => {
-    const p = sandbox.GM && sandbox.GM._pendingShijiModal;
-    return p && p.aiReady && p.payload;
-  }, 60000);
+  try {
+    await waitFor('deferred AI payload', () => {
+      const p = sandbox.GM && sandbox.GM._pendingShijiModal;
+      return p && p.aiReady && p.payload;
+    }, 60000);
+  } catch (e) {
+    throw new Error(e.message + '\nstate=' + summarize(sandbox));
+  }
 
   assert(sandbox.GM.turn === startTurn + 1, 'end-turn systems should advance exactly one turn');
   const logBeforeCourtEnd = sandbox.TM.Endturn.Pipeline.lastRun();
@@ -461,9 +511,13 @@ async function main() {
   assert(logBeforeCourtEnd.every((x) => x.ok), 'all pipeline steps should pass before court close');
 
   await vm.runInContext(`_onPostTurnCourtEnd();`, sandbox, { timeout: 20000 });
-  await waitFor('post-turn court render completion', () => {
-    return sandbox.GM && sandbox.GM._pendingShijiModal && sandbox.GM._pendingShijiModal.courtDone === true;
-  }, 10000);
+  try {
+    await waitFor('post-turn court render completion', () => {
+      return sandbox.GM && sandbox.GM._pendingShijiModal && sandbox.GM._pendingShijiModal.courtDone === true;
+    }, 10000);
+  } catch (error) {
+    throw new Error(error.message + '\nstate=' + summarize(sandbox));
+  }
   await delay(80);
 
   const summary = JSON.parse(summarize(sandbox));
@@ -481,6 +535,8 @@ async function main() {
     'in-turn court should count for current turn');
   assert(summary.courtMeter && summary.courtMeter.byTurn && summary.courtMeter.byTurn[String(startTurn + 1)] >= 1,
     'post-turn court should count for next turn');
+  assert(!summary.warns.some((line) => /deep.*mobility|yearlyTransitions/.test(line)),
+    'HujiDeepFill should initialize or repair the class mobility ledger before ticking');
 
   console.log('[full-turn-flow] PASS');
   console.log(JSON.stringify(summary, null, 2));

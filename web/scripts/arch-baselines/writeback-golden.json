@@ -2,6 +2,89 @@
   "note": "endturn writeBack 行为金样·apply解构 命门·canonical(GM)+addEB序+ctx发布面·双路(A确定性核心/B含await)",
   "pathA": {
     "gm": {
+      "_chronicle": [
+        {
+          "date": "",
+          "tags": [
+            "悬朝",
+            "AI演绎"
+          ],
+          "text": "后金放还卢象升，归于宁远。",
+          "turn": 24,
+          "type": "国变"
+        }
+      ],
+      "_continuityRevision": 1,
+      "_courtResolutions": [
+        {
+          "decision": "查勘决口",
+          "followupNote": "汛水未退",
+          "id": "cr_23_0",
+          "lastUpdateTurn": 24,
+          "status": "stalled",
+          "topic": "黄河修堤",
+          "turn": 23
+        },
+        {
+          "decision": "核对乡仓",
+          "followupNote": "仓册已齐",
+          "id": "cr_22_0",
+          "resolvedTurn": 24,
+          "status": "resolved",
+          "topic": "请发赈粮",
+          "turn": 22
+        },
+        {
+          "decision": "此前议决",
+          "id": "cr_18_0",
+          "lapsedTurn": 24,
+          "status": "lapsed",
+          "topic": "旧案",
+          "turn": 18
+        }
+      ],
+      "_directivesAppliedThisTurn": [
+        {
+          "content": "旧一次纠正",
+          "turn": 24
+        }
+      ],
+      "_directivesAppliedTurn": 24,
+      "_edictLifecycle": [
+        {
+          "edictId": "edict-zi",
+          "edictType": "culture",
+          "isCompleted": false,
+          "reformPhase": "pilot",
+          "stages": [
+            {
+              "executor": "韩旷",
+              "stage": "interpretation",
+              "turn": 23
+            },
+            {
+              "executor": "韩旷",
+              "executorEffectiveness": 0.5,
+              "narrativeSnippet": "勘核乡学",
+              "progress": 0.25,
+              "resistanceDescription": "",
+              "stage": "execution",
+              "turn": 24
+            },
+            {
+              "executor": "韩旷",
+              "executorEffectiveness": 0.7,
+              "narrativeSnippet": "",
+              "progress": 0.5,
+              "resistanceDescription": "",
+              "stage": "feedback",
+              "turn": 24
+            }
+          ],
+          "startTurn": 22,
+          "totalEffects": {}
+        }
+      ],
       "_memoryAccepted": [
         {
           "acceptedAtTurn": 24,
@@ -11,6 +94,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "韩旷记下帝许三日复奏河工。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "2e6e768b",
           "derivedFrom": [],
@@ -61,6 +145,7 @@
             }
           ],
           "status": "active",
+          "timelineId": "",
           "turn": 24,
           "type": "character_memory",
           "validFromTurn": null,
@@ -364,6 +449,7 @@
           "authorityRank": 30,
           "basisRefs": [],
           "body": "河工与边饷成为朝堂主压力。 河工待修，边饷吃紧。 本回合朝议以河工、盐课、边饷为要，东林与浙党争执不下。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "5a948cb9",
           "derivedFrom": [],
@@ -404,6 +490,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "turn_inference_summary",
           "validFromTurn": null,
@@ -418,6 +505,7 @@
           "authorityRank": 40,
           "basisRefs": [],
           "body": "河工待修 决口扩大，急待钱粮。",
+          "campaignId": "",
           "confidence": 0.6,
           "contentHash": "f1f6bb3d",
           "derivedFrom": [],
@@ -461,6 +549,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "issue_update",
           "validFromTurn": null,
@@ -477,6 +566,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "韩旷记下帝许三日复奏河工。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "2e6e768b",
           "derivedFrom": [],
@@ -527,6 +617,7 @@
             }
           ],
           "status": "active",
+          "timelineId": "",
           "turn": 24,
           "type": "character_memory",
           "validFromTurn": null,
@@ -541,6 +632,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "温体仁私忖党争难解。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "e8ce5e99",
           "derivedFrom": [],
@@ -589,6 +681,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "character_belief",
           "validFromTurn": null,
@@ -644,6 +737,7 @@
         }
       ],
       "_memoryQuarantine": [],
+      "_memoryRevision": 6,
       "_memoryWriteQueue": [
         {
           "audience": [],
@@ -651,6 +745,7 @@
           "authorityRank": 30,
           "basisRefs": [],
           "body": "河工与边饷成为朝堂主压力。 河工待修，边饷吃紧。 本回合朝议以河工、盐课、边饷为要，东林与浙党争执不下。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "5a948cb9",
           "derivedFrom": [],
@@ -691,6 +786,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "turn_inference_summary",
           "validFromTurn": null,
@@ -705,6 +801,7 @@
           "authorityRank": 40,
           "basisRefs": [],
           "body": "河工待修 决口扩大，急待钱粮。",
+          "campaignId": "",
           "confidence": 0.6,
           "contentHash": "f1f6bb3d",
           "derivedFrom": [],
@@ -748,6 +845,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "issue_update",
           "validFromTurn": null,
@@ -764,6 +862,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "韩旷记下帝许三日复奏河工。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "2e6e768b",
           "derivedFrom": [],
@@ -814,6 +913,7 @@
             }
           ],
           "status": "active",
+          "timelineId": "",
           "turn": 24,
           "type": "character_memory",
           "validFromTurn": null,
@@ -828,6 +928,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "温体仁私忖党争难解。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "e8ce5e99",
           "derivedFrom": [],
@@ -876,6 +977,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "character_belief",
           "validFromTurn": null,
@@ -885,46 +987,79 @@
           "writeScope": ""
         }
       ],
+      "_meritLedger": [
+        {
+          "delta": 0,
+          "kind": "achievement",
+          "name": "韩旷",
+          "reason": "河工告成",
+          "stage": 1,
+          "turn": 24
+        },
+        {
+          "delta": -300,
+          "kind": "loss",
+          "name": "温体仁",
+          "reason": "京察冤狱",
+          "stage": 1,
+          "turn": 24
+        }
+      ],
       "_narrativeDigest": [],
       "_npcCommitments": {
         "韩旷": [
           {
-            "_sc1qPlayerEmphasis": "",
-            "_sc1qSource": "",
-            "_sc1qSourceConvId": "",
-            "_sc1qTarget": "",
-            "assignedTurn": 24,
-            "basisRefs": [
-              {
-                "authority": "court_report",
-                "id": "sc1q-24-韩旷-0",
-                "role": "commitment_source",
-                "turn": 24,
-                "type": "dialogueCommitment"
-              }
+            "_updateKeys": [
+              "{\"npc\":\"韩旷\",\"source_conv_id\":\"q-22\",\"task\":\"查勘河道\",\"status\":\"delayed\"}"
             ],
-            "category": "dialogue",
-            "deadline": 3,
-            "feedback": "",
-            "id": "sc1q_24_韩旷_0",
+            "_updateTurn": 24,
+            "actorId": "",
+            "assignedDay": 630,
+            "assignedTurn": 22,
+            "category": "查办",
+            "deadline": 4,
+            "dueDay": 750,
+            "id": "task-gold",
             "lastUpdateTurn": 24,
-            "npcPromise": "",
             "progress": 0,
+            "schemaVersion": 2,
+            "sourceId": "dialogue:q-22",
             "sourceRefs": [
               {
-                "authority": "court_report",
-                "id": "sc1q-24-韩旷-0",
-                "role": "commitment_source",
-                "turn": 24,
+                "id": "q-22",
+                "turn": 22,
                 "type": "dialogueCommitment"
               }
             ],
-            "status": "progress",
-            "task": "",
-            "willingness": 0.5
+            "sourceType": "dialogue",
+            "status": "delayed",
+            "task": "查勘河道",
+            "verificationStatus": "pending"
           }
         ]
       },
+      "_playerDirectives": [
+        {
+          "_ignoredCount": 1,
+          "_lastCheckTurn": 24,
+          "_lastEvidence": "开封",
+          "_lastReason": "补报",
+          "_lastStatus": "partial",
+          "_partialCount": 1,
+          "content": "核河道",
+          "id": "dir_A",
+          "turn": 22,
+          "type": "rule"
+        },
+        {
+          "_lastCheckTurn": 24,
+          "_lastStatus": "unchecked",
+          "content": "核粮仓",
+          "id": "dir_B",
+          "turn": 23,
+          "type": "rule"
+        }
+      ],
       "_recentNarrative": [
         {
           "shilu": "实录：帝御文华殿，议河工。",
@@ -933,7 +1068,44 @@
           "turn": 24
         }
       ],
-      "_revoltPrecursors": [],
+      "_revoltPrecursors": [
+        {
+          "class": "士绅",
+          "couldLeadTo": "",
+          "detail": "乡谷涨价",
+          "indicator": "famine",
+          "region": "南乡",
+          "severity": "mild",
+          "turn": 24
+        },
+        {
+          "class": "士绅",
+          "couldLeadTo": "",
+          "detail": "额外加派",
+          "indicator": "heavyTax",
+          "region": "西乡",
+          "severity": "critical",
+          "turn": 24
+        }
+      ],
+      "_routeDisruptions": [
+        {
+          "from": "晋阳",
+          "reason": "桥坏",
+          "resolved": true,
+          "route": "晋阳-汴京",
+          "to": "汴京",
+          "turn": 24
+        },
+        {
+          "from": "",
+          "reason": "水阻",
+          "resolved": false,
+          "route": "开封道",
+          "to": "",
+          "turn": 24
+        }
+      ],
       "_turnMemoryArchive": [
         {
           "characterEvents": [
@@ -1102,6 +1274,42 @@
           "year": "1627"
         }
       ],
+      "_turnReport": [
+        {
+          "evidence": "",
+          "id": "dir_A",
+          "reason": "尚未查明",
+          "status": "ignored",
+          "turn": 24,
+          "type": "directive_compliance"
+        },
+        {
+          "evidence": "开封",
+          "id": "dir_A",
+          "reason": "补报",
+          "status": "partial",
+          "turn": 24,
+          "type": "directive_compliance"
+        },
+        {
+          "entity": "浙党",
+          "field": "leader",
+          "new": "周延儒",
+          "old": "温体仁",
+          "reason": "势力继统",
+          "turn": 24,
+          "type": "faction_update"
+        },
+        {
+          "entity": "复社",
+          "field": "leader",
+          "new": "张溥",
+          "old": "",
+          "reason": "张溥合诸社为复社",
+          "turn": 24,
+          "type": "faction_update"
+        }
+      ],
       "_unappliedChanges": [
         {
           "reason": "target not found: 幽灵",
@@ -1125,38 +1333,484 @@
           ],
           "source": "province_changes",
           "turn": 24
-        }
-      ],
-      "chars": [
-        {
-          "alive": true,
-          "faction": "东林",
-          "loyalty": 63,
-          "name": "韩旷",
-          "stress": 10,
-          "title": "尚书"
         },
         {
+          "kind": "captive_release",
+          "reason": "执者对不上（档里是「后金」）",
+          "ref": "卢象升",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "内帑账本未加载，赎金无从出",
+          "ref": "卢象升",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "此人并未被俘",
+          "ref": "韩旷",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "怎么回来不明（ransom 赎还／release 放还／escape 逃归／rescue 救回）",
+          "ref": "卢象升",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "档里没有这个在世的人",
+          "ref": "不存在的人",
+          "source": "endturn-writeback",
+          "turn": 24
+        }
+      ],
+      "activeSieges": [],
+      "activeWars": [],
+      "armies": [],
+      "chars": [
+        {
+          "_achievementEvidence": [
+            {
+              "amount": 12,
+              "eventId": "legacy:[24,\"韩旷\",\"河工告成\",12]",
+              "kind": "achievement",
+              "outcome": "success",
+              "reason": "河工告成",
+              "turn": 24
+            }
+          ],
+          "_meritLog": [
+            {
+              "amount": 12,
+              "delta": 0,
+              "eventId": "legacy:[24,\"韩旷\",\"河工告成\",12]",
+              "kind": "achievement",
+              "outcome": "success",
+              "reason": "河工告成",
+              "turn": 24
+            }
+          ],
+          "_recentAchievements": 12,
+          "alive": true,
+          "faction": "东林",
+          "family": {
+            "clanId": null,
+            "headId": null,
+            "role": "member"
+          },
+          "health": 78,
+          "integrity": 46,
+          "loyalty": 71,
+          "name": "韩旷",
+          "personalGoal": "整饬河防",
+          "personalGoals": [
+            {
+              "context": "",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "goal_1700000000000_424",
+              "longTerm": "整饬河防",
+              "priority": 9,
+              "progress": 0,
+              "shortTerm": "",
+              "type": "power"
+            },
+            {
+              "context": "河工得倚重",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "goal_1700000000000_424",
+              "longTerm": "入阁拜相",
+              "priority": 7,
+              "progress": 0,
+              "shortTerm": "先成河工",
+              "type": "power"
+            },
+            {
+              "context": "京察在即",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "g-hk-2",
+              "longTerm": "澄清吏治",
+              "priority": 5,
+              "progress": 100,
+              "shortTerm": "先劾贪墨",
+              "type": "power"
+            }
+          ],
+          "resources": {
+            "fame": 0,
+            "hiddenWealth": 0,
+            "privateWealth": {
+              "cloth": 0,
+              "commerce": 0,
+              "debt": 0,
+              "factionName": "东林",
+              "grain": 0,
+              "isNeitang": true,
+              "land": 0,
+              "leaderScope": "factionLeader",
+              "money": 0,
+              "slaves": 0,
+              "treasure": 0
+            },
+            "publicTreasury": {
+              "balance": 0,
+              "cloth": 0,
+              "factionName": "东林",
+              "grain": 0,
+              "handoverLog": [],
+              "isGuoku": true,
+              "isReadOnly": true,
+              "lastHandoverDeficit": 0,
+              "leaderScope": "factionLeader",
+              "linkedPost": "东林·国库",
+              "linkedRegion": null
+            },
+            "virtueMerit": 0,
+            "virtueStage": 1
+          },
+          "socialClass": "commoner",
+          "stress": 10,
+          "title": "尚书",
+          "titles": [
+            {
+              "_suppressed": [],
+              "grantedBy": "朝廷",
+              "grantedTurn": 24,
+              "hereditary": false,
+              "level": 3,
+              "name": "安平侯",
+              "privileges": []
+            }
+          ]
+        },
+        {
+          "_meritLog": [
+            {
+              "delta": -300,
+              "kind": "loss",
+              "reason": "京察冤狱",
+              "turn": 24
+            }
+          ],
           "alive": true,
           "faction": "浙党",
-          "loyalty": 40,
+          "family": {
+            "clanId": null,
+            "headId": null,
+            "role": "member"
+          },
+          "health": 78,
+          "integrity": 46,
+          "loyalty": 25,
           "name": "温体仁",
-          "stress": 30
+          "personalGoal": "独掌内阁大权",
+          "personalGoals": [
+            {
+              "id": "goal_1",
+              "longTerm": "独掌内阁大权",
+              "priority": 8,
+              "progress": 0,
+              "shortTerm": "倾周延儒",
+              "type": "power"
+            },
+            {
+              "context": "",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "goal_7",
+              "longTerm": "报周延儒相倾之仇",
+              "priority": 5,
+              "progress": 15,
+              "shortTerm": "",
+              "type": "revenge"
+            }
+          ],
+          "resources": {
+            "fame": 0,
+            "hiddenWealth": 0,
+            "privateWealth": {
+              "cloth": 0,
+              "commerce": 0,
+              "debt": 0,
+              "grain": 0,
+              "land": 0,
+              "money": 0,
+              "slaves": 0,
+              "treasure": 0
+            },
+            "publicTreasury": {
+              "balance": 0,
+              "cloth": 0,
+              "factionName": null,
+              "grain": 0,
+              "handoverLog": [],
+              "isGuoku": false,
+              "isReadOnly": true,
+              "lastHandoverDeficit": 0,
+              "leaderScope": null,
+              "linkedPost": null,
+              "linkedRegion": null
+            },
+            "virtueMerit": 0,
+            "virtueStage": 1
+          },
+          "socialClass": "commoner",
+          "stress": 40,
+          "titles": []
         },
         {
           "alive": true,
           "loyalty": 50,
           "name": "周延儒",
           "officialTitle": "侍郎",
+          "personalGoal": "",
+          "personalGoals": [],
+          "resources": {
+            "gongming": {
+              "_derivedScale": 1,
+              "ceiling": 1,
+              "grantedTurn": 24,
+              "honors": [],
+              "liupin": "mid",
+              "path": "keju",
+              "source": "edict",
+              "tier": "进士",
+              "tierRank": 90,
+              "youmian": 16,
+              "zhengtu": true
+            }
+          },
           "stress": 28,
           "title": "礼部侍郎"
+        },
+        {
+          "_factionHistory": [
+            {
+              "from": "齐党",
+              "reason": "势力解散·absorbed→浙党",
+              "to": "浙党",
+              "turn": 24
+            }
+          ],
+          "_formerFaction": "齐党",
+          "alive": true,
+          "faction": "浙党",
+          "loyalty": 30,
+          "name": "亓诗教",
+          "personalGoal": "",
+          "personalGoals": [],
+          "stress": 40
+        },
+        {
+          "_factionHistory": [
+            {
+              "from": "",
+              "reason": "新势力立国·领袖入籍",
+              "to": "复社",
+              "turn": 24
+            }
+          ],
+          "alive": true,
+          "faction": "复社",
+          "factionId": "faction_1700000000000_f9tg",
+          "loyalty": 50,
+          "name": "张溥",
+          "resources": {
+            "gongming": {
+              "_derivedScale": 1,
+              "ceiling": 1,
+              "grantedTurn": 24,
+              "honors": [
+                "庶吉士"
+              ],
+              "liupin": "qing",
+              "path": "buyi",
+              "source": "inferred",
+              "tags": [
+                "储相"
+              ],
+              "tier": "",
+              "tierRank": 6,
+              "youmian": 0,
+              "zhengtu": false
+            }
+          },
+          "stress": 5,
+          "titles": [
+            {
+              "_suppressed": [],
+              "grantedBy": "朱纯臣(继承)",
+              "grantedTurn": 24,
+              "hereditary": true,
+              "level": 1,
+              "name": "成国公",
+              "privileges": []
+            }
+          ]
+        },
+        {
+          "alive": false,
+          "dead": true,
+          "faction": "东林",
+          "loyalty": 50,
+          "name": "朱纯臣",
+          "stress": 0,
+          "titles": [
+            {
+              "_suppressed": [],
+              "grantedBy": "朝廷",
+              "grantedTurn": 1,
+              "hereditary": true,
+              "level": 1,
+              "name": "成国公",
+              "privileges": []
+            }
+          ]
+        },
+        {
+          "_captivityHistory": [
+            {
+              "by": "后金",
+              "fromTurn": 20,
+              "how": "release",
+              "place": "沈阳",
+              "ransom": {
+                "cloth": 0,
+                "grain": 0,
+                "money": 0
+              },
+              "ransomFrom": "",
+              "ransomTo": "",
+              "toTurn": 24
+            }
+          ],
+          "_releasedTurn": 24,
+          "alive": true,
+          "faction": "东林",
+          "location": "宁远",
+          "loyalty": 70,
+          "name": "卢象升",
+          "stress": 40
+        },
+        {
+          "_captivityHistory": [
+            {
+              "by": "",
+              "fromTurn": 22,
+              "how": "escape",
+              "place": "辽东·沈阳",
+              "ransom": {
+                "cloth": 0,
+                "grain": 0,
+                "money": 0
+              },
+              "ransomFrom": "",
+              "ransomTo": "",
+              "toTurn": 24
+            }
+          ],
+          "_releasedTurn": 24,
+          "alive": true,
+          "faction": "东林",
+          "location": "辽东·沈阳（被俘）",
+          "loyalty": 65,
+          "name": "孙传庭",
+          "presenceState": "present",
+          "stress": 35
         }
       ],
       "classes": [
         {
+          "_lastClassChange": {
+            "after": {
+              "influence": 50,
+              "satisfaction": 48
+            },
+            "ai": {
+              "influence": 0,
+              "satisfaction": -2
+            },
+            "applied": {
+              "influence": 0,
+              "satisfaction": -2
+            },
+            "baseline": {
+              "influence": 0,
+              "satisfaction": 0
+            },
+            "before": {
+              "influence": 50,
+              "satisfaction": 50
+            },
+            "clamp": {
+              "influence": 8,
+              "satisfaction": 12
+            },
+            "classKey": "gentry_high",
+            "className": "士绅",
+            "direction": 0,
+            "gateCapped": false,
+            "ok": true,
+            "partyCoupling": {
+              "applied": [],
+              "className": "士绅",
+              "ok": false,
+              "totalDelta": 0
+            },
+            "tags": [],
+            "turn": 24
+          },
+          "_lastClassUpdateTurn": 24,
+          "_populationBridgeMode": "population",
+          "_satBudget": {
+            "net": -2,
+            "turn": 24,
+            "uncertainty": 0,
+            "used": 2,
+            "version": 2
+          },
+          "_satLedger": [
+            {
+              "d": -2,
+              "src": "endturn-ai-infer",
+              "t": 24,
+              "why": ""
+            }
+          ],
+          "economicIndicators": {
+            "landHolding": 20,
+            "taxBurden": 40,
+            "wealth": 40
+          },
+          "influence": 50,
+          "internalFaction": [],
+          "leaders": [],
           "name": "士绅",
           "population": 1200,
-          "satisfaction": 48
+          "regionalVariants": [],
+          "representativeNpcs": [],
+          "revoltState": {
+            "lastTurn": 24,
+            "note": "",
+            "phase": "calm",
+            "turns": 0
+          },
+          "satisfaction": 48,
+          "supportingParties": [],
+          "unrestLevels": {
+            "grievance": 46,
+            "petition": 61.599999999999994,
+            "revolt": 84.3,
+            "strike": 79
+          }
         }
       ],
       "currentIssues": [
@@ -1174,41 +1828,217 @@
         }
       ],
       "currentYear": 1627,
+      "customPolicies": [
+        {
+          "id": "custom_2",
+          "name": "考核地方",
+          "turn": 19
+        }
+      ],
+      "eraState": {
+        "culturalVibrancy": 1,
+        "dynastyPhase": "平承",
+        "economicProsperity": 0.6499999999999999,
+        "socialStability": 0.4
+      },
       "events": [],
       "facs": [
         {
-          "historicalEvents": [],
+          "historicalEvents": [
+            {
+              "event": "复社脱离",
+              "impact": "政治统一度下降",
+              "turn": 24
+            }
+          ],
           "leader": "韩旷",
           "leaderInfo": {
             "name": "韩旷"
           },
           "name": "东林",
-          "strength": 71,
+          "strength": 61,
           "succession": {
             "stability": 60
           }
         },
         {
-          "historicalEvents": [],
-          "leader": "温体仁",
+          "_lastMemberChangeTurn": 24,
+          "historicalEvents": [
+            {
+              "event": "contested_succession",
+              "impact": "温体仁→周延儒",
+              "turn": 24
+            },
+            {
+              "event": "吞并齐党",
+              "impact": "国力增强",
+              "turn": 24
+            }
+          ],
+          "leader": "周延儒",
+          "leaderId": "",
+          "leaderInfo": {
+            "id": "",
+            "name": "周延儒"
+          },
+          "leaderName": "周延儒",
+          "leadership": {
+            "ruler": "周延儒"
+          },
+          "militaryStrength": 900,
           "name": "浙党",
-          "strength": 45
+          "ruler": "周延儒",
+          "strength": 53,
+          "succession": {
+            "designatedHeir": "",
+            "rule": "primogeniture",
+            "stability": 50
+          }
+        },
+        {
+          "_createdTurn": 24,
+          "_lastMemberChangeTurn": 24,
+          "attitude": "敌对",
+          "cohesion": {
+            "cultural": 50,
+            "economic": 40,
+            "ethnic": 60,
+            "loyalty": 50,
+            "military": 60,
+            "political": 50
+          },
+          "color": "#6c9b26",
+          "description": "张溥合诸社为复社",
+          "economy": 40,
+          "historicalEvents": [
+            {
+              "event": "立国",
+              "impact": "张溥合诸社为复社",
+              "turn": 24
+            }
+          ],
+          "id": "faction_1700000000000_f9tg",
+          "internalParties": [],
+          "leader": "张溥",
+          "leaderId": "",
+          "leaderInfo": {
+            "id": "",
+            "name": "张溥"
+          },
+          "leaderName": "张溥",
+          "leadership": {
+            "ruler": "张溥"
+          },
+          "militaryBreakdown": {
+            "elite": 0,
+            "fleet": 0,
+            "militia": 0,
+            "standingArmy": 10000
+          },
+          "militaryStrength": 10000,
+          "name": "复社",
+          "parentFaction": "东林",
+          "playerRelation": -30,
+          "ruler": "张溥",
+          "strength": 30,
+          "succession": {
+            "designatedHeir": "",
+            "rule": "strongest",
+            "stability": 40
+          },
+          "territory": "",
+          "type": "rebel"
         }
       ],
       "factionRelations": [
         {
-          "desc": "",
+          "desc": "京察党争",
           "from": "东林",
           "to": "浙党",
-          "type": "敌对",
-          "value": -40
+          "type": "交恶",
+          "value": -10
         },
         {
-          "desc": "",
+          "desc": "京察党争",
           "from": "浙党",
           "to": "东林",
-          "type": "中立",
-          "value": 0
+          "type": "交恶",
+          "value": -10
+        }
+      ],
+      "factionRelationsMap": {
+        "东林": {
+          "浙党": {
+            "activeTreaties": [],
+            "borderOpen": false,
+            "culturalAffinity": 10,
+            "desc": "京察党争",
+            "economicTies": 10,
+            "historicalEvents": [
+              {
+                "delta": -10,
+                "event": "京察党争",
+                "turn": 24
+              }
+            ],
+            "hostility": 10,
+            "kinshipTies": 0,
+            "proxies": [],
+            "spiesFrom": 0,
+            "spiesTo": 0,
+            "territorialDispute": 0,
+            "trust": 47.5,
+            "type": "交恶",
+            "value": -10,
+            "warsCount": 0
+          }
+        },
+        "浙党": {
+          "东林": {
+            "activeTreaties": [],
+            "borderOpen": false,
+            "culturalAffinity": 10,
+            "desc": "京察党争",
+            "economicTies": 10,
+            "historicalEvents": [
+              {
+                "delta": -10,
+                "event": "京察党争",
+                "turn": 24
+              }
+            ],
+            "hostility": 10,
+            "kinshipTies": 0,
+            "proxies": [],
+            "spiesFrom": 0,
+            "spiesTo": 0,
+            "territorialDispute": 0,
+            "trust": 47.5,
+            "type": "交恶",
+            "value": -10,
+            "warsCount": 0
+          }
+        }
+      },
+      "items": [
+        {
+          "acquired": true,
+          "id": "item-sf",
+          "name": "尚方宝剑",
+          "owner": "崇祯",
+          "type": "weapon"
+        },
+        {
+          "acquired": false,
+          "id": "item-xi",
+          "name": "传国玉玺",
+          "owner": "为金所掠",
+          "type": "seal"
+        },
+        {
+          "name": "河防图",
+          "owner": "韩旷",
+          "type": "document"
         }
       ],
       "memorials": [
@@ -1232,6 +2062,94 @@
           "type": "密折"
         }
       ],
+      "minxin": {
+        "alertResponseLog": [
+          {
+            "action": "partial",
+            "alertId": "class:士绅",
+            "className": "士绅",
+            "reason": "先查首批",
+            "status": "partial",
+            "turn": 24
+          },
+          {
+            "action": "defer",
+            "alertId": "class:盐户",
+            "className": "盐户",
+            "reason": "待案至",
+            "status": "deferred",
+            "turn": 24
+          },
+          {
+            "action": "address",
+            "alertId": "class:匠人",
+            "className": "匠人",
+            "reason": "工款已核",
+            "status": "addressed",
+            "turn": 24
+          },
+          {
+            "action": "defer",
+            "alertId": "class:未名",
+            "reason": "未证",
+            "status": "unknown",
+            "turn": 24
+          },
+          {
+            "action": "missed",
+            "alertId": "class:佃户",
+            "className": "佃户",
+            "reason": "AI未回应阶层临界警报",
+            "status": "missed",
+            "turn": 24
+          }
+        ],
+        "alerts": [
+          {
+            "acknowledged": true,
+            "className": "士绅",
+            "id": "class:士绅",
+            "phase": "brewing",
+            "responseAction": "partial",
+            "responseReason": "先查首批",
+            "responseTurn": 24,
+            "status": "partial",
+            "turn": 23
+          },
+          {
+            "acknowledged": true,
+            "className": "盐户",
+            "id": "class:盐户",
+            "phase": "brewing",
+            "responseAction": "defer",
+            "responseReason": "待案至",
+            "responseTurn": 24,
+            "status": "deferred",
+            "turn": 23
+          },
+          {
+            "acknowledged": true,
+            "className": "匠人",
+            "id": "class:匠人",
+            "phase": "brewing",
+            "resolved": true,
+            "resolvedTurn": 24,
+            "responseAction": "address",
+            "responseReason": "工款已核",
+            "responseTurn": 24,
+            "status": "addressed",
+            "turn": 23
+          },
+          {
+            "className": "佃户",
+            "id": "class:佃户",
+            "lastMissedTurn": 24,
+            "missedCount": 1,
+            "phase": "uprising",
+            "turn": 23
+          }
+        ]
+      },
       "officeTree": [
         {
           "name": "吏部",
@@ -1251,15 +2169,95 @@
       "parties": [
         {
           "agenda": "澄清吏治",
+          "agenda_history": [
+            {
+              "agenda": "分派河工",
+              "outcome": "听取两岸呈报",
+              "prev": "前议",
+              "turn": 24
+            },
+            {
+              "agenda": "清册",
+              "outcome": "核实户籍",
+              "prev": "分派河工",
+              "turn": 24
+            }
+          ],
+          "currentAgenda": "清册",
+          "influence": 52,
           "members": [
             "韩旷"
           ],
           "name": "清流",
           "strength": 55
+        },
+        {
+          "agenda": "讲学",
+          "members": [
+            "张溥"
+          ],
+          "name": "书院",
+          "strength": 49
         }
       ],
+      "partyState": {
+        "书院": {
+          "alliedWith": [],
+          "conflictWith": [],
+          "historyLog": [
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "结盟·清流·合议",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "交恶·清流·争执",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "归平·清流·议和",
+              "turn": 24
+            }
+          ]
+        },
+        "清流": {
+          "alliedWith": [],
+          "conflictWith": [],
+          "historyLog": [
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "结盟·书院·合议",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "交恶·书院·争执",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "归平·书院·议和",
+              "turn": 24
+            }
+          ]
+        }
+      },
+      "population": {
+        "byClass": {},
+        "national": {}
+      },
       "religions": {},
       "sid": "golden-writeback",
+      "taxPressure": 45,
+      "treaties": [],
       "turn": 24,
       "turnChanges": {
         "variables": []
@@ -1286,6 +2284,7 @@
       },
       "worldId": "world-golden"
     },
+    "quota": 370,
     "eb": [
       [
         "⚠落地核对",
@@ -1304,8 +2303,232 @@
         "不存在的幽灵：密谋"
       ],
       [
+        "传书",
+        "⚠ 驿路阻断：晋阳-汴京（桥坏）"
+      ],
+      [
+        "传书",
+        "⚠ 驿路阻断：开封道（水阻）"
+      ],
+      [
+        "目标",
+        "温体仁达成：报东林之仇"
+      ],
+      [
+        "目标",
+        "亓诗教达成：投浙党自保"
+      ],
+      [
+        "党派",
+        "清流与书院结盟：合议"
+      ],
+      [
+        "党派",
+        "清流与书院交恶：争执"
+      ],
+      [
+        "党派",
+        "清流与书院归平：议和"
+      ],
+      [
+        "物品",
+        "获得尚方宝剑：收回御赐"
+      ],
+      [
+        "物品",
+        "失去传国玉玺：城破"
+      ],
+      [
+        "党争",
+        "清流议程转向「分派河工」（听取两岸呈报）"
+      ],
+      [
+        "党争",
+        "清流议程转向「清册」（核实户籍）"
+      ],
+      [
+        "继承",
+        "【浙党】温体仁→周延儒(争立)"
+      ],
+      [
+        "朝议·梗阻",
+        "黄河修堤·汛水未退"
+      ],
+      [
+        "朝议·落实",
+        "请发赈粮·仓册已齐"
+      ],
+      [
+        "朝议·搁置",
+        "旧案·决而不行·束之高阁"
+      ],
+      [
+        "前兆",
+        "【南乡】士绅——饥荒(mild)：乡谷涨价"
+      ],
+      [
+        "前兆",
+        "【西乡】士绅——苛税(critical)：额外加派"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(执者对不上（档里是「后金」）×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(内帑账本未加载，赎金无从出×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "人事",
+        "「后金」放还卢象升·归于宁远"
+      ],
+      [
+        "人事",
+        "孙传庭自敌处逃归"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(此人并未被俘×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(怎么回来不明（ransom 赎还／release 放还／escape 逃归／rescue 救回）×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(档里没有这个在世的人×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "势力",
+        "【新势力竖起】复社成立（义军）——脱离自东林"
+      ],
+      [
+        "势力",
+        "【势力覆灭】齐党被并入（为浙党所终）：齐党并入浙党"
+      ],
+      [
+        "外交",
+        "东林↔浙党 交恶：京察党争"
+      ],
+      [
         "任命",
         "周延儒任礼部侍郎(资序当迁)"
+      ],
+      [
+        "册封",
+        "韩旷被册封为安平伯(主河工有功)"
+      ],
+      [
+        "晋爵",
+        "韩旷晋升为安平侯(河工告成)"
+      ],
+      [
+        "降爵",
+        "温体仁的太子太保头衔被剥夺(党争失势)"
+      ],
+      [
+        "继承",
+        "张溥继承了朱纯臣的成国公头衔"
+      ],
+      [
+        "诏令",
+        " → execution(韩旷督办)：勘核乡学"
+      ],
+      [
+        "诏令",
+        " → feedback(韩旷督办)"
+      ],
+      [
+        "诏令",
+        "【过滤】AI 试图为不存在的诏令ID(edict-不存在)创建生命周期，已拒绝"
+      ],
+      [
+        "功名",
+        "周延儒 由特赐进士出身授功名·特赐进士出身"
+      ],
+      [
+        "功名",
+        "张溥 加衔「庶吉士」·馆选"
+      ],
+      [
+        "科举",
+        "诏调科举名额 350→370·广开取士（广开取士·然稀清流增优免）"
+      ],
+      [
+        "功名",
+        "韩旷 以「河工告成」著功名"
+      ],
+      [
+        "功名",
+        "温体仁 因「京察冤狱」失功名 300"
+      ],
+      [
+        "国策",
+        "废除国策：崇文兴学（有新议）"
+      ]
+    ],
+    "memory": [
+      [
+        "温体仁",
+        "劾周延儒",
+        "平",
+        5
+      ],
+      [
+        "周延儒",
+        "遭温体仁弹劾",
+        "怒",
+        6
+      ],
+      [
+        "不存在的幽灵",
+        "暗中串联",
+        "平",
+        6
+      ],
+      [
+        "不存在的幽灵",
+        "密谋",
+        "平",
+        5
+      ],
+      [
+        "温体仁",
+        "达成目标：报东林之仇",
+        "喜",
+        8
+      ],
+      [
+        "亓诗教",
+        "达成目标：投浙党自保",
+        "喜",
+        8
+      ],
+      [
+        "addMemory",
+        "卢象升",
+        "陷于后金，放还归来",
+        9,
+        "career"
+      ],
+      [
+        "addMemory",
+        "孙传庭",
+        "陷于敌，逃归归来",
+        9,
+        "career"
+      ],
+      [
+        "亓诗教",
+        "齐党亡国：absorbed——",
+        "悲",
+        8
+      ],
+      [
+        "周延儒",
+        "朝廷废除国策：崇文兴学",
+        "平",
+        4
       ]
     ],
     "ctxRecord": {
@@ -1408,6 +2631,89 @@
         "huangwei": 0
       },
       "_aiAuthCapTurn": 24,
+      "_chronicle": [
+        {
+          "date": "",
+          "tags": [
+            "悬朝",
+            "AI演绎"
+          ],
+          "text": "后金放还卢象升，归于宁远。",
+          "turn": 24,
+          "type": "国变"
+        }
+      ],
+      "_continuityRevision": 1,
+      "_courtResolutions": [
+        {
+          "decision": "查勘决口",
+          "followupNote": "汛水未退",
+          "id": "cr_23_0",
+          "lastUpdateTurn": 24,
+          "status": "stalled",
+          "topic": "黄河修堤",
+          "turn": 23
+        },
+        {
+          "decision": "核对乡仓",
+          "followupNote": "仓册已齐",
+          "id": "cr_22_0",
+          "resolvedTurn": 24,
+          "status": "resolved",
+          "topic": "请发赈粮",
+          "turn": 22
+        },
+        {
+          "decision": "此前议决",
+          "id": "cr_18_0",
+          "lapsedTurn": 24,
+          "status": "lapsed",
+          "topic": "旧案",
+          "turn": 18
+        }
+      ],
+      "_directivesAppliedThisTurn": [
+        {
+          "content": "旧一次纠正",
+          "turn": 24
+        }
+      ],
+      "_directivesAppliedTurn": 24,
+      "_edictLifecycle": [
+        {
+          "edictId": "edict-zi",
+          "edictType": "culture",
+          "isCompleted": false,
+          "reformPhase": "pilot",
+          "stages": [
+            {
+              "executor": "韩旷",
+              "stage": "interpretation",
+              "turn": 23
+            },
+            {
+              "executor": "韩旷",
+              "executorEffectiveness": 0.5,
+              "narrativeSnippet": "勘核乡学",
+              "progress": 0.25,
+              "resistanceDescription": "",
+              "stage": "execution",
+              "turn": 24
+            },
+            {
+              "executor": "韩旷",
+              "executorEffectiveness": 0.7,
+              "narrativeSnippet": "",
+              "progress": 0.5,
+              "resistanceDescription": "",
+              "stage": "feedback",
+              "turn": 24
+            }
+          ],
+          "startTurn": 22,
+          "totalEffects": {}
+        }
+      ],
       "_memoryAccepted": [
         {
           "acceptedAtTurn": 24,
@@ -1417,6 +2723,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "韩旷记下帝许三日复奏河工。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "2e6e768b",
           "derivedFrom": [],
@@ -1467,6 +2774,7 @@
             }
           ],
           "status": "active",
+          "timelineId": "",
           "turn": 24,
           "type": "character_memory",
           "validFromTurn": null,
@@ -1770,6 +3078,7 @@
           "authorityRank": 30,
           "basisRefs": [],
           "body": "河工与边饷成为朝堂主压力。 河工待修，边饷吃紧。 本回合朝议以河工、盐课、边饷为要，东林与浙党争执不下。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "5a948cb9",
           "derivedFrom": [],
@@ -1810,6 +3119,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "turn_inference_summary",
           "validFromTurn": null,
@@ -1824,6 +3134,7 @@
           "authorityRank": 40,
           "basisRefs": [],
           "body": "河工待修 决口扩大，急待钱粮。",
+          "campaignId": "",
           "confidence": 0.6,
           "contentHash": "f1f6bb3d",
           "derivedFrom": [],
@@ -1867,6 +3178,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "issue_update",
           "validFromTurn": null,
@@ -1883,6 +3195,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "韩旷记下帝许三日复奏河工。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "2e6e768b",
           "derivedFrom": [],
@@ -1933,6 +3246,7 @@
             }
           ],
           "status": "active",
+          "timelineId": "",
           "turn": 24,
           "type": "character_memory",
           "validFromTurn": null,
@@ -1947,6 +3261,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "温体仁私忖党争难解。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "e8ce5e99",
           "derivedFrom": [],
@@ -1995,6 +3310,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "character_belief",
           "validFromTurn": null,
@@ -2050,6 +3366,7 @@
         }
       ],
       "_memoryQuarantine": [],
+      "_memoryRevision": 6,
       "_memoryWriteQueue": [
         {
           "audience": [],
@@ -2057,6 +3374,7 @@
           "authorityRank": 30,
           "basisRefs": [],
           "body": "河工与边饷成为朝堂主压力。 河工待修，边饷吃紧。 本回合朝议以河工、盐课、边饷为要，东林与浙党争执不下。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "5a948cb9",
           "derivedFrom": [],
@@ -2097,6 +3415,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "turn_inference_summary",
           "validFromTurn": null,
@@ -2111,6 +3430,7 @@
           "authorityRank": 40,
           "basisRefs": [],
           "body": "河工待修 决口扩大，急待钱粮。",
+          "campaignId": "",
           "confidence": 0.6,
           "contentHash": "f1f6bb3d",
           "derivedFrom": [],
@@ -2154,6 +3474,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "issue_update",
           "validFromTurn": null,
@@ -2170,6 +3491,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "韩旷记下帝许三日复奏河工。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "2e6e768b",
           "derivedFrom": [],
@@ -2220,6 +3542,7 @@
             }
           ],
           "status": "active",
+          "timelineId": "",
           "turn": 24,
           "type": "character_memory",
           "validFromTurn": null,
@@ -2234,6 +3557,7 @@
           "authorityRank": 45,
           "basisRefs": [],
           "body": "温体仁私忖党争难解。",
+          "campaignId": "",
           "confidence": null,
           "contentHash": "e8ce5e99",
           "derivedFrom": [],
@@ -2282,6 +3606,7 @@
             }
           ],
           "status": "draft",
+          "timelineId": "",
           "turn": 24,
           "type": "character_belief",
           "validFromTurn": null,
@@ -2291,47 +3616,80 @@
           "writeScope": ""
         }
       ],
+      "_meritLedger": [
+        {
+          "delta": 0,
+          "kind": "achievement",
+          "name": "韩旷",
+          "reason": "河工告成",
+          "stage": 1,
+          "turn": 24
+        },
+        {
+          "delta": -300,
+          "kind": "loss",
+          "name": "温体仁",
+          "reason": "京察冤狱",
+          "stage": 1,
+          "turn": 24
+        }
+      ],
       "_narrativeDigest": [],
       "_needsReconcile": null,
       "_npcCommitments": {
         "韩旷": [
           {
-            "_sc1qPlayerEmphasis": "",
-            "_sc1qSource": "",
-            "_sc1qSourceConvId": "",
-            "_sc1qTarget": "",
-            "assignedTurn": 24,
-            "basisRefs": [
-              {
-                "authority": "court_report",
-                "id": "sc1q-24-韩旷-0",
-                "role": "commitment_source",
-                "turn": 24,
-                "type": "dialogueCommitment"
-              }
+            "_updateKeys": [
+              "{\"npc\":\"韩旷\",\"source_conv_id\":\"q-22\",\"task\":\"查勘河道\",\"status\":\"delayed\"}"
             ],
-            "category": "dialogue",
-            "deadline": 3,
-            "feedback": "",
-            "id": "sc1q_24_韩旷_0",
+            "_updateTurn": 24,
+            "actorId": "",
+            "assignedDay": 630,
+            "assignedTurn": 22,
+            "category": "查办",
+            "deadline": 4,
+            "dueDay": 750,
+            "id": "task-gold",
             "lastUpdateTurn": 24,
-            "npcPromise": "",
             "progress": 0,
+            "schemaVersion": 2,
+            "sourceId": "dialogue:q-22",
             "sourceRefs": [
               {
-                "authority": "court_report",
-                "id": "sc1q-24-韩旷-0",
-                "role": "commitment_source",
-                "turn": 24,
+                "id": "q-22",
+                "turn": 22,
                 "type": "dialogueCommitment"
               }
             ],
-            "status": "progress",
-            "task": "",
-            "willingness": 0.5
+            "sourceType": "dialogue",
+            "status": "delayed",
+            "task": "查勘河道",
+            "verificationStatus": "pending"
           }
         ]
       },
+      "_playerDirectives": [
+        {
+          "_ignoredCount": 1,
+          "_lastCheckTurn": 24,
+          "_lastEvidence": "开封",
+          "_lastReason": "补报",
+          "_lastStatus": "partial",
+          "_partialCount": 1,
+          "content": "核河道",
+          "id": "dir_A",
+          "turn": 22,
+          "type": "rule"
+        },
+        {
+          "_lastCheckTurn": 24,
+          "_lastStatus": "unchecked",
+          "content": "核粮仓",
+          "id": "dir_B",
+          "turn": 23,
+          "type": "rule"
+        }
+      ],
       "_recentNarrative": [
         {
           "shilu": "实录：帝御文华殿，议河工。",
@@ -2340,7 +3698,44 @@
           "turn": 24
         }
       ],
-      "_revoltPrecursors": [],
+      "_revoltPrecursors": [
+        {
+          "class": "士绅",
+          "couldLeadTo": "",
+          "detail": "乡谷涨价",
+          "indicator": "famine",
+          "region": "南乡",
+          "severity": "mild",
+          "turn": 24
+        },
+        {
+          "class": "士绅",
+          "couldLeadTo": "",
+          "detail": "额外加派",
+          "indicator": "heavyTax",
+          "region": "西乡",
+          "severity": "critical",
+          "turn": 24
+        }
+      ],
+      "_routeDisruptions": [
+        {
+          "from": "晋阳",
+          "reason": "桥坏",
+          "resolved": true,
+          "route": "晋阳-汴京",
+          "to": "汴京",
+          "turn": 24
+        },
+        {
+          "from": "",
+          "reason": "水阻",
+          "resolved": false,
+          "route": "开封道",
+          "to": "",
+          "turn": 24
+        }
+      ],
       "_turnMemoryArchive": [
         {
           "characterEvents": [
@@ -2509,6 +3904,42 @@
           "year": "1627"
         }
       ],
+      "_turnReport": [
+        {
+          "evidence": "",
+          "id": "dir_A",
+          "reason": "尚未查明",
+          "status": "ignored",
+          "turn": 24,
+          "type": "directive_compliance"
+        },
+        {
+          "evidence": "开封",
+          "id": "dir_A",
+          "reason": "补报",
+          "status": "partial",
+          "turn": 24,
+          "type": "directive_compliance"
+        },
+        {
+          "entity": "浙党",
+          "field": "leader",
+          "new": "周延儒",
+          "old": "温体仁",
+          "reason": "势力继统",
+          "turn": 24,
+          "type": "faction_update"
+        },
+        {
+          "entity": "复社",
+          "field": "leader",
+          "new": "张溥",
+          "old": "",
+          "reason": "张溥合诸社为复社",
+          "turn": 24,
+          "type": "faction_update"
+        }
+      ],
       "_unappliedChanges": [
         {
           "reason": "target not found: 幽灵",
@@ -2532,38 +3963,484 @@
           ],
           "source": "province_changes",
           "turn": 24
-        }
-      ],
-      "chars": [
-        {
-          "alive": true,
-          "faction": "东林",
-          "loyalty": 63,
-          "name": "韩旷",
-          "stress": 10,
-          "title": "尚书"
         },
         {
+          "kind": "captive_release",
+          "reason": "执者对不上（档里是「后金」）",
+          "ref": "卢象升",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "内帑账本未加载，赎金无从出",
+          "ref": "卢象升",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "此人并未被俘",
+          "ref": "韩旷",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "怎么回来不明（ransom 赎还／release 放还／escape 逃归／rescue 救回）",
+          "ref": "卢象升",
+          "source": "endturn-writeback",
+          "turn": 24
+        },
+        {
+          "kind": "captive_release",
+          "reason": "档里没有这个在世的人",
+          "ref": "不存在的人",
+          "source": "endturn-writeback",
+          "turn": 24
+        }
+      ],
+      "activeSieges": [],
+      "activeWars": [],
+      "armies": [],
+      "chars": [
+        {
+          "_achievementEvidence": [
+            {
+              "amount": 12,
+              "eventId": "legacy:[24,\"韩旷\",\"河工告成\",12]",
+              "kind": "achievement",
+              "outcome": "success",
+              "reason": "河工告成",
+              "turn": 24
+            }
+          ],
+          "_meritLog": [
+            {
+              "amount": 12,
+              "delta": 0,
+              "eventId": "legacy:[24,\"韩旷\",\"河工告成\",12]",
+              "kind": "achievement",
+              "outcome": "success",
+              "reason": "河工告成",
+              "turn": 24
+            }
+          ],
+          "_recentAchievements": 12,
+          "alive": true,
+          "faction": "东林",
+          "family": {
+            "clanId": null,
+            "headId": null,
+            "role": "member"
+          },
+          "health": 78,
+          "integrity": 46,
+          "loyalty": 71,
+          "name": "韩旷",
+          "personalGoal": "整饬河防",
+          "personalGoals": [
+            {
+              "context": "",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "goal_1700000000000_424",
+              "longTerm": "整饬河防",
+              "priority": 9,
+              "progress": 0,
+              "shortTerm": "",
+              "type": "power"
+            },
+            {
+              "context": "河工得倚重",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "goal_1700000000000_424",
+              "longTerm": "入阁拜相",
+              "priority": 7,
+              "progress": 0,
+              "shortTerm": "先成河工",
+              "type": "power"
+            },
+            {
+              "context": "京察在即",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "g-hk-2",
+              "longTerm": "澄清吏治",
+              "priority": 5,
+              "progress": 100,
+              "shortTerm": "先劾贪墨",
+              "type": "power"
+            }
+          ],
+          "resources": {
+            "fame": 0,
+            "hiddenWealth": 0,
+            "privateWealth": {
+              "cloth": 0,
+              "commerce": 0,
+              "debt": 0,
+              "factionName": "东林",
+              "grain": 0,
+              "isNeitang": true,
+              "land": 0,
+              "leaderScope": "factionLeader",
+              "money": 0,
+              "slaves": 0,
+              "treasure": 0
+            },
+            "publicTreasury": {
+              "balance": 0,
+              "cloth": 0,
+              "factionName": "东林",
+              "grain": 0,
+              "handoverLog": [],
+              "isGuoku": true,
+              "isReadOnly": true,
+              "lastHandoverDeficit": 0,
+              "leaderScope": "factionLeader",
+              "linkedPost": "东林·国库",
+              "linkedRegion": null
+            },
+            "virtueMerit": 0,
+            "virtueStage": 1
+          },
+          "socialClass": "commoner",
+          "stress": 10,
+          "title": "尚书",
+          "titles": [
+            {
+              "_suppressed": [],
+              "grantedBy": "朝廷",
+              "grantedTurn": 24,
+              "hereditary": false,
+              "level": 3,
+              "name": "安平侯",
+              "privileges": []
+            }
+          ]
+        },
+        {
+          "_meritLog": [
+            {
+              "delta": -300,
+              "kind": "loss",
+              "reason": "京察冤狱",
+              "turn": 24
+            }
+          ],
           "alive": true,
           "faction": "浙党",
-          "loyalty": 40,
+          "family": {
+            "clanId": null,
+            "headId": null,
+            "role": "member"
+          },
+          "health": 78,
+          "integrity": 46,
+          "loyalty": 25,
           "name": "温体仁",
-          "stress": 30
+          "personalGoal": "独掌内阁大权",
+          "personalGoals": [
+            {
+              "id": "goal_1",
+              "longTerm": "独掌内阁大权",
+              "priority": 8,
+              "progress": 0,
+              "shortTerm": "倾周延儒",
+              "type": "power"
+            },
+            {
+              "context": "",
+              "createdTurn": 24,
+              "dynamic": true,
+              "id": "goal_7",
+              "longTerm": "报周延儒相倾之仇",
+              "priority": 5,
+              "progress": 15,
+              "shortTerm": "",
+              "type": "revenge"
+            }
+          ],
+          "resources": {
+            "fame": 0,
+            "hiddenWealth": 0,
+            "privateWealth": {
+              "cloth": 0,
+              "commerce": 0,
+              "debt": 0,
+              "grain": 0,
+              "land": 0,
+              "money": 0,
+              "slaves": 0,
+              "treasure": 0
+            },
+            "publicTreasury": {
+              "balance": 0,
+              "cloth": 0,
+              "factionName": null,
+              "grain": 0,
+              "handoverLog": [],
+              "isGuoku": false,
+              "isReadOnly": true,
+              "lastHandoverDeficit": 0,
+              "leaderScope": null,
+              "linkedPost": null,
+              "linkedRegion": null
+            },
+            "virtueMerit": 0,
+            "virtueStage": 1
+          },
+          "socialClass": "commoner",
+          "stress": 40,
+          "titles": []
         },
         {
           "alive": true,
           "loyalty": 50,
           "name": "周延儒",
           "officialTitle": "侍郎",
+          "personalGoal": "",
+          "personalGoals": [],
+          "resources": {
+            "gongming": {
+              "_derivedScale": 1,
+              "ceiling": 1,
+              "grantedTurn": 24,
+              "honors": [],
+              "liupin": "mid",
+              "path": "keju",
+              "source": "edict",
+              "tier": "进士",
+              "tierRank": 90,
+              "youmian": 16,
+              "zhengtu": true
+            }
+          },
           "stress": 28,
           "title": "礼部侍郎"
+        },
+        {
+          "_factionHistory": [
+            {
+              "from": "齐党",
+              "reason": "势力解散·absorbed→浙党",
+              "to": "浙党",
+              "turn": 24
+            }
+          ],
+          "_formerFaction": "齐党",
+          "alive": true,
+          "faction": "浙党",
+          "loyalty": 30,
+          "name": "亓诗教",
+          "personalGoal": "",
+          "personalGoals": [],
+          "stress": 40
+        },
+        {
+          "_factionHistory": [
+            {
+              "from": "",
+              "reason": "新势力立国·领袖入籍",
+              "to": "复社",
+              "turn": 24
+            }
+          ],
+          "alive": true,
+          "faction": "复社",
+          "factionId": "faction_1700000000000_f9tg",
+          "loyalty": 50,
+          "name": "张溥",
+          "resources": {
+            "gongming": {
+              "_derivedScale": 1,
+              "ceiling": 1,
+              "grantedTurn": 24,
+              "honors": [
+                "庶吉士"
+              ],
+              "liupin": "qing",
+              "path": "buyi",
+              "source": "inferred",
+              "tags": [
+                "储相"
+              ],
+              "tier": "",
+              "tierRank": 6,
+              "youmian": 0,
+              "zhengtu": false
+            }
+          },
+          "stress": 5,
+          "titles": [
+            {
+              "_suppressed": [],
+              "grantedBy": "朱纯臣(继承)",
+              "grantedTurn": 24,
+              "hereditary": true,
+              "level": 1,
+              "name": "成国公",
+              "privileges": []
+            }
+          ]
+        },
+        {
+          "alive": false,
+          "dead": true,
+          "faction": "东林",
+          "loyalty": 50,
+          "name": "朱纯臣",
+          "stress": 0,
+          "titles": [
+            {
+              "_suppressed": [],
+              "grantedBy": "朝廷",
+              "grantedTurn": 1,
+              "hereditary": true,
+              "level": 1,
+              "name": "成国公",
+              "privileges": []
+            }
+          ]
+        },
+        {
+          "_captivityHistory": [
+            {
+              "by": "后金",
+              "fromTurn": 20,
+              "how": "release",
+              "place": "沈阳",
+              "ransom": {
+                "cloth": 0,
+                "grain": 0,
+                "money": 0
+              },
+              "ransomFrom": "",
+              "ransomTo": "",
+              "toTurn": 24
+            }
+          ],
+          "_releasedTurn": 24,
+          "alive": true,
+          "faction": "东林",
+          "location": "宁远",
+          "loyalty": 70,
+          "name": "卢象升",
+          "stress": 40
+        },
+        {
+          "_captivityHistory": [
+            {
+              "by": "",
+              "fromTurn": 22,
+              "how": "escape",
+              "place": "辽东·沈阳",
+              "ransom": {
+                "cloth": 0,
+                "grain": 0,
+                "money": 0
+              },
+              "ransomFrom": "",
+              "ransomTo": "",
+              "toTurn": 24
+            }
+          ],
+          "_releasedTurn": 24,
+          "alive": true,
+          "faction": "东林",
+          "location": "辽东·沈阳（被俘）",
+          "loyalty": 65,
+          "name": "孙传庭",
+          "presenceState": "present",
+          "stress": 35
         }
       ],
       "classes": [
         {
+          "_lastClassChange": {
+            "after": {
+              "influence": 50,
+              "satisfaction": 48
+            },
+            "ai": {
+              "influence": 0,
+              "satisfaction": -2
+            },
+            "applied": {
+              "influence": 0,
+              "satisfaction": -2
+            },
+            "baseline": {
+              "influence": 0,
+              "satisfaction": 0
+            },
+            "before": {
+              "influence": 50,
+              "satisfaction": 50
+            },
+            "clamp": {
+              "influence": 8,
+              "satisfaction": 12
+            },
+            "classKey": "gentry_high",
+            "className": "士绅",
+            "direction": 0,
+            "gateCapped": false,
+            "ok": true,
+            "partyCoupling": {
+              "applied": [],
+              "className": "士绅",
+              "ok": false,
+              "totalDelta": 0
+            },
+            "tags": [],
+            "turn": 24
+          },
+          "_lastClassUpdateTurn": 24,
+          "_populationBridgeMode": "population",
+          "_satBudget": {
+            "net": -2,
+            "turn": 24,
+            "uncertainty": 0,
+            "used": 2,
+            "version": 2
+          },
+          "_satLedger": [
+            {
+              "d": -2,
+              "src": "endturn-ai-infer",
+              "t": 24,
+              "why": ""
+            }
+          ],
+          "economicIndicators": {
+            "landHolding": 20,
+            "taxBurden": 40,
+            "wealth": 40
+          },
+          "influence": 50,
+          "internalFaction": [],
+          "leaders": [],
           "name": "士绅",
           "population": 1200,
-          "satisfaction": 48
+          "regionalVariants": [],
+          "representativeNpcs": [],
+          "revoltState": {
+            "lastTurn": 24,
+            "note": "",
+            "phase": "calm",
+            "turns": 0
+          },
+          "satisfaction": 48,
+          "supportingParties": [],
+          "unrestLevels": {
+            "grievance": 46,
+            "petition": 61.599999999999994,
+            "revolt": 84.3,
+            "strike": 79
+          }
         }
       ],
       "currentIssues": [
@@ -2581,41 +4458,217 @@
         }
       ],
       "currentYear": 1627,
+      "customPolicies": [
+        {
+          "id": "custom_2",
+          "name": "考核地方",
+          "turn": 19
+        }
+      ],
+      "eraState": {
+        "culturalVibrancy": 1,
+        "dynastyPhase": "平承",
+        "economicProsperity": 0.6499999999999999,
+        "socialStability": 0.4
+      },
       "events": [],
       "facs": [
         {
-          "historicalEvents": [],
+          "historicalEvents": [
+            {
+              "event": "复社脱离",
+              "impact": "政治统一度下降",
+              "turn": 24
+            }
+          ],
           "leader": "韩旷",
           "leaderInfo": {
             "name": "韩旷"
           },
           "name": "东林",
-          "strength": 71,
+          "strength": 61,
           "succession": {
             "stability": 60
           }
         },
         {
-          "historicalEvents": [],
-          "leader": "温体仁",
+          "_lastMemberChangeTurn": 24,
+          "historicalEvents": [
+            {
+              "event": "contested_succession",
+              "impact": "温体仁→周延儒",
+              "turn": 24
+            },
+            {
+              "event": "吞并齐党",
+              "impact": "国力增强",
+              "turn": 24
+            }
+          ],
+          "leader": "周延儒",
+          "leaderId": "",
+          "leaderInfo": {
+            "id": "",
+            "name": "周延儒"
+          },
+          "leaderName": "周延儒",
+          "leadership": {
+            "ruler": "周延儒"
+          },
+          "militaryStrength": 900,
           "name": "浙党",
-          "strength": 45
+          "ruler": "周延儒",
+          "strength": 53,
+          "succession": {
+            "designatedHeir": "",
+            "rule": "primogeniture",
+            "stability": 50
+          }
+        },
+        {
+          "_createdTurn": 24,
+          "_lastMemberChangeTurn": 24,
+          "attitude": "敌对",
+          "cohesion": {
+            "cultural": 50,
+            "economic": 40,
+            "ethnic": 60,
+            "loyalty": 50,
+            "military": 60,
+            "political": 50
+          },
+          "color": "#6c9b26",
+          "description": "张溥合诸社为复社",
+          "economy": 40,
+          "historicalEvents": [
+            {
+              "event": "立国",
+              "impact": "张溥合诸社为复社",
+              "turn": 24
+            }
+          ],
+          "id": "faction_1700000000000_f9tg",
+          "internalParties": [],
+          "leader": "张溥",
+          "leaderId": "",
+          "leaderInfo": {
+            "id": "",
+            "name": "张溥"
+          },
+          "leaderName": "张溥",
+          "leadership": {
+            "ruler": "张溥"
+          },
+          "militaryBreakdown": {
+            "elite": 0,
+            "fleet": 0,
+            "militia": 0,
+            "standingArmy": 10000
+          },
+          "militaryStrength": 10000,
+          "name": "复社",
+          "parentFaction": "东林",
+          "playerRelation": -30,
+          "ruler": "张溥",
+          "strength": 30,
+          "succession": {
+            "designatedHeir": "",
+            "rule": "strongest",
+            "stability": 40
+          },
+          "territory": "",
+          "type": "rebel"
         }
       ],
       "factionRelations": [
         {
-          "desc": "",
+          "desc": "京察党争",
           "from": "东林",
           "to": "浙党",
-          "type": "敌对",
-          "value": -40
+          "type": "交恶",
+          "value": -10
         },
         {
-          "desc": "",
+          "desc": "京察党争",
           "from": "浙党",
           "to": "东林",
-          "type": "中立",
-          "value": 0
+          "type": "交恶",
+          "value": -10
+        }
+      ],
+      "factionRelationsMap": {
+        "东林": {
+          "浙党": {
+            "activeTreaties": [],
+            "borderOpen": false,
+            "culturalAffinity": 10,
+            "desc": "京察党争",
+            "economicTies": 10,
+            "historicalEvents": [
+              {
+                "delta": -10,
+                "event": "京察党争",
+                "turn": 24
+              }
+            ],
+            "hostility": 10,
+            "kinshipTies": 0,
+            "proxies": [],
+            "spiesFrom": 0,
+            "spiesTo": 0,
+            "territorialDispute": 0,
+            "trust": 47.5,
+            "type": "交恶",
+            "value": -10,
+            "warsCount": 0
+          }
+        },
+        "浙党": {
+          "东林": {
+            "activeTreaties": [],
+            "borderOpen": false,
+            "culturalAffinity": 10,
+            "desc": "京察党争",
+            "economicTies": 10,
+            "historicalEvents": [
+              {
+                "delta": -10,
+                "event": "京察党争",
+                "turn": 24
+              }
+            ],
+            "hostility": 10,
+            "kinshipTies": 0,
+            "proxies": [],
+            "spiesFrom": 0,
+            "spiesTo": 0,
+            "territorialDispute": 0,
+            "trust": 47.5,
+            "type": "交恶",
+            "value": -10,
+            "warsCount": 0
+          }
+        }
+      },
+      "items": [
+        {
+          "acquired": true,
+          "id": "item-sf",
+          "name": "尚方宝剑",
+          "owner": "崇祯",
+          "type": "weapon"
+        },
+        {
+          "acquired": false,
+          "id": "item-xi",
+          "name": "传国玉玺",
+          "owner": "为金所掠",
+          "type": "seal"
+        },
+        {
+          "name": "河防图",
+          "owner": "韩旷",
+          "type": "document"
         }
       ],
       "memorials": [
@@ -2641,6 +4694,94 @@
           "type": "密折"
         }
       ],
+      "minxin": {
+        "alertResponseLog": [
+          {
+            "action": "partial",
+            "alertId": "class:士绅",
+            "className": "士绅",
+            "reason": "先查首批",
+            "status": "partial",
+            "turn": 24
+          },
+          {
+            "action": "defer",
+            "alertId": "class:盐户",
+            "className": "盐户",
+            "reason": "待案至",
+            "status": "deferred",
+            "turn": 24
+          },
+          {
+            "action": "address",
+            "alertId": "class:匠人",
+            "className": "匠人",
+            "reason": "工款已核",
+            "status": "addressed",
+            "turn": 24
+          },
+          {
+            "action": "defer",
+            "alertId": "class:未名",
+            "reason": "未证",
+            "status": "unknown",
+            "turn": 24
+          },
+          {
+            "action": "missed",
+            "alertId": "class:佃户",
+            "className": "佃户",
+            "reason": "AI未回应阶层临界警报",
+            "status": "missed",
+            "turn": 24
+          }
+        ],
+        "alerts": [
+          {
+            "acknowledged": true,
+            "className": "士绅",
+            "id": "class:士绅",
+            "phase": "brewing",
+            "responseAction": "partial",
+            "responseReason": "先查首批",
+            "responseTurn": 24,
+            "status": "partial",
+            "turn": 23
+          },
+          {
+            "acknowledged": true,
+            "className": "盐户",
+            "id": "class:盐户",
+            "phase": "brewing",
+            "responseAction": "defer",
+            "responseReason": "待案至",
+            "responseTurn": 24,
+            "status": "deferred",
+            "turn": 23
+          },
+          {
+            "acknowledged": true,
+            "className": "匠人",
+            "id": "class:匠人",
+            "phase": "brewing",
+            "resolved": true,
+            "resolvedTurn": 24,
+            "responseAction": "address",
+            "responseReason": "工款已核",
+            "responseTurn": 24,
+            "status": "addressed",
+            "turn": 23
+          },
+          {
+            "className": "佃户",
+            "id": "class:佃户",
+            "lastMissedTurn": 24,
+            "missedCount": 1,
+            "phase": "uprising",
+            "turn": 23
+          }
+        ]
+      },
       "officeTree": [
         {
           "name": "吏部",
@@ -2660,15 +4801,95 @@
       "parties": [
         {
           "agenda": "澄清吏治",
+          "agenda_history": [
+            {
+              "agenda": "分派河工",
+              "outcome": "听取两岸呈报",
+              "prev": "前议",
+              "turn": 24
+            },
+            {
+              "agenda": "清册",
+              "outcome": "核实户籍",
+              "prev": "分派河工",
+              "turn": 24
+            }
+          ],
+          "currentAgenda": "清册",
+          "influence": 52,
           "members": [
             "韩旷"
           ],
           "name": "清流",
           "strength": 55
+        },
+        {
+          "agenda": "讲学",
+          "members": [
+            "张溥"
+          ],
+          "name": "书院",
+          "strength": 49
         }
       ],
+      "partyState": {
+        "书院": {
+          "alliedWith": [],
+          "conflictWith": [],
+          "historyLog": [
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "结盟·清流·合议",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "交恶·清流·争执",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "归平·清流·议和",
+              "turn": 24
+            }
+          ]
+        },
+        "清流": {
+          "alliedWith": [],
+          "conflictWith": [],
+          "historyLog": [
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "结盟·书院·合议",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "交恶·书院·争执",
+              "turn": 24
+            },
+            {
+              "delta": 0,
+              "field": "relation",
+              "reason": "归平·书院·议和",
+              "turn": 24
+            }
+          ]
+        }
+      },
+      "population": {
+        "byClass": {},
+        "national": {}
+      },
       "religions": {},
       "sid": "golden-writeback",
+      "taxPressure": 45,
+      "treaties": [],
       "turn": 24,
       "turnChanges": {
         "variables": []
@@ -2695,6 +4916,7 @@
       },
       "worldId": "world-golden"
     },
+    "quota": 370,
     "eb": [
       [
         "⚠落地核对",
@@ -2713,8 +4935,232 @@
         "不存在的幽灵：密谋"
       ],
       [
+        "传书",
+        "⚠ 驿路阻断：晋阳-汴京（桥坏）"
+      ],
+      [
+        "传书",
+        "⚠ 驿路阻断：开封道（水阻）"
+      ],
+      [
+        "目标",
+        "温体仁达成：报东林之仇"
+      ],
+      [
+        "目标",
+        "亓诗教达成：投浙党自保"
+      ],
+      [
+        "党派",
+        "清流与书院结盟：合议"
+      ],
+      [
+        "党派",
+        "清流与书院交恶：争执"
+      ],
+      [
+        "党派",
+        "清流与书院归平：议和"
+      ],
+      [
+        "物品",
+        "获得尚方宝剑：收回御赐"
+      ],
+      [
+        "物品",
+        "失去传国玉玺：城破"
+      ],
+      [
+        "党争",
+        "清流议程转向「分派河工」（听取两岸呈报）"
+      ],
+      [
+        "党争",
+        "清流议程转向「清册」（核实户籍）"
+      ],
+      [
+        "继承",
+        "【浙党】温体仁→周延儒(争立)"
+      ],
+      [
+        "朝议·梗阻",
+        "黄河修堤·汛水未退"
+      ],
+      [
+        "朝议·落实",
+        "请发赈粮·仓册已齐"
+      ],
+      [
+        "朝议·搁置",
+        "旧案·决而不行·束之高阁"
+      ],
+      [
+        "前兆",
+        "【南乡】士绅——饥荒(mild)：乡谷涨价"
+      ],
+      [
+        "前兆",
+        "【西乡】士绅——苛税(critical)：额外加派"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(执者对不上（档里是「后金」）×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(内帑账本未加载，赎金无从出×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "人事",
+        "「后金」放还卢象升·归于宁远"
+      ],
+      [
+        "人事",
+        "孙传庭自敌处逃归"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(此人并未被俘×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(怎么回来不明（ransom 赎还／release 放还／escape 逃归／rescue 救回）×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "⚠落地核对",
+        "endturn-writeback·1 项 AI 声明未能落地(档里没有这个在世的人×1)·详见控制台 GM._unappliedChanges"
+      ],
+      [
+        "势力",
+        "【新势力竖起】复社成立（义军）——脱离自东林"
+      ],
+      [
+        "势力",
+        "【势力覆灭】齐党被并入（为浙党所终）：齐党并入浙党"
+      ],
+      [
+        "外交",
+        "东林↔浙党 交恶：京察党争"
+      ],
+      [
         "任命",
         "周延儒任礼部侍郎(资序当迁)"
+      ],
+      [
+        "册封",
+        "韩旷被册封为安平伯(主河工有功)"
+      ],
+      [
+        "晋爵",
+        "韩旷晋升为安平侯(河工告成)"
+      ],
+      [
+        "降爵",
+        "温体仁的太子太保头衔被剥夺(党争失势)"
+      ],
+      [
+        "继承",
+        "张溥继承了朱纯臣的成国公头衔"
+      ],
+      [
+        "诏令",
+        " → execution(韩旷督办)：勘核乡学"
+      ],
+      [
+        "诏令",
+        " → feedback(韩旷督办)"
+      ],
+      [
+        "诏令",
+        "【过滤】AI 试图为不存在的诏令ID(edict-不存在)创建生命周期，已拒绝"
+      ],
+      [
+        "功名",
+        "周延儒 由特赐进士出身授功名·特赐进士出身"
+      ],
+      [
+        "功名",
+        "张溥 加衔「庶吉士」·馆选"
+      ],
+      [
+        "科举",
+        "诏调科举名额 350→370·广开取士（广开取士·然稀清流增优免）"
+      ],
+      [
+        "功名",
+        "韩旷 以「河工告成」著功名"
+      ],
+      [
+        "功名",
+        "温体仁 因「京察冤狱」失功名 300"
+      ],
+      [
+        "国策",
+        "废除国策：崇文兴学（有新议）"
+      ]
+    ],
+    "memory": [
+      [
+        "温体仁",
+        "劾周延儒",
+        "平",
+        5
+      ],
+      [
+        "周延儒",
+        "遭温体仁弹劾",
+        "怒",
+        6
+      ],
+      [
+        "不存在的幽灵",
+        "暗中串联",
+        "平",
+        6
+      ],
+      [
+        "不存在的幽灵",
+        "密谋",
+        "平",
+        5
+      ],
+      [
+        "温体仁",
+        "达成目标：报东林之仇",
+        "喜",
+        8
+      ],
+      [
+        "亓诗教",
+        "达成目标：投浙党自保",
+        "喜",
+        8
+      ],
+      [
+        "addMemory",
+        "卢象升",
+        "陷于后金，放还归来",
+        9,
+        "career"
+      ],
+      [
+        "addMemory",
+        "孙传庭",
+        "陷于敌，逃归归来",
+        9,
+        "career"
+      ],
+      [
+        "亓诗教",
+        "齐党亡国：absorbed——",
+        "悲",
+        8
+      ],
+      [
+        "周延儒",
+        "朝廷废除国策：崇文兴学",
+        "平",
+        4
       ]
     ],
     "ctxRecord": {
@@ -2811,7 +5257,7 @@
     }
   },
   "hashes": {
-    "A": "eec53a612a7c22818e774ab6342b3eaec55ee9d9be790cb7a3e593827aa3652c",
-    "B": "2d07f90fee1c8ad7915d0087f964d1d11b7c0249f30724a9de34680253930059"
+    "A": "2b975e53dd2eee1a7df3c8cb7efc395d722d55f36ad63be858ba92be5bd82135",
+    "B": "168c9273594ad5a0f3325d7f691b2b822ddd8e5adcaa1c2b1ab07eadf5b2974c"
   }
 }

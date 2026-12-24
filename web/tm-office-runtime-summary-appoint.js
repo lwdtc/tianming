@@ -19,8 +19,9 @@ function _renderOfficeSummary() {
   var totalPos = treeStats.headCount;
   var actualCount = treeStats.actualCount;
   var materialized = treeStats.materialized;
-  var vacantPos = totalPos - actualCount;
-  var unmaterialized = actualCount - materialized;
+  var vacantPos = Math.max(0, Number(treeStats.vacant) || 0);
+  var overstaffed = Math.max(0, Number(treeStats.overstaffed) || 0);
+  var unmaterialized = Math.max(0, Number(treeStats.unmaterialized) || 0);
 
   // 俸禄
   var theoryCost = 0, actualCost = 0;
@@ -37,7 +38,7 @@ function _renderOfficeSummary() {
     nodes.forEach(function(n) {
       (n.positions||[]).forEach(function(p) {
         if (p.holder) {
-          var _fc = findCharByName(p.holder);
+          var _fc = _offOccupancy(p).primary;
           var _k = _fc && (_fc.party || _fc.faction);
           if (_k && _k !== '\u671D\u5EF7') {
             if (!factionMap[_k]) factionMap[_k] = 0;
@@ -126,10 +127,10 @@ function _renderOfficeSummary() {
     (function _scan(nodes){
       nodes.forEach(function(n){
         (n.positions||[]).forEach(function(p){
-          if (!p.holder) return;
+          if (!_offOccupancy(p).occupied) return;
           var _rl = typeof getRankLevel === 'function' ? getRankLevel(p.rank) : 99;
           if (_rl > 3) return;
-          var _pc = findCharByName(p.holder);
+          var _pc = _offOccupancy(p).primary;
           if (!_pc) return;
           var _pkey = _pc.party || _pc.faction;
           var _samePartyCnt = _pkey ? (factionMap[_pkey]||0) : 0;
@@ -159,12 +160,16 @@ function _renderOfficeSummary() {
       (function _vscan(nodes){
         nodes.forEach(function(n){
           (n.positions||[]).forEach(function(p){
-            if (!p.holder && _vacNames.length < 5) _vacNames.push(escHtml(n.name||'') + '\u00B7' + escHtml(p.name||''));
+            if (_offOccupancy(p).vacancyCount > 0 && _vacNames.length < 5) _vacNames.push(escHtml(n.name||'') + '\u00B7' + escHtml(p.name||''));
           });
           if (n.subs) _vscan(n.subs);
         });
       })(GM.officeTree||[]);
       alerts.push({type:'warn', ic:'\u7F3A', lbl:'\u804C\u4F4D\u7A7A\u7F3A\uFF1A', txt:_vacNames.join('\u3001') + (vacantPos > 5 ? '\u7B49 ' : '\u00B7') + '\u5171 <strong>' + vacantPos + '</strong> \u804C\u5F85\u8865'});
+    }
+
+    if (overstaffed > 0) {
+      alerts.push({type:'danger', ic:'\u8D85', lbl:'\u7F16\u5236\u8D85\u5458\uFF1A', txt:'\u5B9E\u6709\u5B98\u5458\u8D85\u51FA\u7F16\u5236 <strong>' + overstaffed + '</strong> \u5458\u00B7\u8BF7\u6838\u67E5\u91CD\u590D\u4EFB\u547D\u6216\u65E7\u6863\u7F16\u5236'});
     }
 
     // 未具象
@@ -201,7 +206,7 @@ function _offOpenZhongtui() {
     nodes.forEach(function(n, i) {
       var basePath = prefix.concat([i]);
       (n.positions || []).forEach(function(p, pi) {
-        if (!p.holder) {
+        if (!_offOccupancy(p).occupied) {
           var rl = (typeof getRankLevel === 'function') ? getRankLevel(p.rank) : 99;
           vacancies.push({
             pathArr: basePath.concat(['p', pi]),
@@ -372,32 +377,14 @@ function _offFilterCandidates(keyword) {
   });
 }
 
-/** 有司自动递补（不具象——只增actualCount） */
-function _offAutoFill(deptName, posName) {
-  var _found = false;
-  (function _f(ns) {
-    ns.forEach(function(n) {
-      // 在所有层级搜索部门名
-      if (n.name === deptName) {
-        (n.positions||[]).forEach(function(p) {
-          if (p.name === posName && !_found) {
-            if (typeof _offMigratePosition === 'function') _offMigratePosition(p);
-            if ((p.actualCount||0) < (p.headCount||1)) {
-              p.actualCount = (p.actualCount||0) + 1;
-              _found = true;
-              toast(deptName + posName + '有司递补1人（未具象）');
-              if (typeof renderOfficeTree === 'function') renderOfficeTree();
-            } else { toast('此职已满编'); }
-          }
-        });
-      }
-      if (n.subs) _f(n.subs);
-    });
-  })(GM.officeTree||[]);
-}
-
 /** 选择候选人→写入诏令建议库 */
 function _offSelectCandidate(charName, deptName, posName) {
+  var candidate = typeof findCharByName === 'function' ? findCharByName(charName) : null;
+  var candidateAge = typeof getValidAge === 'function' ? getValidAge(candidate, 30) : (candidate && Number.isFinite(Number(candidate.age)) && Number(candidate.age) >= 0 ? Math.floor(Number(candidate.age)) : 30);
+  if (!candidate || candidateAge < 20 || candidateAge > 70) {
+    if (typeof toast === 'function') toast('候选人年龄不符合任官契约', 'error');
+    return false;
+  }
   if (!GM._edictSuggestions) GM._edictSuggestions = [];
   GM._edictSuggestions.push({
     source: '官制', from: '铨曹',
@@ -406,6 +393,7 @@ function _offSelectCandidate(charName, deptName, posName) {
   });
   toast('已录入诏书建议库——请在诏令中正式下旨');
   if (typeof _renderEdictSuggestions === 'function') _renderEdictSuggestions();
+  return true;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -447,17 +435,20 @@ function _offOpenPicker(pathArr, deptName, posName, currentHolder) {
   req.primaryLabel = statLabel[req.primary] || req.primary;
   req.secondaryLabel = statLabel[req.secondary] || req.secondary;
 
-  // 玩家所在势力领袖·多重兜底：GM.facs.isPlayer → P.playerInfo.factionName → GM.playerFaction
+  // 玩家所在势力领袖：运行态 GM/TM.Player 为权威，不回读剧本模板的旧君身份。
   var playerFac = (GM.facs||[]).find(function(f){ return f.isPlayer; });
   var playerFacName = playerFac ? playerFac.name : '';
   if (!playerFacName) {
-    playerFacName = (P.playerInfo && P.playerInfo.factionName) || GM.playerFaction || '';
+    var runtimeInfo = (typeof TM !== 'undefined' && TM.Player && typeof TM.Player.getInfo === 'function') ? TM.Player.getInfo() : (GM.playerInfo || {});
+    playerFacName = runtimeInfo.factionName || GM.playerFaction || '';
   }
   var playerParty = playerFac && playerFac.leaderParty ? playerFac.leaderParty : '';
 
   // 候选池：活人·非玩家·非已在此职；派系过滤仅在玩家有明确势力时生效（中立/无派系角色始终可用）
   var cands = (GM.chars || []).filter(function(c) {
     if (!c || c.alive === false || c.isPlayer) return false;
+    var age = typeof getValidAge === 'function' ? getValidAge(c, 30) : (Number.isFinite(Number(c.age)) && Number(c.age) >= 0 ? Math.floor(Number(c.age)) : 30);
+    if (age < 20 || age > 70) return false;
     if (c.name === currentHolder) return false; // 现任不是候选
     // 派系锁：仅当玩家有明确势力且角色也有明确且不匹配的派系时才排除
     // 中立角色（c.faction 空）一律允许；玩家无明确势力时不做派系过滤
@@ -502,8 +493,8 @@ function _offOpenPicker(pathArr, deptName, posName, currentHolder) {
     // 警示标志
     c._pickerWarnings = [];
     if (loyVal < req.loyNeeded) c._pickerWarnings.push('\u5FE0\u8BDA\u4E0D\u8DB3');
-    if (c.age && c.age >= 65) c._pickerWarnings.push('\u5E74\u8FC8');
-    if (c.age && c.age < 20) c._pickerWarnings.push('\u5E74\u5E7C');
+    var pickerAge = typeof getValidAge === 'function' ? getValidAge(c, 30) : (Number.isFinite(Number(c.age)) && Number(c.age) >= 0 ? Math.floor(Number(c.age)) : 30);
+    if (pickerAge >= 65) c._pickerWarnings.push('\u5E74\u8FC8');
   });
   // 主排序：胜任度 desc；次排序：忠诚 desc
   cands.sort(function(a,b){
@@ -535,7 +526,7 @@ function _offOpenPicker(pathArr, deptName, posName, currentHolder) {
     +   '<div style="padding:0.9rem 1.2rem 0.7rem;border-bottom:1px solid var(--color-border-subtle);background:linear-gradient(180deg,rgba(184,154,83,0.04),transparent);">'
     +     '<div style="display:flex;justify-content:space-between;align-items:baseline;">'
     +       '<div>'
-    +         '<div style="font-size:0.72rem;color:var(--ink-300);letter-spacing:0.2em;">\u3014 \u9078 \u4EFB \u3015</div>'
+    +         '<div style="font-size:0.72rem;color:var(--ink-300);letter-spacing:0.2em;">〔 选 任 〕</div>'
     +         '<div style="font-size:1.05rem;font-weight:700;color:' + modeClr + ';margin-top:3px;">' + modeLbl + escHtml(deptName) + '\u00B7' + escHtml(posName)
     +           (pos.rank ? '<span style="font-size:0.7rem;font-weight:400;color:var(--ink-300);margin-left:6px;">' + escHtml(pos.rank) + '</span>' : '')
     +         '</div>'
@@ -550,7 +541,7 @@ function _offOpenPicker(pathArr, deptName, posName, currentHolder) {
     +       '\u8F85\u4EE5' + escHtml(req.secondaryLabel) + ' \u00B7 '
     +       '\u5FE0\u8BDA\u2265<strong style="color:var(--gold-400);">' + req.loyNeeded + '</strong>'
     +     '</div>'
-    +     (currentHolder ? '<div class="off-pk-replacing">\u2192 \u73B0\u4EFB\uFF1A<b>' + escHtml(currentHolder) + '</b>\uFF08\u9009\u4EFB\u540E\u5C06\u81EA\u52A8\u51FB\u514D\u65E7\u4EFB\u00B7\u8D77\u7528\u65B0\u4EBA\uFF09</div>' : '')
+    +     (currentHolder ? '<div class="off-pk-replacing">\u2192 现任：<b>' + escHtml(currentHolder) + '</b>（选任后将自动罢免旧任·起用新人）</div>' : '')
     +   '</div>'
     // 过滤栏（chip 带计数）
     +   '<div style="padding:0.5rem 1rem;border-bottom:1px solid var(--color-border-subtle);display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap;">'

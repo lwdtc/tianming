@@ -13,27 +13,52 @@
   }
 
   /* 主将名 → 战斗 gen{n,valor,mil,int}(翻 GM.chars·缺则中庸默认·永不崩) */
-  function genFor(commander, GMref) {
-    var name = commander || '';
+  function resolveCommander(commander, GMref, commanderId) {
+    var object = commander && typeof commander === 'object' ? commander : null;
+    var name = String(object ? (object.name || object['姓名'] || '') : (commander || '')).trim();
+    commanderId = commanderId || (object && (object.id || object.characterId || object.charId)) || '';
     var g = GMref || (typeof window !== 'undefined' && window.GM) || (typeof GM !== 'undefined' ? GM : null);
     var c = null;
-    if (g && Array.isArray(g.chars) && name) {
-      for (var i = 0; i < g.chars.length; i++) {
-        var ch = g.chars[i];
-        if (ch && (ch.name === name || ch['姓名'] === name)) { c = ch; break; }
+    if (g && Array.isArray(g.chars) && (name || commanderId)) {
+      var stableRef = commanderId || name;
+      var idMatches = g.chars.filter(function(ch) {
+        if (!ch) return false;
+        return [ch.id, ch.characterId, ch.charId].some(function(id) { return id != null && String(id) === String(stableRef); });
+      });
+      if (idMatches.length === 1) c = idMatches[0];
+      if (!c && !commanderId && name) {
+        var nameMatches = g.chars.filter(function(ch) { return ch && (ch.name === name || ch['姓名'] === name); });
+        // 同名人物没有稳定 ID 时宁可使用中庸默认，也不能绑定到数组中的第一个人。
+        if (nameMatches.length === 1) c = nameMatches[0];
       }
     }
-    function pick(o, keys, d) { for (var k = 0; k < keys.length; k++) { if (o && o[keys[k]] != null) return o[keys[k]]; } return d; }
+    return { character: c, name: name, requestedId: commanderId };
+  }
+  function genFor(commander, GMref, commanderId) {
+    var resolved = resolveCommander(commander, GMref, commanderId), c = resolved.character, name = resolved.name, defaultStats = [];
+    function pick(o, keys, d) {
+      var pools = o ? [o, o.abilities, o.stats, o.attributes, o.capabilities] : [];
+      for (var p = 0; p < pools.length; p++) for (var k = 0; k < keys.length; k++) {
+        var raw = pools[p] && pools[p][keys[k]];
+        if ((typeof raw !== 'number' && typeof raw !== 'string') || String(raw).trim() === '') continue;
+        var n = Number(raw); if (Number.isFinite(n)) return Math.max(0, Math.min(100, Math.round(n)));
+      }
+      defaultStats.push(keys[0]); return d;
+    }
     return {
-      n: name || '裨将',
-      valor: c ? Math.round(pick(c, ['valor', '武力', '勇武'], 60)) : 60,
-      mil: c ? Math.round(pick(c, ['military', '军事', '统率', '将略'], 62)) : 62,
-      int: c ? Math.round(pick(c, ['intelligence', '智力', '智'], 55)) : 55
+      n: (c && (c.name || c['姓名'])) || name || '裨将',
+      characterId: c ? String(c.id || c.characterId || c.charId || '') : '',
+      recognized: !!c, role: name || c || resolved.requestedId ? 'commander' : 'deputy',
+      available: !(c && (c.alive === false || c.dead === true || c.capturedBy)),
+      defaultStats: defaultStats,
+      valor: pick(c, ['valor', '武力', '勇武', '武勇'], 60),
+      mil: pick(c, ['military', '军事', '统率', '将略', 'mil'], 62),
+      int: pick(c, ['intelligence', '智力', '智谋', '智', 'int'], 55)
     };
   }
   /* 麾下分队主官(裨将·主将的削弱影子·避免每队都成具名英雄) */
   function deputyGen(gen) {
-    return { n: '裨将', valor: Math.max(38, (gen.valor || 60) - 18), mil: Math.max(38, (gen.mil || 62) - 14), int: Math.max(38, (gen.int || 55) - 8) };
+    return { n: '裨将', role: 'deputy', valor: Math.max(38, gen.valor - 18), mil: Math.max(38, gen.mil - 14), int: Math.max(38, gen.int - 8) };
   }
 
   /* 装备态→品质降级(武库供械不足→战术战斗品质降·与 calculateArmyStrength equipMod 呼应) */
@@ -53,11 +78,11 @@
       id: u.id, parentArmyId: u.parentArmyId != null ? u.parentArmyId : (army && army.id) || null,
       type: u.arm || 'step', sub: u.sub || 'sword',
       name: u['番号'] || u.name || (army && army.name) || '队',
-      soldiers: Math.max(1, Math.round(u.men || 0)),
-      mor: Math.round((army && army.morale) || 60),
-      training: Math.round((army && army.training) || 50),
+      soldiers: Math.max(0, Math.round(Number(u.men) || 0)),
+      mor: Math.round(army && army.morale != null ? Number(army.morale) : 60),
+      training: Math.round(army && army.training != null ? Number(army.training) : 50),
       quality: degradeQualityByEquip(qualityFromVet(u['历练']), army && army.equipmentCondition),
-      supply: Math.round((army && army.supply) || 80),
+      supply: Math.round(army && army.supply != null ? Number(army.supply) : 80),
       gen: gen
     };
     if (Array.isArray(u.flags) && u.flags.length) {   // 修饰位透传(识别瀑布正则+LLM词典直出)·原型 spread 进 sim 单位·hasFlag 消费
@@ -77,10 +102,12 @@
     var out = [];
     (armies || []).forEach(function (a) {
       if (!a) return;
-      var us = armyUnits(a), gen = genFor(a.commander, GMref), dep = deputyGen(gen);
+      var commanderId = a.commanderId || a.commanderCharacterId || a.generalId || a.leaderId || '';
+      var us = armyUnits(a), gen = genFor(a.commander, GMref, commanderId), dep = deputyGen(gen);
       var isEmp = emperorArmyId != null && (a.id === emperorArmyId);
-      us.forEach(function (u, i) {
+      us.filter(function (u) { return u && Number(u.men) > 0; }).forEach(function (u, i) {
         var tok = unitToToken(u, a, i === 0 ? gen : dep);
+        tok.commandGen = gen; tok.commandKey = gen.characterId ? 'id:' + gen.characterId : 'army:' + a.id;
         if (isEmp && i === 0) tok.emperor = true;   // 御营=御驾亲征者所在军的首队(天子亲临·护住御营)
         out.push(tok);
       });
@@ -140,12 +167,10 @@
 
   /* ── 战场环境解析(Phase4 收尾:军队所在省 → 地形标签 / 全局回合 → 天候·喂 buildBattleConfig)── */
 
-  /* adminHierarchy(GM 优先·回退 P)·运行时形状 {side:{divisions:[{name,terrain,children,mapRegionId}]}} */
+  /* adminHierarchy（只读游戏里那份 GM，剧本库那份只给开局与编辑器·2026-11-15）·运行时形状 {side:{divisions:[{name,terrain,children,mapRegionId}]}} */
   function _ahOf(GMref) {
     var g = GMref || (typeof window !== 'undefined' && window.GM) || (typeof GM !== 'undefined' ? GM : null);
     if (g && g.adminHierarchy && typeof g.adminHierarchy === 'object' && Object.keys(g.adminHierarchy).length) return g.adminHierarchy;
-    var p = (typeof window !== 'undefined' && window.P) || (typeof P !== 'undefined' ? P : null);
-    if (p && p.adminHierarchy && typeof p.adminHierarchy === 'object') return p.adminHierarchy;
     return null;
   }
   /* 递归收集所有 division 节点(各方 .divisions → 每节点 .children 下钻)·扁平数组·永不崩。
@@ -192,14 +217,26 @@
     if (s.length === 2 && s.charAt(0) === '十' && map[s.charAt(1)]) return 10 + map[s.charAt(1)];
     return map[s] || 0;
   }
-  /* GM → 季节(优先纪年文本月份·回退 turn 四回合周期·确定性无随机) */
+  /* GM → 季节(优先纪年文本月份·回退统一历法·确定性无随机) */
   function seasonOf(GMref) {
     var g = GMref || (typeof window !== 'undefined' && window.GM) || (typeof GM !== 'undefined' ? GM : null);
     var t = g && (g.dateText || g.date || g.time || g.monthText || (g.gameTime && g.gameTime.text));
     var m = t ? String(t).match(/([正腊冬一二三四五六七八九十有]+)月/) : null;
     if (m) { var mn = _cnMonth(m[1]); if (mn >= 1) return mn <= 3 ? '春' : mn <= 6 ? '夏' : mn <= 9 ? '秋' : '冬'; }
     var turn = Number(g && g.turn) || 1;
-    return ['春', '夏', '秋', '冬'][(((turn - 1) % 4) + 4) % 4] || '春';
+    try {
+      var cal = (typeof window !== 'undefined' && window.TimeUtils) || (typeof TimeUtils !== 'undefined' ? TimeUtils : null);
+      var di = cal && typeof cal.turnToDate === 'function' ? cal.turnToDate(turn)
+        : (typeof calcDateFromTurn === 'function' ? calcDateFromTurn(turn) : null);
+      // TimeUtils owns the calendar-to-season contract.  Its season field may
+      // intentionally follow the scenario's historical calendar boundaries,
+      // so do not reinterpret its numeric month with a second, conflicting
+      // four-quarter table here.
+      if (di && /^(春|夏|秋|冬)$/.test(di.season || '')) return di.season;
+      var month = di && Number(di.month || di.solarMonth || di.lunarMonth);
+      if (month >= 1 && month <= 12) return (month === 12 || month <= 2) ? '冬' : month <= 5 ? '春' : month <= 8 ? '夏' : '秋';
+    } catch (_calE) {}
+    return '春';
   }
   /* 确定性单步 roll(mulberry32 一步·→[0,1))·喂 fog 概率·非 Math.random */
   function _detRoll(seed) {
@@ -326,7 +363,7 @@
     var weather = opts.weather || deriveWeather(G, provinceName);                            // 未显式给→由季节推导(冬→雪·春秋按省址+回合确定性小概率雾)
     var ming = sideTokens(playerArmies, G, opts.emperorArmyId);
     var jin = sideTokens(enemyArmies, G, null);
-    var enemyLead = (enemyArmies && enemyArmies[0] && enemyArmies[0].commander) || '敌帅';
+    var enemyLead = jin.length && jin[0].commandGen ? jin[0].commandGen.n : '敌帅';
     var mSel = selectOnField(ming, ONFIELD_CAP), jSel = selectOnField(jin, ONFIELD_CAP);   // 兵种分层取样(非按队序截断)
     var tp = terrainProfile(terrainTag);                                                    // {dens,biome,语义位} 或 null
     var pMeta = provinceMeta(G, p0, (enemyArmies && enemyArmies[0]) || null, provinceName, terrainTag);   // 省实况(省会/资源/海岸方位/敌军来向)
@@ -344,11 +381,19 @@
     };
   }
 
+  function stampResultContext(result, battle, GMref) {
+    if (!result || !battle) return result;
+    result.location = result.location || battle.location || battle.province || '';
+    result.locationNodeId = result.locationNodeId || battle.locationNodeId || battle.regionId || battle.mapRegionId || '';
+    result.turn = result.turn != null ? result.turn : ((GMref && GMref.turn) || 0);
+    return result;
+  }
+
   var API = {
     buildBattleConfig: buildBattleConfig, sideTokens: sideTokens, unitToToken: unitToToken, selectOnField: selectOnField, degradeQualityByEquip: degradeQualityByEquip,
-    genFor: genFor, qualityFromVet: qualityFromVet, provinceSeed: provinceSeed, terrainProfile: terrainProfile,
+    genFor: genFor, resolveCommander: resolveCommander, qualityFromVet: qualityFromVet, provinceSeed: provinceSeed, terrainProfile: terrainProfile,
     resolveTerrainTag: resolveTerrainTag, deriveWeather: deriveWeather, seasonOf: seasonOf,
-    provinceMeta: provinceMeta,
+    provinceMeta: provinceMeta, stampResultContext: stampResultContext,
     ONFIELD_CAP: ONFIELD_CAP
   };
   if (typeof window !== 'undefined') window.TMBattleAdapter = API;

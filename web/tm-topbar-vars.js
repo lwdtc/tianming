@@ -117,6 +117,11 @@ function _barReported(key, val, dir, domain) {
 function _renderGuoku() {
   var g = GM.guoku || {};
   var prevG = GM._prevGuoku || null;
+  // 收支采用真实流水报表；旧存档中的估算标量不应覆盖已交割金额。
+  var fiscalView = typeof FiscalStatement !== 'undefined' ? FiscalStatement.read({ game:GM, account:g, scope:'central' }) : null;
+  var flows = fiscalView ? fiscalView.account : g;
+  var periodIncome = fiscalView && !fiscalView.forecast && flows.turnIncome === null ? null : (flows.turnIncome != null ? flows.turnIncome : (flows.monthlyIncome || 0));
+  var periodExpense = fiscalView && !fiscalView.forecast && flows.turnExpense === null ? null : (flows.turnExpense != null ? flows.turnExpense : (flows.monthlyExpense || 0));
   // 据奏口径(拍板①一律据奏当默认·库藏/岁入报多=账面好看·岁支报少=显节用)·未开失真层=原真值直通
   var _rvM = _barReported('guoku.money', _barAccountStock(g, 'money'), 'good');
   var _rvG = _barReported('guoku.grain', _barAccountStock(g, 'grain'), 'good');
@@ -126,12 +131,13 @@ function _renderGuoku() {
   var cloth = _rvC.shown;
   var _rvAny = _rvM.distorted || _rvG.distorted || _rvC.distorted;
   var phase = money < -(g.annualIncome || 1) * 0.5 ? 'bankrupt' : '';
-  var U = (typeof CurrencyUnit !== 'undefined') ? CurrencyUnit.getUnit() : { money:'两', grain:'石', cloth:'匹' };
-  var turnDays = g.turnDays || 30;
-  var incomeLabel = turnDays === 30 ? '月入' : '回合入';
-  var expenseLabel = turnDays === 30 ? '月支' : '回合支';
+  var U = (window.TM && TM.NativeFiscal && TM.NativeFiscal.enabled(GM)) ? (g.unit || {}) : ((typeof CurrencyUnit !== 'undefined') ? CurrencyUnit.getUnit() : { money:'两', grain:'石', cloth:'匹' });
+  var turnDays = flows.turnDays || 30;
+  var flowPrefix = fiscalView && fiscalView.forecast ? '预计' : fiscalView && fiscalView.periodStatus === 'previous' ? '上期' : '';
+  var incomeLabel = flowPrefix + (turnDays === 30 ? '月入' : '回合入');
+  var expenseLabel = flowPrefix + (turnDays === 30 ? '月支' : '回合支');
   // 三账本回预估变化
-  var moneyDelta = _barAccountDelta(g, prevG, 'money', (g.turnIncome || g.monthlyIncome || 0) - (g.turnExpense || g.monthlyExpense || 0));
+  var moneyDelta = _barAccountDelta(g, prevG, 'money', periodIncome === null || periodExpense === null ? null : periodIncome - periodExpense);
   var grainDelta = _barAccountDelta(g, prevG, 'grain', (g.turnGrainIncome || 0) - (g.turnGrainExpense || 0));
   var clothDelta = _barAccountDelta(g, prevG, 'cloth', (g.turnClothIncome || 0) - (g.turnClothExpense || 0));
   // 状态药丸
@@ -173,9 +179,9 @@ function _renderGuoku() {
         { name:'布', val:_barFmtNum(cloth), unit:U.cloth, color:'amber' }
       ],
       flows: [
-        { label:incomeLabel, val:_barFmtNum(_barReported('fiscal.turnIncome', g.turnIncome || g.monthlyIncome || 0, 'good').shown), unit:U.money, trend:moneyTrend },
-        { label:expenseLabel, val:_barFmtNum(_barReported('fiscal.turnExpense', g.turnExpense || g.monthlyExpense || 0, 'bad').shown), unit:U.money, neg:true },
-        { label:'年入',     val:_barFmtNum(_barReported('fiscal.annualIncome', g.annualIncome || 0, 'good').shown), unit:U.money }
+        { label:incomeLabel, val:periodIncome === null ? '待核' : _barFmtNum(_barReported('fiscal.turnIncome', periodIncome, 'good').shown), unit:U.money, trend:moneyTrend },
+        { label:expenseLabel, val:periodExpense === null ? '待核' : _barFmtNum(_barReported('fiscal.turnExpense', periodExpense, 'bad').shown), unit:U.money, neg:true },
+        { label:'年入',     val:flows.annualIncome === null ? '待核' : _barFmtNum(_barReported('fiscal.annualIncome', flows.annualIncome || 0, 'good').shown), unit:U.money }
       ],
       alerts: alertHints,
       note: '点击查看帑廪详情 →'
@@ -189,7 +195,7 @@ function _renderNeitang() {
   var money = _barAccountStock(n, 'money');
   var grain = _barAccountStock(n, 'grain');
   var cloth = _barAccountStock(n, 'cloth');
-  var U = (typeof CurrencyUnit !== 'undefined') ? CurrencyUnit.getUnit() : { money:'两', grain:'石', cloth:'匹' };
+  var U = (window.TM && TM.NativeFiscal && TM.NativeFiscal.enabled(GM)) ? (n.unit || {}) : ((typeof CurrencyUnit !== 'undefined') ? CurrencyUnit.getUnit() : { money:'两', grain:'石', cloth:'匹' });
   var turnDays = (GM.guoku && GM.guoku.turnDays) || n.turnDays || 30;
   var incomeLabel = turnDays === 30 ? '月入' : '回合入';
   var expenseLabel = turnDays === 30 ? '月支' : '回合支';
@@ -251,15 +257,18 @@ function _renderNeitang() {
 function _renderHukou() {
   // 优先读新聚合（IntegrationBridge 写入 GM.population.national），fallback 老 hukou
   var pop = (GM.population && GM.population.national) || {};
+  if (typeof HujiEngine !== 'undefined' && typeof HujiEngine.getPopulationView === 'function') pop = HujiEngine.getPopulationView({root:GM});
   var legacy = GM.hukou || {};
   // 失真层S4·据奏(拍板①)：黄册口算历来少报——丁口户数瞒减避税役·逃户隐户更报少遮失政·全键 bad 方向
-  var _hvM = _barReported('national.mouths', pop.mouths || legacy.registeredTotal || 0, 'bad', 'renli');
+  var _hvM = _barReported('national.mouths', pop.displayBasis === 'registered' ? pop.mouths : (pop.mouths || legacy.registeredTotal || 0), 'bad', 'renli');
   var total = _hvM.shown;
   var households = _barReported('national.households', pop.households || 0, 'bad', 'renli').shown;
   var ding = _barReported('national.ding', pop.ding || 0, 'bad', 'renli').shown;
   var fugitives = _barReported('national.fugitives', (GM.population && GM.population.fugitives) || 0, 'bad', 'renli').shown;
   var hidden = _barReported('national.hidden', (GM.population && GM.population.hiddenCount) || legacy.estimatedHidden || 0, 'bad', 'renli').shown;
-  var initial = (GM.scenarioMetadata && GM.scenarioMetadata.initialPopulation) || total;
+  var initial = pop.displayBasis === 'registered'
+    ? ((GM.scenarioMetadata && GM.scenarioMetadata.initialRegisteredPopulation) || total)
+    : ((GM.scenarioMetadata && GM.scenarioMetadata.initialPopulation) || total);
   var phase = total < initial * 0.5 ? 'depopulation' : '';
   return {
     value: _barFmtNum(total),
@@ -273,9 +282,9 @@ function _renderHukou() {
         ['口',     _barFmtNum(total)],
         ['户',     _barFmtNum(households)],
         ['丁',     _barFmtNum(ding)],
-        ['逃户',   _barFmtNum(fugitives)],
-        ['隐户',   _barFmtNum(hidden)],
-        ['隐户率', total > 0 ? ((hidden / (total + hidden)) * 100).toFixed(1) + '%' : '—']
+        [pop.displayBasis === 'registered' ? '逃口' : '逃户', _barFmtNum(fugitives)],
+        [pop.displayBasis === 'registered' ? '估隐口' : '隐户', _barFmtNum(hidden)],
+        [pop.displayBasis === 'registered' ? '估隐比例' : '隐户率', pop.displayBasis === 'registered' ? (pop.actualMouths > 0 ? (hidden/pop.actualMouths*100).toFixed(1)+'%' : '—') : (total > 0 ? ((hidden/(total+hidden))*100).toFixed(1)+'%' : '—')]
       ],
       note: _hvM.distorted ? '黄册所载皆有司之奏——实情须密报、查案方得掀见。点击查看户口详情' : '点击查看户口详情'
     }
@@ -381,8 +390,9 @@ function _renderMinxin() {
 function _renderHuangquan() {
   var h = GM.huangquan || {};
   var idx = h.index || 0;
-  var phase = idx < 35 ? 'ministerDominance' : idx < 75 ? 'balance' : 'absolutism';
-  var phaseNames = { ministerDominance:'权臣专政', balance:'制衡', absolutism:'专制' };
+  var independent = typeof AuthorityEngines !== 'undefined' && AuthorityEngines.isIndependentAuthorityLedger && AuthorityEngines.isIndependentAuthorityLedger();
+  var phase = idx < 35 ? 'ministerDominance' : idx < (independent ? 70 : 75) ? 'balance' : 'absolutism';
+  var phaseNames = independent ? { ministerDominance:'诏命受制', balance:'多方议行', absolutism:'权柄集中' } : { ministerDominance:'权臣专政', balance:'制衡', absolutism:'专制' };
   var sd = h.subDims || {};
   var pm = h.powerMinister;
   return {
@@ -391,7 +401,7 @@ function _renderHuangquan() {
     phase: phase,
     tip: {
       title: '皇权',
-      phase: phaseNames[phase] + '段' + (phase === 'balance' ? '（最佳）' : ''),
+      phase: phaseNames[phase] + (independent ? '' : '段' + (phase === 'balance' ? '（最佳）' : '')),
       rows: [
         ['皇权指数', Math.round(idx) + ' / 100'],
         ['中央',    Math.round((sd.central||{}).value || 0)],
@@ -399,7 +409,7 @@ function _renderHuangquan() {
         ['军队',    Math.round((sd.military||{}).value || 0)],
         ['内廷',    Math.round((sd.imperial||{}).value || 0)]
       ].concat(pm ? [['权臣',pm.name || '某氏']] : []),
-      note: phase === 'absolutism' ? '专制段：诏书须详尽（时地人钱考），大臣多献媚' :
+      note: independent ? '百司承旨、地方奉行、诸军听令与内廷出入各有轻重。须察四处权柄所归，不能仅凭一个总数判断诏命能否施行。' : phase === 'absolutism' ? '专制段：诏书须详尽（时地人钱考），大臣多献媚' :
             phase === 'balance'    ? '制衡段（最佳）：诏书可简略，大臣补全方案' :
             '权臣段：诏书可能被驳回/修改/篡改'
     }
@@ -511,13 +521,14 @@ function renderTopBarVars() {
 function _openHujiPanel() {
   if (typeof HujiEngine === 'undefined' || !GM.population) return;
   var P = GM.population;
+  var publicPopulation = typeof HujiEngine.getPopulationView === 'function' ? HujiEngine.getPopulationView({root:GM}) : P.national;
   var body = '<div style="max-width:680px;font-family:inherit;">';
   body += '<div style="font-size:1.1rem;color:var(--gold-300);margin-bottom:0.8rem;letter-spacing:0.1em;">户口 · 徭役 · 兵役</div>';
   body += '<div style="font-size:0.8rem;color:var(--ink-300);margin-bottom:0.6rem;">朝代：' + P.dynasty + '</div>';
   body += '<table style="width:100%;font-size:0.8rem;border-collapse:collapse;">';
-  body += '<tr><td>户</td><td>' + (P.national.households >= 10000 ? (P.national.households/10000).toFixed(1)+'万' : P.national.households) + '</td>';
-  body += '<td>口</td><td>' + (P.national.mouths >= 10000 ? (P.national.mouths/10000).toFixed(0)+'万' : P.national.mouths) + '</td>';
-  body += '<td>丁</td><td>' + (P.national.ding >= 10000 ? (P.national.ding/10000).toFixed(0)+'万' : P.national.ding) + '</td></tr>';
+  body += '<tr><td>户</td><td>' + (publicPopulation.households >= 10000 ? (publicPopulation.households/10000).toFixed(1)+'万' : publicPopulation.households) + '</td>';
+  body += '<td>口</td><td>' + (publicPopulation.mouths >= 10000 ? (publicPopulation.mouths/10000).toFixed(0)+'万' : publicPopulation.mouths) + '</td>';
+  body += '<td>丁</td><td>' + (publicPopulation.ding >= 10000 ? (publicPopulation.ding/10000).toFixed(0)+'万' : publicPopulation.ding) + '</td></tr>';
   body += '<tr><td>逃户</td><td colspan="3" style="color:var(--amber-400);">' + P.fugitives + '</td></tr>';
   body += '</table>';
   if (typeof _renderHujiRuntimeBridge === 'function') body += _renderHujiRuntimeBridge();
@@ -565,26 +576,19 @@ function _openHujiPanel() {
     body += '</select>';
     body += '<button class="btn" style="font-size:0.7rem;padding:3px 8px;margin-left:6px;" onclick="var s=document.getElementById(\'_largeCorveePick\');if(s.value){var r=HujiEngine.startLargeCorvee(s.value);if(r.ok)toast(\'已开工\');else toast(r.reason||\'失败\');document.querySelector(\'[onclick*=_openHujiPanel]\');this.closest(\'div[style*=position]\').remove();if(typeof _openHujiPanel===\'function\')_openHujiPanel();}">开工</button>';
   }
-  // 民变镇压 UI
-  if (GM.minxin && GM.minxin.revolts && typeof AuthorityComplete !== 'undefined') {
-    var ongoing = GM.minxin.revolts.filter(function(r) { return r.status === 'ongoing'; });
+  // 进行中民变（只看：同志 11-15「民变是治理的一部分」——剿、抚、赈从诏令进，由推演判，不在这里下令）
+  //   每股列首领、在哪州、众多少（五级名号 11-21 随五级梯删了）
+  if (GM.minxin && GM.minxin.revolts) {
+    var ongoing = GM.minxin.revolts.filter(function(r) { return r && r.status === 'ongoing'; });
     if (ongoing.length > 0) {
-      body += '<div style="font-size:0.82rem;color:var(--vermillion-400);margin:0.6rem 0 0.2rem;">进行中民变（需镇压）</div>';
-      var LEVELS = AuthorityComplete.REVOLT_LEVELS || [];
+      body += '<div style="font-size:0.82rem;color:var(--vermillion-400);margin:0.6rem 0 0.2rem;">进行中民变</div>';
       ongoing.forEach(function(r) {
-        var lv = LEVELS[(r.level||1) - 1] || {};
+        var men = Number(r.followers != null ? r.followers : r.scale) || 0;
         body += '<div style="padding:6px;margin:3px 0;background:var(--bg-2);border-left:3px solid var(--vermillion-400);border-radius:3px;font-size:0.72rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">';
-        body += '<b style="color:var(--vermillion-300);">[' + (lv.name || ('L'+r.level)) + ']</b>';
-        body += (r.region || '某地') + ' · 众 ' + (r.scale >= 10000 ? (r.scale/10000).toFixed(1)+'万' : r.scale);
-        body += (r._suppressionOrder ? ' · <span style="color:var(--amber-400);">官军 ' + r._suppressionOrder.strength + ' 讨伐中</span>' : '');
-        if (!r._suppressionOrder) {
-          var suggestTroops = (r.scale || 5000) * 3;
-          body += ' <input type="number" id="_revTroops_' + r.id + '" value="' + suggestTroops + '" style="width:80px;padding:1px 4px;font-size:0.7rem;">';
-          body += ' <button class="btn" style="font-size:0.71rem;padding:2px 6px;" onclick="var v=parseInt(document.getElementById(\'_revTroops_' + r.id + '\').value)||0;var res=AuthorityComplete.suppressRevolt(\'' + r.id + '\',v);if(res.ok)toast(\'已调 \'+v+\' 兵镇压\');this.closest(\'div[style*=position]\').remove();if(typeof _openHujiPanel===\'function\')_openHujiPanel();">调兵镇压</button>';
-        }
+        body += '<b style="color:var(--vermillion-300);">' + _topbarEscHtml(r.leaderName || '无名') + '</b>';
+        body += _topbarEscHtml((r.province ? r.province + '·' : '') + (r.region || '某地')) + ' · 众 ' + (men >= 10000 ? (men/10000).toFixed(1)+'万' : men);
         body += '</div>';
       });
-      body += '<div style="font-size:0.71rem;color:var(--txt-d);margin-top:4px;">需调兵力约 3×民变规模方可速平；不足则拉锯。</div>';
     }
   }
   // 军队调动 UI
@@ -990,7 +994,10 @@ function _handleBarVarClick(varKey) {
     }
   };
   var h = handlers[varKey];
-  if (h) h();
+  if (h) {
+    document.querySelectorAll('.var-drawer-overlay.open').forEach(function(ov) { if (ov.id !== varKey + '-drawer-ov') ov.classList.remove('open'); });
+    h();
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1028,6 +1035,7 @@ function _openVarPanelWithSubsystems(title, varKey) {
 
 // ── 帑廪：包含货币+央地+借贷 ──
 function _renderGuokuFullPanel() {
+  if (window.TM && TM.NativeFiscal && TM.NativeFiscal.enabled(GM) && TM.NativeFiscalUI) return TM.NativeFiscalUI.render(GM, 'public');
   var g = GM.guoku || {}; var h = '';
   h += '<div style="font-size:0.82rem;color:var(--gold-400);margin-bottom:0.3rem;">帑廪账本</div>';
   h += '<table style="width:100%;font-size:0.8rem;"><tr><td>现余</td><td>' + _barFmtNum(g.money||g.balance||0) + ' 两</td>';
@@ -1065,6 +1073,7 @@ function _renderGuokuFullPanel() {
   return h;
 }
 function _renderNeitangFullPanel() {
+  if (window.TM && TM.NativeFiscal && TM.NativeFiscal.enabled(GM) && TM.NativeFiscalUI) return TM.NativeFiscalUI.render(GM, 'private');
   var n = GM.neitang || {}; var h = '';
   h += '<div style="font-size:0.82rem;color:var(--gold-400);margin-bottom:0.3rem;">内帑账本</div>';
   h += '<table style="width:100%;font-size:0.8rem;"><tr><td>现余</td><td>' + _barFmtNum(n.money||n.balance||0) + '</td>';
@@ -1076,11 +1085,12 @@ function _renderNeitangFullPanel() {
 function _renderHukouFullPanel() {
   var P = GM.population; var h = '';
   if (!P || !P.national) return '<div style="color:#d4be7a;">户口未初始化</div>';
+  var publicPopulation = typeof HujiEngine !== 'undefined' && typeof HujiEngine.getPopulationView === 'function' ? HujiEngine.getPopulationView({root:GM}) : P.national;
   h += '<div style="font-size:0.82rem;color:var(--gold-400);margin-bottom:0.3rem;">户口总览</div>';
   h += '<table style="width:100%;font-size:0.8rem;">';
-  h += '<tr><td>户</td><td>' + _barFmtNum(P.national.households) + '</td>';
-  h += '<td>口</td><td>' + _barFmtNum(P.national.mouths) + '</td>';
-  h += '<td>丁</td><td>' + _barFmtNum(P.national.ding) + '</td></tr>';
+  h += '<tr><td>户</td><td>' + _barFmtNum(publicPopulation.households) + '</td>';
+  h += '<td>口</td><td>' + _barFmtNum(publicPopulation.mouths) + '</td>';
+  h += '<td>丁</td><td>' + _barFmtNum(publicPopulation.ding) + '</td></tr>';
   h += '<tr><td>逃户</td><td colspan="5" style="color:var(--amber-400);">' + (P.fugitives||0) + '</td></tr></table>';
   // 环境承载力
   if (GM.environment) {
@@ -1330,23 +1340,15 @@ function _renderMinxinFullPanel() {
   var perc = m.perceivedIndex !== undefined ? m.perceivedIndex : trueIdx;
   h += '<div style="font-size:0.82rem;color:var(--gold-400);margin-bottom:0.3rem;">民心真伪</div>';
   h += '<div style="font-size:0.82rem;">真实：' + Math.round(trueIdx) + ' / 100 · 朝廷视野：' + Math.round(perc) + '</div>';
-  // 民变 5 级
+  // 进行中民变（只看，同志 11-15：剿、抚、赈从诏令进，由推演判）：每股列首领、在哪州、众多少（五级名号 11-21 随五级梯删了）
   if (m.revolts) {
-    var ongoing = m.revolts.filter(function(r){return r.status==='ongoing';});
-    if (ongoing.length > 0 && typeof AuthorityComplete !== 'undefined') {
-      h += '<div style="font-size:0.82rem;color:var(--vermillion-400);margin:0.6rem 0 0.3rem;">进行中民变（子系统）</div>';
-      var LEVELS = AuthorityComplete.REVOLT_LEVELS || [];
+    var ongoing = m.revolts.filter(function(r){return r && r.status==='ongoing';});
+    if (ongoing.length > 0) {
+      h += '<div style="font-size:0.82rem;color:var(--vermillion-400);margin:0.6rem 0 0.3rem;">进行中民变</div>';
       ongoing.forEach(function(r) {
-        var lv = LEVELS[(r.level||1) - 1] || {};
         h += '<div style="padding:6px;margin:3px 0;background:var(--bg-2);border-left:3px solid var(--vermillion-400);border-radius:3px;font-size:0.74rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">';
-        h += '<b style="color:var(--vermillion-300);">[' + (lv.name || ('L'+r.level)) + ']</b>';
-        h += (r.region || '某地') + ' · ' + _barFmtNum(r.scale||5000);
-        if (!r._suppressionOrder) {
-          h += ' <input type="number" id="_revT_' + r.id + '" value="' + ((r.scale||5000)*3) + '" style="width:80px;padding:1px 4px;font-size:0.7rem;">';
-          h += ' <button class="btn" style="font-size:0.71rem;padding:2px 6px;" onclick="var v=parseInt(document.getElementById(\'_revT_' + r.id + '\').value)||0;var rr=AuthorityComplete.suppressRevolt(\'' + r.id + '\',v);if(rr.ok)toast(\'已调 \'+v+\' 兵\');">调兵镇压</button>';
-        } else {
-          h += ' <span style="color:var(--amber-400);">官军 ' + r._suppressionOrder.strength + ' 讨伐中</span>';
-        }
+        h += '<b style="color:var(--vermillion-300);">' + _topbarEscHtml(r.leaderName || '无名') + '</b>';
+        h += _topbarEscHtml((r.province ? r.province + '·' : '') + (r.region || '某地')) + ' · 众 ' + _barFmtNum(Number(r.followers != null ? r.followers : r.scale) || 0);
         h += '</div>';
       });
     }
@@ -1378,8 +1380,11 @@ function _renderMinxinFullPanel() {
 // ── 皇权：包含奏疏+抗疏+权臣+执行率 ──
 function _renderHuangquanFullPanel() {
   var hq = GM.huangquan || {}; var h = '';
+  var independent = typeof AuthorityEngines !== 'undefined' && AuthorityEngines.isIndependentAuthorityLedger && AuthorityEngines.isIndependentAuthorityLedger();
+  var shown = independent && typeof hq.index === 'number' ? hq.index : hq.index || 50;
+  var phaseLabel = independent ? _renderHuangquan().tip.phase : hq.phase || 'moderate';
   h += '<div style="font-size:0.82rem;color:var(--gold-400);margin-bottom:0.3rem;">皇权指数</div>';
-  h += '<div style="font-size:0.82rem;">' + Math.round(hq.index||50) + ' / 100 · 段位 ' + (hq.phase||'moderate');
+  h += '<div style="font-size:0.82rem;">' + Math.round(shown) + ' / 100 · ' + phaseLabel;
   if (hq.executionRate) h += ' · 诏令执行率 ' + (hq.executionRate*100).toFixed(0) + '%';
   h += '</div>';
   // 四维
@@ -1516,7 +1521,7 @@ function _renderAllVarsBody() {
         (v.value !== undefined ? v.value : (v.initial !== undefined ? v.initial : '—'));
       var curVal = _allVarsPlainValue(rawVal);
       var vName = v.displayName || v.label || v.name || '未命名';
-      var vDesc = _allVarsDesc(v);
+      var vDesc = _allVarsDesc(rawVal && rawVal.armyArrears && rawVal.derived ? rawVal : v);
       html += '<div class="all-vars-card" data-vname="' + _allVarsEsc(String(v.name || vName).toLowerCase()) + '">'+
         '<div class="all-vars-card-name">' + _allVarsEsc(vName) + '</div>'+
         '<div class="all-vars-card-value">' + _allVarsEsc(curVal) + '</div>'+

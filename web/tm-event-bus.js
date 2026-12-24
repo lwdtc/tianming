@@ -89,8 +89,8 @@
     // 权威类
     { id:'authority.tyrant.activated',    name:'暴君症候活',    test:function(G){return G.huangwei&&G.huangwei.tyrantSyndrome&&G.huangwei.tyrantSyndrome.active && !G.huangwei.tyrantSyndrome._eventFired;} },
     { id:'authority.lostCrisis.activated',name:'失威危机活',    test:function(G){return G.huangwei&&G.huangwei.lostAuthorityCrisis&&G.huangwei.lostAuthorityCrisis.active && !G.huangwei.lostAuthorityCrisis._eventFired;} },
-    { id:'authority.powerMinister.rise',  name:'权臣坐大',      test:function(G){return G.huangquan&&G.huangquan.powerMinister && !G.huangquan.powerMinister._eventFired;} },
-    { id:'authority.rebellion.upgrade',   name:'民变升级',      test:function(G){return G.minxin&&(G.minxin.revolts||[]).some(function(r){return r.level>=3 && r.status==='ongoing' && !r._eventFired;});} },
+    { id:'authority.powerMinister.rise',  name:'权臣坐大',      test:function(G){return G.huangquan&&G.huangquan.powerMinister && G.huangquan.powerMinister.mode!=='institutional' && !G.huangquan.powerMinister._eventFired;} },
+    // 「民变升级」（三级以上的旧式民变）11-21 随五级梯删了：民变起事、成势各自在落地、成势时出事件
     // 监察/环境/诏令
     { id:'audit.fraud.exposed',           name:'查出舞弊',      test:function(G){var a=G.auditSystem;return a&&a.activeAudits&&a.activeAudits.some(function(au){return au.status==='completed' && au.found && !au._eventFired;});} },
     { id:'env.eco.crisis',                name:'生态危机',      test:function(G){return G.environment&&(G.environment.crisisHistory||[]).some(function(c){return c.turn===G.turn;});} }
@@ -114,9 +114,6 @@
     if (eventId === 'authority.tyrant.activated' && G.huangwei && G.huangwei.tyrantSyndrome) G.huangwei.tyrantSyndrome._eventFired = true;
     if (eventId === 'authority.lostCrisis.activated' && G.huangwei && G.huangwei.lostAuthorityCrisis) G.huangwei.lostAuthorityCrisis._eventFired = true;
     if (eventId === 'authority.powerMinister.rise' && G.huangquan && G.huangquan.powerMinister) G.huangquan.powerMinister._eventFired = true;
-    if (eventId === 'authority.rebellion.upgrade' && G.minxin) {
-      (G.minxin.revolts || []).forEach(function(r) { if (r.level>=3 && !r._eventFired) r._eventFired = true; });
-    }
     if (eventId === 'audit.fraud.exposed' && G.auditSystem) {
       (G.auditSystem.activeAudits || []).forEach(function(au) { if (au.status==='completed' && au.found) au._eventFired = true; });
     }
@@ -210,7 +207,10 @@
     }
     // 应用
     if (extraLoss > 0 && G.guoku) {
-      G.guoku.money = Math.max(-9e9, (G.guoku.money || 0) - extraLoss);
+      var booked = (global.FiscalEngine && typeof global.FiscalEngine.bookAuthorityLeakage === 'function')
+        ? global.FiscalEngine.bookAuthorityLeakage(G, ctx.turn, extraLoss) : null;
+      if (!booked) G.guoku.money = Math.max(-9e9, (G.guoku.money || 0) - extraLoss);
+      else extraLoss = booked.assessed;
       G.guoku._leakageThisTurn = extraLoss;
     }
     G._leakageState = { phase: hwPhase, rate: leakRate, loss: extraLoss };
@@ -252,14 +252,11 @@
         if (G.population && G.population.military) G.population.military._mutinyRisk = (G.population.military._mutinyRisk||0) + 0.2;
         if (global.addEB) global.addEB('破产', '边镇饷断，士卒哗变在即');
     } },
-    { id:6, name:'民变迭起',    effect:function(G){
+    // 民变重做·民2b（11-14）：这一步原叫「民变迭起」，在「某地」生一股五千人——假地方，删；民心 −10 留。
+    //   民变由各州民变案按实账判（tm-revolt-cases.js）。
+    { id:6, name:'民不堪命',    effect:function(G){
         if (global._adjAuthority) global._adjAuthority('minxin', -10);
-        if (G.minxin && !G.minxin.revolts) G.minxin.revolts = [];
-        if (G.minxin) G.minxin.revolts.push({
-          id: 'bankr_rev_' + (G.turn||0),
-          region: '某地', turn: G.turn||0, cause: '破产', status:'ongoing', level: 2, scale: 5000
-        });
-        if (global.addEB) global.addEB('破产', '民不堪命，处处起事');
+        if (global.addEB) global.addEB('破产', '帑廪久空，民不堪命');
     } },
     { id:7, name:'朝廷崩溃',    effect:function(G){
         if (global.AuthorityEngines && global.AuthorityEngines.adjustHuangwei) {
@@ -340,7 +337,7 @@
         var ongoing = G.minxin.revolts.filter(function(r){return r.status==='ongoing';}).length;
         if (ongoing > 0) lines.push('【民变】' + ongoing + ' 起');
       }
-      if (G.huangquan && G.huangquan.powerMinister) lines.push('【权臣】' + G.huangquan.powerMinister.name + '（控 ' + (G.huangquan.powerMinister.controlLevel||0).toFixed(2) + '）');
+      if (G.huangquan && G.huangquan.powerMinister) {var pm=G.huangquan.powerMinister;lines.push(pm.mode==='institutional'?'【职掌与交接】'+pm.name+'：'+(pm.description||'所任职掌与掌兵交割，以在册任命及实际回执为准。'):'【权臣】'+pm.name+'（控 '+(pm.controlLevel||0).toFixed(2)+'）');}
       if (G.huangwei && G.huangwei.tyrantSyndrome && G.huangwei.tyrantSyndrome.active) lines.push('【暴君症候】活跃');
       if (G.huangwei && G.huangwei.lostAuthorityCrisis && G.huangwei.lostAuthorityCrisis.active) lines.push('【失威危机】活跃');
       if (G._leakageState && G._leakageState.loss > 0) lines.push('【漏损】本月 ' + G._leakageState.loss + ' 钱');

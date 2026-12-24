@@ -202,8 +202,8 @@ endTurn()                          ← tm-endturn-core.js（入口 + 前置 acto
      │     并行子调用：subcall1b（文事/势力专项）、subcall1c（诏令问责 directive_compliance）
      │     ⚠️ 安卓侧子调用默认串行 + 响应体积闸（防 WebView OOM，见 memory）
      │
-     ├─ step 'post-ai-edict'        ← tm-endturn-edict.js + tm-ai-change-applier.js
-     │     applyAITurnChanges(p1) @ tm-ai-change-applier.js ← 写回 GM 的主门面
+     ├─ step 'post-ai-edict'        ← tm-endturn-edict.js + generated/tm-ai-change-applier.bundle.js
+     │     applyAITurnChanges(p1) @ modules/ai-change-applier/ ← 写回 GM 的模块岛主门面
      │     各 p1.* 段（character_deaths / office_changes / admin_division_updates /
      │       harem_events / current_issues_update）的消费分散在 tm-endturn-apply.js
      │       与 applier；按 p1 字段名 grep 定位，别记行号
@@ -213,15 +213,17 @@ endTurn()                          ← tm-endturn-core.js（入口 + 前置 acto
      │     户籍 HujiEngine；环境 EnvCapacityEngine；科举 advanceKejuByDays；
      │     权威 AuthorityEngines；腐败 CorruptionEngine
      │
-     └─ step 'render-and-finalize'  ← tm-endturn-render.js
-           yearlyChronicles.push 摘要 / memorialsLog 归档 / showPostTurnCourtBanner /
-           renderShiji / renderChronicle；GM.turn++；GM.date=getTSText()；autoSave(slot0)
+     ├─ step 'render-and-finalize'  ← tm-endturn-pipeline-steps.js
+     │     准备记录参数；执行 after hooks / 科举 / 路程 / NPC 状态收官；失败即 abort
+     └─ step 'prepare-commit-barrier' ← tm-endturn-core.js + tm-endturn-render.js
+           finalize records → stage turn-data → autosave+slot_0 单事务 → commit →
+           publish turn-data → 清玩家草稿 → 纯 UI render（仅此处可降级）
 ```
 
 **调试技巧**：
 - 每 step 卡住：看 console，搜 `[catch]` `[ai-validator]` `[SaveMigration]`；step 级错误看 `ctx.stepLog`
 - AI 返回格式异常：`TM.getLastValidation()` 查最近一次校验
-- 变更应用异常：搜 `applyAITurnChanges` 的 try/catch（@ `tm-ai-change-applier.js`）
+- 变更应用异常：搜 `applyAITurnChanges` 的 try/catch（源码 @ `modules/ai-change-applier/`，运行产物 @ `generated/tm-ai-change-applier.bundle.js`）
 
 ---
 
@@ -309,7 +311,7 @@ tm-var-drawers / -ext / -final · 变量抽屉的 3 代版本
 
 **已落地（原路线图项）**
 - ✅ 合并 `tm-guoku-p2/p4/p5/p6` → 现仅存 `tm-guoku-engine.js`（`tm-corruption`/`tm-neitang` 的 p2/p4 后补也已并）
-- ✅ endTurn 拆为显式管道：6 step（`prep/plan-prefetch/ai/post-ai-edict/systems/render-and-finalize`，见 §6），每 step 独立 onError
+- ✅ endTurn 拆为显式管道：7 step（`prep/plan-prefetch/ai/post-ai-edict/systems/render-and-finalize/prepare-commit-barrier`，见 §6），每 step 独立 onError
 - ✅ JSDoc/类型：`@ts-check` 已覆盖 `tm-*.js` 的 **78%**（239/306）
 - ✅ 导航债清零：1500+ 行根文件 TOC 覆盖 **62/62 = 100%**（2026-06-13 一刀补齐；`debt-report.js` 已认 `§字母`/`Module:` 等约定）。各大文件顶部均有「章节导航」块，靠 grep 小节标题跳转、不写行号
 

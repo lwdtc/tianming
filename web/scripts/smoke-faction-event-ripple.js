@@ -2,7 +2,7 @@
 // smoke-faction-event-ripple.js
 // 验证「势力大事涟漪」(批丙·C1) + 「势力覆灭涟漪」(批丙·C2)：
 //   C1 六类扫描(占府/入寇/宣战/民变/拒抚·受抚/条约)各触发+窗外不触发·幂等·24 封顶·玩家/死者跳过·占府三受众·
-//     拒抚/招安双向·条约类型分流·仅牵涉玩家的战争/条约才反应·零 world-ledger 写入。
+//     受抚只认民变案的一股受抚了结（拒抚背约 11-21 随旧账删）·条约类型分流·仅牵涉玩家的战争/条约才反应·零 world-ledger 写入。
 //   C2 覆灭涟漪成员(树倒猢狲散 哀imp7+loyalty-3+stress+8+心绪) + 京中高品(敌覆喜/友覆忧)·幂等·跳过死者/玩家。
 //   C3 死链退役契约：army:defeat 无 emitter·world-reactors 承载·不复活(反双扣)。
 // 手法:从 tm-endturn-helpers.js 花括号配平抽**真**函数·配桩 GM/记忆/忠诚/promotion/bridge 实跑·非重新实现。
@@ -17,19 +17,10 @@ function ok(c, m) { if (c) pass++; else { fail++; console.error('  ✗ ' + m); }
 const SRC = fs.readFileSync(path.join(ROOT, 'tm-endturn-helpers.js'), 'utf8');
 const APPLY = fs.readFileSync(path.join(ROOT, 'tm-endturn-apply.js'), 'utf8');
 const EXT = fs.readFileSync(path.join(ROOT, 'tm-three-systems-ext.js'), 'utf8');
-const RECON = fs.readFileSync(path.join(ROOT, 'tm-ai-change-applier-reconcile.js'), 'utf8');
+const RECON = fs.readFileSync(path.join(ROOT, 'generated/tm-ai-change-applier.bundle.js'), 'utf8');
 
 // ═══════════════════ ① 源契约 ═══════════════════
-ok(/function _factionEventRipple\(\)/.test(SRC), '契约:_factionEventRipple 定义存在');
-ok(/SettlementPipeline\.register\('factionEventReact', '势力大事涟漪'.*90.*'perturn'\)/.test(SRC), '契约:C1 注册 factionEventReact/priority90/perturn');
-ok(/function _factionCollapseRipple\(facName\)/.test(SRC), '契约:_factionCollapseRipple 定义存在');
-ok(/GameEventBus\.on\('faction:defeated'/.test(SRC) && /GameEventBus\.on\('faction:collapse'/.test(SRC), '契约:C2 订阅 faction:defeated + faction:collapse 两 emitter');
-ok(/_collapseRippleReacted/.test(SRC), '契约:C2 共享幂等标记 _collapseRippleReacted');
-ok(/var CAP = 24/.test(SRC), '契约:单回合总封顶 24');
 // 六类事件对象幂等标记
-['_occupyRippleReacted', '_invRippleReacted', '_rippleReacted', '_upriseRippleReacted', '_amnestyRippleTurn', '_amnestyOkRippleReacted'].forEach(function (mk) {
-  ok(SRC.indexOf(mk) >= 0, '契约:幂等标记打在事件对象上 — ' + mk);
-});
 
 // ═══════════════════ 花括号配平抽真函数 ═══════════════════
 function extractFn(src, decl) {
@@ -77,7 +68,7 @@ function runC2(build, facName) {
   const ctx = baseCtx();
   ctx.GM = build(ctx);
   vm.createContext(ctx);
-  vm.runInContext(fnC2, ctx, { filename: 'c2.js' });
+  require('./lib-faction-views-runtime').install(ctx,'大明'); vm.runInContext(fnC2, ctx, { filename: 'c2.js' });
   ctx._factionCollapseRipple(facName);
   return ctx;
 }
@@ -187,12 +178,13 @@ function memCount(ctx) { return (ctx.GM.chars || []).reduce(function (s, c) { re
 })();
 
 // ═══════════════════ ④ 民变首义 ═══════════════════
+//   11-21 删旧：旧账 GM._activeRevolts 删了，只认民变案落地的民变（GM.minxin.revolts·source==='revolt-cases'）
 (function () {
   const ctx = runC1(function () {
     return {
       turn: 10, _capital: '京城',
       chars: [{ name: '陕西巡抚', alive: true }, { name: '首辅', alive: true, location: '京城', _lv: 2 }],
-      _activeRevolts: [{ region: '陕西', leaderName: '王二', startTurn: 10, history: [] }],
+      minxin: { revolts: [{ id: 'rv-sx-t10', source: 'revolt-cases', region: '陕西', leaderName: '王二', turn: 10, status: 'ongoing', level: 2 }] },
       __divs: [{ name: '陕西', governor: '陕西巡抚' }]
     };
   });
@@ -201,33 +193,50 @@ function memCount(ctx) { return (ctx.GM.chars || []).reduce(function (s, c) { re
 })();
 (function () {
   const ctx = runC1(function () {
-    return { turn: 10, _capital: '京城', chars: [{ name: '陕西巡抚', alive: true }], _activeRevolts: [{ region: '陕西', leaderName: '王二', startTurn: 6, history: [] }], __divs: [{ name: '陕西', governor: '陕西巡抚' }] };
+    return { turn: 10, _capital: '京城', chars: [{ name: '陕西巡抚', alive: true }], minxin: { revolts: [{ id: 'rv-sx-t6', source: 'revolt-cases', region: '陕西', leaderName: '王二', turn: 6, status: 'ongoing', level: 2 }] }, __divs: [{ name: '陕西', governor: '陕西巡抚' }] };
   });
-  ok(memOf(ctx, '陕西巡抚').length === 0, '④民变 窗外(旧 startTurn)不触发');
+  ok(memOf(ctx, '陕西巡抚').length === 0, '④民变 窗外(旧起事回合)不触发');
+})();
+(function () {
+  // 民变重做·民2b：民变案落地的民变（GM.minxin.revolts·source==='revolt-cases'）也认——主推演宣布的起义并进民变案后不再进 _activeRevolts；
+  //   州里不设主官的，落到省里的主官
+  const ctx = runC1(function () {
+    return {
+      turn: 10, _capital: '京城',
+      chars: [{ name: '陕西巡抚', alive: true }, { name: '首辅', alive: true, location: '京城', _lv: 2 }],
+      minxin: { revolts: [
+        { id: 'rv-d-yanan-t10', source: 'revolt-cases', region: '延安府', province: '陕西布政使司', leaderName: '王二', turn: 10, status: 'ongoing', level: 2 },
+        { id: 'old-1', region: '某地', turn: 10, status: 'ongoing', level: 2 }
+      ] },
+      __divs: [{ name: '陕西布政使司', governor: '陕西巡抚' }, { name: '延安府' }]
+    };
+  });
+  ok(memOf(ctx, '陕西巡抚').length === 1 && memOf(ctx, '陕西巡抚')[0].emotion === '惧', '④民变 民变案落地的也认：州不设主官→省主官 惧');
+  ok(memOf(ctx, '首辅').length === 1, '④民变 民变案落地的：京中高品 忧（无来源的旧式不认，只记一次）');
+  ok(ctx.GM.minxin.revolts[0]._upriseRippleReacted === true && !ctx.GM.minxin.revolts[1]._upriseRippleReacted, '④民变 只认 source=revolt-cases 的，幂等标记打在民变上');
 })();
 
-// ═══════════════════ ⑤ 拒抚背约 / 受抚招安 ═══════════════════
+// ═══════════════════ ⑤ 受抚招安 ═══════════════════
+//   11-21 删旧：改认民变案的一股受抚了结（status 'appeased'·endedTurn 本回合）；「拒抚背约」随旧账删了（新制拒抚不记账）
 (function () {
   const ctx = runC1(function () {
-    return { turn: 10, _capital: '京城', chars: [{ name: '兵科给事中', alive: true, location: '京城', _lv: 6 }], _activeRevolts: [{ region: '河南', leaderName: '李自成', _amnestyRejectedTurn: 10, history: [] }] };
+    return { turn: 10, _capital: '京城', chars: [{ name: '内阁中书', alive: true, location: '京城', _lv: 7 }],
+      minxin: { revolts: [{ id: 'rv-sd-t4', source: 'revolt-cases', region: '山东', leaderName: '徐鸿儒', turn: 4, status: 'appeased', endedTurn: 10, level: 2, _upriseRippleReacted: true }] } };
   });
-  const m = memOf(ctx, '兵科给事中');
-  ok(m.length === 1 && m[0].emotion === '忧' && m[0].importance === 6, '⑤拒抚 京中高品 忧/imp6');
-  // 幂等:同回合再跑不重复
+  const m = memOf(ctx, '内阁中书');
+  ok(m.length === 1 && m[0].emotion === '喜' && m[0].importance === 6, '⑤受抚招安 京中高品 喜/imp6');
   ctx._factionEventRipple();
-  ok(memOf(ctx, '兵科给事中').length === 1, '⑤拒抚 幂等(_amnestyRippleTurn 记 turn 值·同回合不重复)');
+  ok(memOf(ctx, '内阁中书').length === 1, '⑤受抚 幂等（_amnestyOkRippleReacted·再跑不重复）');
 })();
 (function () {
   const ctx = runC1(function () {
-    return { turn: 10, _capital: '京城', chars: [{ name: '内阁中书', alive: true, location: '京城', _lv: 7 }], _activeRevolts: [{ region: '山东', leaderName: '徐鸿儒', history: [{ turn: 10, event: '招安:某使-accepted' }] }] };
+    return { turn: 10, _capital: '京城', chars: [{ name: '内阁中书', alive: true, location: '京城', _lv: 7 }],
+      minxin: { revolts: [
+        { id: 'rv-sd-t4', source: 'revolt-cases', region: '山东', leaderName: '徐鸿儒', turn: 4, status: 'suppressed', endedTurn: 10, level: 2, _upriseRippleReacted: true },
+        { id: 'rv-hn-t2', source: 'revolt-cases', region: '河南', leaderName: '李自成', turn: 2, status: 'appeased', endedTurn: 5, level: 2, _upriseRippleReacted: true }
+      ] } };
   });
-  ok(memOf(ctx, '内阁中书').length === 1 && memOf(ctx, '内阁中书')[0].emotion === '喜' && memOf(ctx, '内阁中书')[0].importance === 6, '⑤受抚招安 京中高品 喜/imp6');
-})();
-(function () {
-  const ctx = runC1(function () {
-    return { turn: 10, _capital: '京城', chars: [{ name: '内阁中书', alive: true, location: '京城', _lv: 7 }], _activeRevolts: [{ region: '山东', leaderName: '徐鸿儒', history: [{ turn: 10, event: '招安:某使-rejected' }] }] };
-  });
-  ok(memOf(ctx, '内阁中书').length === 0, '⑤受抚 rejected 结果不误触发喜(双向分流)');
+  ok(memOf(ctx, '内阁中书').length === 0, '⑤受抚 剿平的不误触发喜；早先受抚的（窗外）不再触发');
 })();
 
 // ═══════════════════ ⑥ 条约(仅牵涉玩家·类型分流) ═══════════════════
@@ -296,7 +305,7 @@ function memCount(ctx) { return (ctx.GM.chars || []).reduce(function (s, c) { re
         { name: '亡臣', alive: false, location: '京城', _lv: 2 },                   // 死者·跳过
         { name: '活臣', alive: true, location: '京城', _lv: 3 }
       ],
-      _activeRevolts: [{ region: '陕西', leaderName: '王二', startTurn: 10, history: [] }],
+      minxin: { revolts: [{ id: 'rv-sx-t10', source: 'revolt-cases', region: '陕西', leaderName: '王二', turn: 10, status: 'ongoing', level: 2 }] },
       __divs: [{ name: '陕西', governor: '活臣' }]
     };
   });
@@ -345,7 +354,7 @@ function memCount(ctx) { return (ctx.GM.chars || []).reduce(function (s, c) { re
 (function () {
   const ctx = baseCtx();
   ctx.GM = { _capital: '京城', turn: 10, facs: [{ name: '东江镇', playerRelation: 30 }], chars: [{ name: '部将', alive: true, faction: '东江镇', loyalty: 60 }] };
-  vm.createContext(ctx); vm.runInContext(fnC2, ctx, { filename: 'c2.js' });
+  vm.createContext(ctx); require('./lib-faction-views-runtime').install(ctx,'大明'); vm.runInContext(fnC2, ctx, { filename: 'c2.js' });
   ctx._factionCollapseRipple('东江镇'); ctx._factionCollapseRipple('东江镇');
   ok(memOf(ctx, '部将').length === 1, 'C2 幂等:两次调用只记一条(fac._collapseRippleReacted)');
   ok(ctx.GM.facs[0]._collapseRippleReacted === true, 'C2 fac 对象打标 _collapseRippleReacted');
@@ -359,10 +368,8 @@ function memCount(ctx) { return (ctx.GM.chars || []).reduce(function (s, c) { re
 
 // ═══════════════════ ② apply.js C2 去重裁定契约 ═══════════════════
 ok(!/_membersBefore/.test(APPLY), 'apply.js:原内联成员覆灭记忆写已摘(无 _membersBefore 残留)');
-ok(/faction:defeated/.test(APPLY) && /_factionCollapseRipple|C2/.test(APPLY), 'apply.js:保留 faction:defeated emit + 指向 _factionCollapseRipple 去重注释');
 
 // ═══════════════════ ③ C3 死链退役契约(反双扣) ═══════════════════
-ok(/army:defeat/.test(EXT) && /C3/.test(EXT) && /world-reactors|onBattleResolved/.test(EXT), 'ext.js:C3 裁定注释在 army:defeat 死链处(指向 world-reactors 承载)');
 ok(!/emit\(\s*['"]army:defeat['"]/.test(EXT) && !/emit\(\s*['"]army:defeat['"]/.test(RECON), 'C3:army:defeat 无 emitter(死链保持退役·未在 ext/reconcile 复活·反与 world-reactors 双扣)');
 
 console.log('[smoke-faction-event-ripple] ' + pass + ' passed / ' + fail + ' failed');

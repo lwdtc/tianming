@@ -55,11 +55,6 @@
     return text.length > maxLen ? text.slice(0, maxLen) : text;
   }
 
-  function ensureObject(parent, key) {
-    if (!parent[key] || typeof parent[key] !== 'object' || Array.isArray(parent[key])) parent[key] = {};
-    return parent[key];
-  }
-
   function ensureStore(root) {
     root = pickRoot(root);
     if (!root._minxinHardLinkConsumers || typeof root._minxinHardLinkConsumers !== 'object' || Array.isArray(root._minxinHardLinkConsumers)) {
@@ -104,8 +99,32 @@
   }
 
   function consumeFiscal(root, snapshot, turn) {
+    if(global.CascadeTax&&global.CascadeTax.isUnified&&global.CascadeTax.isUnified(root,'player')){
+      var statement=global.FiscalEngine.readAccountStatement({game:root,account:root.guoku,scope:'central'}),a=statement.account;
+      var canonical={turn:turn,plannedIncome:statement.budget.totals.central.money,actualIncome:a.turnIncome,remittedIncome:a.turnIncome,flowBasis:a.flowBasis,period:clone(a.accounting),source:'canonical-fiscal-ledger'};
+      root.guoku.minxinConsumer=canonical;root.fiscal=root.fiscal||{};root.fiscal.minxinConsumer=clone(canonical);return clone(canonical);
+    }
     root.guoku = root.guoku && typeof root.guoku === 'object' ? root.guoku : {};
     root.fiscal = root.fiscal && typeof root.fiscal === 'object' ? root.fiscal : {};
+    var S=global.FiscalStatement,options={game:root,account:root.guoku,scope:'central'};
+    if(S&&S.hasActualLedger&&S.hasActualLedger(options)){
+      // The existing ledger owns cash flow; repair old display scalars without posting money.
+      var settled=S.sync(options),account=settled.account;
+      var recorded={turn:turn,plannedIncome:account.turnIncome,actualIncome:account.turnIncome,remittedIncome:account.turnIncome,flowBasis:'actual',periodDays:account.turnDays,source:'canonical-fiscal-ledger'};
+      root.guoku.minxinConsumer=recorded;root.fiscal.minxinConsumer=clone(recorded);root.fiscal.effectiveRevenue=account.turnIncome;
+      return clone(recorded);
+    }
+    if (S && typeof S.read === 'function') {
+      // 郡县估计尚未入中央账，更不能直接拿估计岁入覆盖期入。保留开局财政预估。
+      var view = S.read(options), projected = view.account;
+      var pending = {
+        turn: turn, plannedIncome: view.forecast && Number.isFinite(projected.turnIncome) ? projected.turnIncome : null,
+        actualIncome: null, remittedIncome: null, flowBasis: 'forecast',
+        periodDays: projected.turnDays, source: 'fiscal-ledger-forecast'
+      };
+      root.guoku.minxinConsumer=pending;root.fiscal.minxinConsumer=clone(pending);
+      return clone(pending);
+    }
     var hard = snapshot.summary && snapshot.summary.fiscal || {};
     var planned = numFirst([
       root.guoku._preMinxinTurnIncome,
@@ -182,6 +201,25 @@
   }
 
   function consumeHukou(root, snapshot, turn) {
+    if (global.HujiEngine && global.HujiEngine.isPopulationLedgerV2 && global.HujiEngine.isPopulationLedgerV2(root)) {
+      var view = global.HujiEngine.getPopulationView({root:root});
+      root.hukou = root.hukou || {};
+      Object.assign(root.hukou,{
+        registeredHouseholds:view.registeredHouseholds,registeredMouths:view.registeredMouths,
+        registeredDing:view.registeredDing,registeredTotal:view.registeredMouths,
+        actualMouths:view.actualMouths,taxableMouths:view.taxableMouths,taxableHouseholds:view.taxableHouseholds,
+        effectiveTaxHouseholds:view.taxableHouseholds,
+        taxBaseRatio:view.registeredHouseholds ? view.taxableHouseholds/view.registeredHouseholds : 0
+      });
+      root.hukou.minxinConsumer = {
+        turn:turn, registeredHouseholds:view.registeredHouseholds, registeredMouths:view.registeredMouths,
+        hiddenHouseholds:root.hukou.hiddenHouseholds || 0, refugees:view.fugitives,
+        effectiveTaxHouseholds:view.taxableHouseholds,
+        taxBaseRatio:view.registeredHouseholds ? view.taxableHouseholds/view.registeredHouseholds : 0,
+        source:'minxin-hard-link-consumer'
+      };
+      return clone(root.hukou.minxinConsumer);
+    }
     root.hukou = root.hukou && typeof root.hukou === 'object' ? root.hukou : {};
     root.population = root.population && typeof root.population === 'object' ? root.population : {};
     var hard = snapshot.summary && snapshot.summary.hukou || {};
@@ -283,9 +321,32 @@
     });
   }
 
+  function dirtyScalarState(root) {
+    var national = root && root.population && root.population.national || {};
+    var hukou = root && root.hukou || {};
+    var military = root && root.military || {};
+    var guoku = root && root.guoku || {};
+    var fiscal = root && root.fiscal || {};
+    return {
+      population: [national.mouths, national.households, national.ding, national.hiddenCount, national.fugitives, national.effectiveTaxHouseholds],
+      hukou: [hukou.registeredHouseholds, hukou.mouths, hukou.registeredMouths, hukou.estimatedHidden, hukou.refugees, hukou.effectiveTaxHouseholds, hukou.taxBaseRatio],
+      military: [military.availableRecruits, military.recruitmentCapacity, military.approvedRecruitment, military.recruitmentShortfall],
+      fiscal: [guoku.turnIncome, guoku.monthlyIncome, fiscal.effectiveRevenue]
+    };
+  }
+
+  function scalarListChanged(before, after) {
+    if (!before || !after || before.length !== after.length) return true;
+    for (var i = 0; i < before.length; i++) {
+      if (before[i] !== after[i]) return true;
+    }
+    return false;
+  }
+
   function consume(root, options) {
     root = pickRoot(root);
     options = options || {};
+    var beforeDirtyState = dirtyScalarState(root);
     var turn = Number(options.turn != null ? options.turn : root.turn) || 0;
     var store = ensureStore(root);
     var snapshot = getHardLinkSnapshot(root, options);
@@ -306,7 +367,22 @@
     pushEvent(store, 'hukouConsumer', hukou, turn);
     pushEvent(store, 'executionConsumer', execution, turn);
     recordSignal(root, summary);
-    return { ok: true, summary: clone(summary), events: store.events.slice(-4).map(clone) };
+    var afterDirtyState = dirtyScalarState(root);
+    var dirtyDomains = {
+      populationChanged: scalarListChanged(beforeDirtyState.population, afterDirtyState.population),
+      hukouChanged: scalarListChanged(beforeDirtyState.hukou, afterDirtyState.hukou),
+      corveeChanged: false,
+      militaryPoolChanged: scalarListChanged(beforeDirtyState.military, afterDirtyState.military),
+      fiscalHardEffectChanged: scalarListChanged(beforeDirtyState.fiscal, afterDirtyState.fiscal),
+      dirtyRegionIds: [],
+      globalPopulationChanged: scalarListChanged(beforeDirtyState.population, afterDirtyState.population)
+    };
+    return {
+      ok: true,
+      summary: clone(summary),
+      events: store.events.slice(-4).map(clone),
+      dirtyDomains: dirtyDomains
+    };
   }
 
   function snapshot(root, options) {
@@ -333,7 +409,7 @@
     var execution = summary.execution || {};
     var lines = [
       '=== Minxin Hard Link Consumers ===',
-      'fiscalConsumer: planned=' + (fiscal.plannedIncome || 0) + ' actual=' + (fiscal.actualIncome || 0) + ' loss=' + (fiscal.revenueLoss || 0) + ' collection=' + (fiscal.collectionMultiplier || 0),
+      'fiscalConsumer: planned=' + (fiscal.plannedIncome || 0) + ' actual=' + (fiscal.actualIncome == null ? '未结算' : fiscal.actualIncome) + ' loss=' + (fiscal.revenueLoss || 0) + ' collection=' + (fiscal.collectionMultiplier || 0),
       'recruitmentConsumer: requested=' + (military.requestedRecruits || 0) + ' approved=' + (military.approvedRecruits || 0) + ' shortfall=' + (military.shortfall || 0) + ' resistance=' + (military.avgDraftResistance || 0),
       'hukouConsumer: registeredHouseholds=' + (hukou.registeredHouseholds || 0) + ' effectiveTaxHouseholds=' + (hukou.effectiveTaxHouseholds || 0) + ' hidden=' + (hukou.hiddenHouseholds || 0) + ' refugees=' + (hukou.refugees || 0),
       'executionConsumer: base=' + (execution.baseExecutionRate || 0) + ' cap=' + (execution.hardLinkCap || 0) + ' effective=' + (execution.effectiveExecutionRate || 0) + ' policies=' + (execution.affectedPolicies || 0)

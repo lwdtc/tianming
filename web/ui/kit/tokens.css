@@ -1,0 +1,123 @@
+/* 新前端设计令牌：色、字、尺度、影、动。
+ * 尺度一律用 rem：html 的字号由 core/viewport.js 按窗口大小定（1080 高时 1rem = 16px），整套界面随窗口等比缩放。
+ * 色名取器物本色：漆、金、纸、牙、墨、朱、石青石绿、赭、绢、瓷青。界面固定文案朝代中立。 */
+html { font-size: var(--ui-rem, 16px) !important; }   /* 根字号归 core/viewport.js；内核老界面也写 html 的行内字号，这里压住 */
+:root {
+  /* 漆：黑漆由深到浅 */
+  --lac-0: #0f0805;
+  --lac: #1b100b;
+  --lac-2: #2a1a12;
+  --lac-3: #3b2619;
+  /* 描金 */
+  --gold-hi: #ecd29a;
+  --gold: #c9a45c;
+  --gold-lo: #7d5d2a;
+  --gold-line: rgba(201, 164, 92, .45);
+  --gold-faint: rgba(201, 164, 92, .28);
+  /* 没有立像的人：一幅只勾了轮廓的绢（粉本），脸的位置写名字首字。不画冠帽，哪朝都用得 */
+  --face-sketch: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 72 92'%3E%3Cg fill='%23ecd29a' fill-opacity='.07' stroke='%23ecd29a' stroke-opacity='.34' stroke-width='.8'%3E%3Cellipse cx='36' cy='33' rx='13' ry='15.5'/%3E%3Cpath d='M30 47.5c0 5-2 7.5-8 9.5C11 60.5 4.5 68 3 92h66c-1.5-24-8-31.5-19-35-6-2-8-4.500-8-9.500' /%3E%3C/g%3E%3C/svg%3E");
+  --face-blank: var(--face-sketch) 50% 100% / 100% auto no-repeat, radial-gradient(ellipse at 50% 28%, #4d3826, #281a10 80%);
+  --face-ink: rgba(243, 226, 184, .78);
+  /* 纸：笺纸由新到旧 */
+  --paper-hi: #f4ecdb;
+  --paper: #ebe0c7;
+  --paper-lo: #e1d0ae;
+  --paper-old: #d6c298;
+  --paper-edge: rgba(120, 90, 50, .35);
+  /* 牙 */
+  --ivory: #f1e6cf;
+  --ivory-soft: #c9b896;
+  /* 墨 */
+  --ink: #1d1410;
+  --ink-soft: #4a3a2a;
+  --ink-faint: #7c6a4f;
+  /* 朱：印泥、朱批、朱签 */
+  --verm: #a3281b;
+  --verm-hi: #b13423;
+  --verm-lo: #7d1d12;
+  --cinnabar: #b3301d;
+  --verm-soft: #e58f78;
+  /* 青绿与赭（舆图同色） */
+  --shiqing: #2f5f74;
+  --shilv: #4f8160;
+  --zhe: #8a5a32;
+  --silk: #d9ccaa;
+  --ciqing: #3e5170;
+  /* 盈亏 */
+  --gain: #b9c98a;
+  --loss: #e58f78;
+
+  /* 字族：界面正文小楷；题头毛笔楷；邸报刻本；场景书法（繁体）；朱批行书；印文小篆 */
+  --f-kai: 'TM-WenKai', 'KaiTi', 'STKaiti', serif;
+  --f-title: 'TM-MaShanZheng', 'TM-WenKai', serif;
+  --f-print: 'TM-Qiji', 'TM-WenKai', serif;
+  --f-shu: 'TM-Syuku', 'TM-MaShanZheng', serif;
+  --f-bian: 'TM-Boku', 'TM-Syuku', serif;
+  --f-xing: 'TM-Xing', 'TM-WenKai', serif;
+  --f-seal: 'TM-Seal', 'TM-MaShanZheng', serif;
+
+  /* 字号阶（1080 高时：12 13 15 17 21 25 34 46 58）。界面随窗口等比缩，但正文四阶各有像素下限——
+     1366×768 的笔记本上不再缩到八九像素（10-14 下限再各抬一像素：楷体十一像素笔画糊在一起，1600×900 也落在下限上）；再乘典章「字号」--fs-k（标准 1、大 1.12、特大 1.25，core/settings.js 写） */
+  --fs-k: 1;
+  --fs-1: calc(max(.75rem, 12px) * var(--fs-k));
+  --fs-2: calc(max(.8125rem, 13px) * var(--fs-k));
+  --fs-3: calc(max(.9375rem, 14px) * var(--fs-k));
+  --fs-4: calc(max(1.0625rem, 15px) * var(--fs-k));
+  --fs-5: 1.3125rem;
+  --fs-6: 1.5625rem;
+  --fs-7: 2.125rem;
+  --fs-8: 2.875rem;
+  --fs-9: 3.625rem;
+
+  /* 间距 */
+  --sp-1: .25rem;
+  --sp-2: .5rem;
+  --sp-3: .75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.25rem;
+  --sp-6: 1.5rem;
+  --sp-8: 2rem;
+
+  /* 瓦当：右缘书目、左下立像旁的渠道钮、右下的工具钮与看法扇共用这一副——外一圈连珠、褐漆球面、渐变金字；朱底的是当前所在或主钮 */
+  --wadang: var(--lianzhu) center / 100% no-repeat, radial-gradient(circle at 35% 30%, #5a3620, #2a170c 72%);
+  --wadang-hi: var(--lianzhu) center / 100% no-repeat, radial-gradient(circle at 35% 30%, #6a4226, #2f1a0d 72%);   /* 指到：褐漆提亮一档 */
+  --wadang-red: var(--lianzhu) center / 100% no-repeat, radial-gradient(circle at 35% 30%, #a83a26, #5e170d 72%);
+  --wadang-gm: linear-gradient(180deg, #f6e3ad, #c9a45c 55%, #8f6a2c);   /* 瓦当上的金字 */
+  --wadang-sh: 0 .3125rem .75rem rgba(10, 5, 2, .65);
+  --wadang-sh-hi: 0 .5rem 1rem rgba(10, 5, 2, .7), 0 0 0 2px rgba(236, 210, 154, .35);
+
+  /* 调速「停」钮与推演印（kit/qi.css、screens/world.css 用）：书案为家的顶栏与舆图为家的右下共用 */
+  --key-s: max(1.75rem, 22px);      /* 「停」钮的直径 */
+  --speed-w: calc(var(--key-s) + 5rem);   /* 调速凹槽的宽：「停」钮加五道竖条与内边（kit/qi.css 的 .q-clock > .speed） */
+  --seal: 5rem;                     /* 推演印的直径（舆图为家，钤在历牌左下角） */
+  --gold-ln: rgba(214, 178, 98, .78);        /* 签条与钮环的金线 */
+  --gold-ln-dim: rgba(201, 164, 92, .28);    /* 内圈的暗金线 */
+  --gloss: radial-gradient(ellipse 72% 46% at 50% 13%, rgba(255, 238, 205, .17), transparent 72%);   /* 球面上缘的一抹高光 */
+  --ball: var(--gloss), radial-gradient(circle at 36% 26%, #51311d 0%, #2d190d 66%, #20120a 100%);        /* 小圆钮：褐漆 */
+  --ball-hi: var(--gloss), radial-gradient(circle at 36% 26%, #65402a 0%, #3a2211 66%, #281609 100%);     /* 指到：褐漆提亮 */
+  --ball-red: var(--gloss), radial-gradient(circle at 36% 26%, #dd5a3f 0%, #a02f1f 52%, #5e170d 100%);   /* 选中：朱 */
+  --ring: inset 0 0 0 1px var(--gold-ln), inset 0 0 0 2px #1b0e07, inset 0 0 0 3px var(--gold-ln-dim), 0 2px 4px rgba(0, 0, 0, .6);   /* 小圆钮的双环加落影 */
+
+  /* 影：器物落在案上 / 挂在墙上 */
+  --sh-lift: 0 .1875rem .5rem rgba(0, 0, 0, .45);
+  --sh-panel: 0 .875rem 1.875rem rgba(10, 5, 2, .55);
+  --sh-paper: 0 1rem 2.125rem rgba(20, 10, 4, .5);
+  --sh-deep: 0 1.5rem 3.5rem rgba(8, 4, 2, .7);
+
+  /* 动：器物有分量，起落都带缓 */
+  --ease-out: cubic-bezier(.22, .8, .22, 1);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+  --ease-paper: cubic-bezier(.3, .7, .2, 1);
+  --t-1: 120ms;
+  --t-2: 220ms;
+  --t-3: 420ms;
+  --t-4: 800ms;
+  --t-5: 1400ms;
+}
+
+/* 减少动效（系统设置或游戏设置）：只留淡入淡出，时长压短 */
+:root[data-motion='less'] {
+  --t-3: 160ms;
+  --t-4: 200ms;
+  --t-5: 260ms;
+}

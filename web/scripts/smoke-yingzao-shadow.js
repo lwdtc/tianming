@@ -64,8 +64,11 @@ ok(purgeAt > 0, '刀3a: fullLoadGame 带影子条目存量清障段');
 const purgeSeg = saveSrc.slice(purgeAt, purgeAt + 900);
 ok(/GM\.buildings\.filter/.test(purgeSeg) && /未知建筑/.test(purgeSeg) && /!BUILDING_TYPES\[b\.type\]/.test(purgeSeg),
   '刀3a: 清障判据 = 名未知建筑 且 type 反查不到（与刀3b 同判据）');
-const buildIndicesAt = saveSrc.indexOf('buildIndices()', purgeAt);
-ok(buildIndicesAt > purgeAt, '刀3a: 清障先于 buildIndices 重建索引（buildingByTerritory 不残留死引用）');
+const rebindHelperAt = saveSrc.indexOf('function _tmRebindRuntimeWorld(');
+const rebindHelperSeg = saveSrc.slice(rebindHelperAt, rebindHelperAt + 3000);
+const finalRebindAt = saveSrc.indexOf('_tmRebindRuntimeWorld({ strict: true, map: false })', purgeAt);
+ok(rebindHelperAt > 0 && /buildIndices\(\)/.test(rebindHelperSeg) && finalRebindAt > purgeAt,
+  '刀3a: 清障先于统一 runtime rebind 内的 buildIndices 重建（buildingByTerritory 不残留死引用）');
 
 // ── C. 刀1/刀1b/刀2 源契约：AI落建造写口（tm-endturn-apply.js）──
 const applySrc = fs.readFileSync(path.join(ROOT, 'tm-endturn-apply.js'), 'utf8');
@@ -73,7 +76,7 @@ const bcAt = applySrc.indexOf('building_changes.forEach');
 ok(bcAt > 0, '刀1: building_changes 处理段存在');
 const bcSeg = applySrc.slice(bcAt, bcAt + 12000);
 ok(/_bcRoots\.push\(GM\.adminHierarchy\)/.test(bcSeg), '刀1: 找地块双源——GM.adminHierarchy 入搜索根（P 空档真记录不再静默没建）');
-ok(/GM\.adminHierarchy !== P\.adminHierarchy/.test(bcSeg), '刀1: 双源按对象引用去重（防同树双记）');
+ok(!/_bcRoots\.push\(P\.adminHierarchy\)/.test(bcSeg), '刀1→11-15: 只搜游戏里那份区划（剧本库那份不再入搜索根·区划只留一份）');
 ok(/fh\.divisions \|\| fh\.children/.test(bcSeg), '刀1: 顶层 divisions||children 都认（对齐 _adminSources 范式）');
 ok(/noop_inprogress/.test(bcSeg) && /b\.status === 'building'/.test(bcSeg),
   '刀1b: 在建同名·AI复报置 noop（勿重复立项/勿误升级提前入账）');

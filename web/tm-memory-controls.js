@@ -8,6 +8,11 @@
   var DEFAULT_CONTROL_LIMIT = 80;
   var DEFAULT_EDGE_LIMIT = 80;
 
+  function bumpEdgeRevision(GM) {
+    var retrieval = root.TM && root.TM.MemoryRetrieval;
+    if (retrieval && typeof retrieval.bumpRevision === 'function') retrieval.bumpRevision(GM, 'edges');
+  }
+
   function clean(value, maxLen) {
     var s = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
     return maxLen ? s.slice(0, maxLen) : s;
@@ -36,6 +41,7 @@
     if (!limit || GM._memEdges.length <= limit) return 0;
     var removed = GM._memEdges.length - limit;
     GM._memEdges.splice(0, removed);
+    bumpEdgeRevision(GM);
     return removed;
   }
 
@@ -49,6 +55,7 @@
     var controls = ensure(GM);
     if (!controls) return { pruned: 0, controls: 0, edges: 0 };
     var limit = Math.max(0, Number(opts.controlsLimit || opts.limit || DEFAULT_CONTROL_LIMIT));
+    if (root.TM.MemoryLongTerm && root.TM.MemoryLongTerm.syncControls) root.TM.MemoryLongTerm.syncControls(GM);
     var keys = Object.keys(controls);
     var pruned = 0;
     if (limit && keys.length > limit) {
@@ -130,6 +137,7 @@
     var key = keyFor(ref);
     if (!controls || !key) return false;
     delete controls[key];
+    if (root.TM.MemoryLongTerm && root.TM.MemoryLongTerm.syncControls) root.TM.MemoryLongTerm.syncControls(GM, key);
     return true;
   }
 
@@ -159,6 +167,7 @@
         turn: Number((GM && GM.turn) || opts.turn || 0),
         source: 'memoryControls'
       });
+      bumpEdgeRevision(GM);
       pruneControls(GM, opts);
     }
     return ctrl;

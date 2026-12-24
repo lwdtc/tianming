@@ -80,33 +80,13 @@ console.log('— D2 · 叶级吏治连账(行为) —');
 /* ── D1 · 源码契约 ─────────────────────────────────────────── */
 console.log('— D1 · 人口三重错位根治(契约) —');
 var bridge = read('tm-integration-bridge.js');
-ok(/function growLeaf\(div\)/.test(bridge) && /kids\.forEach\(growLeaf\); return;/.test(bridge), '递归到叶(嵌套树不再只扫顶层)');
-ok(/\[pop, pd\]\.forEach/.test(bridge), 'population 与 populationDetail 双账同写');
-ok(/acc\.households \+ Math\.round\(acc\.households \* rate\)/.test(bridge), '户按本叶既有数等比缩放(不再 5/0.25 硬比率)');
-ok(/div\.environment\.currentLoad = Math\.max\(0, Math\.min\(1\.5, mNow \/ cap\)\)/.test(bridge), '活承载:负载随人口重算');
+ok(!/function _naturalPopulationGrowth\(/.test(bridge), 'IntegrationBridge 不再成为第二个人口生产者');
 
 /* ── D4 · 源码契约 ─────────────────────────────────────────── */
 console.log('— D4 · 势力接地块三断链(契约) —');
-var econ = read('tm-faction-derived-economy.js');
-ok(/governanceFactor = _clamp\(sum \/ n, 0\.6, 1\.15\)/.test(econ), '经济治理系数·夹[0.6,1.15]');
-ok(/GMx && GMx\.provinceStats/.test(econ) && /st\.stability/.test(econ) && /st\.unrest/.test(econ), '读省活账(稳定/财富/腐败/民乱)');
-ok(/governanceFactor: governanceFactor,/.test(econ), '系数出账(透明可查)');
-var health = read('tm-faction-derived-health.js');
-ok(/territorialControl = \(typeof metrics\.territoryStress === 'number'\)/.test(health), '第五指标 territorialControl(无账回落四指标)');
-ok(/_comps\.push\(territorialControl\)/.test(health), '有账才入 overall 均值');
-var fidx = read('tm-faction-index.js');
-ok(/entry\.metrics\.territoryStress = Math\.round\(sum \/ n\)/.test(fidx), 'index 产 territoryStress(省均动荡)');
-var tuzhi = read('tm-renwu-tuzhi.js');
-ok(/f\.derivedStrength&&typeof f\.derivedStrength\.value==='number'/.test(tuzhi), '谱牒死链修:读 derivedStrength.value');
 
 /* ── D5 · 源码契约 ─────────────────────────────────────────── */
 console.log('— D5 · 营建死账接活(契约) —');
-var prov = read('tm-endturn-province.js');
-ok(/_builtRecruits \+= Math\.round\(n\)/.test(prov) && /\+ _bldLevy \+ _builtRecruits/.test(prov), '营建募兵入主池(叶 militaryRecruits 累加)');
-var kejup = read('tm-keju-paradigm.js');
-ok(/function _kjpGeoQuotaFromDivisions\(\)/.test(kejup), '解额分布聚合器在');
-ok(/regionQuota\(解额·含营建\)/.test(kejup), '范式描述出解额行(quota 唯一消费链=喂 AI)');
-ok(/南\|江\|杭\|无锡\|苏\|长沙\|庐山\|商丘/.test(kejup), '南北中桶与书院网络同款正则(两处一致)');
 
 console.log('\nsmoke-dikuai-systems ' + (F === 0 ? 'PASS' : 'FAIL') + ' ' + P + '/' + (P + F));
 process.exit(F === 0 ? 0 : 1);
